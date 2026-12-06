@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.13 - 2026-12-06
 
 - Added: `WithFollowLinks(dirs ...string)`, a `LocalOption`, and
   `Local.FollowLinks`. A symbolic link inside a `Local` workspace that

@@ -41,7 +41,18 @@ or as `WithHost` says.
 
 `Local` is a directory on this machine. Every file operation goes
 through an `os.Root`, so a link that leads out is refused rather than
-followed. Its processes are not confined: a shell reaches whatever the
+followed. The exception is `WithFollowLinks(dirs...)`: absolute
+directories, resolved and opened as roots of their own at `NewLocal`,
+that a link inside the workspace may lead into and be followed, as
+though what it leads to were in the workspace, for reads, listings,
+stats, writes, removes and a command's `Dir`. Inside a followed
+directory a link or a `..` is followed only back into the workspace or
+into another followed directory; anywhere else is `ErrOutside` still,
+and every act goes through one of the roots, never the plain path.
+`Local.FollowLinks` reports the directories, for a policy that reasons
+about where a link leads. The option is `Local`'s alone; `remote`,
+`tunnel` and `mcpworkspace` carry whatever the workspace they serve
+does. Its processes are not confined: a shell reaches whatever the
 user can, and the product's policy is what stands in front of it.
 `Exec` runs each command in a process group of its own, so a timeout
 or a cancel ends what it started too; a cancel still returns the output

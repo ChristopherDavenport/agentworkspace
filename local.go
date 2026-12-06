@@ -27,15 +27,33 @@ import (
 // process it runs is not confined: a shell reaches whatever the user
 // does, and the policy is what stands in front of it.
 //
+// The one exception is WithFollowLinks's dirs. A name the root refuses
+// as leaving is walked element by element through the roots, each
+// link's target read through the root of the dir it is in; a link
+// that leads, absolute or relative, into a followed dir is followed,
+// and the rest of the name acted on through an os.Root opened on that
+// dir. Inside a followed dir the same holds: a link, or a "..", that
+// leads out of it is followed only into the workspace or another
+// followed dir, and is ErrOutside anywhere else; a name goes through
+// at most 40 links. Every act is through some root, the workspace's or
+// a followed dir's, never the plain path, so a link changed between
+// the walk and the act leads it nowhere else. Reads, listings, stats,
+// lstats, readlinks, writes (with the directories above them),
+// removes and a command's Dir are followed alike; Exec and Start are
+// not confined either way. A followed dir is Local's alone: remote,
+// tunnel and mcpworkspace serve whatever the workspace they carry
+// does, and have no option of their own.
+//
 // Local runs on Unix: its processes run in process groups of their
 // own, and its files are opened without blocking. Ending a process
 // ends its group and, on Linux, the descendants that left it (Reach).
 type Local struct {
-	root *os.Root
-	dir  string // as given, absolute and cleaned
-	real string // dir with its links resolved
-	env  []string
-	host string
+	root   *os.Root
+	dir    string  // as given, absolute and cleaned
+	real   string  // dir with its links resolved
+	spaces []space // the root's, then WithFollowLinks's dirs'
+	env    []string
+	host   string
 
 	mu     sync.Mutex
 	closed bool
@@ -80,7 +98,13 @@ func NewLocal(dir string, env []string, opts ...LocalOption) (*Local, error) {
 	if err != nil {
 		real = abs
 	}
-	return &Local{root: root, dir: abs, real: real, env: env, host: host, procs: map[*localProcess]struct{}{}, conns: map[*localConn]struct{}{}}, nil
+	follow, err := openSpaces(cfg.follow)
+	if err != nil {
+		root.Close()
+		return nil, err
+	}
+	spaces := append([]space{{root: root, dir: abs, real: real}}, follow...)
+	return &Local{root: root, dir: abs, real: real, spaces: spaces, env: env, host: host, procs: map[*localProcess]struct{}{}, conns: map[*localConn]struct{}{}}, nil
 }
 
 // A LocalOption changes how NewLocal opens a workspace.
@@ -89,6 +113,7 @@ type LocalOption func(*localConfig)
 type localConfig struct {
 	host    string
 	hostSet bool
+	follow  []string
 }
 
 // WithHost names this machine in the Descriptor, in place of the
@@ -179,7 +204,7 @@ func (l *Local) Close() error {
 		wg.Go(g.endLeft)
 	}
 	wg.Wait()
-	return l.root.Close()
+	return errors.Join(l.root.Close(), closeSpaces(l.spaces[1:]))
 }
 
 // keepLeft keeps g, an Exec's group whose command exited by itself, for
@@ -258,29 +283,34 @@ func (l *Local) lookLeft() bool {
 }
 
 // FS reads through the root, opening without blocking.
-func (l *Local) FS() fs.FS { return localFS{l.root} }
+func (l *Local) FS() fs.FS { return localFS{l} }
 
 // WriteFile creates or replaces a regular file under the root.
 func (l *Local) WriteFile(_ context.Context, name string, data []byte, perm fs.FileMode) error {
 	if err := valid("write", name); err != nil {
 		return err
 	}
+	return l.at(name, true, func(r *os.Root, name string) error { return writeFile(r, name, data, perm) })
+}
+
+// writeFile is WriteFile in r.
+func writeFile(r *os.Root, name string, data []byte, perm fs.FileMode) error {
 	if dir := path.Dir(name); dir != "." {
-		if err := l.root.MkdirAll(dir, 0o755); err != nil {
+		if err := r.MkdirAll(dir, 0o755); err != nil {
 			// A link in the way reads as "file exists"; the Stat says
 			// where it leads.
-			if _, serr := l.root.Stat(dir); serr != nil {
+			if _, serr := r.Stat(dir); serr != nil {
 				err = serr
 			}
-			return outside(name, err)
+			return err
 		}
 	}
 	// Opened without blocking and checked before it is cut short: a
 	// FIFO with no reader would otherwise hang the write, and a device
 	// is nothing a tool should write.
-	f, err := l.root.OpenFile(name, os.O_WRONLY|os.O_CREATE|syscall.O_NONBLOCK, perm)
+	f, err := r.OpenFile(name, os.O_WRONLY|os.O_CREATE|syscall.O_NONBLOCK, perm)
 	if err != nil {
-		return outside(name, err)
+		return err
 	}
 	defer f.Close()
 	fi, err := f.Stat()
@@ -304,7 +334,7 @@ func (l *Local) Remove(_ context.Context, name string) error {
 	if err := valid("remove", name); err != nil {
 		return err
 	}
-	return outside(name, l.root.Remove(name))
+	return l.at(name, false, func(r *os.Root, name string) error { return r.Remove(name) })
 }
 
 // Exec runs a command in its own process group. When ctx ends, or
@@ -518,9 +548,9 @@ func (l *Local) prepare(c Command) (dir string, env []string, prog string, err e
 		}
 		// Through the root, so a link that leads out is refused as a
 		// name that does.
-		fi, err := l.root.Stat(c.Dir)
+		fi, err := localFS{l}.Stat(c.Dir)
 		if err != nil {
-			return "", nil, "", outside(c.Dir, err)
+			return "", nil, "", err
 		}
 		if !fi.IsDir() {
 			// The kind every wire carries (RFC 0001 §5).
@@ -605,8 +635,9 @@ func executable(p string) bool {
 	return err == nil && !fi.IsDir() && syscall.Access(p, 1 /* X_OK */) == nil
 }
 
-// localFS is the root's files, opened without blocking.
-type localFS struct{ root *os.Root }
+// localFS is the workspace's files, opened without blocking, through
+// the root and the followed dirs' (Local.at).
+type localFS struct{ l *Local }
 
 var (
 	_ fs.StatFS     = localFS{}
@@ -618,9 +649,13 @@ func (f localFS) Open(name string) (fs.File, error) {
 	if err := valid("open", name); err != nil {
 		return nil, err
 	}
-	file, err := f.root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	var file *os.File
+	err := f.l.at(name, true, func(r *os.Root, name string) (err error) {
+		file, err = r.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		return err
+	})
 	if err != nil {
-		return nil, outside(name, err)
+		return nil, err
 	}
 	return file, nil
 }
@@ -629,24 +664,36 @@ func (f localFS) Stat(name string) (fs.FileInfo, error) {
 	if err := valid("stat", name); err != nil {
 		return nil, err
 	}
-	fi, err := f.root.Stat(name)
-	return fi, outside(name, err)
+	var fi fs.FileInfo
+	err := f.l.at(name, true, func(r *os.Root, name string) (err error) {
+		fi, err = r.Stat(name)
+		return err
+	})
+	return fi, err
 }
 
 func (f localFS) Lstat(name string) (fs.FileInfo, error) {
 	if err := valid("lstat", name); err != nil {
 		return nil, err
 	}
-	fi, err := f.root.Lstat(name)
-	return fi, outside(name, err)
+	var fi fs.FileInfo
+	err := f.l.at(name, false, func(r *os.Root, name string) (err error) {
+		fi, err = r.Lstat(name)
+		return err
+	})
+	return fi, err
 }
 
 func (f localFS) ReadLink(name string) (string, error) {
 	if err := valid("readlink", name); err != nil {
 		return "", err
 	}
-	s, err := f.root.Readlink(name)
-	return s, outside(name, err)
+	var s string
+	err := f.l.at(name, false, func(r *os.Root, name string) (err error) {
+		s, err = r.Readlink(name)
+		return err
+	})
+	return s, err
 }
 
 // ReadDir lists a directory, opened as one and without blocking, so a
@@ -655,9 +702,13 @@ func (f localFS) ReadDir(name string) ([]fs.DirEntry, error) {
 	if err := valid("readdir", name); err != nil {
 		return nil, err
 	}
-	file, err := f.root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_DIRECTORY, 0)
+	var file *os.File
+	err := f.l.at(name, true, func(r *os.Root, name string) (err error) {
+		file, err = r.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_DIRECTORY, 0)
+		return err
+	})
 	if err != nil {
-		return nil, outside(name, err)
+		return nil, err
 	}
 	defer file.Close()
 	return file.ReadDir(-1)

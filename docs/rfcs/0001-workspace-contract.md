@@ -144,7 +144,12 @@ any element, MUST be refused as *outside* for reads, writes, removes
 and a command's directory alike, and nothing outside the root is read
 or changed. A link that stays inside works. Where a link leads is read
 through the workspace or not at all; it MUST NOT be followed on the
-agent's machine.
+agent's machine. A backend MAY be configured with directories outside
+the root that a link inside it may lead into (the Go binding's
+`WithFollowLinks`, `Local`'s alone): such a link is followed as though
+its target were inside, every act still confined to the root or to one
+of those directories, and a link that leads anywhere else is still
+refused as *outside*.
 
 A workspace whose file system can tell a link from what it leads to
 SHOULD offer lstat and readlink. One that cannot leaves a check that

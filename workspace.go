@@ -27,7 +27,10 @@ import (
 
 // ErrOutside is what a name that leaves the workspace gets, whether it
 // names another directory outright, climbs out with "..", or goes out
-// through a symbolic link.
+// through a symbolic link. The one exception is a backend told to
+// follow links into named directories, as Local is by WithFollowLinks:
+// a link into one of them is followed, as though what it leads to were
+// in the workspace, and every other way out is still ErrOutside.
 var ErrOutside = errors.New("path is outside the workspace")
 
 // ErrCutShort is the error beside an Exec's Output when the command
@@ -71,7 +74,8 @@ type Workspace interface {
 	// FS reads the workspace's files. Opening a name never blocks: a
 	// FIFO or a device opens, or fails, at once, and a tool checks what
 	// it opened is a regular file. A name that leaves the workspace is
-	// an error that errors.Is ErrOutside. An FS that can tell a link
+	// an error that errors.Is ErrOutside (a link into a followed
+	// directory aside; see ErrOutside). An FS that can tell a link
 	// from what it leads to implements fs.ReadLinkFS; one that cannot
 	// leaves a check that must follow links unable to, and so asking.
 	FS() fs.FS

@@ -5,6 +5,22 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added: `WithFollowLinks(dirs ...string)`, a `LocalOption`, and
+  `Local.FollowLinks`. A symbolic link inside a `Local` workspace that
+  leads, absolute or relative, into one of the named directories is
+  followed as though its target were in the workspace: reads, listings,
+  stat, lstat, readlink, writes (and the directories above them),
+  removes and a command's `Dir`. Each directory must be absolute and
+  exist; `NewLocal` resolves it and opens it as an `os.Root` of its
+  own, and every act goes through one of the roots. Inside a followed
+  directory a link or a `..` is followed only into the workspace or
+  another followed directory, at most 40 links a name; every other way
+  out is `ErrOutside` as before. Without the option nothing changes.
+  remote, tunnel and mcpworkspace have no such option. RFC 0001 §2 says
+  a backend may be configured so.
+
 ## v0.0.12 - 2026-11-05
 
 - Changed: a program not found, by Exec or by Start, is

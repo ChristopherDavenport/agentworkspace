@@ -124,7 +124,9 @@ keeps its rule; one about Local alone stays in the root's tests.
 
 - A name that leaves the workspace is `ErrOutside`, however it leaves:
   absolute, `..`, or a link out, read, written, removed or used as a
-  command's `Dir`.
+  command's `Dir`. The one exception is `Local`'s `WithFollowLinks`: a
+  link into a directory it names is followed, through a root opened on
+  that directory, and its tests (`follow_test.go`) are Local's own.
 - Nothing blocks on a FIFO or a device.
 - `Env` is what the constructor was given, a copy; nil is empty, never
   the host's environment.

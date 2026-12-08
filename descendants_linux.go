@@ -86,3 +86,11 @@ func parseStat(b []byte) (procInfo, bool) {
 	}
 	return procInfo{ppid: ppid, pgrp: pgrp, start: start, zombie: string(f[0]) == "Z"}, true
 }
+
+// bootID is the kernel's ID for this boot, which a reboot changes, and
+// false when it cannot be read.
+func bootID() (string, bool) {
+	b, err := os.ReadFile(procRoot + "/sys/kernel/random/boot_id")
+	id := string(bytes.TrimSpace(b))
+	return id, err == nil && id != ""
+}

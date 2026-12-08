@@ -5,6 +5,31 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added, experimental (after agenttool's RFC 0002, Tasks and Events,
+  Part I "Refs"; it may change with that draft): durable refs to a
+  started process, so a resumed session can end what a killed program
+  left running. `Durable`, an optional interface of a `Process`,
+  `Ref() (json.RawMessage, bool)`, names the process's work as a JSON
+  object whose `kind` member names its form; `Reaper`, an optional
+  interface of a `Workspace`, `EndRef(ctx, ref) (what string, err
+  error)`, ends what a ref names when it is still that work, by the
+  ladder and as far as `Reach` goes, and says what it found and did.
+  `RefOf` and `EndRef` ask for them, `EndRef` being
+  `errors.ErrUnsupported` on a workspace that is no `Reaper`. `Local`
+  implements both on Linux while `/proc` is its own: its ref, kind
+  `RefKindLocalGroup` (`"local-pgid"`), holds the host
+  (`Descriptor().Host`), the boot ID, the process group's ID and its
+  leader's start time, and `EndRef`, from any `Local`, ends the group
+  and the descendants that left it only when the host and boot match
+  and the leader still runs with that start time. Another host, another
+  boot, an ID another process holds now, or a leader that has exited
+  (whose group's ID could since name a later group) ends nothing, with
+  no error, and `what` says why. Elsewhere `Ref` is false and `EndRef`
+  is `errors.ErrUnsupported`. remote, tunnel and mcpworkspace, whose
+  processes end with their client's session, implement neither.
+
 ## v0.0.13 - 2026-12-06
 
 - Added: `WithFollowLinks(dirs ...string)`, a `LocalOption`, and

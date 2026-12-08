@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.14 - 2026-12-07
 
 - Added, experimental (after agenttool's RFC 0002, Tasks and Events,
   Part I "Refs"; it may change with that draft): durable refs to a

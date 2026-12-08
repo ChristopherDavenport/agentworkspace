@@ -16,3 +16,9 @@ func processes() (map[int]procInfo, bool) { return nil, false }
 
 // startOf cannot read a start time here.
 func startOf(int) (uint64, bool) { return 0, false }
+
+// bootID cannot read the boot's ID here.
+func bootID() (string, bool) { return "", false }
+
+// procIsOurs is false here: there is no /proc to read.
+func procIsOurs() bool { return false }

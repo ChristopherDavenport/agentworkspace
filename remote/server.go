@@ -205,6 +205,13 @@ func NewHandler(ws agentworkspace.Workspace, opts ...Option) (*Handler, error) {
 	m.HandleFunc("POST "+routeExec, h.need(ScopeExec, typed(jsonType, h.transfer(h.exec))))
 	m.HandleFunc("POST "+routeExec+"/{key}/cancel", h.need(ScopeExec, typed(jsonType, h.cancelExec)))
 	m.HandleFunc("GET "+routeServers, h.need(ScopeServers, h.servers))
+	// A read root's reads are the workspace's, through its ReadRootFS;
+	// it has no write route.
+	for route, f := range map[string]http.HandlerFunc{
+		"/stat": h.stat, "/lstat": h.lstat, "/readlink": h.readLink, "/readdir": h.readDir, "/file": h.transfer(h.read),
+	} {
+		m.HandleFunc("GET "+routeRoots+route, h.need(ScopeRead, h.inRoot(f)))
+	}
 	m.HandleFunc("POST "+routeSessions, h.needAny(sessionScopes, typed(jsonType, h.openSession)))
 	m.HandleFunc("POST "+routeSessions+"/{sid}/renew", h.needAny(sessionScopes, typed(jsonType, h.renewSession)))
 	m.HandleFunc("DELETE "+routeSessions+"/{sid}", h.needAny(sessionScopes, h.closeSession))
@@ -516,7 +523,55 @@ func (h *Handler) info(w http.ResponseWriter, r *http.Request) {
 	reply.Reach = string(agentworkspace.ReachOf(h.ws))
 	_, connect := h.ws.(agentworkspace.Connector)
 	reply.Connect = connect && p.Has(ScopeExec)
+	if rr, ok := h.ws.(agentworkspace.ReadRooted); ok && p.Has(ScopeRead) {
+		for _, d := range rr.ReadRoots() {
+			fsys, err := rr.ReadRootFS(d)
+			if err != nil {
+				continue // not one it can serve now
+			}
+			_, links := fsys.(fs.ReadLinkFS)
+			reply.ReadRoots = append(reply.ReadRoots, readRoot{Dir: d, Links: links})
+		}
+	}
 	writeJSON(w, reply)
+}
+
+// rootFS is the context key of the read root's FS a request under
+// routeRoots reads.
+type rootFS struct{}
+
+// inRoot runs f on the read root the query's root names, through the
+// served workspace's ReadRootFS, which keeps the name inside it: a
+// root it does not offer, or a workspace that offers none, is
+// agentworkspace.ErrOutside.
+func (h *Handler) inRoot(f http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		roots := r.URL.Query()["root"]
+		if len(roots) != 1 {
+			writeError(w, wireError{Code: codeInvalid, Message: "want one root"})
+			return
+		}
+		rr, ok := h.ws.(agentworkspace.ReadRooted)
+		if !ok {
+			h.fail(w, fmt.Errorf("%w: the workspace offers no read roots", agentworkspace.ErrOutside))
+			return
+		}
+		fsys, err := rr.ReadRootFS(roots[0])
+		if err != nil {
+			h.fail(w, err)
+			return
+		}
+		f(w, r.WithContext(context.WithValue(r.Context(), rootFS{}, fsys)))
+	}
+}
+
+// fsys is what r reads: a read root's FS under routeRoots, and the
+// served workspace's otherwise.
+func (h *Handler) fsys(r *http.Request) fs.FS {
+	if f, ok := r.Context().Value(rootFS{}).(fs.FS); ok {
+		return f
+	}
+	return h.ws.FS()
 }
 
 // withheld is what the info route says of a root it does not tell: its
@@ -550,7 +605,7 @@ func (h *Handler) stat(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	fi, err := fs.Stat(h.ws.FS(), n)
+	fi, err := fs.Stat(h.fsys(r), n)
 	if err != nil {
 		h.fail(w, err)
 		return
@@ -560,8 +615,8 @@ func (h *Handler) stat(w http.ResponseWriter, r *http.Request) {
 
 // links is the served FS as an fs.ReadLinkFS, refused (and answered)
 // as errors.ErrUnsupported when it cannot read links.
-func (h *Handler) links(w http.ResponseWriter) (fs.ReadLinkFS, bool) {
-	l, ok := h.ws.FS().(fs.ReadLinkFS)
+func (h *Handler) links(w http.ResponseWriter, r *http.Request) (fs.ReadLinkFS, bool) {
+	l, ok := h.fsys(r).(fs.ReadLinkFS)
 	if !ok {
 		h.fail(w, fmt.Errorf("the workspace's file system cannot read links: %w", errors.ErrUnsupported))
 	}
@@ -573,7 +628,7 @@ func (h *Handler) lstat(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	l, ok := h.links(w)
+	l, ok := h.links(w, r)
 	if !ok {
 		return
 	}
@@ -590,7 +645,7 @@ func (h *Handler) readLink(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	l, ok := h.links(w)
+	l, ok := h.links(w, r)
 	if !ok {
 		return
 	}
@@ -611,7 +666,7 @@ func (h *Handler) readDir(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	es, err := h.list(n)
+	es, err := h.list(h.fsys(r), n)
 	if err != nil {
 		h.fail(w, err)
 		return
@@ -638,8 +693,7 @@ func (h *Handler) readDir(w http.ResponseWriter, r *http.Request) {
 // list reads at most one entry past the bound of name's, so a huge
 // directory costs no more than the bound to refuse. What is not a
 // directory is refused before it is opened, as Local's ReadDir does.
-func (h *Handler) list(name string) ([]fs.DirEntry, error) {
-	fsys := h.ws.FS()
+func (h *Handler) list(fsys fs.FS, name string) ([]fs.DirEntry, error) {
 	fi, err := fs.Stat(fsys, name)
 	if err != nil {
 		return nil, err
@@ -671,7 +725,7 @@ func (h *Handler) read(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	f, err := h.ws.FS().Open(n)
+	f, err := h.fsys(r).Open(n)
 	if err != nil {
 		h.fail(w, err)
 		return

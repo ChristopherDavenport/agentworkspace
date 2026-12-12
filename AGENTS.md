@@ -29,7 +29,10 @@ interface.
   the served workspace is a `Starter` and the principal holds `exec`, a
   `*ServerClient` when it is a `ServerProvider` and the principal holds
   `servers`, or a `*StarterServerClient` when both hold, so both type
-  assertions tell the truth. It ships no
+  assertions tell the truth. Every client is also `ReadRooted`: it
+  says the served read roots to a principal holding `read`
+  (`ReadRoots` is nil otherwise), read through the served
+  `ReadRootFS` on `/v1/roots`. It ships no
   authentication: every request is put to the program's
   `Authenticator`, which names its `Principal` and scopes (`read`,
   `write`, `exec`, `servers`; `exec` and `servers` imply neither the

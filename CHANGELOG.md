@@ -23,8 +23,14 @@ versions may break the API.
   overlapping it, or a path with a `.ssh`, `.aws` or `.gnupg` element
   (by its given and its resolved path); a second spelling of one dir
   is dropped. `workspacetest.RunReadRoots` and `ReadRootLayout` are
-  the tables a backend that offers roots keeps. remote, tunnel and
-  mcpworkspace do not carry roots yet.
+  the tables a backend that offers roots keeps. remote, and so tunnel,
+  carries a served workspace's roots: the info route names them
+  (`readRoots`, `[{dir, links}]`) to a principal holding `read`, and
+  `GET /v1/roots/{stat,lstat,readlink,readdir,file}?root=R&path=N`
+  reads one through the served `ReadRootFS`, under `read`, with no
+  write route. Every remote client is `ReadRooted`; its `ReadRoots` is
+  nil when the server names none (no roots, no `read`, a server from
+  before them). mcpworkspace does not carry roots yet.
 
 ## v0.0.14 - 2026-12-07
 

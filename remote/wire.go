@@ -87,6 +87,9 @@ const (
 	routeExec     = "/v1/exec"
 	routeSessions = "/v1/sessions"
 	routeServers  = "/v1/servers"
+	// routeRoots is the read roots' routes: the file system's reads,
+	// under it rather than /v1/fs, of the root the query's root names.
+	routeRoots = "/v1/roots"
 )
 
 // descriptor is an agentworkspace.Descriptor on the wire.
@@ -145,6 +148,17 @@ type infoReply struct {
 	// Reach is how far the served workspace's end of a process reaches
 	// (agentworkspace.ReachOf), "" for one that says none.
 	Reach string `json:"reach,omitempty"`
+	// ReadRoots is the served workspace's read roots
+	// (agentworkspace.ReadRooted), only to a principal with read; none
+	// from a server that offers none or predates them.
+	ReadRoots []readRoot `json:"readRoots,omitempty"`
+}
+
+// readRoot is one read root the info route names: its dir, as the
+// served workspace spells it, and whether its FS can read links.
+type readRoot struct {
+	Dir   string `json:"dir"`
+	Links bool   `json:"links,omitempty"`
 }
 
 // fileInfo is an fs.FileInfo on the wire. Raw is the name's bytes when

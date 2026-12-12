@@ -26,14 +26,36 @@ import (
 // Read of it is an error. Each request but a content's stream is
 // bounded by WithTimeout.
 func (c *Client) FS() fs.FS {
-	f := clientFS{c}
+	f := clientFS{c: c}
 	if c.info.Links {
 		return linkFS{f}
 	}
 	return f
 }
 
-type clientFS struct{ c *Client }
+// clientFS reads the served workspace's files, or, with a root, that
+// read root's, under routeRoots.
+type clientFS struct {
+	c    *Client
+	root string
+}
+
+// route is route, a /v1/fs read, as f asks it.
+func (f clientFS) route(route string) string {
+	if f.root == "" {
+		return route
+	}
+	return routeRoots + strings.TrimPrefix(route, "/v1/fs")
+}
+
+// query names name, and f's root when it has one.
+func (f clientFS) query(name string) url.Values {
+	q := url.Values{"path": {name}}
+	if f.root != "" {
+		q.Set("root", f.root)
+	}
+	return q
+}
 
 // linkFS is clientFS over a served FS that can read links.
 type linkFS struct{ clientFS }
@@ -54,7 +76,7 @@ func (f clientFS) get(op, name, route string, v any) error {
 	}
 	ctx, cancel := context.WithTimeout(f.c.ctx, f.c.timeout)
 	defer cancel()
-	if err := f.c.call(ctx, http.MethodGet, route, url.Values{"path": {name}}, nil, v); err != nil {
+	if err := f.c.call(ctx, http.MethodGet, f.route(route), f.query(name), nil, v); err != nil {
 		return &fs.PathError{Op: op, Path: name, Err: err}
 	}
 	return nil
@@ -197,7 +219,7 @@ func (f *file) open() error {
 	}
 	ctx, stop := context.WithCancel(c.ctx)
 	late := time.AfterFunc(c.timeout, stop)
-	resp, err := c.request(ctx, http.MethodGet, routeFile, url.Values{"path": {f.name}}, nil, "")
+	resp, err := c.request(ctx, http.MethodGet, f.fs.route(routeFile), f.fs.query(f.name), nil, "")
 	if !late.Stop() && err == nil {
 		resp.Body.Close()
 		err = context.DeadlineExceeded

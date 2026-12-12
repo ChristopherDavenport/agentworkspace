@@ -127,6 +127,10 @@ keeps its rule; one about Local alone stays in the root's tests.
   command's `Dir`. The one exception is `Local`'s `WithFollowLinks`: a
   link into a directory it names is followed, through a root opened on
   that directory, and its tests (`follow_test.go`) are Local's own.
+  Read roots (`ReadRooted`, Local's `WithReadRoots`) are not one: the
+  workspace's methods do not reach them, `ReadRootFS` reads one alone,
+  never writes, and keeps the same rule inside it
+  (`workspacetest.RunReadRoots`).
 - Nothing blocks on a FIFO or a device.
 - `Env` is what the constructor was given, a copy; nil is empty, never
   the host's environment.

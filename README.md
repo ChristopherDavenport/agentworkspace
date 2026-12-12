@@ -52,7 +52,27 @@ and every act goes through one of the roots, never the plain path.
 `Local.FollowLinks` reports the directories, for a policy that reasons
 about where a link leads. The option is `Local`'s alone; `remote`,
 `tunnel` and `mcpworkspace` carry whatever the workspace they serve
-does. Its processes are not confined: a shell reaches whatever the
+does.
+
+Read roots are directories outside the workspace a caller may read and
+never write, such as a module cache. A workspace that offers them is a
+`ReadRooted`: `ReadRoots()` names them, absolute, as the workspace's
+own processes see them (a container's module cache is its own), and
+`ReadRootFS(dir)` reads one with the workspace's `FS` rules (no
+blocking open; `..`, an absolute name or a link out of that root,
+the workspace included, is `ErrOutside`). `ReadRootsOf(ws)` asks any
+workspace. `Local` offers the dirs `WithReadRoots(dirs...)` names,
+each opened as an `os.Root` at `NewLocal`, which refuses one that is
+relative, missing or not a directory, `/`, `$HOME` or above it, the
+workspace, above it or inside it, a `WithFollowLinks` dir or one
+overlapping it, or a path with a `.ssh`, `.aws` or `.gnupg` element. A
+read root is not part of the workspace: `FS`, `WriteFile`, `Remove`
+and a command's `Dir` treat a name that reaches one, through a link
+or not, as any other way out. Whether a model may read a root is the
+product's policy. `workspacetest.RunReadRoots` holds the tables a
+backend that offers roots keeps; only `Local` offers them so far.
+
+`Local`'s processes are not confined: a shell reaches whatever the
 user can, and the product's policy is what stands in front of it.
 `Exec` runs each command in a process group of its own, so a timeout
 or a cancel ends what it started too; a cancel still returns the output

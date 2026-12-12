@@ -123,6 +123,9 @@ func WithTimeout(d time.Duration) DialOption { return func(c *dialConfig) { c.ti
 // exec; an agentworkspace.ServerProvider (a *ServerClient) when the
 // served workspace offers MCP servers and the principal holds servers; a
 // *StarterServerClient, both, when both hold; and a *Client otherwise.
+// Each is an agentworkspace.ReadRooted whatever the server offers; its
+// ReadRoots (agentworkspace.ReadRootsOf) says the roots, nil when the
+// principal is told none.
 // Each opens the session its processes live in at its first Start or
 // StartServer, and renews it in the background until Close; a session
 // lost (lapsed on the server, or a whole lease unrenewed) ends its
@@ -169,6 +172,7 @@ func Dial(ctx context.Context, baseURL string, opts ...DialOption) (Workspace, e
 		c.end()
 		return nil, errors.New("remote: the server's description has no root, no scopes or a bound that is not positive")
 	}
+	c.info.ReadRoots = soundRoots(c.info.ReadRoots)
 	start := c.info.Start && slices.Contains(c.info.Scopes, ScopeExec)
 	servers := c.info.Servers && slices.Contains(c.info.Scopes, ScopeServers)
 	switch {

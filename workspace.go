@@ -30,7 +30,10 @@ import (
 // through a symbolic link. The one exception is a backend told to
 // follow links into named directories, as Local is by WithFollowLinks:
 // a link into one of them is followed, as though what it leads to were
-// in the workspace, and every other way out is still ErrOutside.
+// in the workspace, and every other way out is still ErrOutside. A
+// read root (ReadRooted) is no exception: the workspace's own methods
+// do not reach one, and ReadRootFS keeps a read inside the root it
+// names by the same rule.
 var ErrOutside = errors.New("path is outside the workspace")
 
 // ErrCutShort is the error beside an Exec's Output when the command

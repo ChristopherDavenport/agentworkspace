@@ -89,6 +89,24 @@ func TestServerProviderConformance(t *testing.T) {
 	)
 }
 
+// The read-root tables run on a Local offering roots, served to a
+// principal holding every scope: the client's ReadRootFS is the served
+// one's, over the read roots' routes.
+func TestReadRootConformance(t *testing.T) {
+	workspacetest.RunReadRoots(t, workspacetest.ReadRootBackend{Name: "remote", Open: func(t *testing.T, dir string, roots ...string) agentworkspace.Workspace {
+		l, err := agentworkspace.NewLocal(dir, pathEnv(), agentworkspace.WithReadRoots(roots...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { l.Close() })
+		c := served(t, l)
+		if _, ok := c.(agentworkspace.ReadRooted); !ok {
+			t.Fatal("a remote over a Local with read roots is not ReadRooted")
+		}
+		return c
+	}})
+}
+
 func pathEnv() []string { return []string{"PATH=" + os.Getenv("PATH")} }
 
 func local(t *testing.T, dir string, env []string) *agentworkspace.Local {

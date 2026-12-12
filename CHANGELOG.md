@@ -5,6 +5,33 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added: read roots, directories outside the workspace a caller may
+  read and never write (a module cache, say). `ReadRooted`, an
+  optional interface of a `Workspace`, `ReadRoots() []string` and
+  `ReadRootFS(dir string) (fs.FS, error)`, offers them, spelled as the
+  workspace's processes see them; `ReadRootsOf(ws)` asks any workspace.
+  A root's FS keeps `FS`'s rules: no open blocks, and an absolute name,
+  `..` or a link out of that root (into the workspace too) is
+  `ErrOutside`, as is a dir that is not a root. The workspace's own
+  methods (`FS`, `WriteFile`, `Remove`, a command's `Dir`) never reach
+  a root. `Local` offers the dirs `WithReadRoots(dirs...)` names, each
+  through an `os.Root` opened at `NewLocal`, which fails on a dir that
+  is relative, missing or not a directory, `/`, `$HOME` or above it,
+  the workspace, above it or inside it, a `WithFollowLinks` dir or one
+  overlapping it, or a path with a `.ssh`, `.aws` or `.gnupg` element
+  (by its given and its resolved path); a second spelling of one dir
+  is dropped. `workspacetest.RunReadRoots` and `ReadRootLayout` are
+  the tables a backend that offers roots keeps. remote, and so tunnel,
+  carries a served workspace's roots: the info route names them
+  (`readRoots`, `[{dir, links}]`) to a principal holding `read`, and
+  `GET /v1/roots/{stat,lstat,readlink,readdir,file}?root=R&path=N`
+  reads one through the served `ReadRootFS`, under `read`, with no
+  write route. Every remote client is `ReadRooted`; its `ReadRoots` is
+  nil when the server names none (no roots, no `read`, a server from
+  before them). mcpworkspace does not carry roots yet.
+
 ## v0.0.14 - 2026-12-07
 
 - Added, experimental (after agenttool's RFC 0002, Tasks and Events,

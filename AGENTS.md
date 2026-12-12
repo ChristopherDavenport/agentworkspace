@@ -29,7 +29,10 @@ interface.
   the served workspace is a `Starter` and the principal holds `exec`, a
   `*ServerClient` when it is a `ServerProvider` and the principal holds
   `servers`, or a `*StarterServerClient` when both hold, so both type
-  assertions tell the truth. It ships no
+  assertions tell the truth. Every client is also `ReadRooted`: it
+  says the served read roots to a principal holding `read`
+  (`ReadRoots` is nil otherwise), read through the served
+  `ReadRootFS` on `/v1/roots`. It ships no
   authentication: every request is put to the program's
   `Authenticator`, which names its `Principal` and scopes (`read`,
   `write`, `exec`, `servers`; `exec` and `servers` imply neither the
@@ -127,6 +130,10 @@ keeps its rule; one about Local alone stays in the root's tests.
   command's `Dir`. The one exception is `Local`'s `WithFollowLinks`: a
   link into a directory it names is followed, through a root opened on
   that directory, and its tests (`follow_test.go`) are Local's own.
+  Read roots (`ReadRooted`, Local's `WithReadRoots`) are not one: the
+  workspace's methods do not reach them, `ReadRootFS` reads one alone,
+  never writes, and keeps the same rule inside it
+  (`workspacetest.RunReadRoots`).
 - Nothing blocks on a FIFO or a device.
 - `Env` is what the constructor was given, a copy; nil is empty, never
   the host's environment.

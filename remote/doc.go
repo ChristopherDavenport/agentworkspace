@@ -22,7 +22,7 @@
 // relative to the served Root; both halves refuse any other, one that
 // leaves as agentworkspace.ErrOutside.
 //
-//	GET    /v1/info                              read or servers  root, the served descriptor, links, the bounds, the served reach; Start with exec, Servers with servers, Env with exec
+//	GET    /v1/info                              read or servers  root, the served descriptor, links, the bounds, the served reach; Start with exec, Servers with servers, Env with exec, readRoots with read
 //	GET    /v1/fs/stat?path=N                    read
 //	GET    /v1/fs/lstat?path=N                   read     unsupported when the served FS cannot read links
 //	GET    /v1/fs/readlink?path=N                read     ditto
@@ -30,6 +30,7 @@
 //	GET    /v1/fs/file?path=N                    read     a regular file's content, streamed
 //	PUT    /v1/fs/file?path=N&perm=M             write    the body is the content, at most the write bound; perm's permission bits alone
 //	DELETE /v1/fs/file?path=N                    write
+//	GET    /v1/roots/stat?root=R&path=N          read     and lstat, readlink, readdir and file, as /v1/fs's, of read root R; no write route
 //	POST   /v1/exec                              exec     {args, dir, env, stdin, timeoutMs, stream, key} -> NDJSON frames
 //	POST   /v1/exec/{key}/cancel                 exec     ends the exec running under key as its context's end does; its reply carries the output so far
 //	GET    /v1/servers                           servers  -> {servers: [{name, description, secrets}]}, in the served order; unsupported when it is no ServerProvider
@@ -47,6 +48,19 @@
 //	POST   /v1/sessions/{s}/processes/{p}/cancel its own  ends it as its context's end does
 //	POST   /v1/sessions/{s}/processes/{p}/resize its own  {rows, cols}: its terminal's size; unsupported for one with none
 //	DELETE /v1/sessions/{s}/processes/{p}        its own  ends it as Process.Close does -> {status, ...}
+//
+// The read roots (agentworkspace.ReadRooted) of a served workspace
+// that offers them are named in the info route's readRoots, [{dir,
+// links}], to a principal holding read alone, each dir as the served
+// workspace spells it, and links saying its FS reads links. A root's
+// reads are the file system's, under /v1/roots with the root R in the
+// query beside the name, answered through the served workspace's
+// ReadRootFS(R): the serving side keeps a name inside R, and a root it
+// does not offer, or a workspace that offers none, is
+// agentworkspace.ErrOutside. A root has no write route. Every client
+// is an agentworkspace.ReadRooted, and its ReadRoots, so
+// agentworkspace.ReadRootsOf, is nil when the info route names none (no
+// roots, a principal without read, a server that predates them).
 //
 // A session's routes take exec or servers, either one ("either"). A
 // process's routes take the scope it was started under ("its own"):
@@ -104,7 +118,7 @@
 // otherwise: the scheme is the program's to name. A principal's
 // Name is what keeps its sessions from another's, and one with an
 // empty Name is refused as unauthenticated. read covers the info route
-// and the file system's reads; write, WriteFile and Remove; exec,
+// and the file system's reads, a read root's among them; write, WriteFile and Remove; exec,
 // Exec, a command's start, the sessions and the processes it started,
 // and the environment, which the info route gives a principal without
 // exec none of: such a client's Env is empty and it is no Starter. exec

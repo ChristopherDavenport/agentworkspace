@@ -95,6 +95,23 @@ func TestServerProviderConformance(t *testing.T) {
 	)
 }
 
+// The read-root tables run on a Local offering roots through a tunnel
+// with every scope: remote's read roots, unchanged.
+func TestReadRootConformance(t *testing.T) {
+	workspacetest.RunReadRoots(t, workspacetest.ReadRootBackend{Name: "tunnel", Open: func(t *testing.T, dir string, roots ...string) agentworkspace.Workspace {
+		l, err := agentworkspace.NewLocal(dir, pathEnv(), agentworkspace.WithReadRoots(roots...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { l.Close() })
+		c := tunnelled(t, l)
+		if _, ok := c.(agentworkspace.ReadRooted); !ok {
+			t.Fatal("a tunnel over a Local with read roots is not ReadRooted")
+		}
+		return c
+	}})
+}
+
 func TestStarterConformance(t *testing.T) {
 	workspacetest.RunStarter(t, workspacetest.Starter{Name: "tunnel", Open: func(t *testing.T, dir string, env []string) agentworkspace.Starter {
 		s, ok := tunnelled(t, local(t, dir, env)).(agentworkspace.Starter)

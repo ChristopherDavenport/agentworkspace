@@ -44,6 +44,11 @@ import (
 // tunnel and mcpworkspace serve whatever the workspace they carry
 // does, and have no option of their own.
 //
+// WithReadRoots's dirs are another matter: they are not followed, and
+// a name that reaches one through the workspace is ErrOutside as any
+// other way out. They are read through ReadRootFS alone, each through
+// an os.Root of its own, and never written (see ReadRooted).
+//
 // Local runs on Unix: its processes run in process groups of their
 // own, and its files are opened without blocking. Ending a process
 // ends its group and, on Linux, the descendants that left it (Reach).
@@ -52,6 +57,7 @@ type Local struct {
 	dir    string  // as given, absolute and cleaned
 	real   string  // dir with its links resolved
 	spaces []space // the root's, then WithFollowLinks's dirs'
+	read   []space // WithReadRoots's dirs, read through ReadRootFS alone
 	env    []string
 	host   string
 
@@ -104,7 +110,12 @@ func NewLocal(dir string, env []string, opts ...LocalOption) (*Local, error) {
 		return nil, err
 	}
 	spaces := append([]space{{root: root, dir: abs, real: real}}, follow...)
-	return &Local{root: root, dir: abs, real: real, spaces: spaces, env: env, host: host, procs: map[*localProcess]struct{}{}, conns: map[*localConn]struct{}{}}, nil
+	read, err := openReadRoots(cfg.read, spaces[0], follow)
+	if err != nil {
+		closeSpaces(spaces)
+		return nil, err
+	}
+	return &Local{root: root, dir: abs, real: real, spaces: spaces, read: read, env: env, host: host, procs: map[*localProcess]struct{}{}, conns: map[*localConn]struct{}{}}, nil
 }
 
 // A LocalOption changes how NewLocal opens a workspace.
@@ -114,6 +125,7 @@ type localConfig struct {
 	host    string
 	hostSet bool
 	follow  []string
+	read    []string
 }
 
 // WithHost names this machine in the Descriptor, in place of the
@@ -204,7 +216,7 @@ func (l *Local) Close() error {
 		wg.Go(g.endLeft)
 	}
 	wg.Wait()
-	return errors.Join(l.root.Close(), closeSpaces(l.spaces[1:]))
+	return errors.Join(l.root.Close(), closeSpaces(l.spaces[1:]), closeSpaces(l.read))
 }
 
 // keepLeft keeps g, an Exec's group whose command exited by itself, for

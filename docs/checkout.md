@@ -44,7 +44,14 @@ type MakeRequest struct {
     Ecosystems []string          // names from the maker's config
     Labels     map[string]string
     From       []ResumeFrom      // resume earlier work
+    Workdir    string            // where the person started, relative to Location;
+                                 // the offering's working directory in the place
 }
+// Check refuses: a Location not absolute and clean; ModeRW; negative or
+// non-finite limits; a Runtime other than "", runc, runsc or kata; a From or
+// Workdir path not local and clean; an empty or repeated ecosystem. A caller
+// started inside a repository resolves its top as the Location (and shows the
+// person that wider grant), passing the subdirectory as Workdir.
 // Path relative to Location. Each is validated against the person's repo
 // (the branch exists there) before anything is made.
 type ResumeFrom struct{ Path, Branch string }

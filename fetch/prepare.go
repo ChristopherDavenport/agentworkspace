@@ -161,7 +161,12 @@ func Prepare(root *os.Root, req Request, head Head, work string, opt Options) (*
 			}
 		}
 	}
-	entries, err := os.ReadDir(work)
+	wr, err := os.OpenRoot(work)
+	if err != nil {
+		return nil, fmt.Errorf("the work directory: %w", err)
+	}
+	entries, err := readDirIn(wr, ".")
+	wr.Close()
 	if err != nil {
 		return nil, fmt.Errorf("the work directory: %w", err)
 	}
@@ -331,9 +336,9 @@ func (s *scan) skip(rel, why string) {
 // root, whose entries are at depth. A link is never followed: one that a start
 // or stub pattern names is refused, the rest are skipped and named.
 func (s *scan) walk(dir string, depth int) error {
-	ents, err := fs.ReadDir(s.project.FS(), dir)
+	ents, err := readDirIn(s.project, dir)
 	if err != nil {
-		return fmt.Errorf("the project's %s: %w", dir, err)
+		return err
 	}
 	for _, e := range ents {
 		s.visited++
@@ -550,6 +555,23 @@ func readRegular(root *os.Root, rel string, limit int64) ([]byte, error) {
 		return nil, fmt.Errorf("%s is larger than %d bytes", rel, limit)
 	}
 	return b, nil
+}
+
+// readDirIn returns the entries of the directory rel under root, sorted by name
+// as fs.ReadDir sorts them, without blocking on a FIFO or a device in rel's place.
+// A rel that is not a directory, or is a link, is an error that names it.
+func readDirIn(root *os.Root, rel string) ([]fs.DirEntry, error) {
+	f, err := openDir(root, rel)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	ents, err := f.ReadDir(-1)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", rel, err)
+	}
+	slices.SortFunc(ents, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	return ents, nil
 }
 
 // lstatIn returns the information of rel in root without following a link. Every

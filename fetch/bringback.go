@@ -88,7 +88,7 @@ func (p *Prepared) candidates(in *os.Root) ([]string, error) {
 		dirs[path.Dir(rel)] = true
 	}
 	for _, d := range sortedKeys(dirs) {
-		ents, err := fs.ReadDir(in.FS(), d)
+		ents, err := readDirIn(in, d)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}

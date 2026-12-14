@@ -30,13 +30,13 @@ or codes, never `error`.
 
 ```go
 type MakeMode string
-const ModeClone MakeMode = "clone" // the default; ModeRW is reserved
+const ModeClone MakeMode = "clone" // the default
 const ModeRW MakeMode = "rw"
 var ErrModeUnsupported = errors.New("agentworkspace: mode not supported")
 
 type MakeRequest struct {
     Location   string            // absolute host path
-    Mode       MakeMode          // "" means ModeClone; ModeRW is refused for now
+    Mode       MakeMode          // "" means ModeClone; ModeRW is rw mode (below)
     Image      string
     Runtime    Runtime           // the place statement's Runtime type
     Limits     MakeLimits        // {CPUs float64, MemoryBytes int64, PIDs int}; the root's
@@ -47,7 +47,7 @@ type MakeRequest struct {
     Workdir    string            // where the person started, relative to Location;
                                  // the offering's working directory in the place
 }
-// Check refuses: a Location not absolute and clean; ModeRW; negative or
+// Check refuses: a Location not absolute and clean; an unknown mode; negative or
 // non-finite limits; a Runtime other than "", runc, runsc or kata; a From or
 // Workdir path not local and clean; an empty or repeated ecosystem. A caller
 // started inside a repository resolves its top as the Location (and shows the
@@ -409,9 +409,10 @@ refuse its return; a detached worktree's commits come back.
 
 ## rw mode (planned)
 
-rw mode gives the agent the person's own repositories to write, and is
-not built yet: `Make` still refuses `ModeRW`. Its plan is in `rwplan.go`,
-over the person's tree before any place exists, with no docker:
+rw mode gives the agent the person's own repositories to write. `Make` builds
+it (`rwmake.go`, below); `Return`, `Abandon` and `box_fetch` do not yet (rw
+RW3). Its plan is in `rwplan.go`, over the person's tree before any place
+exists, with no docker:
 
 - `FindGitDirs(root)` lists every git directory and `.git` entry under
   the root at any depth, ignored folders included, by git's own rule; it
@@ -433,8 +434,9 @@ over the person's tree before any place exists, with no docker:
   inode and each `.git` file's content before host git runs in a
   repository again; any change or missing entry is an error that names it.
 
-Host git runs in the person's clones only, in this plan. Making the place
-from the plan, the generated files and the return are later stages.
+Host git runs in the person's repositories and in the place's new git
+directories only. Making the place from the plan is `Make` in rw mode (below);
+the return is the later stage.
 
 **The place's own git directory (`rwgit.go`, `BuildPlaceGitDir`).** Built on
 the host before the place starts, so no working tree or git directory a place
@@ -481,12 +483,45 @@ git directory is mounted.
 - Each refuses before it writes anything it cannot undo; an error removes its
   directory and pin.
 
-*Open, found while building it:* the person's object directory sits under
-the person's `.git`, which the place's git directory covers. Mounted
-read-only at its host path, it would shadow `dst/objects`, so the place's
-new commits could not be written. The alternates need the place's own paths
-(`ObjectsMount` slots, as `Clone`'s step 8 sets them, with host paths only
-for the host's runs, as `WithHostObjects` does) before RW2b mounts anything.
-The same holds for a submodule's objects under `.git/modules`, which
-`AddPlaceModule` does not return: RW2b needs its object directories, and the
-signature gives no place for them yet.
+*Resolved in RW2b.* The person's object directories sit under their `.git`,
+which the place's git directory covers, so mounting them at their own paths
+would shadow `dst/objects`. Each object directory takes an `ObjectsMount`
+slot, as `Clone`'s step 8 gives them, and `FinishForPlace` names the slots in
+each git directory's alternates as the last host step before the place
+starts. Host git runs over a git directory only before that. A submodule's
+objects under `.git/modules` take slots the same way: `Make` reads the
+alternates `AddPlaceModule`'s build wrote, so the builder's signature is
+unchanged.
+
+**Make in rw mode (`rwmake.go`, built).** A request in rw mode takes no
+resume branch, and its checks are clone mode's. The plan runs over the
+repositories clone mode would clone. Anything it refuses (a symbolic link
+named `.git`, a configured path that does not exist, a `.git` file whose
+owner has no git directory of its own) returns
+`checkout: rw mode is refused for <location>: <reasons>; clone mode is the way`
+before anything is written. Then:
+
+- The manifest is written first with `mode: "rw"` and the plan, `Identity`
+  included.
+- Each cloned repository with a `.git` directory gets `gitdirs/<n>`, pinned in
+  its own repository; each linked worktree and submodule gets a generated
+  `.git` file in `gitfiles/<n>`.
+- The container's mounts are sorted parent first, by depth then path: the
+  location read-write at its own path; each mount point read-write, over
+  itself; each covered `.git` read-write, from its `gitdirs/<n>`; each
+  generated `.git` file read-only, from its state file; each read-only path
+  read-only, over itself; then each object directory read-only at its slot.
+  The container takes the mounts in the order given, so the sort is
+  `Make`'s.
+- The place statement says `rw: the person's tree is live and writable; not
+  isolated`. `Made.Notes` says `rw mode: no overlays; the tree is live`: a
+  `DiscardList` has no note field, so Discards returns an empty list.
+- `Return`, `Abandon` and `Fetch` refuse an rw place with a not-built error.
+  `Sweep` leaves a made rw place as it is, naming the refusal, and unmakes an
+  unmade one: its git directories, pins and container.
+- A failed `Make` is unmade, as clone mode's is: nothing is left in the state
+  directory, and each pin is removed.
+
+Not yet tested on docker, gVisor or Kata: the fake docker runs the mounts'
+arguments, not the mounts. `Status` runs the same script in the place at the
+person's paths, which the fake cannot run.

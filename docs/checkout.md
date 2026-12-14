@@ -110,7 +110,7 @@ type DiscardList struct {
     Total int
     Bytes int64
 }
-type Discard struct{ Path string; Size int64; Kind string } // Kind: file, dir, link, deleted
+type Discard struct{ Path string; Size int64; Kind string } // Kind: file, dir, link, deleted, unreadable
 type ReviewItem struct{ Path, Reason string } // gitlink, bare-repo layout, hook manager config
 
 type PlaceStatus struct{ Repos []RepoStatus }

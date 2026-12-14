@@ -316,7 +316,7 @@ type Discard struct {
 	Path string `json:"path"`
 	// Size is the discard's size in bytes.
 	Size int64 `json:"size,omitempty"`
-	// Kind is file, dir, link or deleted.
+	// Kind is file, dir, link, deleted or unreadable.
 	Kind string `json:"kind"`
 }
 

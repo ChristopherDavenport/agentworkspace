@@ -306,9 +306,7 @@ func (l *lander) listHeads() ([]landHead, error) {
 		if !ok {
 			continue
 		}
-		if other, dup := seen[h.key]; dup {
-			return nil, refusef("the bundle's refs %s and %s both land as %s", other, h.ref, h.key)
-		}
+		h = l.unique(h, seen)
 		seen[h.key] = h.ref
 		heads = append(heads, h)
 	}
@@ -338,6 +336,29 @@ func (l *lander) headOf(oid, ref string) (landHead, bool, error) {
 	}
 	l.notes = append(l.notes, fmt.Sprintf("checkout: the bundle's %s is neither a branch nor a detached head, so it does not land", ref))
 	return landHead{}, false, nil
+}
+
+// unique gives h a key that no earlier head in seen holds. Sanitising can make
+// two names the same (x@y and x-y), so a later head whose key is taken takes a
+// -2, -3 suffix on its key and, for a branch, on its landing name, with a note.
+// seen maps each key to the bundle ref that holds it.
+func (l *lander) unique(h landHead, seen map[string]string) landHead {
+	if _, dup := seen[h.key]; !dup {
+		return h
+	}
+	key, short := h.key, h.short
+	for n := 2; ; n++ {
+		suffix := "-" + strconv.Itoa(n)
+		if _, dup := seen[key+suffix]; dup {
+			continue
+		}
+		h.key = key + suffix
+		if !h.detached {
+			h.short = short + suffix
+		}
+		l.notes = append(l.notes, fmt.Sprintf("checkout: the bundle's ref %s has the same name as %s once sanitised, so it is kept under the name %s", h.ref, seen[key], h.key))
+		return h
+	}
 }
 
 // cleanName is name as a branch or detached name the landing takes. A name

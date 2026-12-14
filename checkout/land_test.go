@@ -382,6 +382,45 @@ func TestLandNamesASanitisedBranch(t *testing.T) {
 	}
 }
 
+// TestLandKeepsTwoNamesThatSanitiseAlike is two branches, x-y and x@y, whose
+// names the landing charset makes the same. Neither refuses the repository: the
+// later one takes a -2 suffix with a note, and each lands at its own head.
+func TestLandKeepsTwoNamesThatSanitiseAlike(t *testing.T) {
+	g := testGit(t)
+	person, work, start := landSetup(t, g)
+	gitRun(t, g, work, "checkout", "--quiet", "-b", "x-y", start)
+	commit(t, g, work, "a.txt", "a")
+	xy := gitRun(t, g, work, "rev-parse", "HEAD")
+	gitRun(t, g, work, "checkout", "--quiet", "-b", "x@y", start)
+	commit(t, g, work, "b.txt", "b")
+	xaty := gitRun(t, g, work, "rev-parse", "HEAD")
+	bundle := landBundle(t, g, work, "refs/heads/x-y", "refs/heads/x@y", "^"+start)
+
+	got, err := Land(context.Background(), g, landRequest(t, person, bundle, start))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repo.Err != "" {
+		t.Fatalf("Err = %q, want both to land", got.Repo.Err)
+	}
+	if len(got.Refs) != 2 {
+		t.Fatalf("Refs = %+v, want two landed heads", got.Refs)
+	}
+	heads := map[string]string{}
+	for _, r := range got.Refs {
+		heads[r.Name] = r.New
+		if at := gitRun(t, g, person, "rev-parse", "refs/heads/"+r.Branch); at != r.New {
+			t.Errorf("%s landed as %s holding %s, want %s", r.Name, r.Branch, at, r.New)
+		}
+	}
+	if heads["refs/heads/x-y"] != xy || heads["refs/heads/x@y"] != xaty {
+		t.Errorf("heads = %q, want x-y at %s and x@y at %s", heads, xy, xaty)
+	}
+	if !slices.ContainsFunc(got.Notes, func(n string) bool { return strings.Contains(n, "-2") }) {
+		t.Errorf("Notes = %q, want a line naming the -2 suffix", got.Notes)
+	}
+}
+
 // TestLandLandsADetachedHead is a detached head, held as a workspace-detached
 // ref in the bundle. It lands as workspace/<id>/HEAD-<7 of its oid>.
 func TestLandLandsADetachedHead(t *testing.T) {

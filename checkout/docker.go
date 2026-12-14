@@ -447,6 +447,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		Limits:        req.Limits,
 		Tmpfs:         tmpfs,
 		Ecosystems:    slices.Clone(req.Ecosystems),
+		FetchHosts:    hosts,
 	}); err != nil {
 		return agentworkspace.Made{}, err
 	}

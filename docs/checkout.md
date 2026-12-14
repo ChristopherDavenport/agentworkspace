@@ -62,7 +62,7 @@ type Made struct {
     Place      Place
     Repos      []Repo
     DeepDirs   int                  // directories past the walk depth, counted, not walked
-    FetchHosts map[string][]string  // ecosystem -> hosts, from the maker's config only
+    FetchHosts map[string][]string  // ecosystem -> hosts, from the maker's config at Make (manifest fetch_hosts)
     Notes      []string             // overlays left out, files not copied, a resume branch gone
 }
 type Repo struct {
@@ -285,7 +285,10 @@ the top of the repository that holds it.
   records the names a request gives in the manifest (`ecosystems`) and refuses
   a name the config does not hold, or an ecosystem that cannot fetch. Each
   one's hosts are the hosts of its request with no packages added, and they
-  are `Made.FetchHosts`.
+  are `Made.FetchHosts` and the manifest's `fetch_hosts`. A fetch reaches only
+  the hosts recorded for its ecosystem: a request's hosts are cut to them, so a
+  config change after Make cannot widen the place, and an ecosystem with none
+  recorded is refused.
 - **Refusals.** A request that does not `Check` is an error, as is a place
   that is being returned, abandoned, ended or not made, and an ecosystem the
   place was not made with. A directory that no clone holds is a result with

@@ -63,6 +63,11 @@ type Manifest struct {
 	// Ecosystems are the names of the ecosystems the place was made with, from
 	// the maker's config. A fetch names one of them.
 	Ecosystems []string `json:"ecosystems,omitempty"`
+	// FetchHosts maps each ecosystem to the hosts its fetch may reach, as Make
+	// read them from the maker's config. A fetch reaches only these: the hosts a
+	// request names are cut to the ones recorded for its ecosystem, so a config
+	// change after Make cannot widen the place.
+	FetchHosts map[string][]string `json:"fetch_hosts,omitempty"`
 	// SleepPID is the place's keep-alive process: the real sleep, recorded at
 	// Make before anything else runs in the place. Zero when none was recorded.
 	SleepPID int `json:"sleep_pid,omitempty"`

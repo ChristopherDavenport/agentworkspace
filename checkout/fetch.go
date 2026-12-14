@@ -58,6 +58,19 @@ func (m *DockerMaker) fetchHostsFor(names []string) (map[string][]string, error)
 	return hosts, nil
 }
 
+// recordedHosts is the requested hosts that Make recorded for the ecosystem, in
+// the request's order, each once. A host the request names and Make did not
+// record is dropped, so a fetch reaches only what the place was made with.
+func recordedHosts(requested, recorded []string) []string {
+	var out []string
+	for _, h := range requested {
+		if slices.Contains(recorded, h) && !slices.Contains(out, h) {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
 // fetchSite resolves dir, relative to the location, to the cloned repository
 // that holds it: the one whose path is the longest that contains it. ok is false
 // when no clone holds it: it lies in no repository, in an unclonable one, or in
@@ -232,6 +245,11 @@ func (m *DockerMaker) fetchInto(ctx context.Context, id string, lp *livePlace, m
 	if err != nil {
 		return agentworkspace.FetchResult{Failed: err.Error()}, nil
 	}
+	recorded, ok := mf.FetchHosts[eco.Name()]
+	if !ok {
+		return agentworkspace.FetchResult{Failed: fmt.Sprintf("ecosystem %q has no fetch hosts recorded for this place", eco.Name())}, nil
+	}
+	fr.Hosts = recordedHosts(fr.Hosts, recorded)
 	lockDir, err := resolvedDir(m.o.LockDir)
 	if err != nil {
 		return agentworkspace.FetchResult{}, err

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/ChristopherDavenport/agentworkspace"
+	"github.com/ChristopherDavenport/agentworkspace/container"
 	"github.com/ChristopherDavenport/agentworkspace/ecosystem"
 	"github.com/ChristopherDavenport/agentworkspace/fetch"
 )
@@ -243,11 +244,30 @@ func fetchFixture(t *testing.T, runner fetch.Runner, names ...string) *dockerFix
 			return fetch.Result{}, errors.New("the fixture's fetch must not run")
 		})
 	}
+	f.m = makerOver(t, f, ecos, runner, f.docker)
+	return f
+}
+
+// answeredDocker makes the fixture's maker answer the inspect, ps and rm commands
+// a place's container needs, as sweepDocker does, so that a fetch can attach to a
+// place the test made. It returns the docker the maker now uses.
+func answeredDocker(f *dockerFixture) *sweepDocker {
+	sd := newSweepDocker(&packDocker{fakeDocker: f.docker})
+	f.m.o.Docker = sd
+	return sd
+}
+
+// makerOver is a DockerMaker over the fixture's state and lock directories, with
+// the ecosystems, the docker seam and the fetch runner given. A test makes one,
+// then makes another over the same state with a changed config, as a later run
+// of the program would.
+func makerOver(t *testing.T, f *dockerFixture, ecos []ecosystem.Ecosystem, runner fetch.Runner, d container.Docker) *DockerMaker {
+	t.Helper()
 	m, err := NewDocker(DockerOptions{
 		StateDir:    f.state,
 		LockDir:     filepath.Join(filepath.Dir(f.state), "lock"),
 		User:        currentUser(),
-		Docker:      f.docker,
+		Docker:      d,
 		Git:         f.g,
 		Ecosystems:  ecos,
 		FetchRunner: runner,
@@ -255,8 +275,90 @@ func fetchFixture(t *testing.T, runner fetch.Runner, names ...string) *dockerFix
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.m = m
-	return f
+	return m
+}
+
+// goEcosystem is the shipped go ecosystem, with its config changed by change.
+func goEcosystem(t *testing.T, change func(*ecosystem.Config)) ecosystem.Ecosystem {
+	t.Helper()
+	shipped, err := ecosystem.Shipped()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := shipped["go"]
+	if cfg.Fetch != nil {
+		f := *cfg.Fetch // a copy, so the change does not reach the shipped config
+		cfg.Fetch = &f
+	}
+	if change != nil {
+		change(&cfg)
+	}
+	e, err := ecosystem.FromConfig("go", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+// TestFetchReachesOnlyTheHostsRecordedAtMake widens the go ecosystem's hosts in
+// the config after Make, with a new maker over the same state. The request built
+// from the wider config names the new host, but the fetch's job reaches only the
+// hosts Make recorded.
+func TestFetchReachesOnlyTheHostsRecordedAtMake(t *testing.T) {
+	var jobs []fetch.Job
+	runner := fetch.RunnerFunc(func(ctx context.Context, job fetch.Job) (fetch.Result, error) {
+		jobs = append(jobs, job)
+		return fetch.Result{Ran: len(job.Commands)}, nil
+	})
+	f := fetchFixture(t, runner, "go")
+	sd := answeredDocker(f)
+	commit(t, f.g, filepath.Join(f.ws, "a"), "go.sum", "start\n")
+	id := makeWithEcosystem(t, f, "go")
+	crashed(t, f, id) // the process that made the place has exited: its locks are free
+
+	wider := goEcosystem(t, func(c *ecosystem.Config) { c.Fetch.Hosts = append(c.Fetch.Hosts, "evil.example.com") })
+	req, err := wider.Dependencies(".", nil)
+	if err != nil || !slices.Contains(req.Hosts, "evil.example.com") {
+		t.Fatalf("the wider config's request = %+v, %v; want evil.example.com named", req.Hosts, err)
+	}
+	f.m = makerOver(t, f, []ecosystem.Ecosystem{wider}, runner, sd)
+
+	res, err := f.m.Fetch(context.Background(), id, agentworkspace.FetchRequest{Ecosystem: "go", Dir: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Ran || res.Failed != "" {
+		t.Fatalf("Fetch = %+v, want the fetch to run", res)
+	}
+	want := []string{"proxy.golang.org", "sum.golang.org"}
+	if len(jobs) != 1 || !slices.Equal(jobs[0].Hosts, want) {
+		t.Fatalf("the fetch job reached %v, want only the recorded hosts %v", jobs, want)
+	}
+}
+
+// TestFetchRefusesAnEcosystemWithNoHostsRecorded: a place whose manifest records
+// no fetch hosts for an ecosystem it names runs no fetch, since nothing says
+// what the fetch may reach.
+func TestFetchRefusesAnEcosystemWithNoHostsRecorded(t *testing.T) {
+	var calls int
+	f := fetchFixture(t, noFetch(&calls), "go")
+	answeredDocker(f)
+	id := makeWithEcosystem(t, f, "go")
+	crashed(t, f, id)
+	if err := UpdateManifest(onlyPlace(t, f.state), func(mf *Manifest) { mf.FetchHosts = nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := f.m.Fetch(context.Background(), id, agentworkspace.FetchRequest{Ecosystem: "go", Dir: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Ran || !strings.Contains(res.Failed, "no fetch hosts recorded") {
+		t.Errorf("Fetch = %+v, want it refused for no recorded hosts", res)
+	}
+	if calls != 0 {
+		t.Errorf("the fetch ran %d times, want none", calls)
+	}
 }
 
 // TestMakeRecordsTheEcosystemsAndTheirHosts makes a place that names the go

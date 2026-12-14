@@ -13,8 +13,9 @@
 //   - nothing writes a shared cache, and no run reaches the network.
 //
 // A real runner gives each Command a place in which ProjectDir is bind-mounted as
-// the project, each Mounted.Dir is bind-mounted at Mounted.Place (read-only when
-// Shared), Env is set, HOME is Home, created, and the command runs in Dir with no
+// the project, each Mounted.Dir is mounted at Mounted.Place (read-only when
+// Shared, and as an overlay over Dir when Overlay, so the tool may write in the
+// place and never writes the host copy), Env is set, HOME is Home, created, and the command runs in Dir with no
 // network. The offline variables arrive with {home} already expanded to Home, so
 // a runner expands nothing.
 //
@@ -24,10 +25,12 @@
 // the place in Command.Env, replacing an offline value of the same name. A cache
 // with neither an Env nor a place keeps an empty Place.
 //
-// The after-fetch and build commands mount the caches the fetch filled from the
-// directories it staged, since the fetch fills every cache its ecosystem names.
-// Case.Caches stands in only for a cache the fetch did not fill, so the table
-// tests the fetch's caches, not a copy of them.
+// The after-fetch and build commands mount each cache the fetch filled from the
+// directory it staged, so the table tests the fetch's caches, not a copy of them.
+// A recipe need not fill every cache its ecosystem names (Go's build cache, uv's
+// interpreters), so a cache whose staged directory is empty or absent keeps its
+// warm copy from Case.Caches. A real maker ingests the staged files over the
+// existing cache; the table gives the staged files alone, which is stricter.
 package ecosystemtest
 
 import (
@@ -86,8 +89,12 @@ type Mounted struct {
 	Name string
 	// Env is the variable the cache's path is set to, "" when none.
 	Env string
-	// Access is how the place may use it: a Shared cache is mounted read-only.
+	// Access is how the place may use it: a Shared cache is mounted read-only,
+	// or as an overlay when Overlay.
 	Access ecosystem.Access
+	// Overlay reports that a Shared cache is mounted as an overlay over Dir: the
+	// tool writes into it in the place, and the host copy is never written.
+	Overlay bool
 	// Warm reports whether the cache holds what a build needs.
 	Warm bool
 	// Dir is the host directory holding the cache: a warm copy the caller gives
@@ -237,11 +244,19 @@ func Run(t *testing.T, eco ecosystem.Ecosystem, place Place, fetchRunner fetch.R
 		}
 		// The caches the fetch filled are the directories it staged, which the place
 		// is given warm, as the maker brings them in. A cache the request does not
-		// name keeps its warm copy from c.Caches.
+		// name, or whose staged directory is empty, keeps its warm copy from c.Caches.
 		staged := map[string]string{}
 		maps.Copy(staged, c.Caches)
 		for _, name := range req.Caches {
-			staged[name] = filepath.Join(out.Staging, name)
+			dir := filepath.Join(out.Staging, name)
+			// Lstat first, so a FIFO the fetch left in place of a directory is
+			// never opened.
+			if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
+				continue
+			}
+			if entries, err := os.ReadDir(dir); err == nil && len(entries) > 0 {
+				staged[name] = dir
+			}
 		}
 		placed := fs.FS(os.DirFS(dst))
 		for _, argv := range eco.AfterFetch() {
@@ -296,7 +311,7 @@ func mounts(t *testing.T, caches []ecosystem.Cache, offline map[string]string, h
 	t.Helper()
 	var out []Mounted
 	for _, c := range caches {
-		m := Mounted{Name: c.Name, Env: c.Env, Access: c.Access, Warm: warm, Place: placeOf(c, offline, home)}
+		m := Mounted{Name: c.Name, Env: c.Env, Access: c.Access, Overlay: c.Overlay, Warm: warm, Place: placeOf(c, offline, home)}
 		if warm {
 			m.Dir = copies[c.Name]
 		} else {

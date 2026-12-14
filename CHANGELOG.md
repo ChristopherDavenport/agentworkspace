@@ -91,7 +91,9 @@ versions may break the API.
   the project's host directory, and `Mounted.Dir` and `Mounted.Place` give
   a cache's host directory and where the place sees it. A real runner
   bind-mounts `ProjectDir` and each cache's `Dir` at its `Place`, read-only
-  when the cache is shared, with no network. The shipped languages have
+  when the cache is shared and as an overlay when `Mounted.Overlay`, with no
+  network. After a fetch, a cache's staged directory replaces its warm copy
+  only when the fetch filled it. The shipped languages have
   been run against the fakes only so far, not against a real place.
 
 ## v0.0.15 - 2026-12-11

@@ -419,3 +419,57 @@ func TestFakeFetchStagesEachCache(t *testing.T) {
 		}
 	}
 }
+
+// TestACacheTheFetchLeftEmptyKeepsItsWarmCopy holds the fetch subtest to a recipe
+// that fills some of its caches: Go's fetch fills the module cache alone here, so
+// the build after it mounts the staged module cache and the warm build cache, never
+// an empty staged directory in place of a warm one.
+func TestACacheTheFetchLeftEmptyKeepsItsWarmCopy(t *testing.T) {
+	goEco := shipped(t, "go")
+	warm := map[string]string{"mod": t.TempDir(), "build": t.TempDir()}
+	modOnly := fetch.RunnerFunc(func(ctx context.Context, job fetch.Job) (fetch.Result, error) {
+		if err := os.WriteFile(filepath.Join(job.Staging, "mod", "fetched"), []byte("fake\n"), 0o600); err != nil {
+			return fetch.Result{}, err
+		}
+		return ecosystemtest.FakeFetch().Run(ctx, fetch.Job{Staging: job.Staging})
+	})
+	var last []ecosystemtest.Mounted
+	rec := &recordPlace{check: func(c ecosystemtest.Command) []string {
+		last = c.Caches
+		return nil
+	}}
+	ecosystemtest.Run(t, goEco, rec, modOnly, ecosystemtest.Case{
+		Project: projects["go"],
+		Build:   []string{"true"},
+		Caches:  warm,
+	})
+	checkRun(t, rec)
+	dirs := map[string]string{}
+	for _, m := range last {
+		dirs[m.Name] = m.Dir
+	}
+	if dirs["build"] != warm["build"] {
+		t.Errorf("the build after the fetch mounted the build cache from %q, want its warm copy %q", dirs["build"], warm["build"])
+	}
+	if dirs["mod"] == warm["mod"] || dirs["mod"] == "" {
+		t.Errorf("the build after the fetch mounted the module cache from %q, want the fetch's staged directory", dirs["mod"])
+	}
+}
+
+// TestAnOverlayCacheSaysSo holds Mounted to the cache's overlay: npm's shared cache
+// is an overlay, so a runner mounts it as one and the tool may write into it.
+func TestAnOverlayCacheSaysSo(t *testing.T) {
+	npm := shipped(t, "npm")
+	rec := &recordPlace{}
+	ecosystemtest.Run(t, npm, rec, ecosystemtest.FakeFetch(), ecosystemtest.Case{
+		Project: projects["npm"],
+		Build:   []string{"true"},
+	})
+	for _, c := range rec.cmds {
+		for _, m := range c.Caches {
+			if m.Name == "cache" && !m.Overlay {
+				t.Errorf("%v: npm's cache is not marked as an overlay", c.Argv)
+			}
+		}
+	}
+}

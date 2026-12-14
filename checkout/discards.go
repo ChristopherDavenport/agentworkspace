@@ -5,6 +5,7 @@ package checkout
 // caller can say what was lost. It is a port of dax's internal/box discarded.go.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"syscall"
 
 	"github.com/ChristopherDavenport/agentworkspace"
 )
@@ -34,8 +36,11 @@ var discardsHook = func(rel string) {}
 // walk runs is skipped. At most max items are listed; Total counts every entry
 // and Bytes the size of all the files together. A missing upper has nothing to
 // discard. Both trees are opened as os.Root, so no name is followed out of its
-// tree, even one swapped for a link during the walk.
-func Discards(upper, lower string, max int) (agentworkspace.DiscardList, error) {
+// tree, even one swapped for a link during the walk. A directory is opened
+// without blocking and only as a directory, so a name swapped for a FIFO is
+// refused, not waited on. ctx is checked at each directory: when it ends, the
+// walk stops and Discards returns ctx's error with the list so far.
+func Discards(ctx context.Context, upper, lower string, max int) (agentworkspace.DiscardList, error) {
 	var list agentworkspace.DiscardList
 	fi, err := os.Lstat(upper)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -52,7 +57,7 @@ func Discards(upper, lower string, max int) (agentworkspace.DiscardList, error) 
 		return list, fmt.Errorf("checkout: discards %s: %w", upper, err)
 	}
 	defer up.Close()
-	d := &discarder{up: up, max: max, list: &list}
+	d := &discarder{ctx: ctx, up: up, max: max, list: &list}
 	lo, err := os.OpenRoot(lower)
 	switch {
 	case err == nil:
@@ -67,9 +72,11 @@ func Discards(upper, lower string, max int) (agentworkspace.DiscardList, error) 
 	return list, nil
 }
 
-// discarder is one listing of an upper directory against a lower one. up is
-// the upper tree and lo the lower, nil when the lower directory is missing.
+// discarder is one listing of an upper directory against a lower one. ctx ends
+// the listing. up is the upper tree and lo the lower, nil when the lower
+// directory is missing.
 type discarder struct {
+	ctx    context.Context
 	up, lo *os.Root
 	max    int
 	list   *agentworkspace.DiscardList
@@ -85,9 +92,13 @@ func (d *discarder) report(item agentworkspace.Discard) {
 }
 
 // dir reports each entry of the upper directory rel, "." for the top, in
-// lexical order. It returns an error only when rel itself cannot be listed;
-// the entries are the caller's to report.
+// lexical order. It returns an error when rel itself cannot be listed, and the
+// context's error when the context has ended; the entries are the caller's to
+// report.
 func (d *discarder) dir(rel string) error {
+	if err := d.ctx.Err(); err != nil {
+		return err
+	}
 	names, err := readNames(d.up, rel)
 	if err != nil {
 		return err
@@ -95,22 +106,25 @@ func (d *discarder) dir(rel string) error {
 	for _, name := range names {
 		child := filepath.Join(rel, name)
 		discardsHook(child)
-		d.entry(child)
+		if err := d.entry(child); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
 // entry reports the upper entry rel, or walks into it when lower has it as a
 // directory too. An entry that is gone is skipped, and one that cannot be read
-// is reported as unreadable; neither stops the walk.
-func (d *discarder) entry(rel string) {
+// is reported as unreadable; neither stops the walk. It returns the context's
+// error when the context has ended, which stops the walk.
+func (d *discarder) entry(rel string) error {
 	fi, err := d.up.Lstat(rel)
 	if errors.Is(err, fs.ErrNotExist) {
-		return
+		return nil
 	}
 	if err != nil {
 		d.unreadable(rel)
-		return
+		return nil
 	}
 	path := filepath.ToSlash(rel)
 	switch {
@@ -119,19 +133,25 @@ func (d *discarder) entry(rel string) {
 	case fi.IsDir() && d.lowerDir(rel):
 		// The directory is walked into. A listing that fails is the entry's
 		// and is reported; one that vanished is skipped.
-		if err := d.dir(rel); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		err := d.dir(rel)
+		if cerr := d.ctx.Err(); cerr != nil {
+			return cerr
+		}
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			d.unreadable(rel)
 		}
 	case fi.IsDir():
-		size, err := treeSize(d.up, rel)
+		size, err := treeSize(d.ctx, d.up, rel)
+		if cerr := d.ctx.Err(); cerr != nil {
+			return cerr
+		}
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
-			return
 		case err != nil:
 			d.unreadable(rel)
-			return
+		default:
+			d.report(agentworkspace.Discard{Path: path, Size: size, Kind: "dir"})
 		}
-		d.report(agentworkspace.Discard{Path: path, Size: size, Kind: "dir"})
 	case fi.Mode()&fs.ModeSymlink != 0:
 		d.report(agentworkspace.Discard{Path: path, Kind: "link"})
 	case fi.Mode().IsRegular():
@@ -139,6 +159,7 @@ func (d *discarder) entry(rel string) {
 	default:
 		d.report(agentworkspace.Discard{Path: path, Kind: "file"})
 	}
+	return nil
 }
 
 // unreadable reports the upper entry rel as one that cannot be read.
@@ -158,9 +179,10 @@ func (d *discarder) lowerDir(rel string) bool {
 
 // readNames is the names in the directory rel of root, in lexical order. Only
 // the directory is opened, through the root, so a name is never followed out
-// of the tree.
+// of the tree. The open is O_NONBLOCK and O_DIRECTORY: a name swapped for a
+// FIFO or a device fails to open, rather than blocking the listing.
 func readNames(root *os.Root, rel string) ([]string, error) {
-	f, err := root.Open(rel)
+	f, err := root.OpenFile(rel, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_DIRECTORY, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -177,8 +199,9 @@ func readNames(root *os.Root, rel string) ([]string, error) {
 // may be a file or a directory. Links are not followed, and a link or device
 // holds no bytes counted here. An error from a directory that cannot be listed,
 // or from an entry that cannot be read, is returned; a missing entry is
-// fs.ErrNotExist.
-func treeSize(root *os.Root, rel string) (int64, error) {
+// fs.ErrNotExist. The walk checks ctx at each directory it lists and returns
+// ctx's error when it has ended.
+func treeSize(ctx context.Context, root *os.Root, rel string) (int64, error) {
 	fi, err := root.Lstat(rel)
 	if err != nil {
 		return 0, err
@@ -189,13 +212,16 @@ func treeSize(root *os.Root, rel string) (int64, error) {
 	if !fi.IsDir() {
 		return 0, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	names, err := readNames(root, rel)
 	if err != nil {
 		return 0, err
 	}
 	var total int64
 	for _, name := range names {
-		n, err := treeSize(root, filepath.Join(rel, name))
+		n, err := treeSize(ctx, root, filepath.Join(rel, name))
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}

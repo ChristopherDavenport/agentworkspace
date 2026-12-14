@@ -1,11 +1,14 @@
 package checkout
 
 import (
+	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/ChristopherDavenport/agentworkspace"
 )
@@ -132,7 +135,7 @@ func TestDiscards(t *testing.T) {
 			if max == 0 {
 				max = 200
 			}
-			got, err := Discards(upper, lower, max)
+			got, err := Discards(context.Background(), upper, lower, max)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("Discards error = %v, want an error %t", err, tc.wantErr)
 			}
@@ -156,7 +159,7 @@ func TestDiscardsDoesNotFollowALinkOut(t *testing.T) {
 	mkdir(t, lower)
 	symlink(t, outside, filepath.Join(upper, "link"))
 
-	got, err := Discards(upper, lower, 10)
+	got, err := Discards(context.Background(), upper, lower, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,7 +201,7 @@ func TestDiscardsListsAnUnreadableDirectoryAndGoesOn(t *testing.T) {
 			}
 			t.Cleanup(func() { os.Chmod(locked, 0o755) })
 
-			got, err := Discards(upper, lower, 10)
+			got, err := Discards(context.Background(), upper, lower, 10)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -231,7 +234,7 @@ func TestDiscardsSkipsAnEntryThatVanishes(t *testing.T) {
 	}
 	t.Cleanup(func() { discardsHook = func(string) {} })
 
-	got, err := Discards(upper, lower, 10)
+	got, err := Discards(context.Background(), upper, lower, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,13 +256,107 @@ func TestDiscardsReportsAWhiteout(t *testing.T) {
 	if out, err := exec.Command("mknod", whiteout, "c", "0", "0").CombinedOutput(); err != nil {
 		t.Skipf("mknod refuses a whiteout here: %v: %s", err, out)
 	}
-	got, err := Discards(upper, lower, 10)
+	got, err := Discards(context.Background(), upper, lower, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := []agentworkspace.Discard{{Path: "gone", Kind: "deleted"}}
 	if !slices.Equal(got.Items, want) || got.Total != 1 {
 		t.Errorf("Discards = %+v, want the whiteout as deleted: %+v", got, want)
+	}
+}
+
+// TestDiscardsListsAFifoWithoutBlocking is a FIFO in the upper directory. A
+// listing that opened it would wait for a writer, so it must not: the FIFO is
+// listed as a file and the walk goes on past it. The listing runs under a
+// bound, so one that blocks fails rather than hangs. The test is skipped where
+// mkfifo refuses.
+func TestDiscardsListsAFifoWithoutBlocking(t *testing.T) {
+	root := t.TempDir()
+	upper, lower := filepath.Join(root, "upper"), filepath.Join(root, "lower")
+	mkdir(t, upper)
+	mkdir(t, lower)
+	writeFile(t, filepath.Join(upper, "a.txt"), "x")
+	if out, err := exec.Command("mkfifo", filepath.Join(upper, "pipe")).CombinedOutput(); err != nil {
+		t.Skipf("mkfifo refuses a FIFO here: %v: %s", err, out)
+	}
+	type result struct {
+		got agentworkspace.DiscardList
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		got, err := Discards(context.Background(), upper, lower, 10)
+		done <- result{got, err}
+	}()
+	select {
+	case r := <-done:
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		want := []agentworkspace.Discard{{Path: "a.txt", Size: 1, Kind: "file"}, {Path: "pipe", Kind: "file"}}
+		if !slices.Equal(r.got.Items, want) || r.got.Total != 2 || r.got.Bytes != 1 {
+			t.Errorf("Discards = %+v, want %+v, total 2, bytes 1", r.got, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Discards blocked on a FIFO in the upper directory")
+	}
+}
+
+// TestReadNamesRefusesAFifoWithoutBlocking is a name the listing opens as a
+// directory when it is a FIFO. The open fails at once: nothing waits for a
+// writer, which would hang the listing. The test is bounded like the one above.
+func TestReadNamesRefusesAFifoWithoutBlocking(t *testing.T) {
+	dir := t.TempDir()
+	if out, err := exec.Command("mkfifo", filepath.Join(dir, "pipe")).CombinedOutput(); err != nil {
+		t.Skipf("mkfifo refuses a FIFO here: %v: %s", err, out)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	done := make(chan error, 1)
+	go func() {
+		_, err := readNames(root, "pipe")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("readNames listed a FIFO as a directory")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("readNames blocked on a FIFO")
+	}
+}
+
+// TestDiscardsStopsWhenTheContextEnds ends the context during the walk, as the
+// second of two directories is about to be looked at. The walk stops there:
+// Discards returns the context's error, and only the first directory is listed.
+func TestDiscardsStopsWhenTheContextEnds(t *testing.T) {
+	root := t.TempDir()
+	upper, lower := filepath.Join(root, "upper"), filepath.Join(root, "lower")
+	mkdir(t, upper)
+	mkdir(t, lower)
+	writeFile(t, filepath.Join(upper, "a", "x"), "x")
+	writeFile(t, filepath.Join(upper, "b", "y"), "y")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	discardsHook = func(rel string) {
+		if rel == "b" {
+			cancel()
+		}
+	}
+	t.Cleanup(func() { discardsHook = func(string) {} })
+
+	got, err := Discards(ctx, upper, lower, 10)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Discards error = %v; want context.Canceled", err)
+	}
+	want := []agentworkspace.Discard{{Path: "a", Size: 1, Kind: "dir"}}
+	if !slices.Equal(got.Items, want) {
+		t.Errorf("Discards items = %+v; want %+v before the walk stopped", got.Items, want)
 	}
 }
 

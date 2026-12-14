@@ -238,6 +238,23 @@ func dockerEndpoint(ctx context.Context, d Docker) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+// CheckLocalEndpoint refuses a docker d runs commands against when that endpoint
+// is not this machine's socket (or named pipe). A caller whose mounts are host
+// paths needs one: a remote docker would mount its own paths, not these. It
+// reads the endpoint as New does, through docker context inspect, and the
+// error does not name the endpoint, which may carry a host the person keeps
+// private.
+func CheckLocalEndpoint(ctx context.Context, d Docker) error {
+	endpoint, err := dockerEndpoint(ctx, d)
+	if err != nil {
+		return err
+	}
+	if strings.HasPrefix(endpoint, "unix://") || strings.HasPrefix(endpoint, "npipe://") {
+		return nil
+	}
+	return errors.New("container: the docker endpoint is not this machine's socket; host paths are mounted only through a local docker")
+}
+
 // checkEndpoint refuses a configuration with a bind mount when the endpoint is
 // not this machine's socket: a bind's source is checked on this machine, and a
 // remote docker would mount its own paths. Volumes are fine on any endpoint.

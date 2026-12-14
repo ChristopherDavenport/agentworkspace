@@ -620,9 +620,9 @@ func (m *DockerMaker) returnPlace(ctx context.Context, id string, lp *livePlace,
 	}
 	pre, err := m.stopAndPack(ctx, id, dir, lp, &mf)
 	if err != nil {
-		return agentworkspace.Returned{}, fmt.Errorf("checkout: return %s: %w", id, err)
+		return pre, fmt.Errorf("checkout: return %s: %w", id, err)
 	}
-	out, err := m.finishReturn(ctx, id, dir, mf, lp.c, pre)
+	out, err := m.finishReturn(ctx, id, dir, mf, lp, pre)
 	if err != nil {
 		return out, err
 	}
@@ -633,50 +633,128 @@ func (m *DockerMaker) returnPlace(ctx context.Context, id string, lp *livePlace,
 	return out, nil
 }
 
-// stopAndPack stops the place id, whose container lp holds, and packs it. A kill
-// that cannot finish, cannot start or does not exit 0 leaves processes running in
-// the place, so the place's container is removed and the pack runs again in fresh
-// containers over the same volumes (rerun.go). Rerun is recorded in the manifest
-// before the container is removed, so a crash after that resumes with the rerun.
-// The result names the worktrees the rerun lost and says why it ran; it is
-// returned beside an error when the pack cannot finish.
+// stopAndPack stops the place id, whose container lp holds, and packs it. A live
+// container is stopped first, and a kill that cannot finish, cannot start or does
+// not exit 0 leaves processes running in it. A container that is gone or stopped,
+// or that this maker closed, has nothing to stop. In each of those cases the pack
+// runs in fresh containers over the place's volumes (rerunPack), unless every
+// repository is packed already. The result names the worktrees a rerun lost and
+// says why it ran; it is returned beside an error when the pack cannot finish.
 func (m *DockerMaker) stopAndPack(ctx context.Context, id, dir string, lp *livePlace, mf *Manifest) (agentworkspace.Returned, error) {
+	var pre agentworkspace.Returned
+	if !mf.Rerun && !lp.noContainer() {
+		running, err := m.containerRunning(ctx, lp.c.ID())
+		if err != nil {
+			return pre, err
+		}
+		if err := m.beginReturn(dir, mf); err != nil {
+			return pre, err
+		}
+		if running {
+			kerr := m.kill(ctx, lp, mf.SleepPID)
+			if kerr == nil {
+				return pre, m.packRepos(ctx, lp, dir, mf)
+			}
+			if ctx.Err() != nil {
+				return pre, kerr
+			}
+			pre.Notes = []string{fmt.Sprintf("checkout: return %s: the place's processes could not be stopped (%v), so its pack ran again in fresh containers over its volumes", id, kerr)}
+		} else {
+			pre.Notes = []string{fmt.Sprintf("checkout: return %s: the place's container is gone, so its pack ran again in fresh containers over its volumes", id)}
+		}
+	}
+	return m.rerunPack(ctx, id, dir, lp, mf, pre)
+}
+
+// rerunPack packs the place id without its container: the container lp holds is
+// ended, and the pack runs in fresh containers over the place's volumes (oneShotOf),
+// unless every repository is packed already, when nothing runs. Rerun is recorded
+// in the manifest before the container is ended, so a crash after that resumes with
+// the rerun. pre is what the caller already reports; the lost worktrees are added.
+func (m *DockerMaker) rerunPack(ctx context.Context, id, dir string, lp *livePlace, mf *Manifest, pre agentworkspace.Returned) (agentworkspace.Returned, error) {
 	if err := m.beginReturn(dir, mf); err != nil {
-		return agentworkspace.Returned{}, err
+		return pre, err
 	}
 	if !mf.Rerun {
-		kerr := m.kill(ctx, lp, mf.SleepPID)
-		if kerr == nil {
-			return agentworkspace.Returned{}, m.packRepos(ctx, lp, dir, mf)
-		}
-		if ctx.Err() != nil {
-			return agentworkspace.Returned{}, kerr
-		}
 		if err := UpdateManifest(dir, func(d *Manifest) { d.Rerun = true }); err != nil {
-			return agentworkspace.Returned{}, errors.Join(kerr, err)
+			return pre, err
 		}
 		mf.Rerun = true
 	}
-	if err := lp.c.Close(context.WithoutCancel(ctx)); err != nil {
-		return agentworkspace.Returned{}, fmt.Errorf("end the container: %w", err)
+	if !lp.noContainer() {
+		if err := lp.c.Close(context.WithoutCancel(ctx)); err != nil {
+			return pre, fmt.Errorf("end the container: %w", err)
+		}
+		lp.ended = true
+	}
+	if packed(mf) {
+		return pre, nil
 	}
 	ex, lost, err := m.oneShotOf(ctx, id, mf)
 	if err != nil {
-		return agentworkspace.Returned{}, err
+		return pre, err
 	}
-	pre := agentworkspace.Returned{
-		LostWorktrees: lost,
-		Notes:         []string{fmt.Sprintf("checkout: return %s: the place's processes could not be stopped, so its pack ran again in fresh containers over its volumes", id)},
-	}
+	pre.LostWorktrees = lost
 	return pre, m.packRepos(ctx, ex, dir, mf)
+}
+
+// noContainer is whether lp has no container to stop: none was attached, or this
+// maker closed it.
+func (lp *livePlace) noContainer() bool { return lp.c == nil || lp.ended }
+
+// packed is whether a pack has nothing left to run: every repository has had its
+// commit step, and each is bundled, landed, read-only or refused for good (bundled).
+func packed(mf *Manifest) bool {
+	for _, mr := range mf.Repos {
+		if mr.ReadOnly {
+			continue
+		}
+		if mr.Committed == "" || !bundled(mr) {
+			return false
+		}
+	}
+	return true
+}
+
+// checkEndpoint refuses a docker endpoint that is not this machine's. A container
+// that docker does not hold is gone only on this machine, so every check that
+// reads a container's absence checks the endpoint first, and touches nothing when
+// it fails.
+func (m *DockerMaker) checkEndpoint(ctx context.Context) error {
+	if err := container.CheckLocalEndpoint(ctx, m.o.Docker); err != nil {
+		return fmt.Errorf("checkout: %w", err)
+	}
+	return nil
+}
+
+// containerRunning is whether docker runs the container id. A container docker
+// holds stopped, or does not hold, is not running. The endpoint is checked first.
+func (m *DockerMaker) containerRunning(ctx context.Context, id string) (bool, error) {
+	if err := m.checkEndpoint(ctx); err != nil {
+		return false, err
+	}
+	out, err := runDocker(ctx, m.o.Docker, nil, "inspect", "-f", "{{.State.Running}} {{.State.Status}}", id)
+	if err != nil {
+		if noSuchContainer(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("checkout: the place's container: %w", err)
+	}
+	return strings.HasPrefix(strings.TrimSpace(string(out)), "true"), nil
+}
+
+// noSuchContainer is whether err is docker's report that it holds no such
+// container or object.
+func noSuchContainer(err error) bool {
+	return strings.Contains(err.Error(), "No such")
 }
 
 // finishReturn ends a return once its pack has run: each saved bundle lands, the
 // result reports each repository, and the place ends when nothing is left to retry.
-// c is the place's container, or nil when a rerun ran without one. pre is what
+// lp is the place, or nil for a rerun a sweep runs without one. pre is what
 // stopAndPack already reports. The caller releases the place's lock when no error
 // comes back, and holds it otherwise.
-func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manifest, c *container.Container, pre agentworkspace.Returned) (agentworkspace.Returned, error) {
+func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manifest, lp *livePlace, pre agentworkspace.Returned) (agentworkspace.Returned, error) {
 	// Each saved bundle lands, in manifest order. A refusal from an earlier
 	// return stays a refusal, so it is not landed again. The notes of the refs
 	// dropped so far come from the entries, so each return says them again.
@@ -751,10 +829,11 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 	// keeps its bundle and its pins, and its clone too when its commit or its
 	// pack failed, or a ref of it was dropped.
 	cctx := context.WithoutCancel(ctx)
-	if c != nil {
-		if err := c.Close(cctx); err != nil {
+	if lp != nil && lp.c != nil && !lp.ended {
+		if err := lp.c.Close(cctx); err != nil {
 			return out, fmt.Errorf("checkout: return %s: end the container: %w", id, err)
 		}
+		lp.ended = true
 	}
 	var errs []error
 	note, err := m.endOverlays(cctx, id, &mf, dir)

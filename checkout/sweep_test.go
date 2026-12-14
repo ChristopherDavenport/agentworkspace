@@ -89,6 +89,24 @@ func (s *sweepDocker) answer(args []string, stdout, stderr io.Writer) (int, bool
 				out = fmt.Sprintf("%s\t%s\t%s\t1\t%s\n", b.name, b.id, state, b.owner)
 			}
 		}
+	case len(args) > 3 && args[0] == "inspect" && args[1] == "-f":
+		// The state a place's liveness check reads, by the container's id or name.
+		key := args[len(args)-1]
+		var b *sweepBox
+		for _, c := range s.boxes {
+			if c.id == key || c.name == key {
+				b = c
+			}
+		}
+		if b == nil {
+			errOut, exit = "Error: No such object: "+key+"\n", 1
+			break
+		}
+		state := "exited"
+		if b.running {
+			state = "running"
+		}
+		out = fmt.Sprintf("%t %s\n", b.running, state)
 	case len(args) > 3 && args[0] == "rm" && args[1] == "-f" && args[2] == "-v":
 		if _, ok := s.boxes[args[3]]; !ok {
 			errOut, exit = "Error: No such container: "+args[3]+"\n", 1

@@ -154,6 +154,9 @@ var placeIDPattern = regexp.MustCompile(`^[0-9a-f]{12}$`)
 type livePlace struct {
 	c    *container.Container
 	lock *Lock
+	// ended is whether this maker closed the container. The place then has none
+	// to stop, and a return that runs again packs in fresh containers.
+	ended bool
 }
 
 // The docker maker is a Maker.

@@ -302,6 +302,10 @@ func (m *DockerMaker) rerunGone(ctx context.Context, id, dir string, mf Manifest
 	if err != nil {
 		return sweepFailed, fmt.Errorf("checkout: sweep %s: %w", id, err)
 	}
+	// A container that docker does not hold is gone only on this machine.
+	if err := m.checkEndpoint(ctx); err != nil {
+		return sweepFailed, fmt.Errorf("checkout: sweep %s: nothing is touched: %w", id, err)
+	}
 	if err := container.Remove(ctx, mf.ContainerName, container.WithDocker(m.o.Docker), container.WithLockDir(lockDir)); err != nil {
 		return sweepFailed, fmt.Errorf("checkout: sweep %s: remove the stopped container, so a later sweep can try again: %w", id, err)
 	}
@@ -331,12 +335,17 @@ func (m *DockerMaker) rerun(ctx context.Context, id, dir string, mf *Manifest) (
 	if err := m.beginReturn(dir, mf); err != nil {
 		return agentworkspace.Returned{}, err
 	}
-	ex, lost, err := m.oneShotOf(ctx, id, mf)
-	if err != nil {
-		return agentworkspace.Returned{}, err
-	}
-	if err := m.packRepos(ctx, ex, dir, mf); err != nil {
-		return agentworkspace.Returned{LostWorktrees: lost}, err
+	// A pack that is done already runs no container.
+	var lost []string
+	if !packed(mf) {
+		ex, l, err := m.oneShotOf(ctx, id, mf)
+		if err != nil {
+			return agentworkspace.Returned{}, err
+		}
+		lost = l
+		if err := m.packRepos(ctx, ex, dir, mf); err != nil {
+			return agentworkspace.Returned{LostWorktrees: lost}, err
+		}
 	}
 	return m.finishReturn(ctx, id, dir, *mf, nil, agentworkspace.Returned{LostWorktrees: lost})
 }

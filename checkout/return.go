@@ -36,8 +36,8 @@ const (
 	beyondTimeout = 10 * time.Minute
 	bundleTimeout = 10 * time.Minute
 	// unparsedCommit is the Committed state of a repository whose line in the
-	// commit script's output is missing or does not parse: the script's exit
-	// status is all that is trusted, so its clone is kept.
+	// commit script's output is missing or does not parse, when the script exited
+	// 0 or 4: its clone is kept, since the output does not say what was committed.
 	unparsedCommit = "failed: unparsed output"
 	// maxBundleStderr caps the standard error a bundle keeps for its message.
 	maxBundleStderr = 64 << 10
@@ -160,15 +160,13 @@ func (m *DockerMaker) commit(ctx context.Context, lp *livePlace, dir string, mf 
 	for k, r := range repos {
 		dirs[k] = r.Dir
 	}
-	states := commitStates(out, dirs)
 	// The script exits 0 when every repository was handled and 4 when one
-	// failed. Any other status means it did not run to its end, so no line is
-	// trusted and every repository keeps its clone.
+	// failed. Any other status means it did not run to its end, so nothing it
+	// printed is recorded, and the next return runs the commit again.
 	if exit != 0 && exit != 4 {
-		for k := range states {
-			states[k] = unparsedCommit
-		}
+		return fmt.Errorf("checkout: the commit script exited %d: the return can be tried again", exit)
 	}
+	states := commitStates(out, dirs)
 	for k, i := range idx {
 		state := states[k]
 		if err := recordRepo(dir, mf, i, func(r *ManifestRepo) { r.Committed = state }); err != nil {
@@ -576,6 +574,16 @@ func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Ret
 			rr.Head = mr.StartHead
 		}
 		rr.Err, rr.Retryable = mr.Err, mr.Retryable
+		// A failed commit is an error even when nothing else moved. A later
+		// return does not run the commit again, so the commit's failure is not
+		// retryable; a landing's error keeps the retryable flag it has.
+		if strings.HasPrefix(mr.Committed, "failed") {
+			cerr := "commit " + mr.Committed
+			if rr.Err != "" {
+				cerr += "; " + rr.Err
+			}
+			rr.Err = cerr
+		}
 		if !isClean(mr) {
 			rr.Clone = mr.Clone
 			if !mr.Retryable {

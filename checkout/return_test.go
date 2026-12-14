@@ -507,6 +507,127 @@ func TestReturnDropsABadRefAndKeepsTheCloneOfAMissingCommitLine(t *testing.T) {
 	}
 }
 
+// TestReturnReportsAFailedCommit has the commit script fail one repository, with
+// nothing else moved. The return reports the failure as that repository's error,
+// without retry, and keeps its clone. The other repository is clean and goes.
+func TestReturnReportsAFailedCommit(t *testing.T) {
+	tests := []struct {
+		name       string
+		commit     func(a, b ManifestRepo) string
+		failed     int
+		clean      int
+		wantReason string
+	}{
+		{
+			name:       "a's commit failed",
+			commit:     func(a, b ManifestRepo) string { return "failed " + a.Path + ": disk full\nclean " + b.Path + "\n" },
+			failed:     0,
+			clean:      1,
+			wantReason: "disk full",
+		},
+		{
+			name:       "b's commit failed",
+			commit:     func(a, b ManifestRepo) string { return "clean " + a.Path + "\nfailed " + b.Path + ": disk full\n" },
+			failed:     1,
+			clean:      0,
+			wantReason: "disk full",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f, pd, dir, _, mf := packFixture(t)
+			a, b := mf.Repos[0], mf.Repos[1]
+			id := filepath.Base(dir)
+			pd.answer = func(joined string, _ io.Reader) (int, string, bool) {
+				switch {
+				case isKill(joined):
+					return 0, "", true
+				case isCommit(joined):
+					return 4, tt.commit(a, b), true
+				case isRefs(a.Path)(joined):
+					return 0, a.StartHead + " refs/heads/main\n", true
+				case isRefs(b.Path)(joined):
+					return 0, b.StartHead + " refs/heads/main\n", true
+				case isBeyond(joined):
+					return 0, "0 refs/heads/main\n", true
+				}
+				return 0, "", false
+			}
+
+			out, err := f.m.Return(context.Background(), id)
+			if err != nil {
+				t.Fatalf("Return: %v", err)
+			}
+			failed, clean := mf.Repos[tt.failed], mf.Repos[tt.clean]
+			rr := out.Repos[tt.failed]
+			if want := "commit failed: " + tt.wantReason; rr.Err != want {
+				t.Errorf("%s: err = %q, want %q", failed.Path, rr.Err, want)
+			}
+			if rr.Retryable {
+				t.Errorf("%s: retryable, want a failed commit not to be", failed.Path)
+			}
+			if _, err := os.Stat(failed.Clone); err != nil {
+				t.Errorf("%s: its clone is gone after a failed commit: %v", failed.Path, err)
+			}
+			if _, err := os.Stat(clean.Clone); !os.IsNotExist(err) {
+				t.Errorf("%s: its clone is kept, want it removed as clean: %v", clean.Path, err)
+			}
+		})
+	}
+}
+
+// TestCommitScriptThatDidNotFinishRecordsNothing has the commit script die with
+// status 137, as an out-of-memory kill would. The return is retryable, records no
+// commit state, and closes nothing. A second return runs the commit again and
+// records what it finds.
+func TestCommitScriptThatDidNotFinishRecordsNothing(t *testing.T) {
+	f, pd, dir, _, mf := packFixture(t)
+	a, b := mf.Repos[0], mf.Repos[1]
+	id := filepath.Base(dir)
+	exit := 137
+	pd.answer = func(joined string, _ io.Reader) (int, string, bool) {
+		switch {
+		case isKill(joined):
+			return 0, "", true
+		case isCommit(joined):
+			if exit == 137 {
+				return 137, "", true
+			}
+			return 0, "clean " + a.Path + "\nclean " + b.Path + "\n", true
+		case isRefs(a.Path)(joined):
+			return 0, a.StartHead + " refs/heads/main\n", true
+		case isRefs(b.Path)(joined):
+			return 0, b.StartHead + " refs/heads/main\n", true
+		case isBeyond(joined):
+			return 0, "0 refs/heads/main\n", true
+		}
+		return 0, "", false
+	}
+
+	_, err := f.m.Return(context.Background(), id)
+	if err == nil || !strings.Contains(err.Error(), "exited 137") || !strings.Contains(err.Error(), "the return can be tried again") {
+		t.Fatalf("first return error = %v, want the retryable error for status 137", err)
+	}
+	got, err := ReadManifest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repos[0].Committed != "" || got.Repos[1].Committed != "" {
+		t.Errorf("committed recorded by a commit that did not finish: %q, %q", got.Repos[0].Committed, got.Repos[1].Committed)
+	}
+	if n := len(f.docker.find("rm -f -v")); n != 0 {
+		t.Errorf("the container was closed by a return that must be tried again (%d closes)", n)
+	}
+
+	exit = 0
+	if _, err := f.m.Return(context.Background(), id); err != nil {
+		t.Fatalf("second return: %v", err)
+	}
+	if n := len(f.docker.find("m_count=$1")); n != 2 {
+		t.Errorf("commit runs = %d, want the second return to run it again (2 in all)", n)
+	}
+}
+
 // TestPackCarriesEveryBranchNameGitTakes moves a's branches under names git
 // takes but the landing charset does not. The bundle must name each of them, and
 // none is dropped.

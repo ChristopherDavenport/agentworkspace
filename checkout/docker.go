@@ -355,6 +355,13 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	if err := CheckOverlayHost(ctx, m.o.Docker); err != nil {
 		return agentworkspace.Made{}, err
 	}
+	// The image's content id is read before anything is made, and recorded in the
+	// manifest with the first write: a wipe of an overlay after a crash runs through
+	// it, and it is not known once the container exists.
+	imageID, err := container.ImageDigest(ctx, m.o.Docker, req.Image)
+	if err != nil {
+		return agentworkspace.Made{}, fmt.Errorf("checkout: the image %s: %w", req.Image, err)
+	}
 
 	// Step 3: the place's id and directory, its lock, and the manifest, written
 	// before anything else is made.
@@ -372,7 +379,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		return agentworkspace.Made{}, err
 	}
 	name := placePrefix + id
-	st := &makeState{id: id, name: name, image: req.Image, dir: dir, overlays: filepath.Join(dir, overlaysDir)}
+	st := &makeState{id: id, name: name, image: imageID, dir: dir, overlays: filepath.Join(dir, overlaysDir)}
 	// A made place keeps its lock and its container in the maker, so the
 	// container's lock is not left to the garbage collector. A failed Make
 	// releases both.
@@ -391,6 +398,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		ID:            id,
 		Location:      location,
 		ContainerName: name,
+		ImageID:       imageID,
 		Runtime:       req.Runtime,
 		User:          m.o.User,
 		Limits:        req.Limits,
@@ -720,10 +728,10 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	st.container = c
 	madeContainer(c)
 	desc := c.Descriptor()
-	if err = UpdateManifest(dir, func(mf *Manifest) {
-		mf.ContainerID = c.ID()
-		mf.ImageID = desc.Ref
-	}); err != nil {
+	if desc.Ref != imageID {
+		return agentworkspace.Made{}, fmt.Errorf("checkout: the image %s changed while the place was made: its id was %s and the container runs %s", req.Image, imageID, desc.Ref)
+	}
+	if err = UpdateManifest(dir, func(mf *Manifest) { mf.ContainerID = c.ID() }); err != nil {
 		return agentworkspace.Made{}, err
 	}
 

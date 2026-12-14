@@ -162,8 +162,8 @@ versions may break the API.
   bind-mounts `ProjectDir` and each cache's `Dir` at its `Place`, read-only
   when the cache is shared and as an overlay when `Mounted.Overlay`, with no
   network. After a fetch, a cache's staged directory replaces its warm copy
-  only when the fetch filled it. The shipped languages have
-  been run against the fakes only so far, not against a real place (#55).
+  only when the fetch filled it. The shipped languages pass it on real
+  containers (`TestDockerEcosystem`, below) (#55).
 - Added: `container.FetchRunner`, `fetch`'s first real runner: a `fetch.Runner`
   that runs a job's commands in a fresh container made from its template
   `Config`, with the job's input and staging mounted read-write at
@@ -176,6 +176,9 @@ versions may break the API.
   name a port (`example.com:8443`, `*.example.org:443`; not `*`); an entry with
   none takes ports 80 and 443. A writable bind of `DefaultLockDir()`, or of
   where it would be, is refused as the lock directory in use is.
+- Added: `TestDockerEcosystem` runs the ecosystem conformance table on real
+  containers for go, npm, cargo and uv under `-tags docker`, with
+  `AGENTWORKSPACE_ECOSYSTEM_IMAGE` naming the image (it skips when unset).
 
 ## v0.0.15 - 2026-12-11
 

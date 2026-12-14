@@ -117,3 +117,25 @@ func TestDockerLifecycle(t *testing.T) {
 		})
 	}
 }
+
+// TestDockerRunCancelRemovesTheContainer: a one-shot run whose context ends
+// is removed by name, so no container of the configuration's label is left.
+func TestDockerRunCancelRemovesTheContainer(t *testing.T) {
+	if !dockerRuntimes(t)[string(RuntimeRunc)] {
+		t.Skip("docker does not list the runc runtime")
+	}
+	cfg := dockerConfig(t, RuntimeRunc)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	exit, err := RunStream(ctx, cfg, []string{"sleep", "60"}, nil, nil, nil, WithLockDir(t.TempDir()))
+	if exit != -1 || err == nil {
+		t.Fatalf("a cancelled run gave exit %d, err %v; want -1 and an error", exit, err)
+	}
+	out, err := exec.Command("docker", "ps", "-a", "-q", "--filter", "label=test=docker").Output()
+	if err != nil {
+		t.Fatalf("docker ps: %v", err)
+	}
+	if left := strings.TrimSpace(string(out)); left != "" {
+		t.Errorf("containers left after the cancelled run: %s", left)
+	}
+}

@@ -10,20 +10,37 @@ versions may break the API.
 - Added: package `container`, in the root module and standard library
   only: a container as a place over the docker CLI. It has a `Config`
   (image, runtime and its docker name, user, name, work directory,
-  environment, mounts, tmpfs paths, network, limits, labels) with
-  `Validate`; `RunArgs`, `ExecArgv` and `OneShotArgs` are the docker
-  command lines that make the container, run a command in it and run a
-  command in a fresh one, hardened as dax's box is; `Place` is the made
-  part of its place statement; and `Docker` is the seam that runs the
-  CLI. The lifecycle: `New` takes a container's lock and makes it, or
-  reuses it (`WithReuse`), and waits until it runs; `Container` has `Exec`
-  (the exit code is not an error), `Close` (idempotent, releases the lock),
-  `ID`, `Name`, `Config` and `ExecArgv`; `Run` runs a command once in a
-  fresh container and kills it when its context ends; `List`, `Remove` and
-  `Sweep` find, remove and clear this package's containers. `CLI` is the
-  default `Docker`, keeping at most `MaxOutput` (1 MiB) of each stream. The
-  containers carry a config label, the hash of their configuration, so a
-  changed configuration is detected. Only network `none` exists so far.
+  environment, mounts, tmpfs paths with size and mode, network, limits,
+  labels) with `Validate`, which refuses a configuration this package will
+  not make: a uid 0 user, an environment entry that is not `NAME=value`
+  (one with no `=` copies the host's variable), a bind of the root, the
+  home directory or a docker socket, a path with `:`, `,` or a quote, two
+  mounts or tmpfs paths at one target, a runtime name of another runtime's
+  family, a name or volume name of one character, and any network but
+  `none`. `RunArgs`, `OneShotArgs` and `ExecArgv` are the docker command
+  lines that make the container, run a command in a fresh one and run a
+  command in it; they return an error, `RunArgs` and `OneShotArgs` validate
+  the configuration first, and `OneShotArgs` and `ExecArgv` refuse an empty
+  argv. What the arguments set:
+  no capabilities, `no-new-privileges`, a read-only root, `--log-driver
+  none`, `--network none`, binds as `--mount type=bind` (a missing source
+  fails rather than being created), volumes with `volume-nocopy`, tmpfs
+  paths with exec and a mode (1777 by default), memory with no swap beyond
+  it, CPUs, a pid limit, a `nproc` ulimit under runsc and kata, and under
+  kata the `default_vcpus` and `default_memory` annotations. `Place` is the
+  made part of its place statement; `Docker` is the seam that runs the CLI,
+  which streams a command's output and returns its exit code. The lifecycle:
+  `New` takes a container's lock and makes it, or reuses it (`WithReuse`),
+  and waits until it runs; `Container` has `Exec` and `ExecStream` (the exit
+  code is not an error), `Close` (idempotent, `rm -f -v`, releases the lock),
+  `ID`, `Name`, `Config` and `ExecArgv`; `Run` and `RunStream` run a command
+  once in a fresh container, which a cancelled context removes by name with
+  `rm -f -v` on a context of its own (5 seconds); `List`, `Remove` and
+  `Sweep` find, remove and clear this package's containers. `Exec` and `Run`
+  keep at most `MaxOutput` (1 MiB) of each stream, ending a cut stream with
+  `[output cut at N bytes]`. The containers carry a config label, the hash of
+  their configuration, so a changed configuration is detected. Only network
+  `none` exists so far, and no proxy comes with it yet.
 - Added: the place statement, RFC 0001 draft 0.5 (section 13, "Place
   statement"): a JSON object describing the place where a workspace's
   tools act, carried as the MCP resource `workspace:///place`. Its

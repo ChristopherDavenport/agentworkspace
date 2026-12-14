@@ -431,27 +431,77 @@ run offline.
 
 `github.com/ChristopherDavenport/agentworkspace/container` describes a
 container as a place over the docker CLI, in the root module and the
-standard library alone. A `container.Config` names the image, the
-runtime (`runsc`, `kata` or `runc`), the user, the mounts, the tmpfs
-paths, the environment, the limits and the labels, and `Validate`
-refuses what docker would take wrongly. `RunArgs`, `ExecArgv` and
-`OneShotArgs` return the docker command lines: a detached container kept
-up, a command run in it, and a command run in a fresh one that is removed
-after. Every container runs with no capabilities, a read-only root and
-no network; only network `none` exists so far. `Place` returns the made
-part of the place statement the container is.
+standard library alone. A `container.Config` names the image, the runtime
+(`runsc`, `kata` or `runc`, or docker's name for it when that name is of the
+same runtime), the user (uid:gid in decimal), the bind mounts and named
+volumes, the tmpfs paths with their size and mode, the environment
+(`NAME=value` entries), the limits, the labels and the network (mode `none`,
+the only one so far). `RunArgs`, `OneShotArgs` and `ExecArgv` return the
+docker command lines, and an error: `RunArgs` makes a detached container kept
+up, `ExecArgv` a command run in it, and `OneShotArgs` a command run in a fresh
+one that is removed after. `RunArgs` and `OneShotArgs` validate the
+configuration first, and `OneShotArgs` and `ExecArgv` refuse an empty argv.
+`Place` returns the made part of the place statement the container is.
+
+`Validate` refuses a configuration this package will not make. It refuses a
+name or volume name of one character, a runtime name of another runtime's
+family, a user whose uid is 0, and a network mode other than `none` or any
+network host. It refuses an environment entry that is not `NAME=value` with a
+valid name: an entry with no `=` would make docker copy the host's variable of
+that name into the container. It refuses a path with a `:`, a `,` or a double
+quote in it, where docker reads those as separators. It refuses two mounts or
+tmpfs paths at one target. It refuses a bind source that is not an absolute
+path, and a bind of the root, of the user's home directory or of a docker
+socket (any path ending in `docker.sock`).
+
+What the arguments set, for every container:
+
+- The user is the configured uid:gid, and the processes start in the work
+  directory.
+- No capabilities (`--cap-drop ALL`) and `no-new-privileges`.
+- A read-only root, with each tmpfs writable: its path with exec allowed and
+  its mode, which is 1777 unless a mode is given, and its size when one is
+  set.
+- A bind mount is `--mount type=bind`, so a source that is missing fails
+  rather than being created as root; a read-only mount adds `readonly`. A
+  volume is `type=volume` with `volume-nocopy`, so the image's files are not
+  copied into it.
+- The environment is what the configuration gives, and nothing from the host.
+- Memory with no swap beyond it, CPUs and a pid limit. A runtime that gives
+  the container processes its own kernel (runsc and kata) also gets a
+  `nproc` ulimit, since the pid limit counts this machine's processes, not
+  the sandbox's.
+- Under `kata`, the VM's `default_vcpus` annotation (the CPUs rounded up, at
+  least one) and `default_memory` (the memory limit in MiB, at least one).
+  `--cpus` and `--memory` are passed as well.
+- `--log-driver none`: docker keeps no log of the container's output.
+- `--network none`: the container has no route out.
+
+These are the docker arguments this package passes, and the docker tests check
+that they run under runc and runsc. The package makes no claim beyond them.
 
 The lifecycle runs docker through the `Docker` seam; its default is `CLI`,
-the docker command on PATH. `New` takes the container's lock (a file in
+the docker command on PATH. The seam's `Run` writes the command's output to
+the writers it is given and returns its exit code, which is not an error; it
+returns an error only when docker could not run or the context ended.
+
+`New` takes the container's lock (a file in
 `os.UserCacheDir()/agentworkspace/containers`, or `WithLockDir`) and makes
 the container, or reuses it with `WithReuse` when it runs and was made from
 the same configuration. It refuses a container of its name it did not make,
 and a second `New` of a name that is held, with `ErrLocked`. `Exec` runs a
 command in it and returns its exit code, which is not an error; `Close`
-ends it and releases the lock. `Run` runs a command once in a fresh
-container, which a cancelled context kills. `List`, `Remove` and `Sweep`
-find the containers this package made, remove one by name, and remove the
-ones whose owner has gone. Each `CLI` stream keeps at most 1 MiB.
+ends it with `docker rm -f -v` and releases the lock. `Run` runs a command
+once in a fresh container. When its context ends, the container is removed by
+its name, with `docker rm -f -v` on a context of its own, so a cancelled run
+leaves nothing behind. `List`, `Remove` and `Sweep` find the containers this
+package made, remove one by name, and remove the ones whose owner has gone.
+
+Output: `Exec` and `Run` return each of a command's standard output and
+standard error bounded at `MaxOutput` (1 MiB). A stream longer than that keeps
+its first bytes and ends with a line `[output cut at N bytes]`, where N is the
+number of bytes kept. `ExecStream` and `RunStream` write the output to the
+writers they are given as it comes, keeping none of it.
 
 The docker tests run real containers under `go test -tags docker
 ./container/ -run Docker`, on each runtime docker lists (runc and runsc).

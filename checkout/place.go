@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -95,8 +94,10 @@ func (m *DockerMaker) Status(ctx context.Context, id string) (agentworkspace.Pla
 }
 
 // Fetch brings files into the place id, as the request asks. It refuses a request
-// that does not Check. Fetch is not built yet, so a valid request is refused
-// with that error.
+// that does not Check, and a place whose manifest says a return has begun on it:
+// a return stops the place, and nothing may be brought in after that. Fetch is
+// not built yet, so a valid request to a place that may take one is refused with
+// that error.
 func (m *DockerMaker) Fetch(ctx context.Context, id string, req agentworkspace.FetchRequest) (agentworkspace.FetchResult, error) {
 	if err := req.Check(); err != nil {
 		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: the fetch request is refused: %w", err)
@@ -106,6 +107,13 @@ func (m *DockerMaker) Fetch(ctx context.Context, id string, req agentworkspace.F
 		return agentworkspace.FetchResult{}, err
 	}
 	defer release()
+	_, mf, err := m.place(ctx, id)
+	if err != nil {
+		return agentworkspace.FetchResult{}, err
+	}
+	if mf.Returning {
+		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: place %s is being returned", id)
+	}
 	return agentworkspace.FetchResult{}, errors.New("checkout: fetch is not built yet")
 }
 
@@ -143,10 +151,8 @@ func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Re
 		return agentworkspace.Returned{}, err
 	}
 	var out agentworkspace.Returned
-	if slices.ContainsFunc(mf.Repos, func(mr ManifestRepo) bool { return !bundled(mr) }) {
-		if perr := m.pack(ctx, lp, dir, &mf); perr != nil {
-			out.Notes = append(out.Notes, fmt.Sprintf("checkout: abandon %s: the place's work could not be packed, so only what was already saved is kept: %v", id, perr))
-		}
+	if perr := m.pack(ctx, lp, dir, &mf); perr != nil {
+		out.Notes = append(out.Notes, fmt.Sprintf("checkout: abandon %s: the place's work could not be packed, so only what was already saved is kept: %v", id, perr))
 	}
 	out.Notes = append(out.Notes, dropNotes(&mf)...)
 	if mf.OutsideUpper != "" {

@@ -72,16 +72,28 @@ func TestDockerDiscardsOfAPlaceWithNoOutsideOverlay(t *testing.T) {
 }
 
 // TestDockerFetchAndSweepAreNotBuiltYet checks that a Fetch request which does
-// not Check is refused as such, and a valid one is refused as not built yet;
-// Sweep is refused as not built yet.
+// not Check is refused as such, and a valid one to a place is refused as not
+// built yet, unless the place's manifest says a return has begun on it, which
+// refuses it as being returned. Sweep is refused as not built yet.
 func TestDockerFetchAndSweepAreNotBuiltYet(t *testing.T) {
 	f := newDockerFixture(t)
 	ctx := context.Background()
-	if _, err := f.m.Fetch(ctx, "0123456789ab", agentworkspace.FetchRequest{}); err == nil || !strings.Contains(err.Error(), "refused") {
+	made, err := f.m.Make(ctx, makeRequest(f.ws))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := onlyPlace(t, f.state)
+	if _, err := f.m.Fetch(ctx, made.ID, agentworkspace.FetchRequest{}); err == nil || !strings.Contains(err.Error(), "refused") {
 		t.Errorf("Fetch of an empty request = %v, want it refused", err)
 	}
-	if _, err := f.m.Fetch(ctx, "0123456789ab", agentworkspace.FetchRequest{Ecosystem: "go", Dir: "a"}); err == nil || !strings.Contains(err.Error(), "fetch is not built yet") {
+	if _, err := f.m.Fetch(ctx, made.ID, agentworkspace.FetchRequest{Ecosystem: "go", Dir: "a"}); err == nil || !strings.Contains(err.Error(), "fetch is not built yet") {
 		t.Errorf("Fetch = %v, want fetch is not built yet", err)
+	}
+	if err := UpdateManifest(dir, func(mf *Manifest) { mf.Returning = true }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.Fetch(ctx, made.ID, agentworkspace.FetchRequest{Ecosystem: "go", Dir: "a"}); err == nil || !strings.Contains(err.Error(), "place "+made.ID+" is being returned") {
+		t.Errorf("Fetch of a place being returned = %v, want it refused as being returned", err)
 	}
 	if _, err := f.m.Sweep(ctx); err == nil || !strings.Contains(err.Error(), "sweep is not built yet") {
 		t.Errorf("Sweep = %v, want sweep is not built yet", err)

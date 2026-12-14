@@ -383,7 +383,11 @@ type Maker interface {
 	// Fetch brings files into the place id, as the request asks.
 	Fetch(ctx context.Context, id string, req FetchRequest) (FetchResult, error)
 	// Return carries the place id's work back. It returns the partial
-	// result beside an error, and it can be called again.
+	// result beside an error, and it can be called again. Every call first
+	// stops the place's processes, so a call that is tried again stops them
+	// again. A harness closes its own connection to the place before it calls
+	// Return: nothing the place runs after Return starts is carried back. A
+	// place Return has begun takes no Fetch.
 	Return(ctx context.Context, id string) (Returned, error)
 	// Discards lists the files the place id changed outside its
 	// repositories, which a return drops.

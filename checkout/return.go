@@ -73,8 +73,16 @@ func (e *refsTooLarge) Error() string {
 // is recorded with its error, and the others go on. pack returns an error only
 // when step A cannot finish. Nothing is packed then, since the place may still
 // be writing, and a later return tries again. A ref pack drops is recorded in its
-// repository's DroppedRefs.
+// repository's DroppedRefs. Every call kills, whatever is already packed, so a
+// return that is tried again stops the place again first; the manifest's
+// Returning flag is set before the first kill.
 func (m *DockerMaker) pack(ctx context.Context, lp *livePlace, dir string, mf *Manifest) error {
+	if !mf.Returning {
+		if err := UpdateManifest(dir, func(d *Manifest) { d.Returning = true }); err != nil {
+			return err
+		}
+		mf.Returning = true
+	}
 	if err := m.kill(ctx, lp, mf.SleepPID); err != nil {
 		return err
 	}
@@ -542,15 +550,16 @@ func failRepo(dir string, mf *Manifest, i int, err error, retryable bool) error 
 	})
 }
 
-// Return carries the place id's work back. It packs the place when a repository
-// is neither bundled nor landed, lands each saved bundle in its repository, one
+// Return carries the place id's work back. It stops the place's processes and
+// packs what is not yet packed, lands each saved bundle in its repository, one
 // repository at a time, and then ends the place when nothing is left to retry.
 // Its result lists each repository, what the place changed outside its
 // repositories (the discards), and what a person must review. A repository
 // whose landing failed with a retryable error keeps the place: Return then
 // returns the partial result with an error naming those repositories, and a
-// later call tries them again. A repository refused for good keeps its bundle
-// and its pins, and its clone too when its commit or its pack failed.
+// later call tries them again, stopping the place first again. A repository
+// refused for good keeps its bundle and its pins, and its clone too when its
+// commit or its pack failed. The place takes no Fetch once a Return has begun.
 func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Returned, error) {
 	release, err := m.takeTurn(ctx, id)
 	if err != nil {
@@ -568,10 +577,8 @@ func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Ret
 	if err != nil {
 		return agentworkspace.Returned{}, err
 	}
-	if slices.ContainsFunc(mf.Repos, func(mr ManifestRepo) bool { return !bundled(mr) }) {
-		if err := m.pack(ctx, lp, dir, &mf); err != nil {
-			return agentworkspace.Returned{}, fmt.Errorf("checkout: return %s: %w", id, err)
-		}
+	if err := m.pack(ctx, lp, dir, &mf); err != nil {
+		return agentworkspace.Returned{}, fmt.Errorf("checkout: return %s: %w", id, err)
 	}
 
 	// Each saved bundle lands, in manifest order. A refusal from an earlier

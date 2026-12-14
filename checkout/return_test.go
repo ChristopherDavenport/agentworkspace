@@ -285,6 +285,97 @@ func TestPackStopsWhenTheKillCannotFinish(t *testing.T) {
 	}
 }
 
+// killsRun is how many kill scripts the place's docker has been asked to run.
+func killsRun(f *dockerFixture) int {
+	n := 0
+	for _, c := range f.docker.find("") {
+		if isKill(c) {
+			n++
+		}
+	}
+	return n
+}
+
+// TestEveryReturnStopsThePlaceFirst has every repository landed and committed
+// already, so a return has nothing left to pack. It still stops the place's
+// processes first, and the place ends.
+func TestEveryReturnStopsThePlaceFirst(t *testing.T) {
+	f, pd, dir, _, _ := packFixture(t)
+	id := filepath.Base(dir)
+	if err := UpdateManifest(dir, func(d *Manifest) {
+		for i := range d.Repos {
+			d.Repos[i].Landed, d.Repos[i].Committed = true, "clean"
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pd.answer = func(joined string, _ io.Reader) (int, string, bool) {
+		if isKill(joined) {
+			return 0, "", true
+		}
+		return 0, "", false
+	}
+	if _, err := f.m.Return(context.Background(), id); err != nil {
+		t.Fatalf("Return: %v", err)
+	}
+	if n := killsRun(f); n != 1 {
+		t.Fatalf("kills = %d, want 1: a return with nothing to pack still stops the place", n)
+	}
+}
+
+// TestAFailedReturnStopsThePlaceAgainAndTakesNoFetch fails b's ref listing on
+// the first return, which is retryable, so the place is kept. The manifest then
+// says a return has begun, and a Fetch is refused. The second return stops the
+// place again, and finishes.
+func TestAFailedReturnStopsThePlaceAgainAndTakesNoFetch(t *testing.T) {
+	f, pd, dir, _, mf := packFixture(t)
+	a, b := mf.Repos[0], mf.Repos[1]
+	id := filepath.Base(dir)
+	bReady := false
+	pd.answer = func(joined string, _ io.Reader) (int, string, bool) {
+		switch {
+		case isKill(joined):
+			return 0, "", true
+		case isCommit(joined):
+			return 0, "clean " + a.Path + "\nclean " + b.Path + "\n", true
+		case isRefs(a.Path)(joined):
+			return 0, a.StartHead + " refs/heads/main\n", true
+		case isRefs(b.Path)(joined):
+			if !bReady {
+				return 1, "", true
+			}
+			return 0, b.StartHead + " refs/heads/main\n", true
+		}
+		return 0, "", false
+	}
+
+	ctx := context.Background()
+	if _, err := f.m.Return(ctx, id); err == nil || !strings.Contains(err.Error(), "can be returned again") {
+		t.Fatalf("first return error = %v, want the retryable error", err)
+	}
+	if n := killsRun(f); n != 1 {
+		t.Fatalf("kills after the first return = %d, want 1", n)
+	}
+	got, err := ReadManifest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Returning {
+		t.Error("the manifest does not say a return has begun")
+	}
+	if _, err := f.m.Fetch(ctx, id, agentworkspace.FetchRequest{Ecosystem: "go", Dir: "a"}); err == nil || !strings.Contains(err.Error(), "is being returned") {
+		t.Fatalf("Fetch after a failed return = %v, want it refused as being returned", err)
+	}
+
+	bReady = true
+	if _, err := f.m.Return(ctx, id); err != nil {
+		t.Fatalf("second return: %v", err)
+	}
+	if n := killsRun(f); n != 2 {
+		t.Fatalf("kills after the second return = %d, want 2: the second return stops the place again", n)
+	}
+}
+
 func TestPlaceRefusesAnIDThatIsNotTwelveHex(t *testing.T) {
 	f := newDockerFixture(t)
 	for _, id := range []string{"", "../x", "ABCDEF123456", "0123456789a", "0123456789abc", "0123456789ab/"} {

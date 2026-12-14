@@ -183,6 +183,14 @@ identity and `safe.directory` come from there), and sets:
 
 ## Return
 
+A harness closes its own connection to the place before it calls `Return`;
+nothing the place runs after `Return` starts is carried back. Every `Return`
+stops the place first while its container is live, whatever is already packed,
+so a return that must be tried again stops it again. The manifest's
+`Returning` flag is set before the first kill and stays set until the place
+ends: `Fetch` refuses a place with it set (`checkout: place <id> is being
+returned`).
+
 1. **Step A** (one `ExecStream` script, timed out, output capped): SIGSTOP
    every process except PID 1, the recorded sleep and itself, then SIGKILL,
    waiting 0.1 s for the kill to land, rescanning until clean (zombies

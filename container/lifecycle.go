@@ -3,21 +3,35 @@ package container
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 )
 
-// ErrLocked is what New returns when another open file holds the lock of
-// the container's name, in this process or another.
+// ErrLocked is what New and Remove return when another open file holds the
+// lock of the container's name, in this process or another.
 var ErrLocked = errors.New("container: the lock is held")
+
+// OwnerLabel is the label every container this package makes carries with its
+// owner: the first 16 hex characters of the SHA-256 of the host's name, a NUL
+// byte and the absolute lock directory. List, Remove and Sweep act only on
+// the containers whose owner is the one their lock directory gives, so two
+// hosts, or two lock directories, never touch each other's containers.
+const OwnerLabel = "io.github.christopherdavenport.agentworkspace.container.owner"
+
+// runPrefix starts the name of every one-shot run's container.
+const runPrefix = "agentworkspace-run-"
 
 // Timings of the start and of Run's removal, vars so a test can shorten them.
 var (
@@ -37,7 +51,6 @@ type Option func(*options)
 type options struct {
 	docker  Docker
 	lockDir string
-	reuse   bool
 }
 
 // WithDocker runs the docker commands through d instead of the CLI. A test
@@ -47,15 +60,9 @@ func WithDocker(d Docker) Option {
 }
 
 // WithLockDir keeps the lock files in dir, made when missing. The default is
-// os.UserCacheDir()/agentworkspace/containers.
+// the one DefaultLockDir gives.
 func WithLockDir(dir string) Option {
 	return func(o *options) { o.lockDir = dir }
-}
-
-// WithReuse lets New use a container of the configuration's name that is
-// running and was made from the same configuration, instead of refusing it.
-func WithReuse() Option {
-	return func(o *options) { o.reuse = true }
 }
 
 func newOptions(opts []Option) options {
@@ -66,11 +73,9 @@ func newOptions(opts []Option) options {
 	return o
 }
 
-// lockDirectory is o's lock directory, the default when none was given.
-func (o options) lockDirectory() (string, error) {
-	if o.lockDir != "" {
-		return o.lockDir, nil
-	}
+// DefaultLockDir is the lock directory when WithLockDir is not given:
+// os.UserCacheDir()/agentworkspace/containers.
+func DefaultLockDir() (string, error) {
 	cache, err := os.UserCacheDir()
 	if err != nil {
 		return "", fmt.Errorf("container: no lock directory: %w; give WithLockDir", err)
@@ -78,9 +83,66 @@ func (o options) lockDirectory() (string, error) {
 	return filepath.Join(cache, "agentworkspace", "containers"), nil
 }
 
-// Container is a container this process holds: made, or reused, by New, and
-// ended by Close. It holds the container's lock until Close, so no other
-// process can use the name meanwhile.
+// lockDirectory is o's lock directory, the default when none was given.
+func (o options) lockDirectory() (string, error) {
+	if o.lockDir != "" {
+		return o.lockDir, nil
+	}
+	return DefaultLockDir()
+}
+
+// scope is the lock directory o names, and the owner label this process's
+// containers carry in it.
+func (o options) scope() (dir, owner string, err error) {
+	dir, err = o.lockDirectory()
+	if err != nil {
+		return "", "", err
+	}
+	owner, err = ownerOf(dir)
+	return dir, owner, err
+}
+
+// ownerOf is the owner label of the containers made with the lock directory
+// dir on this host.
+func ownerOf(dir string) (string, error) {
+	host, err := os.Hostname()
+	if err != nil {
+		return "", fmt.Errorf("container: owner: %w", err)
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("container: lock directory: %w", err)
+	}
+	sum := sha256.Sum256([]byte(host + "\x00" + abs))
+	return hex.EncodeToString(sum[:])[:16], nil
+}
+
+// withOwner is a copy of labels with the owner label set to owner. A caller
+// may not set that key: it is the one label the package sets itself.
+func withOwner(labels map[string]string, owner string) (map[string]string, error) {
+	if _, ok := labels[OwnerLabel]; ok {
+		return nil, fmt.Errorf("container: label key %q is reserved for the container's owner", OwnerLabel)
+	}
+	out := make(map[string]string, len(labels)+1)
+	maps.Copy(out, labels)
+	out[OwnerLabel] = owner
+	return out, nil
+}
+
+// clone is a copy of c whose slices and map are its own, so the copy and c
+// change apart.
+func (c Config) clone() Config {
+	c.Env = slices.Clone(c.Env)
+	c.Mounts = slices.Clone(c.Mounts)
+	c.Tmpfs = slices.Clone(c.Tmpfs)
+	c.Network.Hosts = slices.Clone(c.Network.Hosts)
+	c.Labels = maps.Clone(c.Labels)
+	return c
+}
+
+// Container is a container this process holds: made by New, and ended by
+// Close. It holds the container's lock until Close, so no other process can
+// use the name meanwhile.
 type Container struct {
 	cfg    Config
 	docker Docker
@@ -91,20 +153,19 @@ type Container struct {
 	closed bool
 }
 
-// New makes the container cfg describes and waits until it runs, or, with
-// WithReuse, uses the running one of its name made from the same
-// configuration. It takes the container's lock first, and refuses with
-// ErrLocked when another open file holds it. It refuses a container of the
-// name that this package did not make, one it made from another
-// configuration, one not running, and, without WithReuse, one it made. A
-// container New makes is removed again when it does not start. The lock is
-// released by Close, or when New fails.
+// New makes the container cfg describes and waits until it runs. It takes the
+// container's lock first, and refuses with ErrLocked when another open file
+// holds it. It refuses a container of the name that this package did not make,
+// one another owner made, and one this owner made (remove that with Remove
+// first). Every container New makes carries OwnerLabel. A container New makes
+// is removed again when it does not start. The lock is released by Close, or
+// when New fails.
 func New(ctx context.Context, cfg Config, opts ...Option) (*Container, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 	o := newOptions(opts)
-	dir, err := o.lockDirectory()
+	dir, owner, err := o.scope()
 	if err != nil {
 		return nil, err
 	}
@@ -118,16 +179,18 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Container, error) {
 		}
 		return nil, fmt.Errorf("container: lock %q: %w", cfg.Name, err)
 	}
-	c := &Container{cfg: cfg, docker: o.docker, lock: f}
-	if err := c.start(ctx, o.reuse); err != nil {
+	c := &Container{cfg: cfg.clone(), docker: o.docker, lock: f}
+	if err := c.start(ctx, owner); err != nil {
 		c.release()
 		return nil, err
 	}
 	return c, nil
 }
 
-// start makes the container, or finds the one of its name it may reuse.
-func (c *Container) start(ctx context.Context, reuse bool) error {
+// start makes the container, which the name must not already hold, and waits
+// until it runs. The container carries the owner label beside the
+// configuration's labels.
+func (c *Container) start(ctx context.Context, owner string) error {
 	name := c.cfg.Name
 	have, err := findNamed(ctx, c.docker, name)
 	if err != nil {
@@ -137,17 +200,19 @@ func (c *Container) start(ctx context.Context, reuse bool) error {
 		switch {
 		case !have.labelled:
 			return fmt.Errorf("container: %q is a container this package did not make; choose another name", name)
-		case !reuse:
-			return fmt.Errorf("container: %q is a container this package made; remove it with Remove, or give WithReuse to use it", name)
-		case have.config != c.cfg.configHash():
-			return fmt.Errorf("container: %q was made from another configuration; remove it with Remove and start again", name)
-		case have.state != "running":
-			return fmt.Errorf("container: %q is %s, not running; remove it with Remove and start again", name, have.state)
+		case have.owner != owner:
+			return fmt.Errorf("container: %q is a container of another owner; choose another name", name)
+		default:
+			return fmt.Errorf("container: %q is a container this package made; remove it with Remove first", name)
 		}
-		c.id = have.id
-		return nil
 	}
-	runArgs, err := c.cfg.RunArgs()
+	labels, err := withOwner(c.cfg.Labels, owner)
+	if err != nil {
+		return err
+	}
+	run := c.cfg
+	run.Labels = labels
+	runArgs, err := run.RunArgs()
 	if err != nil {
 		return err
 	}
@@ -280,8 +345,9 @@ func (c *Container) releaseLocked() error {
 // Run runs argv once in a fresh container of cfg's image and configuration,
 // removed when argv ends, and returns what it wrote (bounded, as Exec's is)
 // and its exit code. The container gets a random name of its own (cfg.Name
-// is ignored), so runs do not collide. Its lock is not taken; it is not a
-// container New keeps. See RunStream for a run whose output is streamed.
+// is ignored), so runs do not collide, and it carries OwnerLabel. Its lock is
+// not taken; it is not a container New keeps. See RunStream for a run whose
+// output is streamed.
 func Run(ctx context.Context, cfg Config, argv []string, stdin io.Reader, opts ...Option) (stdout, stderr []byte, exit int, err error) {
 	var so, se capture
 	exit, err = RunStream(ctx, cfg, argv, stdin, &so, &se, opts...)
@@ -298,12 +364,22 @@ func RunStream(ctx context.Context, cfg Config, argv []string, stdin io.Reader, 
 	if err != nil {
 		return -1, err
 	}
+	o := newOptions(opts)
+	_, owner, err := o.scope()
+	if err != nil {
+		return -1, err
+	}
+	labels, err := withOwner(cfg.Labels, owner)
+	if err != nil {
+		return -1, err
+	}
 	cfg.Name = name
+	cfg.Labels = labels
 	oneShot, err := cfg.OneShotArgs(argv)
 	if err != nil {
 		return -1, err
 	}
-	d := newOptions(opts).docker
+	d := o.docker
 
 	done := make(chan struct{})
 	removed := make(chan error, 1)
@@ -340,106 +416,221 @@ func RunStream(ctx context.Context, cfg Config, argv []string, stdin io.Reader, 
 	return exit, err
 }
 
-// Info is a container of this package's, as List finds it.
+// Info is a container this package made, as List finds it.
 type Info struct {
 	Name    string
 	ID      string
 	Running bool
 	Labels  map[string]string
+	// Owner is the owner label the container carries.
+	Owner string
+	// Locked says the container's owner is this lock directory's, its lock
+	// file is in the directory, and a lock on it is held now (by a New, a Run
+	// or a Remove under way, or by a live process). It is false when no lock
+	// file is there.
+	Locked bool
 }
 
-// List is the containers carrying this package's label, running or not.
-func List(ctx context.Context, d Docker) ([]Info, error) {
-	out, err := dockerOutput(ctx, d, []string{"ps", "-a", "--no-trunc", "--filter", "label=" + label + "=1", "--format", "{{.ID}}"}, nil)
+// List is the containers carrying this package's label, running or not, each
+// with its owner. A container that is gone by the time docker inspects it (a
+// one-shot run that ended) is skipped, not an error.
+func List(ctx context.Context, opts ...Option) ([]Info, error) {
+	o := newOptions(opts)
+	dir, owner, err := o.scope()
 	if err != nil {
 		return nil, err
 	}
-	ids := lines(out)
-	if len(ids) == 0 {
-		return nil, nil
-	}
-	args := append([]string{"inspect", "--type", "container", "-f", `{{.Name}}` + "\t" + `{{.Id}}` + "\t" + `{{.State.Running}}` + "\t" + `{{json .Config.Labels}}`}, ids...)
-	out, err = dockerOutput(ctx, d, args, nil)
+	out, err := dockerOutput(ctx, o.docker, []string{"ps", "-a", "--no-trunc", "--filter", "label=" + label + "=1", "--format", "{{.ID}}"}, nil)
 	if err != nil {
 		return nil, err
 	}
 	var infos []Info
-	for _, line := range rows(out) {
-		f := strings.SplitN(line, "\t", 4)
-		if len(f) != 4 {
-			return nil, fmt.Errorf("container: docker inspect gave %q", line)
+	for _, id := range lines(out) {
+		in, err := inspect(ctx, o.docker, id)
+		if err != nil {
+			if noSuchContainer(err) {
+				continue
+			}
+			return nil, err
 		}
-		var labels map[string]string
-		if err := json.Unmarshal([]byte(f[3]), &labels); err != nil {
-			return nil, fmt.Errorf("container: labels of %s: %w", f[0], err)
+		in.Owner = in.Labels[OwnerLabel]
+		if in.Owner == owner {
+			if in.Locked, err = held(dir, in.Name); err != nil {
+				return nil, err
+			}
 		}
-		infos = append(infos, Info{Name: strings.TrimPrefix(f[0], "/"), ID: f[1], Running: f[2] == "true", Labels: labels})
+		infos = append(infos, in)
 	}
 	return infos, nil
 }
 
-// Remove ends and removes the container of name with docker rm -f. It
-// refuses a container of that name this package did not make, and does
-// nothing when there is none. It takes no lock: a container another process
-// holds is removed too, as Remove is asked for by name.
-func Remove(ctx context.Context, d Docker, name string) error {
-	have, err := findNamed(ctx, d, name)
+// inspect is the container of id as docker inspects it, without its owner or
+// its lock.
+func inspect(ctx context.Context, d Docker, id string) (Info, error) {
+	format := `{{.Name}}` + "\t" + `{{.Id}}` + "\t" + `{{.State.Running}}` + "\t" + `{{json .Config.Labels}}`
+	out, err := dockerOutput(ctx, d, []string{"inspect", "--type", "container", "-f", format, id}, nil)
+	if err != nil {
+		return Info{}, err
+	}
+	rs := rows(out)
+	if len(rs) != 1 {
+		return Info{}, fmt.Errorf("container: docker inspect of %s gave %d rows", id, len(rs))
+	}
+	f := strings.SplitN(rs[0], "\t", 4)
+	if len(f) != 4 {
+		return Info{}, fmt.Errorf("container: docker inspect gave %q", rs[0])
+	}
+	var labels map[string]string
+	if err := json.Unmarshal([]byte(f[3]), &labels); err != nil {
+		return Info{}, fmt.Errorf("container: labels of %s: %w", f[0], err)
+	}
+	return Info{Name: strings.TrimPrefix(f[0], "/"), ID: f[1], Running: f[2] == "true", Labels: labels}, nil
+}
+
+// held reports whether a lock on the lock file of name in dir is held now. It
+// tries without waiting and gives back what it takes at once. No lock file is
+// not held.
+func held(dir, name string) (bool, error) {
+	f, err := tryLock(lockPath(dir, name), false)
+	switch {
+	case errors.Is(err, ErrLocked):
+		return true, nil
+	case err != nil:
+		return false, err
+	case f == nil:
+		return false, nil
+	}
+	return false, unlock(f)
+}
+
+// Remove ends and removes the container of name with docker rm -f -v, by its
+// id. It refuses a container of that name this package did not make, and one
+// another owner made, and does nothing when there is none. It takes the
+// container's lock without waiting: when another open file holds it, Remove
+// removes nothing and returns ErrLocked.
+func Remove(ctx context.Context, name string, opts ...Option) error {
+	o := newOptions(opts)
+	dir, owner, err := o.scope()
+	if err != nil {
+		return err
+	}
+	have, err := findNamed(ctx, o.docker, name)
 	if err != nil || have == nil {
 		return err
 	}
-	if !have.labelled {
+	switch {
+	case !have.labelled:
 		return fmt.Errorf("container: %q is a container this package did not make; not removed", name)
+	case have.owner != owner:
+		return fmt.Errorf("container: %q is a container of another owner; not removed", name)
 	}
-	_, err = dockerOutput(ctx, d, []string{"rm", "-f", "-v", have.id}, nil)
-	return err
+	f, err := tryLock(lockPath(dir, name), true)
+	if err != nil {
+		if errors.Is(err, ErrLocked) {
+			return fmt.Errorf("container: %q is held by another process (its lock is %s): %w", name, lockPath(dir, name), ErrLocked)
+		}
+		return fmt.Errorf("container: lock %q: %w", name, err)
+	}
+	defer unlock(f)
+	_, err = dockerOutput(ctx, o.docker, []string{"rm", "-f", "-v", have.id}, nil)
+	if err != nil && !noSuchContainer(err) {
+		return err
+	}
+	return nil
 }
 
-// Sweep removes the containers this package made whose owner is gone: those
-// with a lock file in lockDir that no open file holds. A container with no
-// lock file was not made by New and is left alone; one whose lock is held
-// belongs to a live process. It holds each lock while it removes its
-// container, so a New of the same name cannot start between. It returns the
-// names it removed.
-func Sweep(ctx context.Context, d Docker, lockDir string) ([]string, error) {
-	infos, err := List(ctx, d)
+// Sweep ends and removes the containers this package made that carry every
+// one of labels and whose owner is this lock directory's, when no open file
+// holds their lock: a container whose owner is gone leaves its lock file
+// free. A container with no lock file was not made by New or Run in this
+// directory and is left alone, and so is one whose lock is held, which belongs
+// to a live process. Before a container is removed, recover runs with its
+// name, holding its lock (nil recovers nothing), and the container is removed
+// only when recover returns nil; a recover error is joined into the result and
+// the container is left. A one-shot run's lock file goes with its container.
+// labels must not be empty: an empty set would sweep every container this
+// package made. Sweep returns the names it removed.
+func Sweep(ctx context.Context, labels map[string]string, recover func(ctx context.Context, name string) error, opts ...Option) ([]string, error) {
+	if len(labels) == 0 {
+		return nil, errors.New("container: Sweep needs labels; an empty set would sweep every container this package made")
+	}
+	o := newOptions(opts)
+	dir, owner, err := o.scope()
+	if err != nil {
+		return nil, err
+	}
+	infos, err := List(ctx, opts...)
 	if err != nil {
 		return nil, err
 	}
 	var removed []string
+	var errs []error
 	for _, in := range infos {
-		f, err := tryLock(lockPath(lockDir, in.Name), false)
-		if errors.Is(err, ErrLocked) {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
+		if in.Owner != owner || !carries(in.Labels, labels) {
+			continue
+		}
+		f, err := tryLock(lockPath(dir, in.Name), false)
+		if errors.Is(err, ErrLocked) || (err == nil && f == nil) {
 			continue
 		}
 		if err != nil {
-			return removed, err
-		}
-		if f == nil {
+			errs = append(errs, err)
 			continue
 		}
-		// By id, the one listed: a container of the name made since is not it.
-		_, err = dockerOutput(ctx, d, []string{"rm", "-f", "-v", in.ID}, nil)
-		if uerr := unlock(f); err == nil {
-			err = uerr
-		}
-		if err != nil {
-			return removed, err
+		if err := sweepOne(ctx, o.docker, dir, f, in, recover); err != nil {
+			errs = append(errs, err)
+			continue
 		}
 		removed = append(removed, in.Name)
 	}
-	return removed, nil
+	return removed, errors.Join(errs...)
+}
+
+// sweepOne ends the container in, whose name f holds the lock of: recover
+// first, then docker rm -f -v by its id, then the lock file of a one-shot
+// run's container. The lock is released before it returns.
+func sweepOne(ctx context.Context, d Docker, dir string, f *os.File, in Info, recover func(context.Context, string) error) (err error) {
+	defer func() { err = errors.Join(err, unlock(f)) }()
+	if recover != nil {
+		if rerr := recover(ctx, in.Name); rerr != nil {
+			return fmt.Errorf("container: recovering %q: %w", in.Name, rerr)
+		}
+	}
+	if _, rerr := dockerOutput(ctx, d, []string{"rm", "-f", "-v", in.ID}, nil); rerr != nil && !noSuchContainer(rerr) {
+		return fmt.Errorf("container: removing %q: %w", in.Name, rerr)
+	}
+	if strings.HasPrefix(in.Name, runPrefix) {
+		if rerr := os.Remove(lockPath(dir, in.Name)); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+			return fmt.Errorf("container: removing the lock of %q: %w", in.Name, rerr)
+		}
+	}
+	return nil
+}
+
+// carries reports whether have holds every key of want with its value.
+func carries(have, want map[string]string) bool {
+	for k, v := range want {
+		if x, ok := have[k]; !ok || x != v {
+			return false
+		}
+	}
+	return true
 }
 
 // named is the container of a name docker lists, as findNamed reports it.
 type named struct {
-	id, state, config string
-	labelled          bool
+	id, state, owner string
+	labelled         bool
 }
 
 // findNamed is the container docker lists under name, or nil when there is
 // none. Its names are matched exactly, not by docker's pattern.
 func findNamed(ctx context.Context, d Docker, name string) (*named, error) {
-	format := `{{.Names}}` + "\t" + `{{.ID}}` + "\t" + `{{.State}}` + "\t" + `{{.Label "` + label + `"}}` + "\t" + `{{.Label "` + configLabel + `"}}`
+	format := `{{.Names}}` + "\t" + `{{.ID}}` + "\t" + `{{.State}}` + "\t" + `{{.Label "` + label + `"}}` + "\t" + `{{.Label "` + OwnerLabel + `"}}`
 	out, err := dockerOutput(ctx, d, []string{"ps", "-a", "--no-trunc", "--filter", "name=^" + name + "$", "--format", format}, nil)
 	if err != nil {
 		return nil, err
@@ -447,7 +638,7 @@ func findNamed(ctx context.Context, d Docker, name string) (*named, error) {
 	for _, line := range rows(out) {
 		f := strings.Split(line, "\t")
 		if len(f) == 5 && f[0] == name {
-			return &named{id: f[1], state: f[2], labelled: f[3] == "1", config: f[4]}, nil
+			return &named{id: f[1], state: f[2], owner: f[4], labelled: f[3] == "1"}, nil
 		}
 	}
 	return nil, nil
@@ -470,8 +661,9 @@ func dockerOutput(ctx context.Context, d Docker, args []string, stdin io.Reader)
 }
 
 // noSuchContainer reports whether docker said the container is not there.
+// Docker's inspect says "No such object" in some versions.
 func noSuchContainer(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "No such container")
+	return err != nil && (strings.Contains(err.Error(), "No such container") || strings.Contains(err.Error(), "No such object"))
 }
 
 // lines is the non-blank lines of out, trimmed.
@@ -503,5 +695,5 @@ func randomName() (string, error) {
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", fmt.Errorf("container: a run's name: %w", err)
 	}
-	return "agentworkspace-run-" + hex.EncodeToString(b[:]), nil
+	return runPrefix + hex.EncodeToString(b[:]), nil
 }

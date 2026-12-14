@@ -2,9 +2,12 @@ package container
 
 import (
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"slices"
 	"strings"
@@ -29,7 +32,17 @@ type rule struct {
 	started chan struct{}
 	// ctxErr, when set, is sent the context's error as the call begins.
 	ctxErr chan error
-	seen   int
+	// replies, when set, answer the calls in order, the last one repeating,
+	// in place of outs, err and stderr.
+	replies []reply
+	seen    int
+}
+
+// reply is one answer of a rule with replies: what the call prints, what it
+// writes to its standard error, and its error.
+type reply struct {
+	out, stderr string
+	err         error
 }
 
 // fakeDocker records the docker calls it is given and answers them from its
@@ -59,11 +72,17 @@ func (f *fakeDocker) Run(ctx context.Context, args []string, stdin io.Reader, st
 		if !strings.HasPrefix(joined, r.prefix) {
 			continue
 		}
-		if len(r.outs) > 0 {
-			out = r.outs[min(r.seen, len(r.outs)-1)]
+		if len(r.replies) > 0 {
+			rp := r.replies[min(r.seen, len(r.replies)-1)]
+			out, errOut, err = rp.out, rp.stderr, rp.err
+		} else {
+			if len(r.outs) > 0 {
+				out = r.outs[min(r.seen, len(r.outs)-1)]
+			}
+			err, errOut = r.err, r.stderr
 		}
+		block = r.block
 		r.seen++
-		err, block, errOut = r.err, r.block, r.stderr
 		if r.started != nil {
 			select {
 			case r.started <- struct{}{}:
@@ -142,6 +161,16 @@ func lockFree(t *testing.T, dir, name string) bool {
 	return true
 }
 
+// mustJSON is v as JSON text.
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
 // testConfig is typical with the name the tests use.
 func testConfig() Config {
 	c := typical()
@@ -173,8 +202,16 @@ func TestNewMakesAndWaits(t *testing.T) {
 	if n := len(f.callsWith("inspect -f")); n != 2 {
 		t.Fatalf("waited with %d inspections, want 2", n)
 	}
-	if got := f.callsWith("run -d --init --name aw-test"); len(got) != 1 {
+	owner, err := ownerOf(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := f.callsWith("run -d --init --name aw-test")
+	if len(got) != 1 {
 		t.Fatalf("run calls %q", got)
+	}
+	if !strings.Contains(got[0], "--label "+OwnerLabel+"="+owner) {
+		t.Fatalf("run call %q carries no owner label %s", got[0], owner)
 	}
 	if _, err := os.Stat(lockPath(dir, "aw-test")); err != nil {
 		t.Fatalf("no lock file: %v", err)
@@ -232,51 +269,56 @@ func TestNewRefusesAContainerItDidNotMake(t *testing.T) {
 	}
 }
 
-func TestNewReuse(t *testing.T) {
+func TestNewRefusesAnExistingContainer(t *testing.T) {
 	fastPolls(t)
-	cfg := testConfig()
-	hash := cfg.configHash()
 	tests := []struct {
 		name    string
-		line    string
-		reuse   bool
-		wantErr string
+		ours    bool   // the container's owner is this lock directory's
+		wantErr string // a fragment of the refusal
 	}{
-		{"running, same configuration", "aw-test\tid9\trunning\t1\t" + hash, true, ""},
-		{"running, not asked to reuse", "aw-test\tid9\trunning\t1\t" + hash, false, "give WithReuse"},
-		{"running, another configuration", "aw-test\tid9\trunning\t1\tother", true, "another configuration"},
-		{"exited, same configuration", "aw-test\tid9\texited\t1\t" + hash, true, "not running"},
+		{"made by this package, by this owner", true, "is a container this package made"},
+		{"made by this package, by another owner", false, "another owner"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			f := &fakeDocker{rules: []*rule{
-				{prefix: "ps -a --no-trunc --filter name=", outs: []string{tt.line + "\n"}},
-			}}
-			_, opts := testOpts(t, f)
-			if tt.reuse {
-				opts = append(opts, WithReuse())
+			f := &fakeDocker{}
+			dir, opts := testOpts(t, f)
+			owner := "feedfacefeedface"
+			if tt.ours {
+				owner, _ = ownerOf(dir)
 			}
-			c, err := New(context.Background(), cfg, opts...)
-			if tt.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-					t.Fatalf("New: %v, want %q", err, tt.wantErr)
-				}
-				if got := f.callsWith("run"); len(got) != 0 {
-					t.Fatalf("ran %q", got)
-				}
-				return
+			f.rules = []*rule{
+				{prefix: "ps -a --no-trunc --filter name=", outs: []string{"aw-test\tid9\trunning\t1\t" + owner + "\n"}},
 			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if c.ID() != "id9" {
-				t.Fatalf("reused ID %q", c.ID())
+			_, err := New(context.Background(), testConfig(), opts...)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("New: %v, want %q", err, tt.wantErr)
 			}
 			if got := f.callsWith("run"); len(got) != 0 {
-				t.Fatalf("reuse ran %q", got)
+				t.Fatalf("ran %q beside the existing container", got)
 			}
-			c.Close(context.Background())
+			if !lockFree(t, dir, "aw-test") {
+				t.Fatal("a refused New kept the lock")
+			}
 		})
+	}
+}
+
+func TestNewRefusesTheOwnerLabelAsAConfigLabel(t *testing.T) {
+	fastPolls(t)
+	f := &fakeDocker{rules: startRules()}
+	dir, opts := testOpts(t, f)
+	cfg := testConfig()
+	cfg.Labels = map[string]string{OwnerLabel: "mine"}
+	_, err := New(context.Background(), cfg, opts...)
+	if err == nil || !strings.Contains(err.Error(), "reserved") {
+		t.Fatalf("New: %v, want the owner label refused", err)
+	}
+	if got := f.callsWith("run"); len(got) != 0 {
+		t.Fatalf("ran %q with the owner label refused", got)
+	}
+	if !lockFree(t, dir, "aw-test") {
+		t.Fatal("a refused New kept the lock")
 	}
 }
 
@@ -315,6 +357,41 @@ func TestNewTimesOutWaitingForARun(t *testing.T) {
 	}
 	if got := f.callsWith("rm -f -v aw-test"); len(got) != 1 {
 		t.Fatalf("rm calls %q, want one", got)
+	}
+}
+
+func TestOwnerOf(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name       string
+		dir, other string
+		wantSame   bool
+	}{
+		{"the same directory", a, a, true},
+		{"another directory", a, b, false},
+		{"a relative name is its absolute path", ".", wd, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			x, err := ownerOf(tt.dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			y, err := ownerOf(tt.other)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := hex.DecodeString(x); err != nil || len(x) != 16 {
+				t.Fatalf("owner %q is not 16 hex characters", x)
+			}
+			if (x == y) != tt.wantSame {
+				t.Fatalf("owners %q and %q: same = %v, want %v", x, y, x == y, tt.wantSame)
+			}
+		})
 	}
 }
 
@@ -478,7 +555,7 @@ func TestRunKillsOnCancel(t *testing.T) {
 
 func TestRunReturnsOutputAndExit(t *testing.T) {
 	f := &fakeDocker{rules: []*rule{{prefix: "run --rm", outs: []string{"hi\n"}, err: exitStatus(2)}}}
-	_, opts := testOpts(t, f)
+	dir, opts := testOpts(t, f)
 	out, _, exit, err := Run(context.Background(), testConfig(), []string{"echo", "hi"}, nil, opts...)
 	if err != nil || exit != 2 || string(out) != "hi\n" {
 		t.Fatalf("out %q exit %d err %v", out, exit, err)
@@ -487,76 +564,272 @@ func TestRunReturnsOutputAndExit(t *testing.T) {
 	if len(runs) != 1 || strings.Contains(runs[0], "aw-test") || !strings.Contains(runs[0], "--name agentworkspace-run-") {
 		t.Fatalf("run calls %q: the config's name must give way to a run's own", runs)
 	}
+	owner, err := ownerOf(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(runs[0], "--label "+OwnerLabel+"="+owner) {
+		t.Fatalf("run call %q carries no owner label %s", runs[0], owner)
+	}
 	if removes := f.callsWith("rm"); len(removes) != 0 {
 		t.Fatalf("removal without a cancel: %q", removes)
 	}
 }
 
-func TestListRemoveAndSweep(t *testing.T) {
-	t.Run("list", func(t *testing.T) {
-		f := &fakeDocker{rules: []*rule{
-			{prefix: "ps -a --no-trunc --filter label=", outs: []string{"id1\nid2\n"}},
-			{prefix: "inspect --type container", outs: []string{"/aw-a\tid1\ttrue\t{\"k\":\"v\"}\n/aw-b\tid2\tfalse\tnull\n"}},
-		}}
-		infos, err := List(context.Background(), f)
-		if err != nil {
-			t.Fatal(err)
+func TestList(t *testing.T) {
+	f := &fakeDocker{}
+	dir, opts := testOpts(t, f)
+	owner, err := ownerOf(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// aw-a is ours and its lock is held; aw-b is another owner's with no lock
+	// file; id3 is gone before docker inspects it; aw-c is ours with a free lock.
+	held, err := tryLock(lockPath(dir, "aw-a"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock(held)
+	free, err := tryLock(lockPath(dir, "aw-c"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock(free)
+	f.rules = []*rule{
+		{prefix: "ps -a --no-trunc --filter label=", outs: []string{"id1\nid2\nid3\nid4\n"}},
+		{prefix: "inspect --type container", replies: []reply{
+			{out: "/aw-a\tid1\ttrue\t" + mustJSON(t, map[string]string{"k": "v", OwnerLabel: owner}) + "\n"},
+			{out: "/aw-b\tid2\tfalse\t" + mustJSON(t, map[string]string{"x": "y", OwnerLabel: "feedfacefeedface"}) + "\n"},
+			{err: exitStatus(1), stderr: "Error: No such object: id3\n"},
+			{out: "/aw-c\tid4\tfalse\t" + mustJSON(t, map[string]string{OwnerLabel: owner}) + "\n"},
+		}},
+	}
+	infos, err := List(context.Background(), opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(infos) != 3 {
+		t.Fatalf("infos %+v, want three (id3 skipped)", infos)
+	}
+	a, b, c := infos[0], infos[1], infos[2]
+	if a.Name != "aw-a" || a.ID != "id1" || !a.Running || a.Labels["k"] != "v" || a.Owner != owner || !a.Locked {
+		t.Errorf("aw-a: %+v", a)
+	}
+	if b.Name != "aw-b" || b.Running || b.Owner != "feedfacefeedface" || b.Locked {
+		t.Errorf("aw-b: %+v", b)
+	}
+	if c.Name != "aw-c" || c.Running || c.Owner != owner || c.Locked {
+		t.Errorf("aw-c: %+v", c)
+	}
+}
+
+func TestRemove(t *testing.T) {
+	// {ours} and {other} in a row stand for this lock directory's owner and
+	// another owner's.
+	tests := []struct {
+		name       string
+		row        string // docker's row for the name, empty for none
+		held       bool   // another open file holds the container's lock
+		wantErr    string
+		wantLocked bool
+		wantRm     []string
+	}{
+		{name: "aw-a", row: "aw-a\tid1\trunning\t1\t{ours}\n", wantRm: []string{"rm -f -v id1"}},
+		{name: "aw-a", row: "aw-a\tid1\trunning\t1\t{ours}\n", held: true, wantLocked: true},
+		{name: "aw-u", row: "aw-u\tid5\trunning\t\t\n", wantErr: "did not make"},
+		{name: "aw-o", row: "aw-o\tid6\trunning\t1\t{other}\n", wantErr: "another owner"},
+		{name: "aw-gone"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &fakeDocker{}
+			dir, opts := testOpts(t, f)
+			owner, err := ownerOf(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			row := strings.NewReplacer("{ours}", owner, "{other}", "feedfacefeedface").Replace(tt.row)
+			f.rules = []*rule{{prefix: "ps -a --no-trunc --filter name=^" + tt.name + "$", outs: []string{row}}}
+			if tt.held {
+				h, err := tryLock(lockPath(dir, tt.name), true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer unlock(h)
+			}
+			err = Remove(context.Background(), tt.name, opts...)
+			switch {
+			case tt.wantLocked:
+				if !errors.Is(err, ErrLocked) {
+					t.Fatalf("Remove = %v, want ErrLocked", err)
+				}
+			case tt.wantErr != "":
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("Remove = %v, want %q", err, tt.wantErr)
+				}
+			case err != nil:
+				t.Fatalf("Remove: %v", err)
+			}
+			if got := f.callsWith("rm"); !slices.Equal(got, tt.wantRm) {
+				t.Fatalf("rm calls %q, want %q", got, tt.wantRm)
+			}
+		})
+	}
+}
+
+// sweepBox is a container a sweep test lists: its name, whether this lock
+// directory's owner made it, its labels beside the owner's, and its lock
+// file: "none", "free" (a file no open file holds) or "held".
+type sweepBox struct {
+	name  string
+	ours  bool
+	extra map[string]string
+	lock  string
+}
+
+func TestSweep(t *testing.T) {
+	both := map[string]string{"test": "docker"}
+	tests := []struct {
+		name          string
+		boxes         []sweepBox
+		recoverErr    error
+		wantRemoved   []string
+		wantRecovered []string
+		wantErr       bool
+		// goneLocks are names whose lock file must be gone after the sweep.
+		goneLocks []string
+	}{
+		{
+			name:          "a free lock of this owner's is swept",
+			boxes:         []sweepBox{{name: "aw-free", ours: true, extra: both, lock: "free"}},
+			wantRemoved:   []string{"aw-free"},
+			wantRecovered: []string{"aw-free"},
+		},
+		{
+			name:  "a held lock is left",
+			boxes: []sweepBox{{name: "aw-held", ours: true, extra: both, lock: "held"}},
+		},
+		{
+			name:  "no lock file is left",
+			boxes: []sweepBox{{name: "aw-nolock", ours: true, extra: both, lock: "none"}},
+		},
+		{
+			name:  "another owner's is left, even with a free lock",
+			boxes: []sweepBox{{name: "aw-other", ours: false, extra: both, lock: "free"}},
+		},
+		{
+			name:  "a container without every label is left",
+			boxes: []sweepBox{{name: "aw-unlab", ours: true, extra: map[string]string{"test": "other"}, lock: "free"}},
+		},
+		{
+			name:          "a recover error leaves the container",
+			boxes:         []sweepBox{{name: "aw-free", ours: true, extra: both, lock: "free"}},
+			recoverErr:    errors.New("could not keep the output"),
+			wantRecovered: []string{"aw-free"},
+			wantErr:       true,
+		},
+		{
+			name:          "a one-shot run's lock goes with its container",
+			boxes:         []sweepBox{{name: "agentworkspace-run-ab", ours: true, extra: both, lock: "free"}},
+			wantRemoved:   []string{"agentworkspace-run-ab"},
+			wantRecovered: []string{"agentworkspace-run-ab"},
+			goneLocks:     []string{"agentworkspace-run-ab"},
+		},
+		{
+			name: "several: only the eligible are removed",
+			boxes: []sweepBox{
+				{name: "aw-a", ours: true, extra: both, lock: "free"},
+				{name: "aw-b", ours: true, extra: both, lock: "held"},
+				{name: "aw-c", ours: false, extra: both, lock: "free"},
+				{name: "aw-d", ours: true, extra: both, lock: "free"},
+				{name: "aw-e", ours: true, extra: both, lock: "none"},
+			},
+			wantRemoved:   []string{"aw-a", "aw-d"},
+			wantRecovered: []string{"aw-a", "aw-d"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &fakeDocker{}
+			dir := t.TempDir()
+			owner, err := ownerOf(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ids []string
+			var replies []reply
+			for _, b := range tt.boxes {
+				id := "id-" + b.name
+				ids = append(ids, id)
+				o := "feedfacefeedface"
+				if b.ours {
+					o = owner
+				}
+				labels := map[string]string{OwnerLabel: o}
+				for k, v := range b.extra {
+					labels[k] = v
+				}
+				replies = append(replies, reply{out: "/" + b.name + "\t" + id + "\ttrue\t" + mustJSON(t, labels) + "\n"})
+				switch b.lock {
+				case "free":
+					lf, err := tryLock(lockPath(dir, b.name), true)
+					if err != nil {
+						t.Fatal(err)
+					}
+					unlock(lf)
+				case "held":
+					h, err := tryLock(lockPath(dir, b.name), true)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer unlock(h)
+				}
+			}
+			f.rules = []*rule{
+				{prefix: "ps -a --no-trunc --filter label=", outs: []string{strings.Join(ids, "\n") + "\n"}},
+				{prefix: "inspect --type container", replies: replies},
+				{prefix: "rm -f -v", outs: []string{""}},
+			}
+			var recovered []string
+			recoverFn := func(_ context.Context, name string) error {
+				recovered = append(recovered, name)
+				return tt.recoverErr
+			}
+			removed, err := Sweep(context.Background(), both, recoverFn, WithDocker(f), WithLockDir(dir))
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("Sweep: %v, want an error: %v", err, tt.wantErr)
+			}
+			if !slices.Equal(removed, tt.wantRemoved) {
+				t.Fatalf("removed %q, want %q", removed, tt.wantRemoved)
+			}
+			if !slices.Equal(recovered, tt.wantRecovered) {
+				t.Fatalf("recovered %q, want %q", recovered, tt.wantRecovered)
+			}
+			var wantRm []string
+			for _, n := range tt.wantRemoved {
+				wantRm = append(wantRm, "rm -f -v id-"+n)
+			}
+			if got := f.callsWith("rm -f"); !slices.Equal(got, wantRm) {
+				t.Fatalf("rm calls %q, want %q", got, wantRm)
+			}
+			for _, n := range tt.goneLocks {
+				if _, err := os.Stat(lockPath(dir, n)); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("the lock of %s is still there: %v", n, err)
+				}
+			}
+		})
+	}
+}
+
+func TestSweepRefusesNoLabels(t *testing.T) {
+	f := &fakeDocker{}
+	dir := t.TempDir()
+	for _, labels := range []map[string]string{nil, {}} {
+		if _, err := Sweep(context.Background(), labels, nil, WithDocker(f), WithLockDir(dir)); err == nil {
+			t.Fatalf("Sweep with labels %v ran", labels)
 		}
-		if len(infos) != 2 || infos[0].Name != "aw-a" || infos[0].ID != "id1" || !infos[0].Running || infos[0].Labels["k"] != "v" {
-			t.Fatalf("infos %+v", infos)
-		}
-		if infos[1].Name != "aw-b" || infos[1].Running || infos[1].Labels != nil {
-			t.Fatalf("infos %+v", infos)
-		}
-	})
-	t.Run("remove", func(t *testing.T) {
-		f := &fakeDocker{rules: []*rule{
-			{prefix: "ps -a --no-trunc --filter name=^aw-a$", outs: []string{"aw-a\tid1\trunning\t1\t\n"}},
-			{prefix: "ps -a --no-trunc --filter name=^aw-u$", outs: []string{"aw-u\tid5\trunning\t\t\n"}},
-			{prefix: "ps -a --no-trunc --filter name=^aw-gone$"},
-		}}
-		if err := Remove(context.Background(), f, "aw-a"); err != nil {
-			t.Fatal(err)
-		}
-		if got := f.callsWith("rm -f -v id1"); len(got) != 1 {
-			t.Fatalf("rm calls %q", got)
-		}
-		if err := Remove(context.Background(), f, "aw-u"); err == nil {
-			t.Fatal("Remove of an unlabelled container: no refusal")
-		}
-		if err := Remove(context.Background(), f, "aw-gone"); err != nil {
-			t.Fatalf("Remove of nothing: %v", err)
-		}
-		if got := f.callsWith("rm"); len(got) != 1 {
-			t.Fatalf("rm calls %q, want only aw-a's", got)
-		}
-	})
-	t.Run("sweep", func(t *testing.T) {
-		f := &fakeDocker{rules: []*rule{
-			{prefix: "ps -a --no-trunc --filter label=", outs: []string{"idh\nidf\nidn\n"}},
-			{prefix: "inspect --type container", outs: []string{"/aw-held\tidh\ttrue\tnull\n/aw-free\tidf\ttrue\tnull\n/aw-nolock\tidn\ttrue\tnull\n"}},
-			{prefix: "rm -f", outs: []string{""}},
-		}}
-		dir := t.TempDir()
-		held, err := tryLock(lockPath(dir, "aw-held"), true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer unlock(held)
-		free, err := tryLock(lockPath(dir, "aw-free"), true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		unlock(free)
-		removed, err := Sweep(context.Background(), f, dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !slices.Equal(removed, []string{"aw-free"}) {
-			t.Fatalf("removed %q, want only aw-free", removed)
-		}
-		if got := f.callsWith("rm -f"); !slices.Equal(got, []string{"rm -f -v idf"}) {
-			t.Fatalf("rm calls %q", got)
-		}
-	})
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("docker was called: %q", f.calls)
+	}
 }

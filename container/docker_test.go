@@ -106,7 +106,7 @@ func TestDockerLifecycle(t *testing.T) {
 			if err := c.Close(ctx); err != nil {
 				t.Fatal(err)
 			}
-			infos, err := List(ctx, CLI{})
+			infos, err := List(ctx, WithLockDir(t.TempDir()))
 			if err != nil {
 				t.Fatal(err)
 			}

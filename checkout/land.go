@@ -89,10 +89,40 @@ func retry(err error) error {
 	return &stop{msg: "checkout: " + err.Error()}
 }
 
-// fault is the stop for a git call that failed while the bundle was read: a
-// cancelled context is retryable, and any other failure refuses the bundle,
-// since git rejected what it was given.
+// refusalWords are the words in a failed git call's standard error that refuse
+// the work itself: an object check that failed (fsck and its messages), or a
+// bundle git could not read.
+var refusalWords = []string{
+	"fsck", "hasDotgit", "bad object", "missing", "error in object",
+	"does not look like a v2 or v3 bundle", "unrecognized header",
+	"lacks these prerequisite commits",
+}
+
+// refusesWork reports whether the failed git call err refused the work, by the
+// standard error its message holds. Any other failure, such as a full disk, a
+// ref lock or I/O, does not refuse it, and a retry may get past it.
+func refusesWork(err error) bool {
+	msg := err.Error()
+	return slices.ContainsFunc(refusalWords, func(w string) bool { return strings.Contains(msg, w) })
+}
+
+// fault is the stop for a git call that failed while the work was checked: a
+// cancelled context is retryable, a failure that refuses the work is terminal,
+// and any other failure is retryable.
 func fault(ctx context.Context, err error, what string) error {
+	switch {
+	case ctx.Err() != nil:
+		return retry(ctx.Err())
+	case refusesWork(err):
+		return refusef("%s: %v", what, err)
+	}
+	return retry(fmt.Errorf("%s: %w", what, err))
+}
+
+// bundleFault is the stop for a git call that read the bundle's header or
+// wrote the bundle's heads: whatever git says, the bundle is refused, unless
+// the context has ended.
+func bundleFault(ctx context.Context, err error, what string) error {
 	if ctx.Err() != nil {
 		return retry(ctx.Err())
 	}
@@ -257,7 +287,7 @@ func (l *lander) land(res *Landed) error {
 func (l *lander) listHeads() ([]landHead, error) {
 	out, err := l.g.Run(l.ctx, l.req.Scratch, "bundle", "list-heads", l.req.Bundle)
 	if err != nil {
-		return nil, fault(l.ctx, err, "the bundle does not list its heads")
+		return nil, bundleFault(l.ctx, err, "the bundle does not list its heads")
 	}
 	var heads []landHead
 	seen := map[string]string{}
@@ -409,7 +439,7 @@ func (l *lander) quarantine(q string, heads []landHead) error {
 	}
 	for _, h := range heads {
 		if _, err := l.g.Run(l.ctx, q, "update-ref", "refs/land/"+h.key, h.oid); err != nil {
-			return fault(l.ctx, err, "the bundle's "+h.ref+" is not an object it holds")
+			return bundleFault(l.ctx, err, "the bundle's "+h.ref+" is not an object it holds")
 		}
 	}
 	return nil

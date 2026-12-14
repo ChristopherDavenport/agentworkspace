@@ -2,6 +2,7 @@ package checkout
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"os"
 	"path/filepath"
@@ -517,6 +518,35 @@ func TestAFailedRefCheckIsNotABadName(t *testing.T) {
 
 	if _, err := l.cleanName("refs/heads/", "main"); err == nil || isTerminal(err) {
 		t.Fatalf("cleanName with a cancelled context: err = %v; want a retryable failure", err)
+	}
+}
+
+// TestRefusesWorkClassifiesGitsStderr is the classification of a failed git
+// call. The stderr that refuses the work (an object check's failure, a bundle
+// git cannot read) refuses it; a full disk, a ref lock or an I/O error does not.
+func TestRefusesWorkClassifiesGitsStderr(t *testing.T) {
+	for _, tc := range []struct {
+		stderr  string
+		refusal bool
+	}{
+		{"error: object 2e65efe2a145dda7ee51d1741299f848e5bf752e: hasDotgit: contains '.git'", true},
+		{"fatal: fsck error in packed object", true},
+		{"error: object 4b825dc642cb6eb9a060e54bf8d69288fbee4904: error in object: zeroPaddedFilemode", true},
+		{"error: refs/heads/x: bad object 1234", true},
+		{"fatal: missing blob 0123abcd", true},
+		{"error: '/tmp/x.bundle' does not look like a v2 or v3 bundle file", true},
+		{"error: unrecognized header: xyz", true},
+		{"error: Repository lacks these prerequisite commits:", true},
+		{"error: unable to write file: No space left on device", false},
+		{"error: cannot lock ref 'refs/land/heads/main': Unable to create '/r/refs/land/heads/main.lock': File exists.", false},
+		{"fatal: read error: Input/output error", false},
+		{"fatal: unable to create temporary file: Too many open files", false},
+	} {
+		t.Run(tc.stderr, func(t *testing.T) {
+			if got := refusesWork(errors.New(tc.stderr)); got != tc.refusal {
+				t.Errorf("refusesWork = %t, want %t", got, tc.refusal)
+			}
+		})
 	}
 }
 

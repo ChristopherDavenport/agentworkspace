@@ -215,6 +215,25 @@ func TestWalk(t *testing.T) {
 	}
 }
 
+// TestWalkReportsIgnoredDirectories checks that a directory the repository
+// ignores as a whole, such as build output, is listed in Ignored relative to
+// the location, while a tracked or plain directory is not.
+func TestWalkReportsIgnoredDirectories(t *testing.T) {
+	g := testGit(t)
+	root := resolvedTemp(t)
+	newRepo(t, g, root)
+	commit(t, g, root, ".gitignore", "build/\n")
+	writeFile(t, filepath.Join(root, "build", "out.bin"), "x")
+	writeFile(t, filepath.Join(root, "docs", "notes.txt"), "x")
+	tr, err := Walk(context.Background(), g, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"build"}; !slices.Equal(tr.Ignored, want) {
+		t.Errorf("Ignored = %q, want %q", tr.Ignored, want)
+	}
+}
+
 // TestWalkRecordsTheStartOfEachRepository checks the Head, Branch and Remote
 // of the repositories a walk maps onto Repo, and that a remote's URL keeps no
 // user or password.

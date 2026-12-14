@@ -47,6 +47,11 @@ type Tree struct {
 	// Unreadable counts the directories the walk could not list, which it
 	// skips.
 	Unreadable int
+	// Ignored are the directories their repository ignores, relative to
+	// Location, in the order the walk met them. Each is a directory the
+	// repository's ignore rules cover as a whole, such as build output, and
+	// the walk visits it as it does an untracked one.
+	Ignored []string
 }
 
 // Walk walks location for its repositories. A location in a repository is
@@ -110,6 +115,13 @@ func Walk(ctx context.Context, g *Git, location string) (Tree, error) {
 		repo.ReadOnly = r.ignored && repo.Unclonable != ""
 		t.Repos = append(t.Repos, repo)
 	}
+	for _, d := range w.ignored {
+		rel, err := filepath.Rel(resolved, d)
+		if err != nil {
+			return Tree{}, fmt.Errorf("checkout: walk %s: %w", d, err)
+		}
+		t.Ignored = append(t.Ignored, rel)
+	}
 	return t, nil
 }
 
@@ -121,6 +133,7 @@ type walk struct {
 	root       string
 	seen       map[string]bool
 	repos      []found
+	ignored    []string // absolute, in the order the walk met them
 	deep       int
 	bare       int
 	unreadable int
@@ -193,7 +206,11 @@ func (w *walk) addRepo(p string, ignored, sub bool) error {
 		return err
 	}
 	for _, d := range ignoredDirs {
-		if err := w.visit(filepath.Join(p, d), true); err != nil {
+		full := filepath.Join(p, d)
+		if !slices.Contains(w.ignored, full) {
+			w.ignored = append(w.ignored, full)
+		}
+		if err := w.visit(full, true); err != nil {
 			return err
 		}
 	}

@@ -3,6 +3,7 @@ package agentworkspace
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"reflect"
 	"testing"
 )
@@ -11,7 +12,8 @@ import (
 // one of them.
 func fullMade() Made {
 	return Made{
-		ID: "a1b2c3",
+		ID:      "a1b2c3",
+		Workdir: "svc/api",
 		Descriptor: Descriptor{
 			Kind:     "container",
 			Ref:      "sha256:0123",
@@ -67,12 +69,29 @@ func fullReturned() Returned {
 	}
 }
 
-func TestMakeAndReturnedJSONRoundTrip(t *testing.T) {
+// fullRequest is a MakeRequest with every field set, so a round trip reads
+// back every one of them.
+func fullRequest() MakeRequest {
+	return MakeRequest{
+		Location:   "/home/u/work",
+		Workdir:    "svc/api",
+		Mode:       ModeClone,
+		Image:      "example.test/ecosystem:1",
+		Runtime:    RuntimeRunsc,
+		Limits:     MakeLimits{CPUs: 2.5, MemoryBytes: 1 << 30, PIDs: 256},
+		Ecosystems: []string{"go", "npm"},
+		Labels:     map[string]string{"owner": "dax"},
+		From:       []ResumeFrom{{Path: "sub", Branch: "feature"}},
+	}
+}
+
+func TestMakeTypesJSONRoundTrip(t *testing.T) {
 	tests := []struct {
 		name string
 		in   any
 		out  any
 	}{
+		{"request", fullRequest(), new(MakeRequest)},
 		{"made", fullMade(), new(Made)},
 		{"returned", fullReturned(), new(Returned)},
 	}
@@ -136,6 +155,31 @@ func TestMakeRequestCheck(t *testing.T) {
 		}, wantErr: true},
 		{name: "empty ecosystem", edit: func(r *MakeRequest) { r.Ecosystems = []string{"go", ""} }, wantErr: true},
 		{name: "duplicated ecosystem", edit: func(r *MakeRequest) { r.Ecosystems = []string{"go", "go"} }, wantErr: true},
+		{name: "limits set and not negative", edit: func(r *MakeRequest) {
+			r.Limits = MakeLimits{CPUs: 2.5, MemoryBytes: 1 << 30, PIDs: 256}
+		}},
+		{name: "negative cpus", edit: func(r *MakeRequest) { r.Limits.CPUs = -1 }, wantErr: true},
+		{name: "cpus not a number", edit: func(r *MakeRequest) { r.Limits.CPUs = math.NaN() }, wantErr: true},
+		{name: "cpus infinite", edit: func(r *MakeRequest) { r.Limits.CPUs = math.Inf(1) }, wantErr: true},
+		{name: "negative memory", edit: func(r *MakeRequest) { r.Limits.MemoryBytes = -1 }, wantErr: true},
+		{name: "negative pids", edit: func(r *MakeRequest) { r.Limits.PIDs = -1 }, wantErr: true},
+		{name: "runtime runc", edit: func(r *MakeRequest) { r.Runtime = RuntimeRunc }},
+		{name: "runtime runsc", edit: func(r *MakeRequest) { r.Runtime = RuntimeRunsc }},
+		{name: "runtime kata", edit: func(r *MakeRequest) { r.Runtime = RuntimeKata }},
+		{name: "runtime none is not offered", edit: func(r *MakeRequest) { r.Runtime = RuntimeNone }, wantErr: true},
+		{name: "unknown runtime", edit: func(r *MakeRequest) { r.Runtime = "docker" }, wantErr: true},
+		{name: "workdir in a subdirectory", edit: func(r *MakeRequest) { r.Workdir = "svc/api" }},
+		{name: "workdir the location itself", edit: func(r *MakeRequest) { r.Workdir = "." }},
+		{name: "workdir absolute", edit: func(r *MakeRequest) { r.Workdir = "/etc" }, wantErr: true},
+		{name: "workdir escapes", edit: func(r *MakeRequest) { r.Workdir = "../other" }, wantErr: true},
+		{name: "workdir not clean", edit: func(r *MakeRequest) { r.Workdir = "svc//api" }, wantErr: true},
+		{name: "workdir ends in a slash", edit: func(r *MakeRequest) { r.Workdir = "svc/" }, wantErr: true},
+		{name: "resume path not clean", edit: func(r *MakeRequest) {
+			r.From = []ResumeFrom{{Path: "sub/../x", Branch: "main"}}
+		}, wantErr: true},
+		{name: "resume path with a double slash", edit: func(r *MakeRequest) {
+			r.From = []ResumeFrom{{Path: "sub//x", Branch: "main"}}
+		}, wantErr: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

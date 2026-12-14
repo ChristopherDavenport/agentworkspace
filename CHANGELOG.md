@@ -181,9 +181,12 @@ versions may break the API.
   `AGENTWORKSPACE_ECOSYSTEM_IMAGE` naming the image (it skips when unset).
 - Added: the `Maker` contract (`maker.go`): what turns a location on the
   computer into a workspace place and carries the work back as git objects,
-  the types every backend and the MCP mapping share. A model may ask only a
-  `FetchRequest` (an ecosystem, a directory and packages to add). The design
-  is `docs/checkout.md`.
+  the types every backend and the MCP mapping share. A request names the
+  directory the person started in (`Workdir`), which the place starts in, and
+  `Check` refuses negative limits, a runtime other than runc, runsc or kata,
+  and a path that is not clean. A model may ask only a `FetchRequest` (an
+  ecosystem, a directory and packages to add). The design is
+  `docs/checkout.md`.
 
 ## v0.0.15 - 2026-12-11
 

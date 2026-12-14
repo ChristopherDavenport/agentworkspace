@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"strings"
 	"unicode"
@@ -43,6 +44,10 @@ type MakeRequest struct {
 	// Location is the absolute, clean host path the place is made over:
 	// one repository, or a folder holding several.
 	Location string `json:"location"`
+	// Workdir is the directory the person started in, relative to the
+	// location. "" or "." is the location itself. It is the working
+	// directory the agent starts in, in the place.
+	Workdir string `json:"workdir,omitempty"`
 	// Mode is how the location is given to the agent. The empty mode
 	// means ModeClone.
 	Mode MakeMode `json:"mode,omitempty"`
@@ -91,9 +96,11 @@ type ResumeFrom struct {
 // Check reports every way r breaks the request rules, joined. It returns
 // nil for a valid request. The location must be an absolute, clean path.
 // The mode must be a known one, and ModeRW is refused as unsupported: an
-// error for it wraps ErrModeUnsupported and names the mode. A resume path
-// must be local to the location, or ".", and a resume branch must be
-// named. An ecosystem name must be non-empty and listed once.
+// error for it wraps ErrModeUnsupported and names the mode. The runtime must
+// be empty, runc, runsc or kata. The limits must not be negative, and CPUs
+// must be a finite number. The workdir must be a local, clean path, and so
+// must a resume path, which may also be "."; a resume branch must be named.
+// An ecosystem name must be non-empty and listed once.
 func (r MakeRequest) Check() error {
 	var errs []error
 	if r.Location == "" || !filepath.IsAbs(r.Location) || filepath.Clean(r.Location) != r.Location {
@@ -105,9 +112,32 @@ func (r MakeRequest) Check() error {
 	case r.Mode == ModeRW:
 		errs = append(errs, fmt.Errorf("%w: %q is reserved", ErrModeUnsupported, string(r.Mode)))
 	}
+	switch r.Runtime {
+	case "", RuntimeRunc, RuntimeRunsc, RuntimeKata:
+	default:
+		errs = append(errs, fmt.Errorf("agentworkspace: runtime %q is not runc, runsc or kata", string(r.Runtime)))
+	}
+	switch {
+	case math.IsNaN(r.Limits.CPUs) || math.IsInf(r.Limits.CPUs, 0):
+		errs = append(errs, fmt.Errorf("agentworkspace: limit cpus %v is not a finite number", r.Limits.CPUs))
+	case r.Limits.CPUs < 0:
+		errs = append(errs, fmt.Errorf("agentworkspace: limit cpus %v is negative", r.Limits.CPUs))
+	}
+	if r.Limits.MemoryBytes < 0 {
+		errs = append(errs, fmt.Errorf("agentworkspace: limit memory_bytes %d is negative", r.Limits.MemoryBytes))
+	}
+	if r.Limits.PIDs < 0 {
+		errs = append(errs, fmt.Errorf("agentworkspace: limit pids %d is negative", r.Limits.PIDs))
+	}
+	if r.Workdir != "" && (!filepath.IsLocal(r.Workdir) || filepath.Clean(r.Workdir) != r.Workdir) {
+		errs = append(errs, fmt.Errorf("agentworkspace: workdir %q is not a local, clean path in the location", r.Workdir))
+	}
 	for i, f := range r.From {
-		if f.Path != "." && !filepath.IsLocal(f.Path) {
+		switch {
+		case f.Path != "." && !filepath.IsLocal(f.Path):
 			errs = append(errs, fmt.Errorf("agentworkspace: resume %d path %q is not local to the location", i, f.Path))
+		case f.Path != "." && filepath.Clean(f.Path) != f.Path:
+			errs = append(errs, fmt.Errorf("agentworkspace: resume %d path %q is not clean", i, f.Path))
 		}
 		if f.Branch == "" {
 			errs = append(errs, fmt.Errorf("agentworkspace: resume %d at %q names no branch", i, f.Path))
@@ -132,6 +162,9 @@ type Made struct {
 	// ID names the place in later calls: Fetch, Return, Discards, Status,
 	// Abandon.
 	ID string `json:"id"`
+	// Workdir echoes the request's Workdir: the directory the place starts
+	// in, relative to the location.
+	Workdir string `json:"workdir,omitempty"`
 	// Descriptor is what the session records about the place.
 	Descriptor Descriptor `json:"descriptor"`
 	// Place is the place statement of the place.
@@ -149,8 +182,7 @@ type Made struct {
 	Notes []string `json:"notes,omitempty"`
 }
 
-// Repo is one repository a place holds, or a directory the walk found that
-// is not one.
+// Repo is one repository a place holds.
 type Repo struct {
 	// Path is the repository's path relative to the location. "." is the
 	// location itself, so Path is always present.
@@ -238,7 +270,8 @@ type Returned struct {
 	Discards DiscardList `json:"discards"`
 	// LostWorktrees are the worktrees the return could not find, by path.
 	LostWorktrees []string `json:"lost_worktrees,omitempty"`
-	// Review lists what a person must look at before anything lands.
+	// Review lists what to look at before checking out or merging the
+	// returned branch. Nothing is held back from landing.
 	Review []ReviewItem `json:"review,omitempty"`
 	// Notes are short notes on the return.
 	Notes []string `json:"notes,omitempty"`
@@ -287,8 +320,9 @@ type Discard struct {
 	Kind string `json:"kind"`
 }
 
-// ReviewItem is something a person must look at before a return lands: a
-// gitlink, a bare-repository layout, or a hook manager's config.
+// ReviewItem is something to look at before checking out or merging the
+// returned branch: a gitlink, a bare-repository layout, or a hook manager's
+// config. Nothing is held back from landing.
 type ReviewItem struct {
 	// Path is the item's path relative to the location.
 	Path string `json:"path"`

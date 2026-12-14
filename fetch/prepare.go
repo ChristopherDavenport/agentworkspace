@@ -41,6 +41,22 @@ type Options struct {
 	// asks only about a directory OnlyTracked names, and an error fails the
 	// preparation.
 	Tracked func(dir string) (bool, error)
+	// Skip are slash-separated paths relative to the project's root that the
+	// walk leaves out, a directory with everything under it. Each is named in
+	// Prepared.Skipped with the reason "skipped by option". Each must be a clean
+	// relative path with no .. element.
+	Skip []string
+	// Mark are file names, such as go.mod or package.json. A skipped directory
+	// that directly holds one of them, as a regular file, lists it in its
+	// Skip.Holds, so that a caller can say what was left out.
+	Mark []string
+	// MaxDiffTotal bounds the sum of the lengths of every Diff's Text. Once a
+	// difference would pass it, its Text is empty and it is Truncated; its Full
+	// is still written. The default is 256 KiB.
+	MaxDiffTotal int
+	// MaxSkipped is how many Skipped entries are kept; the rest are counted in
+	// Prepared.SkippedMore. The default is 200.
+	MaxSkipped int
 }
 
 // DefaultNever are the directory names a walk never enters: a node_modules
@@ -59,14 +75,40 @@ var DefaultOnlyTracked = []string{
 }
 
 const (
-	defaultMaxFile    = 64 << 20
-	defaultMaxFiles   = 1000
-	defaultMaxEntries = 200000
-	defaultMaxDepth   = 6
+	defaultMaxFile      = 64 << 20
+	defaultMaxFiles     = 1000
+	defaultMaxEntries   = 200000
+	defaultMaxDepth     = 6
+	defaultMaxDiffTotal = 256 << 10
+	defaultMaxSkipped   = 200
 )
+
+// skippedByOption is the reason the walk gives for a path Options.Skip names.
+const skippedByOption = "skipped by option"
+
+// check reports whether the options that name paths or names are well formed.
+func (o Options) check() error {
+	for _, s := range o.Skip {
+		if s == "" || s == "." || path.IsAbs(s) || path.Clean(s) != s || slices.Contains(strings.Split(s, "/"), "..") {
+			return fmt.Errorf("skip %q: want a clean slash path relative to the project's root, with no .. element", s)
+		}
+	}
+	for _, m := range o.Mark {
+		if m == "" || m == "." || m == ".." || strings.Contains(m, "/") {
+			return fmt.Errorf("mark %q: want a file name, not a path", m)
+		}
+	}
+	return nil
+}
 
 // withDefaults fills the zero fields.
 func (o Options) withDefaults() Options {
+	if o.MaxDiffTotal == 0 {
+		o.MaxDiffTotal = defaultMaxDiffTotal
+	}
+	if o.MaxSkipped == 0 {
+		o.MaxSkipped = defaultMaxSkipped
+	}
 	if o.MaxFile == 0 {
 		o.MaxFile = defaultMaxFile
 	}
@@ -113,8 +155,11 @@ type Prepared struct {
 	// the person to read before the fetch runs.
 	Diffs []Diff
 	// Skipped names what the walk left out, in walk order: the directories it
-	// did not enter and the entries it did not open, each with its reason.
+	// did not enter and the entries it did not open, each with its reason. At
+	// most Options.MaxSkipped are kept.
 	Skipped []Skip
+	// SkippedMore counts the entries the walk left out beyond MaxSkipped.
+	SkippedMore int
 
 	opt     Options
 	diffDir string // the work directory's diffs, where a whole difference is written
@@ -124,6 +169,9 @@ type Prepared struct {
 type Skip struct {
 	Path string // slash-separated, relative to the project's root
 	Why  string
+	// Holds, for a skipped directory, are the Options.Mark names it directly
+	// holds as regular files, in the order Mark gives.
+	Holds []string
 }
 
 // options returns the options a preparation or a bring-back uses. A Prepared
@@ -154,6 +202,9 @@ func Prepare(root *os.Root, req Request, head Head, work string, opt Options) (*
 		return nil, err
 	}
 	opt = opt.withDefaults()
+	if err := opt.check(); err != nil {
+		return nil, err
+	}
 	if opt.Hosts != nil {
 		for _, h := range req.Hosts {
 			if !slices.Contains(opt.Hosts, h) {
@@ -171,7 +222,7 @@ func Prepare(root *os.Root, req Request, head Head, work string, opt Options) (*
 		return nil, fmt.Errorf("the work directory: %w", err)
 	}
 	if len(entries) > 0 {
-		return nil, fmt.Errorf("the work directory %s is not empty", work)
+		return nil, fmt.Errorf("the work directory %s is not empty", ShowWord(work))
 	}
 	p := &Prepared{
 		Request: req,
@@ -229,6 +280,7 @@ type scan struct {
 	seen      []string // the path of every regular file the walk met, copied or not
 	rootDev   uint64   // the project's device, when the platform reports one
 	rootDevOK bool
+	diffText  int // the bytes of Text the diffs made so far
 }
 
 // copyHook, when a test sets it, is called for each entry the walk reads, just
@@ -285,7 +337,7 @@ func (s *scan) checkDir(dir string) error {
 			return err
 		}
 		if why != "" {
-			return fmt.Errorf("dir %q is under %s, which a fetch does not enter (%s)", dir, rel, why)
+			return fmt.Errorf("dir %q is under %s, which a fetch does not enter (%s)", dir, ShowWord(rel), why)
 		}
 	}
 	if err := s.in.MkdirAll(dir, 0o700); err != nil {
@@ -302,12 +354,15 @@ func (s *scan) enterWhy(rel, name string) (string, error) {
 	if name == ".git" || slices.Contains(s.p.opt.Never, name) {
 		return name + " is never entered", nil
 	}
+	if slices.Contains(s.p.opt.Skip, rel) {
+		return skippedByOption, nil
+	}
 	if slices.Contains(s.p.opt.OnlyTracked, name) {
 		tracked := false
 		if s.p.opt.Tracked != nil {
 			var err error
 			if tracked, err = s.p.opt.Tracked(rel); err != nil {
-				return "", fmt.Errorf("the files HEAD tracks under %s: %w", rel, err)
+				return "", fmt.Errorf("the files HEAD tracks under %s: %w", ShowWord(rel), err)
 			}
 		}
 		if !tracked {
@@ -319,7 +374,7 @@ func (s *scan) enterWhy(rel, name string) (string, error) {
 	}
 	fi, err := s.project.Lstat(rel)
 	if err != nil {
-		return "", fmt.Errorf("%s: %w", rel, err)
+		return "", fmt.Errorf("%s: %w", ShowWord(rel), err)
 	}
 	if dev, ok := s.device(rel, fi); ok && s.rootDevOK && dev != s.rootDev {
 		return "a mount point of another device", nil
@@ -327,9 +382,32 @@ func (s *scan) enterWhy(rel, name string) (string, error) {
 	return "", nil
 }
 
-// skip records that the walk left rel out, and why.
+// skip records that the walk left rel out, and why, unless MaxSkipped are kept
+// already, in which case it is counted.
 func (s *scan) skip(rel, why string) {
-	s.p.Skipped = append(s.p.Skipped, Skip{Path: rel, Why: why})
+	s.add(Skip{Path: rel, Why: why})
+}
+
+// skipDir records that the walk left the directory rel out, and why, with the
+// Options.Mark names it holds.
+func (s *scan) skipDir(rel, why string) {
+	sk := Skip{Path: rel, Why: why}
+	for _, m := range s.p.opt.Mark {
+		// An Lstat does not open the entry, so a FIFO under the name is not waited for.
+		if fi, err := s.project.Lstat(path.Join(rel, m)); err == nil && fi.Mode().IsRegular() {
+			sk.Holds = append(sk.Holds, m)
+		}
+	}
+	s.add(sk)
+}
+
+// add keeps sk among the skipped entries, or counts it past MaxSkipped.
+func (s *scan) add(sk Skip) {
+	if len(s.p.Skipped) >= s.p.opt.MaxSkipped {
+		s.p.SkippedMore++
+		return
+	}
+	s.p.Skipped = append(s.p.Skipped, sk)
 }
 
 // walk visits the directory dir, slash-separated and relative to the project's
@@ -352,15 +430,19 @@ func (s *scan) walk(dir string, depth int) error {
 		if copyHook != nil {
 			copyHook(rel)
 		}
+		if !e.IsDir() && slices.Contains(s.p.opt.Skip, rel) {
+			s.skip(rel, skippedByOption)
+			continue
+		}
 		switch t := e.Type(); {
 		case t&fs.ModeSymlink != 0:
 			if s.starts(rel) || s.stubs(rel) {
-				return fmt.Errorf("%s is a link: a fetch copies no link", rel)
+				return fmt.Errorf("%s is a link: a fetch copies no link", ShowWord(rel))
 			}
 			s.skip(rel, "a link, which a fetch does not follow")
 		case e.IsDir():
 			if depth >= s.p.opt.MaxDepth {
-				s.skip(rel, fmt.Sprintf("deeper than %d directories", s.p.opt.MaxDepth))
+				s.skipDir(rel, fmt.Sprintf("deeper than %d directories", s.p.opt.MaxDepth))
 				continue
 			}
 			why, err := s.enterWhy(rel, e.Name())
@@ -368,7 +450,7 @@ func (s *scan) walk(dir string, depth int) error {
 				return err
 			}
 			if why != "" {
-				s.skip(rel, why)
+				s.skipDir(rel, why)
 				continue
 			}
 			if err := s.walk(rel, depth+1); err != nil {
@@ -435,19 +517,19 @@ func (s *scan) stub(rel string) error {
 func (s *scan) create(rel string, b []byte) error {
 	if dir := path.Dir(rel); dir != "." {
 		if err := s.in.MkdirAll(dir, 0o700); err != nil {
-			return fmt.Errorf("the fetch's copy of %s: %w", rel, err)
+			return fmt.Errorf("the fetch's copy of %s: %w", ShowWord(rel), err)
 		}
 	}
 	f, err := s.in.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return fmt.Errorf("the fetch's copy of %s: %w", rel, err)
+		return fmt.Errorf("the fetch's copy of %s: %w", ShowWord(rel), err)
 	}
 	_, err = f.Write(b)
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
-		return fmt.Errorf("the fetch's copy of %s: %w", rel, err)
+		return fmt.Errorf("the fetch's copy of %s: %w", ShowWord(rel), err)
 	}
 	return nil
 }
@@ -459,7 +541,7 @@ func (s *scan) refuse() error {
 	for _, p := range r.Exists {
 		for _, rel := range s.seen {
 			if matchPath(p, rel) {
-				return fmt.Errorf("%s is present, which this fetch refuses", rel)
+				return fmt.Errorf("%s is present, which this fetch refuses", ShowWord(rel))
 			}
 		}
 	}
@@ -474,7 +556,7 @@ func (s *scan) refuse() error {
 			}
 			for _, str := range r.Contains[p] {
 				if bytes.Contains(b, []byte(str)) {
-					return fmt.Errorf("%s contains %q, which this fetch refuses", rel, str)
+					return fmt.Errorf("%s contains %q, which this fetch refuses", ShowWord(rel), str)
 				}
 			}
 		}
@@ -495,7 +577,7 @@ func (s *scan) diffs(head Head) error {
 		if head != nil {
 			b, ok, err := head(rel)
 			if err != nil {
-				return fmt.Errorf("the content of %s at HEAD: %w", rel, err)
+				return fmt.Errorf("the content of %s at HEAD: %w", ShowWord(rel), err)
 			}
 			if ok {
 				old = b
@@ -506,12 +588,16 @@ func (s *scan) diffs(head Head) error {
 			changed, all := lineDiff(old, cur)
 			d.Changed = changed
 			text, cut := clipDiff(all)
+			if s.diffText+len(text) > s.p.options().MaxDiffTotal {
+				text, cut = "", true
+			}
+			s.diffText += len(text)
 			d.Text = text
 			if cut {
 				d.Truncated = true
 				d.Full = filepath.Join(s.p.diffDir, fmt.Sprintf("%02d-%s.diff", len(s.p.Diffs), diffFileName(rel)))
 				if err := writeNewFile(d.Full, []byte(all)); err != nil {
-					return fmt.Errorf("the whole difference of %s: %w", rel, err)
+					return fmt.Errorf("the whole difference of %s: %w", ShowWord(rel), err)
 				}
 			}
 		}
@@ -527,32 +613,32 @@ func (s *scan) diffs(head Head) error {
 func readRegular(root *os.Root, rel string, limit int64) ([]byte, error) {
 	before, err := lstatIn(root, rel)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", rel, err)
+		return nil, fmt.Errorf("%s: %w", ShowWord(rel), err)
 	}
 	if !before.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s: want a regular file, not a link, a FIFO or a device", rel)
+		return nil, fmt.Errorf("%s: want a regular file, not a link, a FIFO or a device", ShowWord(rel))
 	}
 	if before.Size() > limit {
-		return nil, fmt.Errorf("%s is larger than %d bytes", rel, limit)
+		return nil, fmt.Errorf("%s is larger than %d bytes", ShowWord(rel), limit)
 	}
 	f, err := root.OpenFile(rel, os.O_RDONLY|openFlags, 0)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", rel, err)
+		return nil, fmt.Errorf("%s: %w", ShowWord(rel), err)
 	}
 	defer f.Close()
 	fi, err := f.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", rel, err)
+		return nil, fmt.Errorf("%s: %w", ShowWord(rel), err)
 	}
 	if !fi.Mode().IsRegular() || !os.SameFile(fi, before) {
-		return nil, fmt.Errorf("%s: want the regular file that was checked, not a link, a FIFO or a file that changed", rel)
+		return nil, fmt.Errorf("%s: want the regular file that was checked, not a link, a FIFO or a file that changed", ShowWord(rel))
 	}
 	b, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", rel, err)
+		return nil, fmt.Errorf("%s: %w", ShowWord(rel), err)
 	}
 	if int64(len(b)) > limit {
-		return nil, fmt.Errorf("%s is larger than %d bytes", rel, limit)
+		return nil, fmt.Errorf("%s is larger than %d bytes", ShowWord(rel), limit)
 	}
 	return b, nil
 }
@@ -568,7 +654,7 @@ func readDirIn(root *os.Root, rel string) ([]fs.DirEntry, error) {
 	defer f.Close()
 	ents, err := f.ReadDir(-1)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", rel, err)
+		return nil, fmt.Errorf("%s: %w", ShowWord(rel), err)
 	}
 	slices.SortFunc(ents, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
 	return ents, nil
@@ -589,7 +675,7 @@ func lstatIn(root *os.Root, rel string) (fs.FileInfo, error) {
 			return fi, nil
 		}
 		if !fi.IsDir() {
-			return nil, fmt.Errorf("%s: want a directory, not a link or a file, on the way to %s", p, rel)
+			return nil, fmt.Errorf("%s: want a directory, not a link or a file, on the way to %s", ShowWord(p), ShowWord(rel))
 		}
 	}
 	return nil, errors.New("no path")

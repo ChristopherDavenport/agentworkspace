@@ -93,7 +93,7 @@ func (p *Prepared) candidates(in *os.Root) ([]string, error) {
 			continue
 		}
 		if err != nil {
-			return nil, fmt.Errorf("the fetch's copy of %s: %w", d, err)
+			return nil, fmt.Errorf("the fetch's copy of %s: %w", ShowWord(d), err)
 		}
 		for _, e := range ents {
 			rel := path.Join(d, e.Name())
@@ -114,13 +114,13 @@ func (p *Prepared) plan(clone, in *os.Root, rel string) (*pending, error) {
 	want, inSnap := p.Files[rel]
 	sfi, err := lstatIn(in, rel)
 	if inSnap && (err != nil || !sfi.Mode().IsRegular()) {
-		return nil, fmt.Errorf("%s was deleted or replaced by the fetch: the fetch's copy is not a regular file", rel)
+		return nil, fmt.Errorf("%s was deleted or replaced by the fetch: the fetch's copy is not a regular file", ShowWord(rel))
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", rel, err)
+		return nil, fmt.Errorf("%s: %w", ShowWord(rel), err)
 	}
 	if !sfi.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s: want a regular file in the fetch's copy", rel)
+		return nil, fmt.Errorf("%s: want a regular file in the fetch's copy", ShowWord(rel))
 	}
 	scr, err := readRegular(in, rel, p.options().MaxFile)
 	if err != nil {
@@ -140,15 +140,15 @@ func (p *Prepared) plan(clone, in *os.Root, rel string) (*pending, error) {
 	case len(members) > 0:
 		how = "fields " + strings.Join(members, ",")
 	default:
-		return nil, fmt.Errorf("%s changed in the fetch and is not one the fetch brings back", rel)
+		return nil, fmt.Errorf("%s changed in the fetch and is not one the fetch brings back", ShowWord(rel))
 	}
 	if !inSnap {
 		_, err := lstatIn(clone, rel)
 		switch {
 		case err == nil:
-			return nil, fmt.Errorf("%s appeared in the project since the fetch was prepared", rel)
+			return nil, fmt.Errorf("%s appeared in the project since the fetch was prepared", ShowWord(rel))
 		case !errors.Is(err, fs.ErrNotExist):
-			return nil, fmt.Errorf("%s: %w", rel, err)
+			return nil, fmt.Errorf("%s: %w", ShowWord(rel), err)
 		}
 		return &pending{path: rel, how: how, data: scr, mode: 0o644}, nil
 	}
@@ -180,7 +180,7 @@ func cloneCopy(clone *os.Root, rel, want string, limit int64) (fs.FileInfo, []by
 			return cfi, cur, nil
 		}
 	}
-	return nil, nil, fmt.Errorf("%s changed in the project since the fetch was prepared", rel)
+	return nil, nil, fmt.Errorf("%s changed in the project since the fetch was prepared", ShowWord(rel))
 }
 
 // jsonMembersFor returns the JSON members the Back section brings back from rel:
@@ -255,12 +255,12 @@ func commit(root *os.Root, plan []pending) error {
 			made, err := mkdirAllRecord(root, dir)
 			created = append(created, made...)
 			if err != nil {
-				return fail(fmt.Errorf("bringing back %s: %w", w.path, err))
+				return fail(fmt.Errorf("bringing back %s: %w", ShowWord(w.path), err))
 			}
 		}
 		w.tmp = path.Join(dir, "."+base+".fetch-"+nonce+"-"+strconv.Itoa(i))
 		if err := writeNew(root, w.tmp, w.data, w.mode); err != nil {
-			return fail(fmt.Errorf("bringing back %s: %w", w.path, err))
+			return fail(fmt.Errorf("bringing back %s: %w", ShowWord(w.path), err))
 		}
 		w.staged = true
 	}
@@ -270,12 +270,12 @@ func commit(root *os.Root, plan []pending) error {
 			dir, base := path.Dir(w.path), path.Base(w.path)
 			w.bak = path.Join(dir, "."+base+".fetch-old-"+nonce+"-"+strconv.Itoa(i))
 			if err := rename(root, w.path, w.bak); err != nil {
-				return fail(fmt.Errorf("bringing back %s: %w", w.path, err))
+				return fail(fmt.Errorf("bringing back %s: %w", ShowWord(w.path), err))
 			}
 			w.moved = true
 		}
 		if err := rename(root, w.tmp, w.path); err != nil {
-			return fail(fmt.Errorf("bringing back %s: %w", w.path, err))
+			return fail(fmt.Errorf("bringing back %s: %w", ShowWord(w.path), err))
 		}
 		w.placed = true
 	}
@@ -304,7 +304,7 @@ func undo(root *os.Root, plan []pending, created []string) error {
 		}
 		if w.moved {
 			if err := rename(root, w.bak, w.path); err != nil {
-				errs = append(errs, fmt.Errorf("the replaced %s could not be restored; it is kept at %s: %w", w.path, w.bak, err))
+				errs = append(errs, fmt.Errorf("the replaced %s could not be restored; it is kept at %s: %w", ShowWord(w.path), ShowWord(w.bak), err))
 			}
 		}
 		if w.staged && !w.placed {
@@ -331,7 +331,7 @@ func mkdirAllRecord(root *os.Root, dir string) ([]string, error) {
 		switch {
 		case err == nil:
 			if !fi.IsDir() {
-				return made, fmt.Errorf("%s: want a directory, not a link or a file", p)
+				return made, fmt.Errorf("%s: want a directory, not a link or a file", ShowWord(p))
 			}
 		case errors.Is(err, fs.ErrNotExist):
 			if err := root.Mkdir(p, 0o755); err != nil {
@@ -429,11 +429,11 @@ func objectMembers(b []byte) ([]jsonMember, error) {
 func mergeFields(rel string, cur, scr []byte, members []string) ([]byte, error) {
 	curM, err := objectMembers(cur)
 	if err != nil {
-		return nil, fmt.Errorf("%s in the project: %w", rel, err)
+		return nil, fmt.Errorf("%s in the project: %w", ShowWord(rel), err)
 	}
 	scrM, err := objectMembers(scr)
 	if err != nil {
-		return nil, fmt.Errorf("%s in the fetch's copy: %w", rel, err)
+		return nil, fmt.Errorf("%s in the fetch's copy: %w", ShowWord(rel), err)
 	}
 	listed := make(map[string]bool, len(members))
 	for _, m := range members {
@@ -483,7 +483,7 @@ func mergeFields(rel string, cur, scr []byte, members []string) ([]byte, error) 
 			buf.Write(key)
 			buf.WriteString(": ")
 			if err := json.Indent(&buf, m.raw, unit, unit); err != nil {
-				return nil, fmt.Errorf("%s: the value of %q: %w", rel, m.key, err)
+				return nil, fmt.Errorf("%s: the value of %q: %w", ShowWord(rel), m.key, err)
 			}
 		}
 		buf.WriteString("\n}")

@@ -28,9 +28,9 @@ func openDir(root *os.Root, rel string) (*os.File, error) {
 	f, err := root.OpenFile(rel, dirFlags, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
-			return nil, fmt.Errorf("%s: want a directory, not a link or a file", rel)
+			return nil, fmt.Errorf("%s: want a directory, not a link or a file", ShowWord(rel))
 		}
-		return nil, fmt.Errorf("%s: %w", rel, err)
+		return nil, fmt.Errorf("%s: %w", ShowWord(rel), err)
 	}
 	return f, nil
 }

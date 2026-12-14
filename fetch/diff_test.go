@@ -121,6 +121,25 @@ func TestDiffShowsTwoFarApartEditsAsTwoHunks(t *testing.T) {
 	}
 }
 
+// TestShowWordKeepsAPathOnOneLine tests that ShowWord escapes a newline, a
+// carriage return and a tab as well as what Show escapes, so that a name holding
+// them is one line.
+func TestShowWordKeepsAPathOnOneLine(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"dir/name.go", "dir/name.go"},
+		{"forged\nline", `forged\nline`},
+		{"cr\r\nlf\ttab", `cr\r\nlf\ttab`},
+		{"esc\x1b[31m", `esc\x1b[31m`},
+		{"sep\u2028end", `sep\u{2028}end`},
+		{"bad\xff\n", `bad\xff\n`},
+	}
+	for _, tt := range tests {
+		if got := fetch.ShowWord(tt.in); got != tt.want {
+			t.Errorf("ShowWord(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
 // TestShowEscapesWhatAPersonReads tests the escaper a person's text goes through.
 func TestShowEscapesWhatAPersonReads(t *testing.T) {
 	tests := []struct{ in, want string }{

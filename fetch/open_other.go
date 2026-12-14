@@ -22,12 +22,12 @@ func deviceOf(fs.FileInfo) (uint64, bool) {
 func openDir(root *os.Root, rel string) (*os.File, error) {
 	f, err := root.Open(rel)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", rel, err)
+		return nil, fmt.Errorf("%s: %w", ShowWord(rel), err)
 	}
 	fi, err := f.Stat()
 	if err != nil || !fi.IsDir() {
 		f.Close()
-		return nil, fmt.Errorf("%s: want a directory, not a link or a file", rel)
+		return nil, fmt.Errorf("%s: want a directory, not a link or a file", ShowWord(rel))
 	}
 	return f, nil
 }

@@ -315,9 +315,10 @@ func writeNewFile(name string, b []byte) error {
 // characters (which can hide or reorder text on a screen), and each byte of
 // invalid UTF-8 become \xNN, or \u{NNNN} above 0xFF.
 //
-// Paths, add entries and command output that reach a person go through Show:
-// a name or a line that a fetch or a project made can hide text, or move the
-// cursor, when it is printed raw.
+// Show is for multi-line text that reaches a person, such as a difference: a
+// newline and a tab stay, every other character that could hide text or move
+// the cursor is escaped. A path, a name or an add entry is one line, and goes
+// through ShowWord instead.
 func Show(s string) string {
 	var b strings.Builder
 	for i := 0; i < len(s); {
@@ -347,4 +348,17 @@ func Show(s string) string {
 		i += size
 	}
 	return b.String()
+}
+
+// wordEscaper turns the characters that would end a line, or split it, into
+// escapes before Show runs.
+var wordEscaper = strings.NewReplacer("\r", `\r`, "\n", `\n`, "\t", `\t`)
+
+// ShowWord is Show for one line: a newline, a carriage return and a tab are
+// escaped too, as \n, \r and \t, so that the result is one line and a name that
+// holds a newline cannot forge a line of a message. Use ShowWord for paths,
+// names and entries that reach a person; use Show for multi-line text such as a
+// difference.
+func ShowWord(s string) string {
+	return Show(wordEscaper.Replace(s))
 }

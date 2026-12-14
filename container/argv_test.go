@@ -48,8 +48,8 @@ func TestRunArgs(t *testing.T) {
 		"--memory", "2147483648", "--memory-swap", "2147483648",
 		"--cpus", "1.5", "--pids-limit", "256",
 		"--network", "none",
-		"--mount", "type=bind,src=/srv/project,dst=/work",
-		"--mount", "type=bind,src=/srv/ref,dst=/ref,readonly",
+		"--mount", "type=bind,src=" + fixture.project + ",dst=/work",
+		"--mount", "type=bind,src=" + fixture.ref + ",dst=/ref,readonly",
 		"--mount", "type=volume,src=gocache,dst=/home/box/.cache,volume-nocopy",
 		"-w", "/work",
 		"--ulimit", "nproc=256:256",
@@ -78,8 +78,8 @@ func TestOneShotArgs(t *testing.T) {
 		"--memory", "2147483648", "--memory-swap", "2147483648",
 		"--cpus", "1.5", "--pids-limit", "256",
 		"--network", "none",
-		"--mount", "type=bind,src=/srv/project,dst=/work",
-		"--mount", "type=bind,src=/srv/ref,dst=/ref,readonly",
+		"--mount", "type=bind,src=" + fixture.project + ",dst=/work",
+		"--mount", "type=bind,src=" + fixture.ref + ",dst=/ref,readonly",
 		"--mount", "type=volume,src=gocache,dst=/home/box/.cache,volume-nocopy",
 		"-w", "/work",
 		"--ulimit", "nproc=256:256",
@@ -196,20 +196,59 @@ func TestExecArgv(t *testing.T) {
 	}
 }
 
+// TestExecArgvChecksNameAndUser: ExecArgv refuses a container name and a user
+// that Validate refuses, by the same rules, and gives argv for the valid ones.
+func TestExecArgvChecksNameAndUser(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(*Config)
+		want   string
+	}{
+		{"no name", func(c *Config) { c.Name = "" }, "name is required"},
+		{"a name of one character", func(c *Config) { c.Name = "a" }, `name "a" is not a container name`},
+		{"a name with a space", func(c *Config) { c.Name = "a b" }, `name "a b" is not a container name`},
+		{"no user", func(c *Config) { c.User = "" }, `user "" is not uid:gid`},
+		{"a user by name", func(c *Config) { c.User = "box:box" }, `user "box:box" is not uid:gid`},
+		{"a user that is uid 0", func(c *Config) { c.User = "0:1000" }, "is uid 0, root"},
+		{"a user that is gid 0", func(c *Config) { c.User = "1000:0" }, "is gid 0, root's group"},
+		{"a valid user and name", func(c *Config) { c.User = "1000:100"; c.Name = "ab" }, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := typical()
+			tt.change(&c)
+			_, err := c.ExecArgv([]string{"ls"}, nil, "")
+			if tt.want == "" {
+				if err != nil {
+					t.Fatalf("ExecArgv() = %v, want argv", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("ExecArgv() = %v, want an error containing %q", err, tt.want)
+			}
+		})
+	}
+}
+
 func TestMountFlags(t *testing.T) {
 	tests := []struct {
 		name  string
 		mount Mount
 		want  []string
 	}{
-		{"bind read-write", Mount{Source: "/a", Target: "/b"}, []string{"--mount", "type=bind,src=/a,dst=/b"}},
-		{"bind read-only", Mount{Source: "/a", Target: "/b", ReadOnly: true}, []string{"--mount", "type=bind,src=/a,dst=/b,readonly"}},
+		{"bind read-write", Mount{Source: fixture.project, Target: "/b"}, []string{"--mount", "type=bind,src=" + fixture.project + ",dst=/b"}},
+		{"bind read-only", Mount{Source: fixture.project, Target: "/b", ReadOnly: true}, []string{"--mount", "type=bind,src=" + fixture.project + ",dst=/b,readonly"}},
 		{"volume read-write", Mount{Source: "v", Target: "/b", Volume: true}, []string{"--mount", "type=volume,src=v,dst=/b,volume-nocopy"}},
 		{"volume read-only", Mount{Source: "v", Target: "/b", Volume: true, ReadOnly: true}, []string{"--mount", "type=volume,src=v,dst=/b,volume-nocopy,readonly"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			argvEqual(t, tt.mount.flags(), tt.want)
+			got, err := tt.mount.flags()
+			if err != nil {
+				t.Fatalf("flags() = %v", err)
+			}
+			argvEqual(t, got, tt.want)
 		})
 	}
 }

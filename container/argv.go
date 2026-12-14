@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"maps"
 	"math"
 	"os"
@@ -25,13 +26,17 @@ const configLabel = "io.github.christopherdavenport.agentworkspace.config"
 // detached run of the image whose process is sleep, under the hardening,
 // limits, network and mounts of the configuration. The tools run in the
 // processes docker exec starts (ExecArgv). It refuses a configuration that
-// Validate refuses.
+// Validate refuses, and one whose bind mounts cannot be resolved.
 func (c Config) RunArgs() ([]string, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
+	shared, err := c.sharedArgs()
+	if err != nil {
+		return nil, err
+	}
 	args := []string{"run", "-d", "--init", "--name", c.Name}
-	args = append(args, c.sharedArgs()...)
+	args = append(args, shared...)
 	return append(args, "--entrypoint", "sleep", c.Image, "infinity"), nil
 }
 
@@ -41,7 +46,11 @@ func (c Config) RunArgs() ([]string, error) {
 // It starts with "docker", so a caller runs it as it is. argv is not empty.
 // Each env entry must be NAME=value with a valid name: an entry with no '='
 // would make docker copy the host's variable of that name into the command,
-// so it is refused.
+// so it is refused. The container's name and user are checked by the rules
+// Validate applies to them, so a command never names a container or a user
+// the configuration could not have made; the rest of the configuration is not
+// checked here (it needs no host paths), so a caller that wants all of it
+// checked calls Validate first.
 func (c Config) ExecArgv(argv []string, env []string, dir string) ([]string, error) {
 	if len(argv) == 0 {
 		return nil, errors.New("container: a command needs an argv, and this one is empty")
@@ -50,6 +59,12 @@ func (c Config) ExecArgv(argv []string, env []string, dir string) ([]string, err
 		if !envEntryValid(e) {
 			return nil, errors.New("container: environment entry " + strconv.Quote(e) + " is not NAME=value")
 		}
+	}
+	if err := nameError(c.Name); err != nil {
+		return nil, err
+	}
+	if err := userError(c.User); err != nil {
+		return nil, err
 	}
 	if dir == "" {
 		dir = c.WorkDir
@@ -69,7 +84,8 @@ func (c Config) ExecArgv(argv []string, env []string, dir string) ([]string, err
 // their own (Run gives each a random one): a name that is already in use,
 // such as RunArgs' container's, makes docker refuse the run. Its hardening,
 // limits, network, mounts and labels are the same as RunArgs'. It refuses an
-// empty argv, an empty argv[0], and a configuration that Validate refuses.
+// empty argv, an empty argv[0], a configuration that Validate refuses, and one
+// whose bind mounts cannot be resolved.
 func (c Config) OneShotArgs(argv []string) ([]string, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
@@ -77,8 +93,12 @@ func (c Config) OneShotArgs(argv []string) ([]string, error) {
 	if len(argv) == 0 || argv[0] == "" {
 		return nil, errors.New("container: a command needs an argv, and its first word is empty or missing")
 	}
+	shared, err := c.sharedArgs()
+	if err != nil {
+		return nil, err
+	}
 	args := []string{"run", "--rm", "-i", "--init", "--name", c.Name}
-	args = append(args, c.sharedArgs()...)
+	args = append(args, shared...)
 	args = append(args, "--entrypoint", argv[0], c.Image)
 	return append(args, argv[1:]...), nil
 }
@@ -86,25 +106,42 @@ func (c Config) OneShotArgs(argv []string) ([]string, error) {
 // configHash is the hash of the configuration's docker arguments, the
 // value of the config label. Name is not in it: a container is found by
 // its name, and this says whether it was made from the same configuration.
-// The arguments are joined with NUL, which no argument holds, so two
-// different argument lists never join to the same text.
+// A configuration whose bind mounts cannot be resolved has no arguments, so
+// it makes no container and its hash is ""; no container this package made
+// carries that, so none is reused for it.
 func (c Config) configHash() string {
-	sum := sha256.Sum256([]byte(strings.Join(c.specArgs(), "\x00")))
+	args, err := c.specArgs()
+	if err != nil {
+		return ""
+	}
+	return hashArgs(args)
+}
+
+// hashArgs is the hash of a list of docker arguments. The arguments are
+// joined with NUL, which no argument holds, so two different argument lists
+// never join to the same text.
+func hashArgs(args []string) string {
+	sum := sha256.Sum256([]byte(strings.Join(args, "\x00")))
 	return hex.EncodeToString(sum[:])
 }
 
 // sharedArgs are the arguments RunArgs and OneShotArgs have in common: the
 // configuration's own arguments (specArgs), then the config label, which
 // is the hash of those arguments and so cannot be one of them.
-func (c Config) sharedArgs() []string {
-	return append(c.specArgs(), "--label", configLabel+"="+c.configHash())
+func (c Config) sharedArgs() ([]string, error) {
+	args, err := c.specArgs()
+	if err != nil {
+		return nil, err
+	}
+	return append(args, "--label", configLabel+"="+hashArgs(args)), nil
 }
 
 // specArgs are the arguments RunArgs and OneShotArgs have in common: the
 // labels, the runtime, the user, the hardening, the tmpfs and environment,
 // the limits, the network, the mounts, the work directory and the process
-// limit a sandbox needs.
-func (c Config) specArgs() []string {
+// limit a sandbox needs. A bind mount's source is the resolved path its
+// check (Mount.source) gives, so a mount that check refuses has no arguments.
+func (c Config) specArgs() ([]string, error) {
 	args := []string{"--label", label + "=1"}
 	for _, k := range slices.Sorted(maps.Keys(c.Labels)) {
 		args = append(args, "--label", k+"="+c.Labels[k])
@@ -150,7 +187,11 @@ func (c Config) specArgs() []string {
 		"--network", string(c.Network.Mode),
 	)
 	for _, m := range c.Mounts {
-		args = append(args, m.flags()...)
+		flags, err := m.flags()
+		if err != nil {
+			return nil, fmt.Errorf("container: mount %q: %w", m.Target, err)
+		}
+		args = append(args, flags...)
 	}
 	args = append(args, "-w", c.WorkDir)
 	if !c.Runtime.hostKernel() {
@@ -161,7 +202,7 @@ func (c Config) specArgs() []string {
 		pids := strconv.FormatInt(c.Limits.PIDs, 10)
 		args = append(args, "--ulimit", "nproc="+pids+":"+pids)
 	}
-	return args
+	return args, nil
 }
 
 // runtimeName is the runtime docker is told: RuntimeName when it is set,
@@ -182,19 +223,25 @@ func (r Runtime) hostKernel() bool {
 
 // flags are the docker arguments that mount m, as --mount: a bind mount
 // with type=bind, which docker refuses when its source is missing, rather
-// than creating it as root; a volume with volume-nocopy, so docker does not
-// copy the image's files into it. Each is read-only when it is.
-func (m Mount) flags() []string {
+// than creating it as root, and whose source is the resolved path Mount.source
+// gives; a volume with volume-nocopy, so docker does not copy the image's
+// files into it. Each is read-only when it is. A bind whose source is refused
+// has no flags.
+func (m Mount) flags() ([]string, error) {
 	var spec string
 	if m.Volume {
 		spec = "type=volume,src=" + m.Source + ",dst=" + m.Target + ",volume-nocopy"
 	} else {
-		spec = "type=bind,src=" + m.Source + ",dst=" + m.Target
+		src, err := m.source()
+		if err != nil {
+			return nil, err
+		}
+		spec = "type=bind,src=" + src + ",dst=" + m.Target
 	}
 	if m.ReadOnly {
 		spec += ",readonly"
 	}
-	return []string{"--mount", spec}
+	return []string{"--mount", spec}, nil
 }
 
 // flag is the value of docker's --tmpfs for t: the path with exec allowed,

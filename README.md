@@ -439,13 +439,27 @@ refuses what docker would take wrongly. `RunArgs`, `ExecArgv` and
 up, a command run in it, and a command run in a fresh one that is removed
 after. Every container runs with no capabilities, a read-only root and
 no network; only network `none` exists so far. `Place` returns the made
-part of the place statement the container is. The `Docker` interface is
-the seam the lifecycle will run the CLI through, so tests need no docker.
+part of the place statement the container is.
+
+The lifecycle runs docker through the `Docker` seam; its default is `CLI`,
+the docker command on PATH. `New` takes the container's lock (a file in
+`os.UserCacheDir()/agentworkspace/containers`, or `WithLockDir`) and makes
+the container, or reuses it with `WithReuse` when it runs and was made from
+the same configuration. It refuses a container of its name it did not make,
+and a second `New` of a name that is held, with `ErrLocked`. `Exec` runs a
+command in it and returns its exit code, which is not an error; `Close`
+ends it and releases the lock. `Run` runs a command once in a fresh
+container, which a cancelled context kills. `List`, `Remove` and `Sweep`
+find the containers this package made, remove one by name, and remove the
+ones whose owner has gone. Each `CLI` stream keeps at most 1 MiB.
+
+The docker tests run real containers under `go test -tags docker
+./container/ -run Docker`, on each runtime docker lists (runc and runsc).
 
 ## Planned
 
 - `Container`: a remote workspace whose server runs in a container.
-- The container lifecycle: a starter over `container`'s command lines.
+- A starter over `container`'s lifecycle (`Exec` with pipes).
 - The built-in tools over a `Workspace` (`tools/`), when a second
   product wants them, and a persistent shell built on `Start`.
 

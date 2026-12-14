@@ -2,6 +2,7 @@ package container
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -38,6 +39,7 @@ func TestRunArgs(t *testing.T) {
 		"--mount", "type=volume,src=gocache,dst=/home/box/.cache",
 		"-w", "/work",
 		"--ulimit", "nproc=256:256",
+		"--label", configLabel + "=" + typical().configHash(),
 		"example.com/tools:1.2", "sleep", "infinity",
 	}
 	argvEqual(t, typical().RunArgs(), want)
@@ -45,7 +47,7 @@ func TestRunArgs(t *testing.T) {
 
 func TestOneShotArgs(t *testing.T) {
 	want := []string{
-		"run", "--rm", "-i", "--init",
+		"run", "--rm", "-i", "--init", "--name", "aw-place",
 		"--label", "io.github.christopherdavenport.agentworkspace.container=1",
 		"--label", "a=b", "--label", "dax.place=project",
 		"--runtime", "runsc", "--user", "1000:1000",
@@ -60,9 +62,52 @@ func TestOneShotArgs(t *testing.T) {
 		"--mount", "type=volume,src=gocache,dst=/home/box/.cache",
 		"-w", "/work",
 		"--ulimit", "nproc=256:256",
+		"--label", configLabel + "=" + typical().configHash(),
 		"example.com/tools:1.2", "go", "version",
 	}
 	argvEqual(t, typical().OneShotArgs([]string{"go", "version"}), want)
+
+	unnamed := typical()
+	unnamed.Name = ""
+	for _, a := range unnamed.OneShotArgs(nil) {
+		if a == "--name" {
+			t.Fatalf("a config with no name gave --name: %q", unnamed.OneShotArgs(nil))
+		}
+	}
+}
+
+// TestConfigLabel pins the config label: the same configuration gives the
+// same hash, any change to what docker is asked gives another, and the
+// name, which a container is found by, does not change it.
+func TestConfigLabel(t *testing.T) {
+	base := typical()
+	if base.configHash() != typical().configHash() {
+		t.Fatal("the same configuration gave two hashes")
+	}
+	renamed := typical()
+	renamed.Name = "other"
+	if renamed.configHash() != base.configHash() {
+		t.Fatal("the name changed the hash")
+	}
+	changed := typical()
+	changed.Limits.MemoryBytes++
+	if changed.configHash() == base.configHash() {
+		t.Fatal("a changed memory limit kept the hash")
+	}
+	for name, args := range map[string][]string{"RunArgs": base.RunArgs(), "OneShotArgs": base.OneShotArgs(nil)} {
+		n := 0
+		for i, a := range args {
+			if strings.HasPrefix(a, configLabel+"=") {
+				n++
+				if i == 0 || args[i-1] != "--label" {
+					t.Errorf("%s: the config label is not a --label value", name)
+				}
+			}
+		}
+		if n != 1 {
+			t.Errorf("%s carries %d config labels, want 1", name, n)
+		}
+	}
 }
 
 func TestExecArgv(t *testing.T) {

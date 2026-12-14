@@ -1,14 +1,22 @@
 package container
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 )
 
 // label is the label every container this package makes carries, so a
 // listing can tell one from any other.
 const label = "io.github.christopherdavenport.agentworkspace.container"
+
+// configLabel carries the hash of the configuration a container was made
+// from (Config.configHash), so New can tell a container it may reuse from
+// one made from another configuration.
+const configLabel = "io.github.christopherdavenport.agentworkspace.config"
 
 // RunArgs are docker's arguments that make the container and keep it up:
 // a detached run of the image with its process doing nothing but sleep,
@@ -40,21 +48,43 @@ func (c Config) ExecArgv(argv []string, env []string, dir string) []string {
 
 // OneShotArgs are docker's arguments that run argv once in a fresh
 // container of the configuration and remove it when argv ends. The
-// container takes no name, so one-shot runs do not collide with each other
-// or with RunArgs' container. Its hardening, limits, network, mounts and
-// labels are the same as RunArgs'.
+// container takes Name as its name when Name is set, so a caller gives
+// one-shot runs names of their own (Run gives each a random one): a name
+// that is already in use, such as RunArgs' container's, makes docker refuse
+// the run. Its hardening, limits, network, mounts and labels are the same
+// as RunArgs'.
 func (c Config) OneShotArgs(argv []string) []string {
 	args := []string{"run", "--rm", "-i", "--init"}
+	if c.Name != "" {
+		args = append(args, "--name", c.Name)
+	}
 	args = append(args, c.sharedArgs()...)
 	args = append(args, c.Image)
 	return append(args, argv...)
 }
 
+// configHash is the hash of the configuration's docker arguments, the
+// value of the config label. Name is not in it: a container is found by
+// its name, and this says whether it was made from the same configuration.
+// The arguments are joined with NUL, which no argument holds, so two
+// different argument lists never join to the same text.
+func (c Config) configHash() string {
+	sum := sha256.Sum256([]byte(strings.Join(c.specArgs(), "\x00")))
+	return hex.EncodeToString(sum[:])
+}
+
 // sharedArgs are the arguments RunArgs and OneShotArgs have in common: the
+// configuration's own arguments (specArgs), then the config label, which
+// is the hash of those arguments and so cannot be one of them.
+func (c Config) sharedArgs() []string {
+	return append(c.specArgs(), "--label", configLabel+"="+c.configHash())
+}
+
+// specArgs are the arguments RunArgs and OneShotArgs have in common: the
 // labels, the runtime, the user, the hardening, the tmpfs and environment,
 // the limits, the network, the mounts, the work directory and the process
 // limit a sandbox needs.
-func (c Config) sharedArgs() []string {
+func (c Config) specArgs() []string {
 	args := []string{"--label", label + "=1"}
 	for _, k := range slices.Sorted(maps.Keys(c.Labels)) {
 		args = append(args, "--label", k+"="+c.Labels[k])

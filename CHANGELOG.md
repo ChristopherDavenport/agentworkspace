@@ -15,8 +15,15 @@ versions may break the API.
   command lines that make the container, run a command in it and run a
   command in a fresh one, hardened as dax's box is; `Place` is the made
   part of its place statement; and `Docker` is the seam that runs the
-  CLI. This release has the configuration and the command lines; the
-  lifecycle follows, and only network `none` exists so far.
+  CLI. The lifecycle: `New` takes a container's lock and makes it, or
+  reuses it (`WithReuse`), and waits until it runs; `Container` has `Exec`
+  (the exit code is not an error), `Close` (idempotent, releases the lock),
+  `ID`, `Name`, `Config` and `ExecArgv`; `Run` runs a command once in a
+  fresh container and kills it when its context ends; `List`, `Remove` and
+  `Sweep` find, remove and clear this package's containers. `CLI` is the
+  default `Docker`, keeping at most `MaxOutput` (1 MiB) of each stream. The
+  containers carry a config label, the hash of their configuration, so a
+  changed configuration is detected. Only network `none` exists so far.
 - Added: the place statement, RFC 0001 draft 0.5 (section 13, "Place
   statement"): a JSON object describing the place where a workspace's
   tools act, carried as the MCP resource `workspace:///place`. Its

@@ -330,6 +330,32 @@ func TestWalkDoesNotFollowASymlinkToADirectory(t *testing.T) {
 	}
 }
 
+// TestWalkNeverStepsThroughALink checks a submodule path replaced by a link to
+// a repository outside the location: the walk lists neither the link nor what
+// it leads to. The gitlink stays in the index, as it does when a checkout is
+// swapped for a link.
+func TestWalkNeverStepsThroughALink(t *testing.T) {
+	g := testGit(t)
+	base := resolvedTemp(t)
+	outside := filepath.Join(base, "outside", "r")
+	newRepo(t, g, outside)
+	loc := filepath.Join(base, "loc")
+	app := filepath.Join(loc, "app")
+	newRepo(t, g, app)
+	oid := gitRun(t, g, outside, "rev-parse", "HEAD")
+	gitRun(t, g, app, "update-index", "--add", "--cacheinfo", "160000,"+oid+",sub")
+	gitRun(t, g, app, "commit", "--quiet", "-m", "add the submodule path")
+	symlink(t, outside, filepath.Join(app, "sub"))
+
+	tr, err := Walk(context.Background(), g, loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []listing{{path: "app"}}; !slices.Equal(listed(tr), want) {
+		t.Errorf("repos = %+v, want %+v: the walk stepped through the link", listed(tr), want)
+	}
+}
+
 // TestWalkRefusesALocationInsideARepository checks that a location below a
 // repository's top is refused, naming the repository.
 func TestWalkRefusesALocationInsideARepository(t *testing.T) {

@@ -189,7 +189,9 @@ func (w *walk) addRepo(p string, ignored bool) error {
 		return err
 	}
 	for _, s := range subs {
-		if full := filepath.Join(p, s); hasGit(full) {
+		// A gitlink whose path is a link is not a submodule of this repository:
+		// it is left out, and so is what the link leads to.
+		if full := filepath.Join(p, s); w.real(full) && hasGit(full) {
 			if err := w.addRepo(full, ignored); err != nil {
 				return err
 			}
@@ -218,6 +220,9 @@ func (w *walk) addRepo(p string, ignored bool) error {
 	}
 	for _, d := range ignoredDirs {
 		full := filepath.Join(p, d)
+		if !w.real(full) {
+			continue
+		}
 		if !slices.Contains(w.ignored, full) {
 			w.ignored = append(w.ignored, full)
 		}
@@ -247,6 +252,9 @@ func (w *walk) visit(dir string, ignored bool) error {
 	}
 	if w.depth(dir) > maxDepth {
 		w.deep++
+		return nil
+	}
+	if !w.real(dir) {
 		return nil
 	}
 	if hasGit(dir) {
@@ -292,6 +300,16 @@ func (w *walk) depth(p string) int {
 		return 0
 	}
 	return strings.Count(rel, string(filepath.Separator)) + 1
+}
+
+// real reports whether full is a path inside the location that holds no
+// symbolic link: its resolved path is itself, and it lies below the root,
+// which is resolved once, when the walk starts. A path that does not resolve
+// is not real. The walk recurses only into real paths, so a directory swapped
+// for a link after the listing that named it is not stepped through.
+func (w *walk) real(full string) bool {
+	resolved, err := filepath.EvalSymlinks(full)
+	return err == nil && resolved == full && w.inRoot(full)
 }
 
 // inRoot reports whether p is the location or lies below it.

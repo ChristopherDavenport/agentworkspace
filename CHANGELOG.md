@@ -19,7 +19,7 @@ versions may break the API.
   `Secrets`, `Limits`, `Ecosystem` with `Cache`, `Toolchain`, `Note`),
   `Source` with `SourceMade`, `SourceObserved` and `SourceDeclared`, and
   the enumeration constants; `PlaceURI`; `Place.Validate`, `Place.Made`
-  and `MergePlace`. Standard library only.
+  and `MergePlace`. Standard library only (#55).
 - Added: `fetch`, the engine that brings outside files to a place with no
   network, in the root module and standard library only. A `Request`
   names the argv commands (no shell), their variables with `{staging}`,
@@ -52,7 +52,7 @@ versions may break the API.
   into place, undone on any failure, and an undo that fails is named.
   `BringBack` is the bring-back alone. A failed command or a cancelled
   context brings nothing back. `ExpandStaging` replaces `{staging}` for
-  a Runner.
+  a Runner (#55).
 - Added: `ecosystem`, what a language needs in an isolated place, in the
   root module and standard library only, importing `fetch` and never
   the reverse. `Ecosystem` is the contract: `Recognise`, `Toolchain`
@@ -78,7 +78,7 @@ versions may break the API.
   FIFOs and devices. `Member` and `ObservedWarm` give an ecosystem's
   place member, made and observed, from the cache directories the maker
   resolved. `KEY` and `access_key` count as
-  credential names.
+  credential names (#55).
 - Added: `ecosystemtest`, the conformance table every `ecosystem`
   implementation holds to, in a place with no network: `Run(t, eco,
   place, fetchRunner, Case)` checks that a warm cache builds, a cold one
@@ -94,7 +94,7 @@ versions may break the API.
   when the cache is shared and as an overlay when `Mounted.Overlay`, with no
   network. After a fetch, a cache's staged directory replaces its warm copy
   only when the fetch filled it. The shipped languages have
-  been run against the fakes only so far, not against a real place.
+  been run against the fakes only so far, not against a real place (#55).
 
 ## v0.0.15 - 2026-12-11
 

@@ -51,6 +51,13 @@ type Manifest struct {
 	// to the location, as the walk found them. Their overlays are remounted
 	// when their volumes survive.
 	Ignored []string `json:"ignored,omitempty"`
+	// Unclonable are the absolute host paths of the repositories the place does
+	// not clone: those bound read-only, and those left out of the place. A fetch
+	// refuses a directory in one of them.
+	Unclonable []string `json:"unclonable,omitempty"`
+	// Ecosystems are the names of the ecosystems the place was made with, from
+	// the maker's config. A fetch names one of them.
+	Ecosystems []string `json:"ecosystems,omitempty"`
 	// SleepPID is the place's keep-alive process: the real sleep, recorded at
 	// Make before anything else runs in the place. Zero when none was recorded.
 	SleepPID int `json:"sleep_pid,omitempty"`

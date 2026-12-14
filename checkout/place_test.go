@@ -71,12 +71,12 @@ func TestDockerDiscardsOfAPlaceWithNoOutsideOverlay(t *testing.T) {
 	}
 }
 
-// TestDockerFetchIsNotBuiltYet checks that a Fetch request which does not Check
-// is refused as such, and a valid one to a place is refused as not built yet,
-// unless the place's manifest says a return has begun on it, which refuses it
-// as being returned.
-func TestDockerFetchIsNotBuiltYet(t *testing.T) {
-	f := newDockerFixture(t)
+// TestDockerFetchRefuses checks the refusals of Fetch: a request that does not
+// Check; an ecosystem the place was not made with; and a place whose manifest
+// says it is being returned, abandoned or ended, or is not made, each of which
+// refuses the fetch before anything runs in the place.
+func TestDockerFetchRefuses(t *testing.T) {
+	f := fetchFixture(t, nil, "go")
 	ctx := context.Background()
 	made, err := f.m.Make(ctx, makeRequest(f.ws))
 	if err != nil {
@@ -86,14 +86,28 @@ func TestDockerFetchIsNotBuiltYet(t *testing.T) {
 	if _, err := f.m.Fetch(ctx, made.ID, agentworkspace.FetchRequest{}); err == nil || !strings.Contains(err.Error(), "refused") {
 		t.Errorf("Fetch of an empty request = %v, want it refused", err)
 	}
-	if _, err := f.m.Fetch(ctx, made.ID, agentworkspace.FetchRequest{Ecosystem: "go", Dir: "a"}); err == nil || !strings.Contains(err.Error(), "fetch is not built yet") {
-		t.Errorf("Fetch = %v, want fetch is not built yet", err)
+	if _, err := f.m.Fetch(ctx, made.ID, agentworkspace.FetchRequest{Ecosystem: "go", Dir: "a"}); err == nil || !strings.Contains(err.Error(), "not made with ecosystem") {
+		t.Errorf("Fetch of an ecosystem the place was not made with = %v, want it refused", err)
 	}
-	if err := UpdateManifest(dir, func(mf *Manifest) { mf.Returning = true }); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.m.Fetch(ctx, made.ID, agentworkspace.FetchRequest{Ecosystem: "go", Dir: "a"}); err == nil || !strings.Contains(err.Error(), "place "+made.ID+" is being returned") {
-		t.Errorf("Fetch of a place being returned = %v, want it refused as being returned", err)
+	for _, tc := range []struct {
+		name string
+		set  func(*Manifest)
+		want string
+	}{
+		{"returning", func(mf *Manifest) { mf.Returning = true }, "place " + made.ID + " is being returned"},
+		{"abandoned", func(mf *Manifest) { mf.Abandoned, mf.Ended = true, true }, "place " + made.ID + " is abandoned"},
+		{"ended", func(mf *Manifest) { mf.Ended = true }, "place " + made.ID + " has ended"},
+		{"not made", func(mf *Manifest) { mf.Made = false }, "place " + made.ID + " is not made"},
+	} {
+		if err := UpdateManifest(dir, tc.set); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.m.Fetch(ctx, made.ID, agentworkspace.FetchRequest{Ecosystem: "go", Dir: "a"}); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("Fetch of a place %s = %v, want it refused with %q", tc.name, err, tc.want)
+		}
+		if err := UpdateManifest(dir, func(mf *Manifest) { mf.Returning, mf.Abandoned, mf.Ended, mf.Made = false, false, false, true }); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -94,11 +95,12 @@ func (m *DockerMaker) Status(ctx context.Context, id string) (agentworkspace.Pla
 	return agentworkspace.PlaceStatus{Repos: rows}, nil
 }
 
-// Fetch brings files into the place id, as the request asks. It refuses a request
-// that does not Check, and a place whose manifest says a return has begun on it:
-// a return stops the place, and nothing may be brought in after that. Fetch is
-// not built yet, so a valid request to a place that may take one is refused with
-// that error.
+// Fetch brings the files of an ecosystem's fetch into the place id, as the
+// request asks: the ecosystem the place was made with, and the directory and the
+// packages it names. It refuses a request that does not Check, a place whose
+// manifest says a return has begun on it, has been abandoned or has ended, and
+// an ecosystem the place was not made with. A directory no clone holds, or one in
+// an overlay, is a result with Failed set. The work is in fetch.go's fetchInto.
 func (m *DockerMaker) Fetch(ctx context.Context, id string, req agentworkspace.FetchRequest) (agentworkspace.FetchResult, error) {
 	if err := req.Check(); err != nil {
 		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: the fetch request is refused: %w", err)
@@ -108,14 +110,36 @@ func (m *DockerMaker) Fetch(ctx context.Context, id string, req agentworkspace.F
 		return agentworkspace.FetchResult{}, err
 	}
 	defer release()
-	_, mf, err := m.place(ctx, id)
+	lp, mf, err := m.place(ctx, id)
 	if err != nil {
 		return agentworkspace.FetchResult{}, err
 	}
-	if mf.Returning {
+	switch {
+	case mf.Returning:
 		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: place %s is being returned", id)
+	case mf.Abandoned:
+		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: place %s is abandoned", id)
+	case mf.Ended:
+		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: place %s has ended", id)
+	case !mf.Made:
+		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: place %s is not made: its Make did not finish, so Sweep unmakes it", id)
 	}
-	return agentworkspace.FetchResult{}, errors.New("checkout: fetch is not built yet")
+	if !slices.Contains(mf.Ecosystems, req.Ecosystem) {
+		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: place %s was not made with ecosystem %q", id, req.Ecosystem)
+	}
+	eco := m.ecosystemNamed(req.Ecosystem)
+	if eco == nil {
+		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: ecosystem %q is not in the maker's config", req.Ecosystem)
+	}
+	repo, rel, ok := fetchSite(mf, req.Dir)
+	if !ok {
+		shown := req.Dir
+		if shown == "" {
+			shown = "."
+		}
+		return agentworkspace.FetchResult{Failed: shown + " is not in a cloned repository"}, nil
+	}
+	return m.fetchInto(ctx, id, lp, mf, eco, repo, rel, req.Add)
 }
 
 // The actions Sweep reports for a place.

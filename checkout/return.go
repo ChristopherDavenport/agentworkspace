@@ -12,8 +12,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/ChristopherDavenport/agentworkspace"
 )
 
 const (
@@ -30,6 +33,9 @@ const (
 	commitFailed = 4
 	// maxBundleStderr caps the standard error a bundle keeps for its message.
 	maxBundleStderr = 64 << 10
+	// discardsMax is how many discards a return lists; Returned.Discards says
+	// how many there are in all.
+	discardsMax = 200
 )
 
 // errTooLarge is a bundle that passed DockerOptions.MaxBundle. It is terminal
@@ -365,6 +371,181 @@ func failRepo(dir string, mf *Manifest, i int, err error, retryable bool) error 
 	return recordRepo(dir, mf, i, func(r *ManifestRepo) {
 		r.Bundle, r.Err, r.Retryable = "", err.Error(), retryable
 	})
+}
+
+// Return carries the place id's work back. It packs the place when a repository
+// is neither bundled nor landed, lands each saved bundle in its repository, one
+// repository at a time, and then ends the place when nothing is left to retry.
+// Its result lists each repository, what the place changed outside its
+// repositories (the discards), and what a person must review. A repository
+// whose landing failed with a retryable error keeps the place: Return then
+// returns the partial result with an error naming those repositories, and a
+// later call tries them again. A repository refused for good keeps its bundle
+// and its pins, and its clone too when its commit or its pack failed.
+func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Returned, error) {
+	lp, mf, err := m.place(ctx, id)
+	if err != nil {
+		return agentworkspace.Returned{}, err
+	}
+	if !mf.Made {
+		return agentworkspace.Returned{}, fmt.Errorf("checkout: place %s is not made: its Make did not finish, so there is no work to return", id)
+	}
+	dir, err := m.placeDir(id)
+	if err != nil {
+		return agentworkspace.Returned{}, err
+	}
+	if slices.ContainsFunc(mf.Repos, func(mr ManifestRepo) bool { return !bundled(mr) }) {
+		if err := m.pack(ctx, lp, dir, &mf); err != nil {
+			return agentworkspace.Returned{}, fmt.Errorf("checkout: return %s: %w", id, err)
+		}
+	}
+
+	// Each saved bundle lands, in manifest order. A refusal from an earlier
+	// return stays a refusal, so it is not landed again.
+	var out agentworkspace.Returned
+	lands := make([]Landed, len(mf.Repos))
+	for i, mr := range mf.Repos {
+		if mr.Landed || mr.Bundle == "" || (mr.Err != "" && !mr.Retryable) {
+			continue
+		}
+		landed, err := m.land(ctx, dir, id, &mf, i)
+		if err != nil {
+			return out, fmt.Errorf("checkout: return %s: %w", id, err)
+		}
+		lands[i] = landed
+		out.Review = append(out.Review, landed.Review...)
+		out.Notes = append(out.Notes, landed.Notes...)
+	}
+
+	out.Repos = make([]agentworkspace.ReturnedRepo, len(mf.Repos))
+	var retried []string
+	for i, mr := range mf.Repos {
+		rr := lands[i].Repo
+		rr.Path = relTo(mf.Location, mr.Path)
+		if rr.Head == "" {
+			rr.Head = mr.StartHead
+		}
+		rr.Err, rr.Retryable = mr.Err, mr.Retryable
+		if !isClean(mr) {
+			rr.Clone = mr.Clone
+			if !mr.Retryable {
+				rr.Bundle = mr.Bundle
+			}
+		}
+		out.Repos[i] = rr
+		if mr.Retryable {
+			retried = append(retried, rr.Path)
+		}
+	}
+
+	if mf.OutsideUpper != "" {
+		dl, err := Discards(ctx, mf.OutsideUpper, mf.Location, discardsMax)
+		if err != nil {
+			out.Notes = append(out.Notes, fmt.Sprintf("checkout: the files changed outside the repositories could not all be listed: %v", err))
+		}
+		out.Discards = dl
+	}
+
+	if len(retried) > 0 {
+		return out, fmt.Errorf("checkout: return %s is not finished, and %s can be returned again", id, strings.Join(retried, ", "))
+	}
+
+	// Nothing is left to retry. The container goes first, then the overlays.
+	// A clean repository's pins and clone go; a repository refused for good
+	// keeps its bundle and its pins, and its clone too when its commit or its
+	// pack failed.
+	cctx := context.WithoutCancel(ctx)
+	if err := lp.c.Close(cctx); err != nil {
+		return out, fmt.Errorf("checkout: return %s: end the container: %w", id, err)
+	}
+	var errs []error
+	if err := RemoveOverlays(cctx, m.o.Docker, id, mf.ContainerName, mf.ImageID, filepath.Join(dir, overlaysDir)); err != nil {
+		errs = append(errs, err)
+	}
+	kept := false
+	for _, mr := range mf.Repos {
+		if isClean(mr) {
+			if err := Unpin(cctx, m.o.Git, mr.Path, id); err != nil {
+				errs = append(errs, err)
+			}
+			errs = append(errs, removeTree(mr.Clone))
+			if mr.Bundle != "" {
+				errs = append(errs, removeTree(mr.Bundle))
+			}
+			continue
+		}
+		kept = true
+		if mr.Bundle == "" || strings.HasPrefix(mr.Committed, "failed") {
+			continue
+		}
+		errs = append(errs, removeTree(mr.Clone))
+	}
+	errs = append(errs, removeTree(filepath.Join(dir, scratchDir)))
+	// The bundles directory goes only when every bundle in it was landed.
+	os.Remove(filepath.Join(dir, bundlesDir))
+	if !kept {
+		errs = append(errs, removeTree(dir))
+	}
+	if err := errors.Join(errs...); err != nil {
+		return out, fmt.Errorf("checkout: return %s: %w", id, err)
+	}
+	m.mu.Lock()
+	delete(m.live, id)
+	m.mu.Unlock()
+	if err := lp.lock.Unlock(); err != nil {
+		return out, fmt.Errorf("checkout: return %s: %w", id, err)
+	}
+	return out, nil
+}
+
+// land lands repository i's saved bundle in the person's repository, and records
+// the outcome in mf and in the manifest: Landed when the work landed, else the
+// landing's error and whether another return may get past it. A request Land
+// refuses outright is an error.
+func (m *DockerMaker) land(ctx context.Context, dir, id string, mf *Manifest, i int) (Landed, error) {
+	mr := mf.Repos[i]
+	scratch := filepath.Join(dir, scratchDir, filepath.Base(mr.Clone))
+	if err := os.MkdirAll(scratch, 0o700); err != nil {
+		return Landed{}, fmt.Errorf("checkout: scratch directory: %w", err)
+	}
+	req := LandRequest{
+		Repo:        mr.Path,
+		Bundle:      mr.Bundle,
+		ID:          id,
+		StartHead:   mr.StartHead,
+		StartBranch: mr.StartBranch,
+		StartRefs:   mr.StartRefs,
+		Scratch:     scratch,
+	}
+	if mr.From != "" {
+		req.From = []string{mr.From}
+	}
+	landed, err := Land(ctx, m.o.Git, req)
+	if err != nil {
+		return Landed{}, err
+	}
+	if err := recordRepo(dir, mf, i, func(r *ManifestRepo) {
+		r.Landed = landed.Repo.Err == ""
+		r.Err, r.Retryable = landed.Repo.Err, landed.Repo.Retryable
+	}); err != nil {
+		return landed, err
+	}
+	return landed, nil
+}
+
+// isClean is whether a repository is done: it landed without an error, and its
+// commit step did not fail. Any other repository keeps what it needs.
+func isClean(mr ManifestRepo) bool {
+	return mr.Landed && mr.Err == "" && !strings.HasPrefix(mr.Committed, "failed")
+}
+
+// removeTree removes the file or directory at p. A p that is already gone is not
+// an error.
+func removeTree(p string) error {
+	if err := os.RemoveAll(p); err != nil {
+		return fmt.Errorf("checkout: remove %s: %w", p, err)
+	}
+	return nil
 }
 
 // recordRepo applies update to repository i of mf, in memory and in the

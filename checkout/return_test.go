@@ -284,3 +284,91 @@ func TestPlaceRefusesAnIDThatIsNotTwelveHex(t *testing.T) {
 	}
 }
 
+
+// TestReturnLandsWhatItCanAndKeepsTheRest makes a place over a and b. The
+// agent commits in a, so a's bundle is real and lands. b's refs cannot be read
+// on the first return, which is retryable: that return lands a, keeps the place
+// and its container, and names b. The second return finds b unmoved, and ends
+// the place.
+func TestReturnLandsWhatItCanAndKeepsTheRest(t *testing.T) {
+	f, pd, dir, _, mf := packFixture(t)
+	a, b := mf.Repos[0], mf.Repos[1]
+	id := filepath.Base(dir)
+	g := f.g
+	hostAlternates(t, a)
+	gitRun(t, g, a.Clone, "config", "commit.gpgsign", "false")
+	commit(t, g, a.Clone, "agent.txt", "the agent's work\n")
+	newA := gitRun(t, g, a.Clone, "rev-parse", "HEAD")
+	bundleBytes, err := os.ReadFile(bundleOf(t, g, a, "refs/heads/main"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bReady := false
+	pd.answer = func(joined string, _ io.Reader) (int, string, bool) {
+		switch {
+		case isKill(joined):
+			return 0, "", true
+		case isCommit(joined):
+			return 0, "clean " + a.Path + "\nclean " + b.Path + "\n", true
+		case isRefs(a.Path)(joined):
+			return 0, newA + " refs/heads/main\n", true
+		case isRefs(b.Path)(joined):
+			if !bReady {
+				return 1, "", true
+			}
+			return 0, b.StartHead + " refs/heads/main\n", true
+		case isBeyond(joined):
+			return 0, "1 refs/heads/main\n", true
+		case isBundle(a.Path)(joined):
+			return 0, string(bundleBytes), true
+		}
+		return 0, "", false
+	}
+
+	ctx := context.Background()
+	out, err := f.m.Return(ctx, id)
+	if err == nil || !strings.Contains(err.Error(), "can be returned again") || !strings.Contains(err.Error(), " b") {
+		t.Fatalf("first return error = %v, want the retryable error naming b", err)
+	}
+	if len(out.Repos) != 2 || out.Repos[0].Err != "" || out.Repos[1].Err == "" || !out.Repos[1].Retryable {
+		t.Errorf("first return repos = %+v; want a landed and b retryable", out.Repos)
+	}
+	if n := len(f.docker.find("rm -f -v")); n != 0 {
+		t.Errorf("the container was closed by a return that must be tried again (%d closes)", n)
+	}
+	if f.m.live[id] == nil {
+		t.Error("the place is not held for the next return")
+	}
+	if got := gitRun(t, g, a.Path, "rev-parse", "--verify", "workspace/"+id+"/main"); got != newA {
+		t.Errorf("workspace/%s/main = %s, want the agent's commit %s", id, got, newA)
+	}
+	if got := gitRun(t, g, a.Path, "rev-parse", "main"); got != a.StartHead {
+		t.Errorf("main moved to %s, want its start %s", got, a.StartHead)
+	}
+
+	bReady = true
+	out, err = f.m.Return(ctx, id)
+	if err != nil {
+		t.Fatalf("second return: %v", err)
+	}
+	for _, rr := range out.Repos {
+		if rr.Err != "" {
+			t.Errorf("second return: %s has error %q", rr.Path, rr.Err)
+		}
+	}
+	if n := len(f.docker.find("rm -f -v")); n != 1 {
+		t.Errorf("container closes = %d, want one", n)
+	}
+	if f.m.live[id] != nil {
+		t.Error("the finished place is still held")
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Errorf("the place's state directory is kept after a finished return: %v", err)
+	}
+	for _, r := range []ManifestRepo{a, b} {
+		if pins := gitRun(t, g, r.Path, "for-each-ref", "refs/workspace-pin/"); pins != "" {
+			t.Errorf("pins left in %s: %s", r.Path, pins)
+		}
+	}
+}

@@ -194,8 +194,10 @@ type Repo struct {
 	// Remote is the repository's remote, as the person's repository names
 	// it.
 	Remote string `json:"remote,omitempty"`
-	// Unclonable is the reason the repository could not be cloned. Only an
-	// ignored repository that is unclonable reaches a Made.
+	// Unclonable is the reason the repository is not cloned. It is set for an
+	// unclonable repository, which reaches a Made only when it is ignored, and
+	// for a nested repository that a resume branch's file or link stands in the
+	// way of, which the place leaves out.
 	Unclonable string `json:"unclonable,omitempty"`
 	// ReadOnly is whether an ignored, unclonable repository is bound
 	// read-only.

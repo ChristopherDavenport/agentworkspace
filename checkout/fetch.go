@@ -5,11 +5,23 @@ package checkout
 // its parts. The design is docs/checkout.md, Fetch.
 
 import (
+	"context"
 	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 
+	"github.com/ChristopherDavenport/agentworkspace"
+	"github.com/ChristopherDavenport/agentworkspace/container"
 	"github.com/ChristopherDavenport/agentworkspace/ecosystem"
+	"github.com/ChristopherDavenport/agentworkspace/fetch"
 )
+
+// fetchPrepared is called with each fetch once it is prepared, before its
+// commands run. A test sets it to see what the preparation found.
+var fetchPrepared = func(*fetch.Prepared) {}
 
 // ecosystemNamed is the ecosystem of the maker's config with the name, or nil.
 func (m *DockerMaker) ecosystemNamed(name string) ecosystem.Ecosystem {
@@ -44,4 +56,227 @@ func (m *DockerMaker) fetchHostsFor(names []string) (map[string][]string, error)
 		hosts[n] = slices.Clone(req.Hosts)
 	}
 	return hosts, nil
+}
+
+// fetchSite resolves dir, relative to the location, to the cloned repository
+// that holds it: the one whose path is the longest that contains it. ok is false
+// when no clone holds it: it lies in no repository, in an unclonable one, or in
+// a directory the repository ignores (an overlay). rel is the directory relative
+// to the repository's top, slash-separated, "." for the top itself.
+func fetchSite(mf Manifest, dir string) (repo ManifestRepo, rel string, ok bool) {
+	abs := filepath.Join(mf.Location, dir)
+	best := -1
+	for i, r := range mf.Repos {
+		if r.Clone == "" || !contains(r.Path, abs) {
+			continue
+		}
+		if best < 0 || len(r.Path) > len(mf.Repos[best].Path) {
+			best = i
+		}
+	}
+	if best < 0 {
+		return ManifestRepo{}, "", false
+	}
+	repo = mf.Repos[best]
+	for _, u := range mf.Unclonable {
+		if len(u) > len(repo.Path) && contains(u, abs) {
+			return ManifestRepo{}, "", false
+		}
+	}
+	for _, ign := range mf.Ignored {
+		ia := filepath.Join(mf.Location, ign)
+		if contains(ia, abs) && contains(repo.Path, ia) {
+			return ManifestRepo{}, "", false
+		}
+	}
+	return repo, filepath.ToSlash(relTo(repo.Path, abs)), true
+}
+
+// fetchHead reads a repository's files at its start head from the person's
+// repository, with host git: the content a file had when the place started, not
+// what the clone holds now. A file the start head does not hold as a regular
+// file is not ok. Host git never runs in the clone.
+func fetchHead(ctx context.Context, g *Git, repo ManifestRepo) fetch.Head {
+	return func(rel string) ([]byte, bool, error) {
+		if repo.StartHead == "" {
+			return nil, false, nil
+		}
+		listed, err := g.Run(ctx, repo.Path, "ls-tree", "-z", repo.StartHead, "--", rel)
+		if err != nil {
+			return nil, false, err
+		}
+		entry, _, _ := strings.Cut(string(listed), "\x00")
+		meta, _, found := strings.Cut(entry, "\t")
+		if !found {
+			return nil, false, nil
+		}
+		fields := strings.Fields(meta)
+		if len(fields) != 3 || fields[1] != "blob" {
+			return nil, false, nil
+		}
+		content, err := g.Run(ctx, repo.Path, "cat-file", "blob", fields[2])
+		if err != nil {
+			return nil, false, err
+		}
+		return content, true, nil
+	}
+}
+
+// fetchRunner is the runner a fetch's commands run in: the maker's FetchRunner,
+// or, when it names none, a container runner over the docker seam in the place's
+// image, runtime, user, limits and temporary filesystems, reaching the fetch's
+// hosts through the maker's FetchProxy. lockDir is the resolved lock directory.
+func (m *DockerMaker) fetchRunner(mf Manifest, lockDir string) fetch.Runner {
+	if m.o.FetchRunner != nil {
+		return m.o.FetchRunner
+	}
+	return container.FetchRunner{
+		Config: container.Config{
+			Image:   mf.ImageID,
+			Runtime: container.Runtime(mf.Runtime),
+			User:    mf.User,
+			Env:     placeEnv(m.o.Env),
+			Tmpfs:   containerTmpfs(mf.Tmpfs),
+			Limits: container.Limits{
+				CPUs:        mf.Limits.CPUs,
+				MemoryBytes: mf.Limits.MemoryBytes,
+				PIDs:        int64(mf.Limits.PIDs),
+			},
+			Proxy: m.o.FetchProxy,
+		},
+		Options: []container.Option{container.WithDocker(m.o.Docker), container.WithLockDir(lockDir)},
+	}
+}
+
+// offlineEnv is eco's offline variables as NAME=value entries, sorted by name,
+// with the place's home directory expanded into each value.
+func offlineEnv(eco ecosystem.Ecosystem) ([]string, error) {
+	off := eco.Offline()
+	var env []string
+	for _, k := range slices.Sorted(maps.Keys(off)) {
+		v, err := ecosystem.ExpandHome(off[k], placeHome)
+		if err != nil {
+			return nil, fmt.Errorf("offline variable %s: %w", k, err)
+		}
+		env = append(env, k+"="+v)
+	}
+	return env, nil
+}
+
+// tailBytes is the last fetch.MaxOutput bytes of s.
+func tailBytes(s string) string {
+	if len(s) > fetch.MaxOutput {
+		return s[len(s)-fetch.MaxOutput:]
+	}
+	return s
+}
+
+// fetchInto runs eco's fetch for the directory rel of repo, a repository the
+// place holds a clone of, and brings what it changed into that clone. The
+// request is the ecosystem's, built for rel with add; its preparation reads the
+// clone and the person's repository at the start head; its commands run in the
+// fetch's runner, and the files it changed come back into the clone all or
+// nothing. Then the ecosystem's after-fetch steps run in the place, from rel,
+// when the fetch landed. A refusal of the request, of its preparation or of a
+// command is a result; an error is one the runner or the maker could not meet.
+// The caller holds the place's turn and the place lp.
+func (m *DockerMaker) fetchInto(ctx context.Context, id string, lp *livePlace, mf Manifest, eco ecosystem.Ecosystem, repo ManifestRepo, rel string, add []string) (agentworkspace.FetchResult, error) {
+	dir, err := m.placeDir(id)
+	if err != nil {
+		return agentworkspace.FetchResult{}, err
+	}
+	fr, err := eco.Dependencies(rel, add)
+	if err != nil {
+		return agentworkspace.FetchResult{Failed: err.Error()}, nil
+	}
+	lockDir, err := resolvedDir(m.o.LockDir)
+	if err != nil {
+		return agentworkspace.FetchResult{}, err
+	}
+
+	// The work directory is the fetch's input and staging, made empty under the
+	// place's scratch directory. It is removed unless the fetch named caches: a
+	// staged cache stays there for the step that brings caches into the place.
+	scratch := filepath.Join(dir, scratchDir)
+	if err := os.MkdirAll(scratch, 0o700); err != nil {
+		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: fetch in place %s: %w", id, err)
+	}
+	work, err := os.MkdirTemp(scratch, "fetch-")
+	if err != nil {
+		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: fetch in place %s: %w", id, err)
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			os.RemoveAll(work)
+		}
+	}()
+
+	root, err := os.OpenRoot(repo.Clone)
+	if err != nil {
+		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: fetch in place %s: the clone: %w", id, err)
+	}
+	defer root.Close()
+	p, err := fetch.Prepare(root, fr, fetchHead(ctx, m.o.Git, repo), work, fetch.Options{})
+	if err != nil {
+		return agentworkspace.FetchResult{Failed: "the fetch is refused: " + err.Error()}, nil
+	}
+	fetchPrepared(p)
+
+	// The runner's own error is the maker's; a command that fails is a result.
+	runner := m.fetchRunner(mf, lockDir)
+	var runErr error
+	run := fetch.RunnerFunc(func(ctx context.Context, job fetch.Job) (fetch.Result, error) {
+		res, err := runner.Run(ctx, job)
+		runErr = err
+		return res, err
+	})
+	out, err := fetch.Fetch(ctx, p, run, repo.Clone)
+	if runErr != nil {
+		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: fetch in place %s: %w", id, runErr)
+	}
+	keep = len(fr.Caches) > 0
+
+	res := agentworkspace.FetchResult{Ran: true, Exit: out.Run.Exit, Output: out.Run.Output}
+	switch {
+	case out.Run.Failed != "":
+		res.Failed = fmt.Sprintf("%s exited %d", out.Run.Failed, out.Run.Exit)
+		return res, nil
+	case err != nil:
+		res.Failed = err.Error()
+		return res, nil
+	}
+	rp := relTo(mf.Location, repo.Path)
+	for _, b := range out.Brought {
+		res.Files = append(res.Files, filepath.Join(rp, filepath.FromSlash(b.Path)))
+	}
+
+	steps := eco.AfterFetch()
+	if len(steps) == 0 {
+		return res, nil
+	}
+	env, err := offlineEnv(eco)
+	if err != nil {
+		res.Failed = "after-fetch: " + err.Error()
+		return res, nil
+	}
+	for _, cmd := range steps {
+		if len(cmd) == 0 {
+			res.Failed = "after-fetch: an empty command"
+			return res, nil
+		}
+		argv := append([]string{"/bin/sh", "-c", placePath + `exec "$@"`, "sh"}, cmd...)
+		so, se, exit, xerr := lp.c.Exec(ctx, argv, env, filepath.Join(repo.Path, rel), nil)
+		if xerr != nil || exit != 0 {
+			detail := fmt.Sprintf("exited %d", exit)
+			if xerr != nil {
+				detail = xerr.Error()
+			}
+			res.Failed = fmt.Sprintf("after-fetch %s: %s", strings.Join(cmd, " "), detail)
+			res.Exit = exit
+			res.Output = tailBytes(string(so) + string(se))
+			return res, nil
+		}
+	}
+	return res, nil
 }

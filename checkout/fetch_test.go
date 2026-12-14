@@ -2,13 +2,157 @@ package checkout
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
+	"github.com/ChristopherDavenport/agentworkspace"
 	"github.com/ChristopherDavenport/agentworkspace/ecosystem"
 	"github.com/ChristopherDavenport/agentworkspace/fetch"
 )
+
+// noFetch is a runner that writes nothing and reports that its commands ran.
+// Its calls are counted in *calls.
+func noFetch(calls *int) fetch.Runner {
+	return fetch.RunnerFunc(func(ctx context.Context, job fetch.Job) (fetch.Result, error) {
+		*calls++
+		return fetch.Result{Ran: len(job.Commands)}, nil
+	})
+}
+
+// makeWithEcosystem makes a place over the fixture's folder that names eco, and
+// returns its id.
+func makeWithEcosystem(t *testing.T, f *dockerFixture, eco string) string {
+	t.Helper()
+	req := makeRequest(f.ws)
+	req.Ecosystems = []string{eco}
+	made, err := f.m.Make(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return made.ID
+}
+
+// TestDockerFetchBringsAGoSumChange has the go fetch change go.sum in the place's
+// copy: the change comes back into the clone, and Files names it relative to the
+// location, as the repository's path joined with the file's.
+func TestDockerFetchBringsAGoSumChange(t *testing.T) {
+	runner := fetch.RunnerFunc(func(ctx context.Context, job fetch.Job) (fetch.Result, error) {
+		writeFile(t, filepath.Join(job.Input, "go.sum"), "fetched\n")
+		return fetch.Result{Ran: len(job.Commands)}, nil
+	})
+	f := fetchFixture(t, runner, "go")
+	commit(t, f.g, filepath.Join(f.ws, "a"), "go.sum", "start\n")
+	id := makeWithEcosystem(t, f, "go")
+
+	res, err := f.m.Fetch(context.Background(), id, agentworkspace.FetchRequest{Ecosystem: "go", Dir: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Ran || res.Failed != "" || !slices.Equal(res.Files, []string{"a/go.sum"}) {
+		t.Fatalf("Fetch = %+v, want ran, nothing failed, and a/go.sum brought", res)
+	}
+	got, err := os.ReadFile(filepath.Join(cloneOf(t, f.state, "a"), "go.sum"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "fetched\n" {
+		t.Errorf("the clone's go.sum = %q, want the fetched content", got)
+	}
+}
+
+// TestDockerFetchReadsTheStartHead changes the clone's go.sum after the place
+// started. The fetch's preparation compares the place's copy with the file at the
+// repository's start head, read from the person's repository, so the difference
+// is the start's content against the clone's, not the clone against itself.
+func TestDockerFetchReadsTheStartHead(t *testing.T) {
+	var prepared *fetch.Prepared
+	old := fetchPrepared
+	fetchPrepared = func(p *fetch.Prepared) { prepared = p }
+	t.Cleanup(func() { fetchPrepared = old })
+
+	var calls int
+	f := fetchFixture(t, noFetch(&calls), "go")
+	commit(t, f.g, filepath.Join(f.ws, "a"), "go.sum", "start\n")
+	id := makeWithEcosystem(t, f, "go")
+	writeFile(t, filepath.Join(cloneOf(t, f.state, "a"), "go.sum"), "agent edit\n")
+
+	if _, err := f.m.Fetch(context.Background(), id, agentworkspace.FetchRequest{Ecosystem: "go", Dir: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	if prepared == nil {
+		t.Fatal("the fetch was not prepared")
+	}
+	var found bool
+	for _, d := range prepared.Diffs {
+		if d.Path == "go.sum" {
+			found = true
+			if d.Changed == 0 {
+				t.Errorf("go.sum differs from its start content by %d lines, want a change", d.Changed)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("the preparation has no diff for go.sum")
+	}
+}
+
+// TestDockerFetchRefusesADirOutsideAClone asks for directories no clone holds: the
+// location itself, a directory of a repository that the repository ignores (an
+// overlay), and one under it. Each is a result that did not land, with no error,
+// and the fetch's commands never run.
+func TestDockerFetchRefusesADirOutsideAClone(t *testing.T) {
+	var calls int
+	f := fetchFixture(t, noFetch(&calls), "go")
+	id := makeWithEcosystem(t, f, "go")
+	if err := UpdateManifest(onlyPlace(t, f.state), func(mf *Manifest) { mf.Ignored = []string{"a/build"} }); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"", "a/build", "a/build/x", "nowhere"} {
+		res, err := f.m.Fetch(context.Background(), id, agentworkspace.FetchRequest{Ecosystem: "go", Dir: dir})
+		if err != nil {
+			t.Errorf("Fetch of %q = error %v, want a result", dir, err)
+			continue
+		}
+		shown := dir
+		if shown == "" {
+			shown = "."
+		}
+		if res.Ran || res.Failed != shown+" is not in a cloned repository" {
+			t.Errorf("Fetch of %q = %+v, want it refused as not in a cloned repository", dir, res)
+		}
+	}
+	if calls != 0 {
+		t.Errorf("the fetch ran %d times, want none", calls)
+	}
+}
+
+// TestDockerFetchRunsAfterFetchInThePlace has the npm ecosystem's after-fetch
+// step fail in the place: the fetch ran and brought nothing wrong, so Ran is set,
+// and Failed names the step and carries its output.
+func TestDockerFetchRunsAfterFetchInThePlace(t *testing.T) {
+	var calls int
+	f := fetchFixture(t, noFetch(&calls), "npm")
+	f.docker.rules = append([]fakeRule{{has: "npm install --offline", exit: 1, out: "ERR boom\n"}}, f.docker.rules...)
+	id := makeWithEcosystem(t, f, "npm")
+
+	res, err := f.m.Fetch(context.Background(), id, agentworkspace.FetchRequest{Ecosystem: "npm", Dir: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Ran || !strings.Contains(res.Failed, "after-fetch npm install --offline") || !strings.Contains(res.Failed, "exited 1") {
+		t.Errorf("Fetch = %+v, want ran, and the after-fetch step named as failed", res)
+	}
+	if !strings.Contains(res.Output, "ERR boom") {
+		t.Errorf("Output = %q, want the step's output", res.Output)
+	}
+	requireCalls(t, f.docker, "npm install --offline", true)
+	if calls != 1 {
+		t.Errorf("the fetch's commands ran %d times, want once", calls)
+	}
+}
 
 // fetchFixture is a dockerFixture over the repositories a and b, whose maker
 // holds the shipped ecosystems named, and whose fetch runs through runner (nil

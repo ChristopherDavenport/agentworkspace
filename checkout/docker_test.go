@@ -3,7 +3,9 @@ package checkout
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -319,6 +321,43 @@ func TestMakeResumesFromABranch(t *testing.T) {
 	}
 	if !slices.Contains(made.Notes, "a: starts from feature") {
 		t.Errorf("notes = %v, want a note that a starts from feature", made.Notes)
+	}
+}
+
+// TestSleepScriptOverAFakeProc runs sleepScript over a fake /proc. It prints
+// the one sleep whose parent is PID 1, and exits 0 when the last process in the
+// listing is not a sleep, which an exit status of 1 would make a failure.
+func TestSleepScriptOverAFakeProc(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skipf("sh is not available: %v", err)
+	}
+	type proc struct{ pid, comm, ppid string }
+	for _, tc := range []struct {
+		name  string
+		procs []proc
+		want  string
+	}{
+		{"one sleep under PID 1, the last process not one", []proc{{"4242", "sleep", "1"}, {"4243", "sleep", "4242"}, {"5", "sh", "1"}}, "4242\n"},
+		{"no sleep under PID 1", []proc{{"4243", "sleep", "4242"}, {"5", "sh", "1"}}, ""},
+		{"two sleeps under PID 1", []proc{{"4242", "sleep", "1"}, {"4243", "sleep", "1"}, {"5", "sh", "1"}}, "4242\n4243\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := t.TempDir()
+			for _, p := range tc.procs {
+				dir := filepath.Join(fake, p.pid)
+				writeFile(t, filepath.Join(dir, "comm"), p.comm+"\n")
+				writeFile(t, filepath.Join(dir, "stat"), fmt.Sprintf("%s (%s) S %s 0 0 0\n", p.pid, p.comm, p.ppid))
+			}
+			script := strings.ReplaceAll(sleepScript, "/proc", fake)
+			out, err := exec.Command(sh, "-c", script).Output()
+			if err != nil {
+				t.Fatalf("sleepScript over %s: %v", fake, err)
+			}
+			if string(out) != tc.want {
+				t.Errorf("sleepScript printed %q, want %q", out, tc.want)
+			}
+		})
 	}
 }
 

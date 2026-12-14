@@ -632,6 +632,46 @@ func TestMakeExcludesWhatItCopiesAndOverlaysInTheClone(t *testing.T) {
 	}
 }
 
+// TestMakeSkipsWhatTheStartTracks resumes from a branch that tracks .env, which
+// the person's tree ignores, and a file cfg and a file build where the person's
+// tree holds an ignored file under a directory of that name. Make must not
+// fail: the start's .env is kept, with a note, the ignored file under cfg is
+// not copied and the ignored directory build is not overlaid, each with a note.
+func TestMakeSkipsWhatTheStartTracks(t *testing.T) {
+	f := newDockerFixture(t)
+	a := filepath.Join(f.ws, "a")
+	gitRun(t, f.g, a, "branch", "feature")
+	gitRun(t, f.g, a, "checkout", "--quiet", "feature")
+	commit(t, f.g, a, ".env", "branch\n")
+	commit(t, f.g, a, "cfg", "a file on the start\n")
+	commit(t, f.g, a, "build", "a file on the start\n")
+	gitRun(t, f.g, a, "checkout", "--quiet", "main")
+	commit(t, f.g, a, ".gitignore", ".env\ncfg/local.yml\nbuild/\n")
+	writeFile(t, filepath.Join(a, ".env"), "person\n")
+	writeFile(t, filepath.Join(a, "cfg", "local.yml"), "person\n")
+	writeFile(t, filepath.Join(a, "build", "out.txt"), "person\n")
+
+	req := makeRequest(f.ws)
+	req.From = []agentworkspace.ResumeFrom{{Path: "a", Branch: "feature"}}
+	made, err := f.m.Make(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Make over a start that tracks what the person ignores: %v", err)
+	}
+	for _, want := range []string{
+		"a/.env: tracked on the resume branch, not copied",
+		"a/cfg/local.yml: a/cfg is a file or link in the place's start, so it is not copied",
+		"a/build: a/build is a file or link in the place's start, so it is not overlaid",
+	} {
+		if !slices.ContainsFunc(made.Notes, func(n string) bool { return strings.Contains(n, want) }) {
+			t.Errorf("notes = %v, want one with %q", made.Notes, want)
+		}
+	}
+	got, err := os.ReadFile(filepath.Join(cloneOf(t, f.state, "a"), ".env"))
+	if err != nil || string(got) != "branch\n" {
+		t.Errorf("the clone's .env = %q, %v; want the start's content", got, err)
+	}
+}
+
 // TestMakeGivesThePlaceAWritableTmpAndHome checks that the docker command runs
 // the place with a 1 GiB /tmp and a 512 MiB home, both 1777 and exec, and with
 // HOME set to the home; that the manifest records both mounts; and that a HOME

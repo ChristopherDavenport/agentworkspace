@@ -195,6 +195,26 @@ func buildGitDir(ctx context.Context, g *Git, work, dst, placeDir, placeID strin
 	}, nil
 }
 
+// FinishForPlace makes dst's alternates name the place's paths: each of the
+// object directories objects, which dst borrows, is written as places gives it
+// (the ObjectsMount slot the place mounts it at). It is the last host step
+// before a place starts. After it, dst names paths only the place sees, so host
+// git must not run over dst again. A directory objects names that places does
+// not give a path is an error, and nothing is written. Callers give each git
+// directory of a place (the owner's, and each submodule's under modules/) its
+// own call with the same places.
+func FinishForPlace(dst string, objects []string, places map[string]string) error {
+	paths := make([]string, 0, len(objects))
+	for _, o := range objects {
+		p, ok := places[o]
+		if !ok {
+			return fmt.Errorf("checkout: the place's git directory %s borrows %s, which the place does not mount", dst, o)
+		}
+		paths = append(paths, p)
+	}
+	return os.WriteFile(filepath.Join(dst, "objects", "info", "alternates"), []byte(strings.Join(paths, "\n")+"\n"), 0o600)
+}
+
 // writePlaceConfig writes dst's config from nothing: the repository's format,
 // bare=false, hooks and fsmonitor off, the person's core.filemode and identity
 // when set, and excludesFile when it is not "". Nothing else of the person's

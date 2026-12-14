@@ -8,6 +8,56 @@ import (
 	"testing"
 )
 
+// TestFinishForPlaceNamesTheSlots: after BuildPlaceGitDir the alternates name
+// the person's object directory; FinishForPlace rewrites them to the place's
+// paths, one line per directory in order, and refuses a directory the place
+// does not mount, writing nothing.
+func TestFinishForPlaceNamesTheSlots(t *testing.T) {
+	g := rwGit(t)
+	ctx := context.Background()
+	person := filepath.Join(t.TempDir(), "person")
+	newRepo(t, g, person)
+	dst := emptyPlaceDir(t)
+	pg, err := BuildPlaceGitDir(ctx, g, person, dst, "p7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	alt := filepath.Join(dst, "objects", "info", "alternates")
+	other := "/elsewhere/objects"
+	for _, tc := range []struct {
+		name    string
+		objects []string
+		places  map[string]string
+		want    string
+		wantErr bool
+	}{
+		{name: "the person's objects at slot 0", objects: pg.Alternates,
+			places: map[string]string{pg.Alternates[0]: "/checkout/objects/0"}, want: "/checkout/objects/0\n"},
+		{name: "two directories in order", objects: []string{pg.Alternates[0], other},
+			places: map[string]string{pg.Alternates[0]: "/checkout/objects/0", other: "/checkout/objects/1"},
+			want:   "/checkout/objects/0\n/checkout/objects/1\n"},
+		{name: "a directory with no place", objects: []string{pg.Alternates[0], other},
+			places: map[string]string{pg.Alternates[0]: "/checkout/objects/0"}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := fileText(t, alt)
+			err := FinishForPlace(dst, tc.objects, tc.places)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("FinishForPlace = %v, want error %v", err, tc.wantErr)
+			}
+			if tc.wantErr {
+				if got := fileText(t, alt); got != before {
+					t.Errorf("alternates changed on refusal: %q", got)
+				}
+				return
+			}
+			if got := fileText(t, alt); got != tc.want {
+				t.Errorf("alternates = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // emptyPlaceDir makes an empty place git directory under a new temporary
 // directory, as the maker's state holds one.
 func emptyPlaceDir(t *testing.T) string {

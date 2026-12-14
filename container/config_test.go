@@ -2,6 +2,7 @@ package container
 
 import (
 	"math"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -25,7 +26,7 @@ func typical() Config {
 			{Source: "/srv/ref", Target: "/ref", ReadOnly: true},
 			{Source: "gocache", Target: "/home/box/.cache", Volume: true, Role: workspace.RoleCache},
 		},
-		Tmpfs:   []string{"/tmp", "/home/box"},
+		Tmpfs:   []Tmpfs{{Path: "/tmp"}, {Path: "/home/box"}},
 		Network: Network{Mode: NetworkNone},
 		Limits:  Limits{CPUs: 1.5, MemoryBytes: 2147483648, PIDs: 256},
 		Labels:  map[string]string{"dax.place": "project", "a": "b"},
@@ -75,8 +76,12 @@ func TestValidate(t *testing.T) {
 		{name: "env with a bad name", change: func(c *Config) { c.Env = []string{"1BAD=x"} }, want: `environment entry "1BAD=x" is not NAME=value`},
 		{name: "env with no name", change: func(c *Config) { c.Env = []string{"=x"} }, want: `environment entry "=x" is not NAME=value`},
 		{name: "env value with an equals sign", change: func(c *Config) { c.Env = []string{"A=b=c"} }},
-		{name: "tmpfs relative", change: func(c *Config) { c.Tmpfs = []string{"tmp"} }, want: `tmpfs "tmp" is not`},
-		{name: "tmpfs with a colon", change: func(c *Config) { c.Tmpfs = []string{"/a:b"} }, want: `tmpfs "/a:b" is not`},
+		{name: "tmpfs relative", change: func(c *Config) { c.Tmpfs = []Tmpfs{{Path: "tmp"}} }, want: `tmpfs "tmp" is not`},
+		{name: "tmpfs with a colon", change: func(c *Config) { c.Tmpfs = []Tmpfs{{Path: "/a:b"}} }, want: `tmpfs "/a:b" is not`},
+		{name: "tmpfs with a size", change: func(c *Config) { c.Tmpfs[0].SizeBytes = 1 << 20 }},
+		{name: "tmpfs with a negative size", change: func(c *Config) { c.Tmpfs[0].SizeBytes = -1 }, want: `tmpfs "/tmp": size -1 bytes is negative`},
+		{name: "tmpfs with a sticky mode", change: func(c *Config) { c.Tmpfs[0].Mode = os.ModeSticky | 0o700 }},
+		{name: "tmpfs with a directory bit", change: func(c *Config) { c.Tmpfs[0].Mode = os.ModeDir | 0o755 }, want: `tmpfs "/tmp": mode d`},
 		{name: "mount target relative", change: func(c *Config) { c.Mounts[0].Target = "work" }, want: `mount target "work" is not`},
 		{name: "mount target with a comma", change: func(c *Config) { c.Mounts[0].Target = "/a,b" }, want: `mount target "/a,b" is not`},
 		{name: "mount with no source", change: func(c *Config) { c.Mounts[0].Source = "" }, want: `mount "/work" has no source`},
@@ -93,8 +98,8 @@ func TestValidate(t *testing.T) {
 		{name: "bind source with a quote", change: func(c *Config) { c.Mounts[0].Source = `/a"b` }, want: `source "/a\"b" is not an absolute host path`},
 		{name: "mount target with a quote", change: func(c *Config) { c.Mounts[0].Target = `/a"b` }, want: `mount target "/a\"b" is not`},
 		{name: "two mounts at one target", change: func(c *Config) { c.Mounts[1].Target = "/work" }, want: `container path "/work" is given twice`},
-		{name: "a mount and a tmpfs at one path", change: func(c *Config) { c.Tmpfs = []string{"/work"} }, want: `container path "/work" is given twice`},
-		{name: "a tmpfs with a quote", change: func(c *Config) { c.Tmpfs = []string{`/a"b`} }, want: `tmpfs "/a\"b" is not`},
+		{name: "a mount and a tmpfs at one path", change: func(c *Config) { c.Tmpfs = []Tmpfs{{Path: "/work"}} }, want: `container path "/work" is given twice`},
+		{name: "a tmpfs with a quote", change: func(c *Config) { c.Tmpfs = []Tmpfs{{Path: `/a"b`}} }, want: `tmpfs "/a\"b" is not`},
 		{name: "workdir with a quote", change: func(c *Config) { c.WorkDir = `/a"b` }, want: `workdir "/a\"b" is not`},
 		{name: "mount role tmp", change: func(c *Config) { c.Mounts[0].Role = workspace.RoleTmp }, want: `role "tmp" is not project, cache or state`},
 		{name: "mount role bogus", change: func(c *Config) { c.Mounts[0].Role = "bogus" }, want: `role "bogus" is not`},

@@ -62,6 +62,21 @@ type Mount struct {
 	Role workspace.MountRole
 }
 
+// Tmpfs is a writable memory mount in the container, with exec allowed.
+type Tmpfs struct {
+	// Path is where the mount is in the container: an absolute, clean
+	// path.
+	Path string
+	// SizeBytes caps the mount's size, in bytes. Zero leaves docker's
+	// default, which is no cap of its own; the container's memory limit
+	// still holds.
+	SizeBytes int64
+	// Mode is the mount's permission bits, with os.ModeSticky for the
+	// sticky bit. Zero means 01777, as /tmp has. Validate refuses any bit
+	// beyond the permissions and the sticky bit.
+	Mode os.FileMode
+}
+
 // Limits are a container's resource limits. Each must be positive: a
 // container with no limit is not one this package makes.
 type Limits struct {
@@ -97,9 +112,8 @@ type Config struct {
 	Env []string
 	// Mounts are the host paths and volumes mounted in the container.
 	Mounts []Mount
-	// Tmpfs are the absolute paths of writable memory mounts, each with
-	// exec allowed.
-	Tmpfs []string
+	// Tmpfs are the writable memory mounts, each with exec allowed.
+	Tmpfs []Tmpfs
 	// Network is the container's network.
 	Network Network
 	// Limits are the container's resource limits.
@@ -197,10 +211,16 @@ func (c Config) Validate() error {
 	// two of them at one path are refused.
 	var targets []string
 	for _, t := range c.Tmpfs {
-		if !containerPath(t) {
-			bad("tmpfs %q is not an absolute, clean path without ':', ',' or quotes", t)
+		if !containerPath(t.Path) {
+			bad("tmpfs %q is not an absolute, clean path without ':', ',' or quotes", t.Path)
 		}
-		targets = append(targets, t)
+		if t.SizeBytes < 0 {
+			bad("tmpfs %q: size %d bytes is negative", t.Path, t.SizeBytes)
+		}
+		if t.Mode&^(os.ModePerm|os.ModeSticky) != 0 {
+			bad("tmpfs %q: mode %v has bits beyond the permissions and the sticky bit", t.Path, t.Mode)
+		}
+		targets = append(targets, t.Path)
 	}
 
 	for _, m := range c.Mounts {
@@ -338,7 +358,7 @@ func (c Config) Place() workspace.Place {
 		files.Mounts = append(files.Mounts, workspace.Mount{Path: m.Target, Access: access, Role: role})
 	}
 	for _, t := range c.Tmpfs {
-		files.Mounts = append(files.Mounts, workspace.Mount{Path: t, Access: workspace.AccessRW, Role: workspace.RoleTmp})
+		files.Mounts = append(files.Mounts, workspace.Mount{Path: t.Path, Access: workspace.AccessRW, Role: workspace.RoleTmp})
 	}
 	return workspace.Place{
 		Isolation: &workspace.Isolation{Source: workspace.SourceMade, Runtime: c.Runtime.place(), User: c.User},

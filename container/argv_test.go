@@ -1,6 +1,7 @@
 package container
 
 import (
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -41,18 +42,19 @@ func TestRunArgs(t *testing.T) {
 		"--label", "a=b", "--label", "dax.place=project",
 		"--runtime", "runsc", "--user", "1000:1000",
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
-		"--tmpfs", "/tmp:exec", "--tmpfs", "/home/box:exec",
+		"--log-driver", "none",
+		"--tmpfs", "/tmp:exec,mode=1777", "--tmpfs", "/home/box:exec,mode=1777",
 		"-e", "HOME=/home/box", "-e", "GOFLAGS=-mod=readonly",
 		"--memory", "2147483648", "--memory-swap", "2147483648",
 		"--cpus", "1.5", "--pids-limit", "256",
 		"--network", "none",
-		"-v", "/srv/project:/work",
-		"-v", "/srv/ref:/ref:ro",
-		"--mount", "type=volume,src=gocache,dst=/home/box/.cache",
+		"--mount", "type=bind,src=/srv/project,dst=/work",
+		"--mount", "type=bind,src=/srv/ref,dst=/ref,readonly",
+		"--mount", "type=volume,src=gocache,dst=/home/box/.cache,volume-nocopy",
 		"-w", "/work",
 		"--ulimit", "nproc=256:256",
 		"--label", configLabel + "=" + typical().configHash(),
-		"example.com/tools:1.2", "sleep", "infinity",
+		"--entrypoint", "sleep", "example.com/tools:1.2", "infinity",
 	}
 	argvEqual(t, built(t)(typical().RunArgs()), want)
 
@@ -70,20 +72,31 @@ func TestOneShotArgs(t *testing.T) {
 		"--label", "a=b", "--label", "dax.place=project",
 		"--runtime", "runsc", "--user", "1000:1000",
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
-		"--tmpfs", "/tmp:exec", "--tmpfs", "/home/box:exec",
+		"--log-driver", "none",
+		"--tmpfs", "/tmp:exec,mode=1777", "--tmpfs", "/home/box:exec,mode=1777",
 		"-e", "HOME=/home/box", "-e", "GOFLAGS=-mod=readonly",
 		"--memory", "2147483648", "--memory-swap", "2147483648",
 		"--cpus", "1.5", "--pids-limit", "256",
 		"--network", "none",
-		"-v", "/srv/project:/work",
-		"-v", "/srv/ref:/ref:ro",
-		"--mount", "type=volume,src=gocache,dst=/home/box/.cache",
+		"--mount", "type=bind,src=/srv/project,dst=/work",
+		"--mount", "type=bind,src=/srv/ref,dst=/ref,readonly",
+		"--mount", "type=volume,src=gocache,dst=/home/box/.cache,volume-nocopy",
 		"-w", "/work",
 		"--ulimit", "nproc=256:256",
 		"--label", configLabel + "=" + typical().configHash(),
-		"example.com/tools:1.2", "go", "version",
+		"--entrypoint", "go", "example.com/tools:1.2", "version",
 	}
 	argvEqual(t, built(t)(typical().OneShotArgs([]string{"go", "version"})), want)
+
+	// argv[0] is the entrypoint alone; the rest are its arguments, which
+	// docker takes after the image.
+	got := built(t)(typical().OneShotArgs([]string{"sh", "-c", "--", "echo hi"}))
+	if i := slices.Index(got, "example.com/tools:1.2"); i < 0 || !slices.Equal(got[i:], []string{"example.com/tools:1.2", "-c", "--", "echo hi"}) {
+		t.Fatalf("the image and its arguments are %q", got)
+	}
+	if flagValue(got, "--entrypoint") != "sh" {
+		t.Fatalf("--entrypoint = %q, want sh", flagValue(got, "--entrypoint"))
+	}
 
 	for name, argv := range map[string][]string{"no argv": nil, "empty first word": {""}} {
 		if _, err := typical().OneShotArgs(argv); err == nil {
@@ -189,14 +202,82 @@ func TestMountFlags(t *testing.T) {
 		mount Mount
 		want  []string
 	}{
-		{"bind read-write", Mount{Source: "/a", Target: "/b"}, []string{"-v", "/a:/b"}},
-		{"bind read-only", Mount{Source: "/a", Target: "/b", ReadOnly: true}, []string{"-v", "/a:/b:ro"}},
-		{"volume read-write", Mount{Source: "v", Target: "/b", Volume: true}, []string{"--mount", "type=volume,src=v,dst=/b"}},
-		{"volume read-only", Mount{Source: "v", Target: "/b", Volume: true, ReadOnly: true}, []string{"--mount", "type=volume,src=v,dst=/b,readonly"}},
+		{"bind read-write", Mount{Source: "/a", Target: "/b"}, []string{"--mount", "type=bind,src=/a,dst=/b"}},
+		{"bind read-only", Mount{Source: "/a", Target: "/b", ReadOnly: true}, []string{"--mount", "type=bind,src=/a,dst=/b,readonly"}},
+		{"volume read-write", Mount{Source: "v", Target: "/b", Volume: true}, []string{"--mount", "type=volume,src=v,dst=/b,volume-nocopy"}},
+		{"volume read-only", Mount{Source: "v", Target: "/b", Volume: true, ReadOnly: true}, []string{"--mount", "type=volume,src=v,dst=/b,volume-nocopy,readonly"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			argvEqual(t, tt.mount.flags(), tt.want)
+		})
+	}
+}
+
+// TestTmpfsFlag pins the --tmpfs value: exec, the mode (1777 when none is
+// given, the sticky bit kept), and the size when one is set.
+func TestTmpfsFlag(t *testing.T) {
+	tests := []struct {
+		name  string
+		tmpfs Tmpfs
+		want  string
+	}{
+		{"zero mode is 01777", Tmpfs{Path: "/tmp"}, "/tmp:exec,mode=1777"},
+		{"a mode with the sticky bit", Tmpfs{Path: "/t", Mode: os.ModeSticky | 0o700}, "/t:exec,mode=1700"},
+		{"a mode without the sticky bit", Tmpfs{Path: "/t", Mode: 0o755}, "/t:exec,mode=755"},
+		{"a size", Tmpfs{Path: "/t", SizeBytes: 1 << 20}, "/t:exec,mode=1777,size=1048576"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.tmpfs.flag(); got != tt.want {
+				t.Fatalf("flag() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestKataAnnotations pins the sizing a Kata container's VM takes from its
+// annotations: the vCPUs are the CPUs rounded up (at least one) and the
+// memory is the limit in MiB (at least one). The other runtimes get none.
+func TestKataAnnotations(t *testing.T) {
+	const vcpus = "io.katacontainers.config.hypervisor.default_vcpus="
+	const mem = "io.katacontainers.config.hypervisor.default_memory="
+	tests := []struct {
+		name       string
+		runtime    Runtime
+		cpus       float64
+		memory     int64
+		wantVCPUs  string
+		wantMemory string
+	}{
+		{"kata rounds the CPUs up", RuntimeKata, 1.5, 2147483648, "2", "2048"},
+		{"kata at least one vCPU and one MiB", RuntimeKata, 0.25, 1, "1", "1"},
+		{"runsc gets none", RuntimeRunsc, 1.5, 2147483648, "", ""},
+		{"runc gets none", RuntimeRunc, 1.5, 2147483648, "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := typical()
+			c.Runtime, c.Limits.CPUs, c.Limits.MemoryBytes = tt.runtime, tt.cpus, tt.memory
+			args := built(t)(c.RunArgs())
+			for _, prefix := range []string{vcpus, mem} {
+				want := tt.wantVCPUs
+				if prefix == mem {
+					want = tt.wantMemory
+				}
+				var got string
+				for i, a := range args {
+					if strings.HasPrefix(a, prefix) {
+						if i == 0 || args[i-1] != "--annotation" {
+							t.Errorf("%s is not an --annotation value", a)
+						}
+						got = strings.TrimPrefix(a, prefix)
+					}
+				}
+				if got != want {
+					t.Errorf("annotation %s = %q, want %q", prefix, got, want)
+				}
+			}
 		})
 	}
 }

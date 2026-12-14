@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"maps"
+	"math"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,7 +32,7 @@ func (c Config) RunArgs() ([]string, error) {
 	}
 	args := []string{"run", "-d", "--init", "--name", c.Name}
 	args = append(args, c.sharedArgs()...)
-	return append(args, c.Image, "sleep", "infinity"), nil
+	return append(args, "--entrypoint", "sleep", c.Image, "infinity"), nil
 }
 
 // ExecArgv is the command line that runs argv in the container, as a process
@@ -77,8 +79,8 @@ func (c Config) OneShotArgs(argv []string) ([]string, error) {
 	}
 	args := []string{"run", "--rm", "-i", "--init", "--name", c.Name}
 	args = append(args, c.sharedArgs()...)
-	args = append(args, c.Image)
-	return append(args, argv...), nil
+	args = append(args, "--entrypoint", argv[0], c.Image)
+	return append(args, argv[1:]...), nil
 }
 
 // configHash is the hash of the configuration's docker arguments, the
@@ -113,9 +115,12 @@ func (c Config) specArgs() []string {
 		"--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges",
 		"--read-only",
+		// A container's output is read through docker exec and run, not
+		// its log, which the daemon would keep.
+		"--log-driver", "none",
 	)
 	for _, t := range c.Tmpfs {
-		args = append(args, "--tmpfs", t+":exec")
+		args = append(args, "--tmpfs", t.flag())
 	}
 	for _, e := range c.Env {
 		args = append(args, "-e", e)
@@ -127,6 +132,18 @@ func (c Config) specArgs() []string {
 		"--pids-limit", strconv.FormatInt(c.Limits.PIDs, 10),
 		"--network", string(c.Network.Mode),
 	)
+	if c.Runtime == RuntimeKata {
+		// Kata sizes the virtual machine by these annotations, which it
+		// reads when the machine starts: the vCPUs are the limit's CPUs
+		// rounded up, at least one, and the memory is the limit in MiB, at
+		// least one.
+		vcpus := max(1, int(math.Ceil(c.Limits.CPUs)))
+		mib := max(1, c.Limits.MemoryBytes>>20)
+		args = append(args,
+			"--annotation", "io.katacontainers.config.hypervisor.default_vcpus="+strconv.Itoa(vcpus),
+			"--annotation", "io.katacontainers.config.hypervisor.default_memory="+strconv.FormatInt(mib, 10),
+		)
+	}
 	for _, m := range c.Mounts {
 		args = append(args, m.flags()...)
 	}
@@ -158,19 +175,36 @@ func (r Runtime) hostKernel() bool {
 	return r == RuntimeRunc
 }
 
-// flags are the docker arguments that mount m: a bind mount as -v, a
-// volume as --mount, each read-only when it is.
+// flags are the docker arguments that mount m, as --mount: a bind mount
+// with type=bind, which docker refuses when its source is missing, rather
+// than creating it as root; a volume with volume-nocopy, so docker does not
+// copy the image's files into it. Each is read-only when it is.
 func (m Mount) flags() []string {
+	var spec string
 	if m.Volume {
-		spec := "type=volume,src=" + m.Source + ",dst=" + m.Target
-		if m.ReadOnly {
-			spec += ",readonly"
-		}
-		return []string{"--mount", spec}
+		spec = "type=volume,src=" + m.Source + ",dst=" + m.Target + ",volume-nocopy"
+	} else {
+		spec = "type=bind,src=" + m.Source + ",dst=" + m.Target
 	}
-	spec := m.Source + ":" + m.Target
 	if m.ReadOnly {
-		spec += ":ro"
+		spec += ",readonly"
 	}
-	return []string{"-v", spec}
+	return []string{"--mount", spec}
+}
+
+// flag is the value of docker's --tmpfs for t: the path with exec allowed,
+// the mode (01777 when Mode is zero) and the size when one is set.
+func (t Tmpfs) flag() string {
+	perm := uint64(0o1777)
+	if t.Mode != 0 {
+		perm = uint64(t.Mode.Perm())
+		if t.Mode&os.ModeSticky != 0 {
+			perm |= 0o1000
+		}
+	}
+	spec := t.Path + ":exec,mode=" + strconv.FormatUint(perm, 8)
+	if t.SizeBytes > 0 {
+		spec += ",size=" + strconv.FormatInt(t.SizeBytes, 10)
+	}
+	return spec
 }

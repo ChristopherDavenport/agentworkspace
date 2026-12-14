@@ -51,7 +51,7 @@ func dockerConfig(t *testing.T, rt Runtime) Config {
 		User:    fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
 		Name:    "aw-docker-" + string(rt) + "-" + hex.EncodeToString(b[:]),
 		WorkDir: "/tmp",
-		Tmpfs:   []string{"/tmp"},
+		Tmpfs:   []Tmpfs{{Path: "/tmp"}},
 		Network: Network{Mode: NetworkNone},
 		Limits:  Limits{CPUs: 1, MemoryBytes: 256 << 20, PIDs: 128},
 		Labels:  map[string]string{"test": "docker"},

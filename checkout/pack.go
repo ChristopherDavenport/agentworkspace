@@ -656,14 +656,22 @@ func ParseBeyond(out []byte) (map[string]int, error) {
 	return counts, nil
 }
 
+// errRefsCut is ParseRefs's error for output that container.Exec cut at its
+// limit: the refs past the cut are not in it, so the list would be short.
+var errRefsCut = errors.New("the output was cut")
+
 // ParseRefs reads the lines RefsScript printed: each ref's name with the object
 // it names. A line whose oid is not a full object name is skipped, with no
-// error. A line that has a full oid but no ref name is an error.
+// error. A line that has a full oid but no ref name is an error, and so is the
+// marker container.Exec ends a cut stream with (errRefsCut).
 func ParseRefs(out []byte) (map[string]string, error) {
 	refs := map[string]string{}
 	for _, line := range strings.Split(string(out), "\n") {
 		if line == "" {
 			continue
+		}
+		if isCutMarker(line) {
+			return nil, errRefsCut
 		}
 		oid, ref, ok := strings.Cut(line, " ")
 		if !isOID(oid) {
@@ -675,6 +683,12 @@ func ParseRefs(out []byte) (map[string]string, error) {
 		refs[ref] = oid
 	}
 	return refs, nil
+}
+
+// isCutMarker is whether line is the marker container.Exec ends a stream with
+// when it cut the stream at its limit: "[output cut at N bytes]".
+func isCutMarker(line string) bool {
+	return strings.HasPrefix(line, "[output cut at ") && strings.HasSuffix(line, " bytes]")
 }
 
 // isOID is whether s is a full object name: exactly 40 lowercase hex digits.

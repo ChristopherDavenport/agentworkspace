@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/ChristopherDavenport/agentworkspace"
+	"github.com/ChristopherDavenport/agentworkspace/container"
 )
 
 const (
@@ -51,6 +52,16 @@ const (
 // errTooLarge is a bundle that passed DockerOptions.MaxBundle. It is terminal
 // for its repository, since a retry would write the same bundle.
 var errTooLarge = errors.New("checkout: bundle larger than MaxBundle")
+
+// refsTooLarge is the error for a repository whose ref list the place's output
+// cut, so some of its branches are not in the list. It is terminal for the
+// repository, since a retry lists the same refs.
+type refsTooLarge struct{ repo string }
+
+// Error names the repository and the limit the list does not fit in.
+func (e *refsTooLarge) Error() string {
+	return fmt.Sprintf("checkout: the refs of %s do not fit in %d bytes", e.repo, container.MaxOutput)
+}
 
 // pack runs steps A and B of a return over the place lp holds, and records what
 // each step did in mf and in the manifest in dir. Step A kills the place's
@@ -250,7 +261,8 @@ func (m *DockerMaker) packRepo(ctx context.Context, lp *livePlace, dir string, m
 	starts := startOIDs(mr.StartRefs, mr.StartHead)
 	current, dropped, err := m.listRefs(ctx, lp, mr.Path)
 	if err != nil {
-		return failRepo(dir, mf, i, err, true)
+		var big *refsTooLarge
+		return failRepo(dir, mf, i, err, !errors.As(err, &big))
 	}
 	if err := recordDropped(dir, mf, i, dropped); err != nil {
 		return err
@@ -306,7 +318,8 @@ func dropNotes(mf *Manifest) []string {
 
 // listRefs lists the branches and detached-HEAD refs of the repository at repo
 // in the place, each with the object it names. A ref whose name validRef
-// refuses is removed, and its name is returned with the refs.
+// refuses is removed, and its name is returned with the refs. A list the output
+// cut at its limit is a refsTooLarge error, since some refs are not in it.
 func (m *DockerMaker) listRefs(ctx context.Context, lp *livePlace, repo string) (map[string]string, []string, error) {
 	rctx, cancel := context.WithTimeout(ctx, refsTimeout)
 	defer cancel()
@@ -322,6 +335,9 @@ func (m *DockerMaker) listRefs(ctx context.Context, lp *livePlace, repo string) 
 		return nil, nil, fmt.Errorf("checkout: list the refs of %s: the script exited %d: %s", repo, exit, lastLine(string(out)))
 	}
 	refs, err := ParseRefs(out)
+	if errors.Is(err, errRefsCut) {
+		return nil, nil, &refsTooLarge{repo: repo}
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("checkout: list the refs of %s: %w", repo, err)
 	}

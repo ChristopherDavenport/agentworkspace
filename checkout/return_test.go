@@ -701,6 +701,60 @@ func TestReturnKeepsOverlaysWhenAPackIsRefusedForGood(t *testing.T) {
 	}
 }
 
+// TestReturnKeepsTheCloneOfARefListThatDoesNotFit has a's ref script print its
+// list cut at the output limit, so the branches past the cut are not in it. The
+// list is not retryable: a is refused for good with no bundle, its clone and its
+// overlays are kept, and nothing is packed short.
+func TestReturnKeepsTheCloneOfARefListThatDoesNotFit(t *testing.T) {
+	f, pd, dir, _, mf := packFixture(t)
+	a, b := mf.Repos[0], mf.Repos[1]
+	id := filepath.Base(dir)
+	pd.answer = func(joined string, _ io.Reader) (int, string, bool) {
+		switch {
+		case isKill(joined):
+			return 0, "", true
+		case isCommit(joined):
+			return 0, "clean " + a.Path + "\nclean " + b.Path + "\n", true
+		case isRefs(a.Path)(joined):
+			return 0, a.StartHead + " refs/heads/main\n[output cut at 1048512 bytes]\n", true
+		case isRefs(b.Path)(joined):
+			return 0, b.StartHead + " refs/heads/main\n", true
+		case isBeyond(joined):
+			return 0, "0 refs/heads/main\n", true
+		}
+		return 0, "", false
+	}
+	overlay := filepath.Join(dir, overlaysDir, "upper")
+	if err := os.MkdirAll(overlay, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := f.m.Return(context.Background(), id)
+	if err != nil {
+		t.Fatalf("Return: %v", err)
+	}
+	ra := out.Repos[0]
+	if !strings.Contains(ra.Err, "do not fit in 1048576 bytes") || ra.Retryable || ra.Bundle != "" {
+		t.Errorf("a = %+v; want the refs that do not fit, not retryable, no bundle", ra)
+	}
+	if ra.Clone != a.Clone {
+		t.Errorf("a names clone %q, want %q kept", ra.Clone, a.Clone)
+	}
+	if _, err := os.Stat(a.Clone); err != nil {
+		t.Errorf("a's clone is gone although its refs were not packed: %v", err)
+	}
+	if _, err := os.Stat(overlay); err != nil {
+		t.Errorf("the overlays are gone although a's work is in no bundle: %v", err)
+	}
+	got, err := ReadManifest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ra := got.Repos[0]; ra.Landed || ra.Bundle != "" || ra.Retryable || ra.Err == "" {
+		t.Errorf("a's manifest entry = %+v; want refused for good with no bundle", ra)
+	}
+}
+
 // TestReturnNamesNoCloneThatCleanupRemoves has a's landing refuse its bundle for
 // good, since the bundle is not one. The bundle is kept and a's clone is not:
 // its commit and refs are sound, so cleanup removes it. The result names the

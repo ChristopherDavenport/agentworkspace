@@ -712,6 +712,21 @@ func TestParseRefsDropsAShortOID(t *testing.T) {
 	}
 }
 
+// TestParseRefsRefusesACutList: container.Exec ends a stream it cut with a
+// marker line, and the refs past the cut are missing, so ParseRefs refuses the
+// whole list, however many refs came before the marker.
+func TestParseRefsRefusesACutList(t *testing.T) {
+	full := strings.Repeat("1", 40)
+	for _, out := range []string{
+		"[output cut at 1048512 bytes]\n",
+		full + " refs/heads/main\n[output cut at 1048512 bytes]\n",
+	} {
+		if _, err := ParseRefs([]byte(out)); !errors.Is(err, errRefsCut) {
+			t.Errorf("ParseRefs(%q) error = %v, want errRefsCut", out, err)
+		}
+	}
+}
+
 func TestBundleInput(t *testing.T) {
 	got := string(BundleInput([]string{"refs/heads/a", "refs/heads/b"}, []string{"x", "x", "y"}))
 	if want := "refs/heads/a\nrefs/heads/b\n^x\n^y\n"; got != want {

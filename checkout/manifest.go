@@ -148,6 +148,16 @@ type ManifestRepo struct {
 	Err string `json:"err,omitempty"`
 	// Retryable is whether Err is worth another return.
 	Retryable bool `json:"retryable,omitempty"`
+	// LandedBranch, LandedHead and LandedCommits are what the landing of the
+	// clone's work reported: the branch it landed on, the commit it landed at,
+	// and the commits it brought. A return that finds the repository landed
+	// reports them again.
+	LandedBranch  string `json:"landed_branch,omitempty"`
+	LandedHead    string `json:"landed_head,omitempty"`
+	LandedCommits int    `json:"landed_commits,omitempty"`
+	// LandedReview is the review items the landing raised, which a later return
+	// reports again with the rest.
+	LandedReview []agentworkspace.ReviewItem `json:"landed_review,omitempty"`
 }
 
 // WriteManifest writes m to dir/manifest.json. It writes the format version

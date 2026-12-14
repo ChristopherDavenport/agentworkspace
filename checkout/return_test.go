@@ -374,6 +374,69 @@ func TestReturnLandsWhatItCanAndKeepsTheRest(t *testing.T) {
 	}
 }
 
+// TestAnEarlierLandingIsReportedAgain makes a return land a, whose two commits
+// give the review a hook manager's config, and then fail on b, which is
+// retryable. The second return finds a landed, and reports a's branch, head,
+// commits and review item as the first return did.
+func TestAnEarlierLandingIsReportedAgain(t *testing.T) {
+	f, pd, dir, _, mf := packFixture(t)
+	a, b := mf.Repos[0], mf.Repos[1]
+	id := filepath.Base(dir)
+	g := f.g
+	hostAlternates(t, a)
+	gitRun(t, g, a.Clone, "config", "commit.gpgsign", "false")
+	commit(t, g, a.Clone, "agent.txt", "the agent's work\n")
+	commit(t, g, a.Clone, "lefthook.yml", "pre-commit:\n  commands: {}\n")
+	newA := gitRun(t, g, a.Clone, "rev-parse", "HEAD")
+	bundleBytes, err := os.ReadFile(bundleOf(t, g, a, "refs/heads/main"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bReady := false
+	pd.answer = func(joined string, _ io.Reader) (int, string, bool) {
+		switch {
+		case isKill(joined):
+			return 0, "", true
+		case isCommit(joined):
+			return 0, "clean " + a.Path + "\nclean " + b.Path + "\n", true
+		case isRefs(a.Path)(joined):
+			return 0, newA + " refs/heads/main\n", true
+		case isRefs(b.Path)(joined):
+			if !bReady {
+				return 1, "", true
+			}
+			return 0, b.StartHead + " refs/heads/main\n", true
+		case isBeyond(joined):
+			return 0, "2 refs/heads/main\n", true
+		case isBundle(a.Path)(joined):
+			return 0, string(bundleBytes), true
+		}
+		return 0, "", false
+	}
+
+	ctx := context.Background()
+	first, err := f.m.Return(ctx, id)
+	if err == nil || !strings.Contains(err.Error(), "can be returned again") {
+		t.Fatalf("first return error = %v, want the retryable error naming b", err)
+	}
+	if ra := first.Repos[0]; ra.Head != newA || ra.Branch == "" || ra.Commits != 2 || len(first.Review) != 1 {
+		t.Fatalf("first return: a = %+v, review = %+v; want a landed at %s with 2 commits and one review item", ra, first.Review, newA)
+	}
+
+	bReady = true
+	second, err := f.m.Return(ctx, id)
+	if err != nil {
+		t.Fatalf("second return: %v", err)
+	}
+	if got, want := second.Repos[0], first.Repos[0]; got != want {
+		t.Errorf("second return reports a as %+v, want what the first return reported: %+v", got, want)
+	}
+	if !slices.Equal(second.Review, first.Review) {
+		t.Errorf("second return review = %+v, want the first return's %+v", second.Review, first.Review)
+	}
+}
+
 func TestValidRefAcceptsOnlyTheNamesAReturnCarries(t *testing.T) {
 	tests := []struct {
 		name string

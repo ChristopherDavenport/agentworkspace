@@ -552,7 +552,6 @@ func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Ret
 	// dropped so far come from the entries, so each return says them again.
 	var out agentworkspace.Returned
 	out.Notes = dropNotes(&mf)
-	lands := make([]Landed, len(mf.Repos))
 	for i, mr := range mf.Repos {
 		if mr.Landed || mr.Bundle == "" || (mr.Err != "" && !mr.Retryable) {
 			continue
@@ -561,16 +560,17 @@ func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Ret
 		if err != nil {
 			return out, fmt.Errorf("checkout: return %s: %w", id, err)
 		}
-		lands[i] = landed
-		out.Review = append(out.Review, landed.Review...)
 		out.Notes = append(out.Notes, landed.Notes...)
 	}
 
+	// Each repository reports from the manifest, where its landing is recorded,
+	// so a repository that landed in an earlier return reports what that landing
+	// made, and each review item is said once.
 	out.Repos = make([]agentworkspace.ReturnedRepo, len(mf.Repos))
 	var retried []string
 	for i, mr := range mf.Repos {
-		rr := lands[i].Repo
-		rr.Path = relTo(mf.Location, mr.Path)
+		out.Review = append(out.Review, mr.LandedReview...)
+		rr := agentworkspace.ReturnedRepo{Path: relTo(mf.Location, mr.Path), Branch: mr.LandedBranch, Head: mr.LandedHead, Commits: mr.LandedCommits}
 		if rr.Head == "" {
 			rr.Head = mr.StartHead
 		}
@@ -708,6 +708,8 @@ func (m *DockerMaker) land(ctx context.Context, dir, id string, mf *Manifest, i 
 	if err := recordRepo(dir, mf, i, func(r *ManifestRepo) {
 		r.Landed = landed.Repo.Err == ""
 		r.Err, r.Retryable = landed.Repo.Err, landed.Repo.Retryable
+		r.LandedBranch, r.LandedHead, r.LandedCommits = landed.Repo.Branch, landed.Repo.Head, landed.Repo.Commits
+		r.LandedReview = landed.Review
 	}); err != nil {
 		return landed, err
 	}

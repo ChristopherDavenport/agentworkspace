@@ -120,7 +120,7 @@ func bundled(mr ManifestRepo) bool {
 func (m *DockerMaker) kill(ctx context.Context, lp *livePlace, sleepPID int) error {
 	kctx, cancel := context.WithTimeout(ctx, killTimeout)
 	defer cancel()
-	argv := append([]string{"sh", "-c", KillScript, "sh"}, KillArgs(sleepPID, productionProc, productionKill)...)
+	argv := append([]string{"/bin/sh", "-c", KillScript, "sh"}, KillArgs(sleepPID, productionProc, productionKill)...)
 	out, _, exit, err := lp.c.Exec(kctx, argv, nil, "", nil)
 	if terr := timedOut(ctx, kctx, "the kill of the place's processes", killTimeout); terr != nil {
 		return terr
@@ -165,7 +165,7 @@ func (m *DockerMaker) commit(ctx context.Context, lp *livePlace, dir string, mf 
 	}
 	cctx, cancel := context.WithTimeout(ctx, commitTimeout)
 	defer cancel()
-	argv := append([]string{"sh", "-c", CommitScript, "sh"}, CommitArgs(repos)...)
+	argv := append([]string{"/bin/sh", "-c", CommitScript, "sh"}, CommitArgs(repos)...)
 	out, _, exit, err := lp.c.Exec(cctx, argv, nil, "", nil)
 	if terr := timedOut(ctx, cctx, "the commit of the place's work", commitTimeout); terr != nil {
 		return terr
@@ -337,7 +337,7 @@ func dropNotes(mf *Manifest) []string {
 func (m *DockerMaker) listRefs(ctx context.Context, lp *livePlace, repo string) (map[string]string, []string, error) {
 	rctx, cancel := context.WithTimeout(ctx, refsTimeout)
 	defer cancel()
-	argv := append([]string{"sh", "-c", RefsScript, "sh"}, RefsArgs(repo)...)
+	argv := append([]string{"/bin/sh", "-c", RefsScript, "sh"}, RefsArgs(repo)...)
 	out, _, exit, err := lp.c.Exec(rctx, argv, nil, "", nil)
 	if terr := timedOut(ctx, rctx, "listing the refs of "+repo, refsTimeout); terr != nil {
 		return nil, nil, terr
@@ -422,7 +422,7 @@ func (m *DockerMaker) beyond(ctx context.Context, lp *livePlace, repo string, st
 	}
 	bctx, cancel := context.WithTimeout(ctx, beyondTimeout)
 	defer cancel()
-	argv := append([]string{"sh", "-c", BeyondScript, "sh"}, BeyondArgs(repo, starts, refs)...)
+	argv := append([]string{"/bin/sh", "-c", BeyondScript, "sh"}, BeyondArgs(repo, starts, refs)...)
 	out, _, exit, err := lp.c.Exec(bctx, argv, nil, "", nil)
 	if terr := timedOut(ctx, bctx, "counting the commits of "+repo, beyondTimeout); terr != nil {
 		return nil, nil, terr
@@ -472,7 +472,7 @@ func (m *DockerMaker) bundle(ctx context.Context, lp *livePlace, dir string, mr 
 	sink := &bundleSink{w: f, max: m.o.MaxBundle, cancel: cancel}
 	var stderr boundedBuf
 	stderr.max = maxBundleStderr
-	argv := append([]string{"sh", "-c", BundleScript, "sh"}, BundleArgs(mr.Path)...)
+	argv := append([]string{"/bin/sh", "-c", BundleScript, "sh"}, BundleArgs(mr.Path)...)
 	exit, err := lp.c.ExecStream(bctx, argv, nil, "", bytes.NewReader(BundleInput(moved, starts)), sink, &stderr)
 	if terr := timedOut(ctx, bctx, "the bundle of "+mr.Path, bundleTimeout); terr != nil {
 		f.Close()

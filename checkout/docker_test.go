@@ -363,9 +363,9 @@ func TestMakeResumesFromABranch(t *testing.T) {
 // the one sleep whose parent is PID 1, and exits 0 when the last process in the
 // listing is not a sleep, which an exit status of 1 would make a failure.
 func TestSleepScriptOverAFakeProc(t *testing.T) {
-	sh, err := exec.LookPath("sh")
-	if err != nil {
-		t.Skipf("sh is not available: %v", err)
+	const sh = "/bin/sh"
+	if _, err := os.Stat(sh); err != nil {
+		t.Skipf("%s is not available: %v", sh, err)
 	}
 	type proc struct{ pid, comm, ppid string }
 	for _, tc := range []struct {

@@ -31,14 +31,14 @@ func scriptEnv(t *testing.T) []string {
 	}
 }
 
-// runSh runs script under sh with args and stdin, in env, and returns its
-// standard output and exit status. It skips the test when sh is not on the
-// PATH.
+// runSh runs script under /bin/sh with args and stdin, in env, as production
+// runs a place's scripts, and returns its standard output and exit status. It
+// skips the test when /bin/sh is not there.
 func runSh(t *testing.T, env []string, stdin []byte, script string, args ...string) ([]byte, int) {
 	t.Helper()
-	sh, err := exec.LookPath("sh")
-	if err != nil {
-		t.Skipf("sh is not available: %v", err)
+	const sh = "/bin/sh"
+	if _, err := os.Stat(sh); err != nil {
+		t.Skipf("%s is not available: %v", sh, err)
 	}
 	cmd := exec.Command(sh, append([]string{"-c", script, "sh"}, args...)...)
 	cmd.Env = env
@@ -46,7 +46,7 @@ func runSh(t *testing.T, env []string, stdin []byte, script string, args ...stri
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err = cmd.Run()
+	err := cmd.Run()
 	if err == nil {
 		return stdout.Bytes(), 0
 	}
@@ -804,6 +804,32 @@ func TestKillResultMapsTheExitStatus(t *testing.T) {
 	}
 	if err := KillResult(2); err == nil || errors.Is(err, ErrKillIncomplete) {
 		t.Fatalf("KillResult(2) = %v, want another error", err)
+	}
+}
+
+// TestScriptsSetAFixedPATH: every script in a place starts by setting the fixed
+// PATH, and runs under /bin/sh with a PATH of its own, so a PATH the place was
+// given is not the one its programs are found on.
+func TestScriptsSetAFixedPATH(t *testing.T) {
+	for name, script := range map[string]string{
+		"kill":   KillScript,
+		"commit": CommitScript,
+		"refs":   RefsScript,
+		"bundle": BundleScript,
+		"beyond": BeyondScript,
+		"status": StatusScript,
+		"sleep":  sleepScript,
+	} {
+		if !strings.HasPrefix(script, placePath) {
+			t.Errorf("%s script does not start by setting the fixed PATH", name)
+		}
+	}
+	out, status := runSh(t, []string{"PATH=" + t.TempDir()}, nil, placePath+`printf '%s\n' "$PATH"`)
+	if status != 0 {
+		t.Fatalf("exit %d", status)
+	}
+	if want := fixedPATH + "\n"; string(out) != want {
+		t.Fatalf("PATH in the script = %q, want %q", out, want)
 	}
 }
 

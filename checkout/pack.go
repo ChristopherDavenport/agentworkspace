@@ -2,11 +2,13 @@ package checkout
 
 // The pack scripts run inside a place, whose image holds sh and git and no
 // other program the scripts need. Each is a POSIX sh script that the caller
-// runs as sh -c <script> sh <args...> through the container's Exec, so each
-// argument reaches the script as a positional parameter, never as text of the
-// script. They are the in-place steps of Return: the kill and the commit of
-// what the agent left (step A), and the bundle of the refs that moved (step B).
-// The design is docs/checkout.md, Return.
+// runs as /bin/sh -c <script> sh <args...> through the container's Exec, so
+// each argument reaches the script as a positional parameter, never as text of
+// the script, and the shell is the image's own, not one a PATH names. Each
+// script sets its PATH first (placePath), so the programs it runs are the
+// image's own too. They are the in-place steps of Return: the kill and the
+// commit of what the agent left (step A), and the bundle of the refs that moved
+// (step B). The design is docs/checkout.md, Return.
 
 import (
 	"errors"
@@ -27,9 +29,19 @@ var ErrKillIncomplete = errors.New("checkout: processes remain in the place afte
 // after its passes.
 const killIncomplete = 3
 
-// hostGit is the shell function every git call in the scripts goes through,
-// with the same options the host's git runner carries.
-const hostGit = `g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c commit.gpgsign=false -c core.sshCommand= -c protocol.ext.allow=never -c core.quotePath=false -c gc.auto=0 -c maintenance.auto=false "$@"; }
+// fixedPATH is the search path every script in a place runs with, whatever PATH
+// the place was given: the standard system directories, in the order a POSIX
+// system's default path lists them.
+const fixedPATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+// placePath is the first line of each script that runs in a place: it sets the
+// PATH the script's programs are found on, so a PATH someone planted in the
+// place does not decide which program a script runs.
+const placePath = "PATH=" + fixedPATH + "; export PATH\n"
+
+// hostGit is the placePath line, then the shell function every git call in the
+// scripts goes through, with the same options the host's git runner carries.
+const hostGit = placePath + `g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c commit.gpgsign=false -c core.sshCommand= -c protocol.ext.allow=never -c core.quotePath=false -c gc.auto=0 -c maintenance.auto=false "$@"; }
 `
 
 // KillScript ends every process in the place except PID 1, the sleep process
@@ -56,9 +68,12 @@ const hostGit = `g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -
 // Each live process gets SIGSTOP, then SIGKILL. After the kills the script waits
 // delay seconds (its fourth argument, 0.1 when empty), so a killed process has
 // gone before the next scan: inside a kata VM one still reads R or D for a
-// moment after SIGKILL. The wait is sleep 0.1, or sleep 1 when that fails. A
-// failed sleep only shortens the wait; the scan still decides, so it leaves
-// survivors reported (exit 3), never a false clean exit 0. The scan repeats until
+// moment after SIGKILL. The wait is command -p sleep 0.1, or command -p sleep 1
+// when that fails. A failed sleep only shortens the wait; the scan still decides,
+// so it leaves survivors reported (exit 3), never a false clean exit 0. In dash a
+// sleep that cannot be forked exits the script with status 2, so the fallback may
+// not run; that is still never a false clean exit 0, since KillResult maps every
+// status but 0 and 3 to an error. The scan repeats until
 // no live process remains, at most 100 passes. It exits 0 when the place is
 // clean. It exits 3 when processes remain after 100 passes, and first prints a
 // survivor line for each one: survivor <pid> <state> <ppid> <comm>. Its arguments
@@ -129,7 +144,7 @@ while :; do
 	for pid in $found; do
 		"$killcmd" -KILL "$pid" 2>/dev/null
 	done
-	sleep "$delay" 2>/dev/null || sleep 1 2>/dev/null
+	command -p sleep "$delay" 2>/dev/null || command -p sleep 1 2>/dev/null
 done
 `
 

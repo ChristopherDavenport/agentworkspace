@@ -75,8 +75,9 @@ const (
 // process whose parent is PID 1, which the container runs with --init. It is
 // plain sh, as the place's image need not have awk. Its last statement is an
 // if, so the script exits 0 when the last process is not a sleep: an exit
-// status of 1 would be refused as a failure.
-const sleepScript = `for p in /proc/[0-9]*; do read -r c < $p/comm 2>/dev/null || continue; [ "$c" = sleep ] || continue; set -- $(cat $p/stat 2>/dev/null); if [ "$4" = 1 ]; then echo ${p#/proc/}; fi; done`
+// status of 1 would be refused as a failure. It sets its PATH first, as every
+// script in a place does.
+const sleepScript = placePath + `for p in /proc/[0-9]*; do read -r c < $p/comm 2>/dev/null || continue; [ "$c" = sleep ] || continue; set -- $(cat $p/stat 2>/dev/null); if [ "$4" = 1 ]; then echo ${p#/proc/}; fi; done`
 
 // beforeClone runs before each clone is made, after the manifest records the
 // clone's directory and before the clone exists. A test sets it to see the
@@ -727,7 +728,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	}
 
 	// Step 8: the image needs sh, git and rm.
-	_, _, exit, xerr := c.Exec(ctx, []string{"sh", "-c", "command -v git && command -v sh && command -v rm"}, nil, "", nil)
+	_, _, exit, xerr := c.Exec(ctx, []string{"/bin/sh", "-c", placePath + "command -v git && command -v sh && command -v rm"}, nil, "", nil)
 	if xerr != nil {
 		return agentworkspace.Made{}, fmt.Errorf("checkout: check the image: %w", xerr)
 	}
@@ -737,7 +738,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 
 	// Step 9: the real sleep's pid, recorded before anything else runs in the
 	// place.
-	out, _, exit, xerr := c.Exec(ctx, []string{"sh", "-c", sleepScript}, nil, "", nil)
+	out, _, exit, xerr := c.Exec(ctx, []string{"/bin/sh", "-c", sleepScript}, nil, "", nil)
 	if xerr != nil {
 		return agentworkspace.Made{}, fmt.Errorf("checkout: find the place's sleep: %w", xerr)
 	}

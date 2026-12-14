@@ -72,7 +72,7 @@ func (m *DockerMaker) Status(ctx context.Context, id string) (agentworkspace.Pla
 	}
 	sctx, cancel := context.WithTimeout(ctx, statusTimeout)
 	defer cancel()
-	argv := append([]string{"sh", "-c", StatusScript, "sh"}, StatusArgs(repos)...)
+	argv := append([]string{"/bin/sh", "-c", StatusScript, "sh"}, StatusArgs(repos)...)
 	out, _, exit, err := lp.c.Exec(sctx, argv, nil, "", nil)
 	if terr := timedOut(ctx, sctx, "the status of the place's repositories", statusTimeout); terr != nil {
 		return agentworkspace.PlaceStatus{}, terr

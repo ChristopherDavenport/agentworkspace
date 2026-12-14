@@ -92,8 +92,9 @@ type Manifest struct {
 	// bundle or clone is kept in it.
 	Abandoned bool `json:"abandoned,omitempty"`
 	// Disabled are the notes of the git entries an rw return or abandon disabled
-	// because the session made them: each names the rename that restores it. A
-	// return tried again says them again. Empty for a clone-mode place.
+	// because the session made them (each names the rename that restores it), and
+	// of what its disable scan could not search or disable. A return tried again
+	// says them again. Empty for a clone-mode place.
 	Disabled []string `json:"disabled,omitempty"`
 	// Abandoning is whether an Abandon has begun on the place. It is set before the
 	// abandon packs anything, so a crash in the middle leaves a place a sweep

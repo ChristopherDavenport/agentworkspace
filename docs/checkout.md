@@ -532,14 +532,18 @@ before anything is written. Then:
 - The container is closed once the pack is done.
 - Each git directory and `.git` file the plan recorded is checked against its
   identity (`CheckIdentity`) before host git runs in any repository. A
-  mismatch refuses every repository. Nothing lands, is disabled or is
-  unpinned, and the bundles, the place's git directories and the pins stay.
-- Each git entry the session made, which the plan did not record, is disabled
-  with one rename: a git directory's `HEAD` becomes
-  `HEAD.agentworkspace-disabled-<id>`, and a `.git` file or other entry
+  mismatch refuses every repository: nothing lands or is unpinned, and the
+  bundles, the place's git directories and the pins stay.
+- The disable scan runs whether or not that check passes, since it only
+  renames. It walks every directory under the tree (no entry limit; links to
+  directories are not followed; a directory that cannot be read is a note),
+  and disables each git entry the plan did not record with one rename: a
+  `.git` directory's or bare-looking directory's `HEAD` becomes
+  `HEAD.agentworkspace-disabled-<id>`, and a `.git` file, link or other entry
   becomes `.git.agentworkspace-disabled-<id>`. Nothing is moved whole. Each
-  rename is a note that gives the `mv` restoring it. A `.git` directory with
-  no `HEAD` is not renamed, and a note says it is not disabled.
+  disable is saved as a note before its rename, with the `mv` restoring it; a
+  rename that fails is noted with the repository git must not be run in. A
+  `.git` directory with no `HEAD` is not renamed, and a note says so.
 - The work lands as `workspace/<id>/<branch>`, or `workspace/<id>/HEAD-<short>`
   for a detached start.
 - HEAD moves to the landed work only when HEAD still names the start, the

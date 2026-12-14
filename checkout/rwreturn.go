@@ -13,10 +13,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -90,17 +88,20 @@ func rwCloseContainer(ctx context.Context, lp *livePlace) error {
 
 // rwPrepare is steps C and D. Before host git runs in any of the person's
 // repositories, each git directory and .git file the plan recorded is checked
-// to be the one it was (CheckIdentity): a mismatch refuses everything, and
-// nothing is landed, disabled or unpinned. Then each git entry the session made
-// is disabled.
+// to be the one it was (CheckIdentity). Then each git entry the session made is
+// disabled. The disabling is renames only, so it runs even when the check
+// refuses: a mismatch refuses the repositories, and nothing is landed or
+// unpinned.
 func (m *DockerMaker) rwPrepare(id, dir string, mf *Manifest) error {
 	if mf.RW == nil {
 		return fmt.Errorf("checkout: the rw place %s holds no plan to check its repositories against", id)
 	}
-	if err := CheckIdentity(mf.Location, mf.RW.Identity); err != nil {
-		return fmt.Errorf("refused: the person's repositories changed since the place was made, so nothing is landed or disabled: %w", err)
+	idErr := CheckIdentity(mf.Location, mf.RW.Identity)
+	disErr := m.rwDisable(id, dir, mf)
+	if idErr != nil {
+		return fmt.Errorf("refused: the person's repositories changed since the place was made, so nothing is landed or unpinned: %w", errors.Join(idErr, disErr))
 	}
-	return m.rwDisable(id, dir, mf)
+	return disErr
 }
 
 // rwRefused reports each repository of a refused rw return or abandon with the
@@ -115,17 +116,17 @@ func rwRefused(mf Manifest, err error) []agentworkspace.ReturnedRepo {
 
 // rwDisable disables each git entry of the person's tree that the plan did not
 // record, since the session made it, with one rename, so host git and the next
-// return do not read it as a repository. A git directory has its HEAD renamed; a
-// .git file, link or other entry has its own name renamed. Nothing is moved
-// whole. A directory with no HEAD is no repository to git: it is not renamed, and a .git
-// directory among them is named in the notes as not disabled.
-// Each rename is a note in the manifest, which gives the mv that restores it, so
-// a return tried again says it again.
+// return do not read it as a repository (scanForDisable finds them, and walks
+// every directory without a bound). A git directory has its HEAD renamed; a .git
+// file, link or other entry has its own name renamed; a bare-looking directory has
+// its HEAD renamed. Nothing is moved whole. A .git directory with no HEAD is not
+// renamed, and a note says it is not disabled. A directory that cannot be read is
+// a note, and so is a rename that fails, which names the repository git must not
+// be run in; the rest is still disabled.
+// Each disable is recorded in the manifest before its rename, so a crash leaves
+// the record, and the note gives the mv that restores it; a rename that fails
+// replaces that note. A return tried again says the notes again.
 func (m *DockerMaker) rwDisable(id, dir string, mf *Manifest) error {
-	entries, err := FindGitDirs(mf.Location)
-	if err != nil {
-		return err
-	}
 	recorded := map[string]bool{}
 	for _, gi := range mf.RW.Identity {
 		recorded[gi.Path] = true
@@ -136,42 +137,48 @@ func (m *DockerMaker) rwDisable(id, dir string, mf *Manifest) error {
 	}
 	defer root.Close()
 	tag := rwDisabledTag + id
-	var notes []string
-	for _, e := range entries {
-		if recorded[e.Path] {
+	cands, notes := scanForDisable(mf.Location, recorded, tag)
+	for _, n := range notes {
+		mf.Disabled = appendNote(mf.Disabled, n)
+	}
+	if err := saveDisabled(dir, mf); err != nil {
+		return err
+	}
+	for _, c := range cands {
+		repo := filepath.Join(mf.Location, filepath.FromSlash(c.repo))
+		from := filepath.Join(mf.Location, filepath.FromSlash(c.from))
+		to := filepath.Join(mf.Location, filepath.FromSlash(c.to))
+		failed := func(err error) string {
+			return fmt.Sprintf("checkout: %s is a git entry the session made that could not be disabled (%v): git must not be run in %s", c.entry, err, repo)
+		}
+		if _, err := root.Lstat(c.to); err == nil {
+			mf.Disabled = appendNote(mf.Disabled, failed(fmt.Errorf("the name %s is taken", c.to)))
+			if err := saveDisabled(dir, mf); err != nil {
+				return err
+			}
 			continue
 		}
-		from, to := e.Path, e.Path+tag
-		isDir := e.Kind == DotGitDir || e.Kind == BareDir
-		if isDir {
-			from = path.Join(e.Path, "HEAD")
-			to = from + tag
+		ok := fmt.Sprintf("checkout: %s is a git entry the session made, so it is disabled; to restore it, run: mv %s %s", c.entry, shellQuote(to), shellQuote(from))
+		idx := slices.Index(mf.Disabled, ok)
+		if idx < 0 {
+			mf.Disabled = append(mf.Disabled, ok)
+			idx = len(mf.Disabled) - 1
 		}
-		if err := root.Rename(from, to); err != nil {
-			if isDir && errors.Is(err, fs.ErrNotExist) {
-				// No HEAD. An earlier return disabled it, which leaves the renamed HEAD
-				// beside it; otherwise git cannot open it as a repository, and the person
-				// is told it was not disabled, since there is nothing to rename.
-				if rwIsFile(filepath.Join(mf.Location, filepath.FromSlash(to))) {
-					continue
-				}
-				if e.Kind == DotGitDir {
-					note := fmt.Sprintf("checkout: %s is a git directory with no HEAD, so git cannot open it as a repository; not disabled: no HEAD", e.Path)
-					if !slices.Contains(mf.Disabled, note) {
-						notes = append(notes, note)
-					}
-				}
-				continue
+		if err := saveDisabled(dir, mf); err != nil {
+			return err
+		}
+		if err := root.Rename(c.from, c.to); err != nil {
+			mf.Disabled = replaceNote(mf.Disabled, idx, failed(err))
+			if err := saveDisabled(dir, mf); err != nil {
+				return err
 			}
-			return fmt.Errorf("checkout: disable %s: %w", e.Path, err)
 		}
-		notes = append(notes, fmt.Sprintf("checkout: %s is a git entry the session made, so it is disabled; to restore it, run: mv %s %s",
-			e.Path, filepath.Join(mf.Location, filepath.FromSlash(to)), filepath.Join(mf.Location, filepath.FromSlash(from))))
 	}
-	if len(notes) == 0 {
-		return nil
-	}
-	mf.Disabled = append(mf.Disabled, notes...)
+	return nil
+}
+
+// saveDisabled writes the manifest's notes of disabled git entries to dir.
+func saveDisabled(dir string, mf *Manifest) error {
 	return UpdateManifest(dir, func(d *Manifest) { d.Disabled = slices.Clone(mf.Disabled) })
 }
 
@@ -292,7 +299,7 @@ func (m *DockerMaker) rwReturnPlace(ctx context.Context, id, dir string, lp *liv
 		}
 	}
 	if err := m.rwPrepare(id, dir, &mf); err != nil {
-		return agentworkspace.Returned{Repos: rwRefused(mf, err)}, fmt.Errorf("checkout: return %s: %w", id, err)
+		return agentworkspace.Returned{Repos: rwRefused(mf, err), Notes: slices.Clone(mf.Disabled)}, fmt.Errorf("checkout: return %s: %w", id, err)
 	}
 	out, err := m.finishReturn(ctx, id, dir, mf, lp, agentworkspace.Returned{Notes: slices.Clone(mf.Disabled)})
 	if err != nil {
@@ -408,7 +415,7 @@ func (m *DockerMaker) rwAbandonPlace(ctx context.Context, id, dir string, lp *li
 		return agentworkspace.Returned{}, fmt.Errorf("checkout: abandon %s: %w", id, err)
 	}
 	if err := m.rwPrepare(id, dir, &mf); err != nil {
-		return agentworkspace.Returned{Repos: rwRefused(mf, err)}, fmt.Errorf("checkout: abandon %s: %w", id, err)
+		return agentworkspace.Returned{Repos: rwRefused(mf, err), Notes: slices.Clone(mf.Disabled)}, fmt.Errorf("checkout: abandon %s: %w", id, err)
 	}
 
 	out := agentworkspace.Returned{Notes: slices.Clone(mf.Disabled)}

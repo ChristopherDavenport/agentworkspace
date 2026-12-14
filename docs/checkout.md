@@ -168,6 +168,9 @@ caller cannot widen them.
   refuses a remote docker endpoint before any volume is made.
 - The image needs `sh` and `git`; `Make` checks them. The real `sleep`'s PID is
   recorded at `Make`, before anything else runs in the place.
+- The harness pulls or builds the image before `Make`; `Make` never pulls. An
+  image the host does not hold is refused before anything is made, since
+  `ImageDigest` does not pull.
 
 ## Host git
 
@@ -190,6 +193,17 @@ so a return that must be tried again stops it again. The manifest's
 `Returning` flag is set before the first kill and stays set until the place
 ends: `Fetch` refuses a place with it set (`checkout: place <id> is being
 returned`).
+
+A container the maker has closed, that docker reports stopped, or that docker
+does not hold has no processes to kill, so the return skips the kill. It lands
+the bundles already saved, and packs again each repository not yet packed, in
+fresh one-shot containers over the place's volumes (the rerun, below). A
+container docker does not hold is gone only on this machine, so the docker
+endpoint is checked as local before that is believed; a remote endpoint refuses
+the return before anything is touched. `Abandon` begins the same way, but it
+sets `Abandoning` in the manifest before it packs anything, so a crash in the
+middle leaves a place that a sweep abandons, never returns. A pack that fails
+is noted, and the abandon goes on.
 
 1. **Step A** (one `ExecStream` script, timed out, output capped): SIGSTOP
    every process except PID 1, the recorded sleep and itself, then SIGKILL,
@@ -264,20 +278,26 @@ never with host git in the clone.
   updated before each pin, clone and volume. It records the container name
   before `New` and the id after, the image content id (before the first
   overlay volume is made, so a wipe after a crash can run through it), runtime,
-  user, limits, every mount (object directories included), `Rerun` once a return
-  could not stop the place, and per repository its start refs, start tree, stash
+  user, limits, every mount (object directories included), `Returning` and
+  `Abandoning` once a return or an abandon begins, `Rerun` once a return could
+  not stop the place, and per repository its start refs, start tree, stash
   and pins, and whether `Make` finished.
 - An unfinished `Make` is unmade (pins, clones, volumes, container removed),
   never packed. A container that exists but is stopped is removed and
   treated as gone.
 - The manifest's `ended` field is set when a return or an abandon ends a place
   but keeps its state directory for the work kept in it; `abandoned` is set by
-  an abandon, which also sets `ended`. A later sweep leaves an ended place alone.
+  an abandon, which also sets `ended`. A place ends only when its cleanup had no
+  error. With one, its manifest stays unended, and the next return or sweep
+  finishes the cleanup from it. A later sweep leaves an ended place alone.
 - `checkout.Sweep` drives recovery. It walks the state directory's place
   directories in id order and skips a place the maker holds. For each other
-  place it takes the state directory's lock without waiting, reads the manifest,
-  and reports one action:
-  - `busy`: another holder has the lock. Nothing is touched.
+  place it takes the place's turn, as `Return` does, then the state directory's
+  lock without waiting, and reads the manifest. Each time it relocks it reads
+  the manifest again, and keeps a place that was ended, abandoned or not made
+  meanwhile. It reports one action:
+  - `busy`: another holder has the lock, or another process holds the
+    container's lock when the sweep attaches or removes it. Nothing is touched.
   - `failed`: the manifest cannot be read (nothing is touched), or the place
     could not be finished; the error says whether a later sweep can try again.
     Sweep goes on past a failed place and returns every result beside the
@@ -290,11 +310,16 @@ never with host git in the clone.
   - `kept`: the place is ended or abandoned. Nothing is done, so its bundles and
     clones stay for the person.
   - `returned`: the container runs. The place's return runs as `Return` does:
-    take its turn, attach the container, pack, land, end.
+    attach the container, stop it, pack, land, end.
+  - `abandoned`: the place's `Abandoning` is set, so an abandon began and did
+    not finish. It is finished by abandoning, never by returning, as `Abandon`
+    does, with the same fallback when the container is gone or stopped.
   - `returned`, for a container that is gone or stopped (a stopped one is removed
     first): the pack is rerun in one-shot containers, as Step A describes, and the
     place ends as a return does. A rerun that fails is `failed` with its error,
     and a later sweep runs it again.
+  Each return or abandon a sweep runs reports its result in `Swept.Returned`,
+  the partial one when it failed.
   `container.Sweep` never handles checkout places.
 - Container running: resume at step A. Container gone: use the saved bundles,
   per repository, and rerun the pack under `container.Run` for the rest.

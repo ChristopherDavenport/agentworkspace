@@ -368,18 +368,20 @@ type Swept struct {
 	// ID is the place's ID.
 	ID string `json:"id"`
 	// Action is what the sweep did: "unmade" (the place's Make did not finish,
-	// so it was removed), "returned" (its container ran, so its work was
-	// returned), "kept" (it ended or was abandoned with work kept, so nothing was
-	// done), "busy" (another holder has its lock, so nothing was done) or
-	// "failed" (Err says why). A place the maker holds is not listed. A returned
-	// place whose Err is set did not land every repository: Err names those that
-	// did not, and the return itself did not fail.
+	// so it was removed), "returned" (its container ran, or was gone and the
+	// pack was rerun, so its work was returned), "abandoned" (an abandon began
+	// and did not finish, so it was finished by abandoning), "kept" (it ended or
+	// was abandoned with work kept, so nothing was done), "busy" (another holder
+	// has its lock, or another process holds its container's lock, so nothing
+	// was done) or "failed" (Err says why). A place the maker holds is not
+	// listed. A returned place whose Err is set did not land every repository:
+	// Err names those that did not, and the return itself did not fail.
 	Action string `json:"action"`
 	// Err is why the action failed, and "" when it did not.
 	Err string `json:"err,omitempty"`
-	// Returned is what the return a sweep ran carried back: its repositories,
-	// discards, review items and notes. On a failed return it is the partial
-	// result. It is nil for an action that ran no return.
+	// Returned is what the return or abandon a sweep ran carried back: its
+	// repositories, discards, review items and notes. On a failed return it is
+	// the partial result. It is nil for an action that ran neither.
 	Returned *Returned `json:"returned,omitempty"`
 }
 

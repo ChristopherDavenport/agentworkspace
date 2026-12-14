@@ -279,6 +279,9 @@ func defaultStateDir() (string, error) {
 }
 
 // Make makes a place over the request's location and starts it in a container.
+// The request's image must already be on this host: the harness pulls or builds
+// it before Make, and Make never pulls one. An image the host does not hold is
+// refused before anything is made.
 // It refuses a request that names ecosystems or no image, or that does not
 // Check; a location or workdir that is not a directory; a location that is,
 // holds or lies in the state or lock directory; a docker endpoint that is not

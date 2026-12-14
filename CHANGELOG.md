@@ -193,10 +193,14 @@ versions may break the API.
   ecosystem, a directory and packages to add). The design is
   `docs/checkout.md`.
 - Added: `checkout`'s `Sweep` and rerun: `Sweep` finishes each place a crash
-  left, by its state (unmade, kept, returned, or failed with the reason), and
-  a place whose container is gone or stopped is packed again in one-shot
-  containers over its volumes, as a return does when its own kill cannot
-  finish (`docs/checkout.md`, Recovery).
+  left, by its state (unmade, kept, returned, abandoned, busy, or failed with
+  the reason), and a place whose container is gone or stopped is packed again
+  in one-shot containers over its volumes, as a return does when its own kill
+  cannot finish. A return or an abandon on a container that is closed, gone or
+  stopped skips the kill and lands what is saved; `Abandon` records that it
+  began before it packs; `Swept.Returned` carries each return's result; a
+  place ends only when its cleanup had no error (`docs/checkout.md`, Return
+  and Recovery).
 
 ## v0.0.15 - 2026-12-11
 

@@ -1,0 +1,507 @@
+package checkout
+
+import (
+	"context"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/ChristopherDavenport/agentworkspace"
+)
+
+// landID is the place id the landing tests use.
+const landID = "0123abcd"
+
+// landPerson makes the person's repository with one commit on main, under a
+// new temporary directory, and returns the repository and the directory.
+func landPerson(t *testing.T, g *Git) (person, dir string) {
+	t.Helper()
+	dir = t.TempDir()
+	person = filepath.Join(dir, "person")
+	newRepo(t, g, person)
+	return person, dir
+}
+
+// landClone clones the person's repository into dir/work, with an identity and
+// commits signed off, and returns the clone. It stands for the place's
+// repository.
+func landClone(t *testing.T, g *Git, person, dir string) string {
+	t.Helper()
+	work := filepath.Join(dir, "work")
+	gitRun(t, g, dir, "clone", "--quiet", person, work)
+	gitRun(t, g, work, "config", "user.name", "Test")
+	gitRun(t, g, work, "config", "user.email", "test@example.com")
+	gitRun(t, g, work, "config", "commit.gpgsign", "false")
+	return work
+}
+
+// landSetup is landPerson and landClone, with the start commit: the person's
+// main at the start, which the place began from.
+func landSetup(t *testing.T, g *Git) (person, work, start string) {
+	t.Helper()
+	person, dir := landPerson(t, g)
+	start = gitRun(t, g, person, "rev-parse", "HEAD")
+	return person, landClone(t, g, person, dir), start
+}
+
+// landBundle writes a bundle of revs, as git bundle create takes them, made in
+// work, and returns its path.
+func landBundle(t *testing.T, g *Git, work string, revs ...string) string {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "return.bundle")
+	gitRun(t, g, work, append([]string{"bundle", "create", file}, revs...)...)
+	return file
+}
+
+// landRequest is the request to land bundle in person, from a place that
+// started at start on main. from names the branches the work resumes.
+func landRequest(t *testing.T, person, bundle, start string, from ...string) LandRequest {
+	t.Helper()
+	return LandRequest{
+		Repo:      person,
+		Bundle:    bundle,
+		ID:        landID,
+		StartRefs: map[string]string{"HEAD": start, "refs/heads/main": start},
+		From:      from,
+		Scratch:   t.TempDir(),
+	}
+}
+
+// gitInput runs git with stdin in dir and returns its output, trimmed. It fails
+// the test on an error.
+func gitInput(t *testing.T, g *Git, dir, stdin string, args ...string) string {
+	t.Helper()
+	out, err := g.RunInput(context.Background(), dir, strings.NewReader(stdin), args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// landCommitFiles writes each file of files (name to content) under work and
+// commits them together.
+func landCommitFiles(t *testing.T, g *Git, work string, files map[string]string) {
+	t.Helper()
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		writeFile(t, filepath.Join(work, name), files[name])
+		gitRun(t, g, work, "add", "--", name)
+	}
+	gitRun(t, g, work, "commit", "--quiet", "-m", "files")
+}
+
+// hostileBundle is a bundle of one commit, unrelated to any repository, whose
+// tree holds a file config under a directory called name.
+func hostileBundle(t *testing.T, g *Git, name string) string {
+	t.Helper()
+	src := filepath.Join(t.TempDir(), "src")
+	mkdir(t, src)
+	gitRun(t, g, src, "init", "--quiet", "-b", "main")
+	gitRun(t, g, src, "config", "user.name", "Test")
+	gitRun(t, g, src, "config", "user.email", "test@example.com")
+	blob := gitInput(t, g, src, "x", "hash-object", "-w", "--stdin")
+	inner := gitInput(t, g, src, "100644 blob "+blob+"\tconfig\n", "mktree")
+	outer := gitInput(t, g, src, "040000 tree "+inner+"\t"+name+"\n", "mktree")
+	commitOID := gitInput(t, g, src, "", "commit-tree", outer, "-m", "hostile")
+	gitRun(t, g, src, "update-ref", "refs/heads/main", commitOID)
+	file := filepath.Join(t.TempDir(), "hostile.bundle")
+	gitRun(t, g, src, "bundle", "create", file, "main")
+	return file
+}
+
+// branchesOf lists the branch refs of the repository at repo.
+func branchesOf(t *testing.T, g *Git, repo string) []string {
+	t.Helper()
+	return strings.Fields(gitRun(t, g, repo, "for-each-ref", "--format=%(refname)", "refs/heads/"))
+}
+
+// TestLandLandsNewCommitsOnAWorkspaceBranch is a bundle of two new commits on
+// main: they land on workspace/<id>/main, the person's main does not move, and
+// two commits are counted.
+func TestLandLandsNewCommitsOnAWorkspaceBranch(t *testing.T) {
+	g := testGit(t)
+	person, work, start := landSetup(t, g)
+	commit(t, g, work, "b.txt", "b")
+	commit(t, g, work, "c.txt", "c")
+	head := gitRun(t, g, work, "rev-parse", "HEAD")
+	bundle := landBundle(t, g, work, "main", "^"+start)
+	req := landRequest(t, person, bundle, start)
+
+	got, err := Land(context.Background(), g, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repo.Err != "" {
+		t.Fatalf("Err = %q, want the repository to land", got.Repo.Err)
+	}
+	if want := "workspace/" + landID + "/main"; got.Repo.Branch != want {
+		t.Errorf("Branch = %q, want %q", got.Repo.Branch, want)
+	}
+	if got.Repo.Head != head || got.Repo.Commits != 2 {
+		t.Errorf("Head, Commits = %s, %d; want %s, 2", got.Repo.Head, got.Repo.Commits, head)
+	}
+	if at := gitRun(t, g, person, "rev-parse", "refs/heads/"+got.Repo.Branch); at != head {
+		t.Errorf("the landed branch holds %s, want %s", at, head)
+	}
+	if main := gitRun(t, g, person, "rev-parse", "refs/heads/main"); main != start {
+		t.Errorf("the person's main moved to %s, want %s", main, start)
+	}
+	if len(got.Refs) != 1 || got.Refs[0].Name != "refs/heads/main" || got.Refs[0].Old != "" || got.Refs[0].New != head {
+		t.Errorf("Refs = %+v, want the main head landed as new", got.Refs)
+	}
+	if _, err := os.Stat(filepath.Join(req.Scratch, "q.git")); !os.IsNotExist(err) {
+		t.Errorf("the quarantine was kept: %v", err)
+	}
+	if refs := gitRun(t, g, person, "for-each-ref", "refs/workspace-landing/"); refs != "" {
+		t.Errorf("temporary refs were kept: %s", refs)
+	}
+}
+
+// TestLandRefusesATreeThatNamesGitsDirectory is a bundle whose tree holds a
+// config under a name git means as its own directory. Land refuses it
+// terminally, the bundle is kept, and the person's repository holds no new
+// branch.
+func TestLandRefusesATreeThatNamesGitsDirectory(t *testing.T) {
+	g := testGit(t)
+	for _, name := range []string{".git", ".GIT", ".git ", "git~1", ".git."} {
+		t.Run(name, func(t *testing.T) {
+			person, _, start := landSetup(t, g)
+			bundle := hostileBundle(t, g, name)
+			got, err := Land(context.Background(), g, landRequest(t, person, bundle, start))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Repo.Err == "" || got.Repo.Retryable {
+				t.Fatalf("Err = %q, Retryable = %t; want a terminal refusal", got.Repo.Err, got.Repo.Retryable)
+			}
+			if got.Repo.Bundle != bundle {
+				t.Errorf("Bundle = %q, want the kept bundle %q", got.Repo.Bundle, bundle)
+			}
+			if branches := branchesOf(t, g, person); !slices.Equal(branches, []string{"refs/heads/main"}) {
+				t.Errorf("branches = %q, want only main", branches)
+			}
+		})
+	}
+}
+
+// TestLandRefusesANewGitlink is a commit that adds a submodule pointer where
+// the start had none. Land refuses the repository, and names the path.
+func TestLandRefusesANewGitlink(t *testing.T) {
+	g := testGit(t)
+	person, work, start := landSetup(t, g)
+	gitRun(t, g, work, "update-index", "--add", "--cacheinfo", "160000,"+start+",sub")
+	gitRun(t, g, work, "commit", "--quiet", "-m", "submodule")
+	bundle := landBundle(t, g, work, "main", "^"+start)
+
+	got, err := Land(context.Background(), g, landRequest(t, person, bundle, start))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got.Repo.Err, `"sub"`) || got.Repo.Retryable {
+		t.Fatalf("Err = %q, Retryable = %t; want a terminal refusal naming sub", got.Repo.Err, got.Repo.Retryable)
+	}
+	if branches := branchesOf(t, g, person); !slices.Equal(branches, []string{"refs/heads/main"}) {
+		t.Errorf("branches = %q, want only main", branches)
+	}
+}
+
+// TestLandAcceptsAMovedGitlink is a commit that moves the pointer of a submodule
+// the start already had. It lands.
+func TestLandAcceptsAMovedGitlink(t *testing.T) {
+	g := testGit(t)
+	person, dir := landPerson(t, g)
+	first := gitRun(t, g, person, "rev-parse", "HEAD")
+	gitRun(t, g, person, "update-index", "--add", "--cacheinfo", "160000,"+first+",sub")
+	gitRun(t, g, person, "commit", "--quiet", "-m", "submodule")
+	start := gitRun(t, g, person, "rev-parse", "HEAD")
+	work := landClone(t, g, person, dir)
+	commit(t, g, work, "b.txt", "b")
+	moved := gitRun(t, g, work, "rev-parse", "HEAD")
+	gitRun(t, g, work, "update-index", "--cacheinfo", "160000,"+moved+",sub")
+	gitRun(t, g, work, "commit", "--quiet", "-m", "move the submodule")
+	bundle := landBundle(t, g, work, "main", "^"+start)
+
+	got, err := Land(context.Background(), g, landRequest(t, person, bundle, start))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repo.Err != "" {
+		t.Fatalf("Err = %q, want the moved pointer to land", got.Repo.Err)
+	}
+	if got.Repo.Commits != 2 {
+		t.Errorf("Commits = %d, want 2", got.Repo.Commits)
+	}
+}
+
+// TestLandFastForwardsAFromBranch is a From branch the person has not moved: the
+// work fast-forwards it in place, and main stays where it was.
+func TestLandFastForwardsAFromBranch(t *testing.T) {
+	g := testGit(t)
+	person, work, start := landSetup(t, g)
+	gitRun(t, g, person, "branch", "feature", start)
+	gitRun(t, g, work, "checkout", "--quiet", "-b", "feature", start)
+	commit(t, g, work, "b.txt", "b")
+	commit(t, g, work, "c.txt", "c")
+	head := gitRun(t, g, work, "rev-parse", "HEAD")
+	bundle := landBundle(t, g, work, "feature", "^"+start)
+
+	got, err := Land(context.Background(), g, landRequest(t, person, bundle, start, "feature"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repo.Err != "" {
+		t.Fatalf("Err = %q, want the From branch to fast-forward", got.Repo.Err)
+	}
+	if got.Repo.Branch != "feature" || got.Repo.Commits != 2 {
+		t.Errorf("Branch, Commits = %q, %d; want feature, 2", got.Repo.Branch, got.Repo.Commits)
+	}
+	if at := gitRun(t, g, person, "rev-parse", "refs/heads/feature"); at != head {
+		t.Errorf("feature holds %s, want %s", at, head)
+	}
+	if main := gitRun(t, g, person, "rev-parse", "refs/heads/main"); main != start {
+		t.Errorf("main moved to %s, want %s", main, start)
+	}
+	if len(got.Refs) != 1 || got.Refs[0].Old != start || got.Refs[0].New != head {
+		t.Errorf("Refs = %+v, want feature from start to head", got.Refs)
+	}
+}
+
+// TestLandRefusesAFromBranchThatMoved is a From branch the person moved to a
+// commit of its own after the start. The work does not fast-forward it, so Land
+// refuses terminally, keeps the bundle and leaves the branch as the person left
+// it.
+func TestLandRefusesAFromBranchThatMoved(t *testing.T) {
+	g := testGit(t)
+	person, work, start := landSetup(t, g)
+	gitRun(t, g, person, "branch", "feature", start)
+	gitRun(t, g, work, "checkout", "--quiet", "-b", "feature", start)
+	commit(t, g, work, "b.txt", "b")
+	bundle := landBundle(t, g, work, "feature", "^"+start)
+	tree := gitRun(t, g, person, "rev-parse", start+"^{tree}")
+	moved := gitRun(t, g, person, "commit-tree", tree, "-p", start, "-m", "moved meanwhile")
+	gitRun(t, g, person, "update-ref", "refs/heads/feature", moved, start)
+
+	got, err := Land(context.Background(), g, landRequest(t, person, bundle, start, "feature"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repo.Err == "" || got.Repo.Retryable || got.Repo.Bundle != bundle {
+		t.Fatalf("Err = %q, Retryable = %t, Bundle = %q; want a terminal refusal keeping the bundle", got.Repo.Err, got.Repo.Retryable, got.Repo.Bundle)
+	}
+	if at := gitRun(t, g, person, "rev-parse", "refs/heads/feature"); at != moved {
+		t.Errorf("feature holds %s, want the person's %s", at, moved)
+	}
+	if len(got.Refs) != 0 {
+		t.Errorf("Refs = %+v, want none: nothing lands once a From branch is refused", got.Refs)
+	}
+}
+
+// TestLandKeepsAnAgentsRefOutOfAnotherSessionsBranch is a ref the agent made as
+// workspace/other/x. It lands nested under this place's id, and the person's
+// workspace/other/x does not move.
+func TestLandKeepsAnAgentsRefOutOfAnotherSessionsBranch(t *testing.T) {
+	g := testGit(t)
+	person, work, start := landSetup(t, g)
+	gitRun(t, g, person, "update-ref", "refs/heads/workspace/other/x", start)
+	gitRun(t, g, work, "checkout", "--quiet", "-b", "workspace/other/x", start)
+	commit(t, g, work, "b.txt", "b")
+	head := gitRun(t, g, work, "rev-parse", "HEAD")
+	bundle := landBundle(t, g, work, "workspace/other/x", "^"+start)
+
+	got, err := Land(context.Background(), g, landRequest(t, person, bundle, start))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repo.Err != "" {
+		t.Fatalf("Err = %q, want the ref to land", got.Repo.Err)
+	}
+	if want := "workspace/" + landID + "/workspace/other/x"; got.Repo.Branch != want {
+		t.Errorf("Branch = %q, want %q", got.Repo.Branch, want)
+	}
+	if at := gitRun(t, g, person, "rev-parse", "refs/heads/"+got.Repo.Branch); at != head {
+		t.Errorf("the landed branch holds %s, want %s", at, head)
+	}
+	if other := gitRun(t, g, person, "rev-parse", "refs/heads/workspace/other/x"); other != start {
+		t.Errorf("workspace/other/x moved to %s, want %s", other, start)
+	}
+}
+
+// TestLandPutsACheckedOutFromBranchUnderTheId is a From branch that is checked
+// out in the person's repository. The work lands under workspace/<id>/ and a
+// note says so; the checked-out branch does not move.
+func TestLandPutsACheckedOutFromBranchUnderTheId(t *testing.T) {
+	g := testGit(t)
+	person, work, start := landSetup(t, g)
+	commit(t, g, work, "b.txt", "b")
+	commit(t, g, work, "c.txt", "c")
+	bundle := landBundle(t, g, work, "main", "^"+start)
+
+	got, err := Land(context.Background(), g, landRequest(t, person, bundle, start, "main"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repo.Err != "" {
+		t.Fatalf("Err = %q, want the work to land", got.Repo.Err)
+	}
+	if want := "workspace/" + landID + "/main"; got.Repo.Branch != want {
+		t.Errorf("Branch = %q, want %q", got.Repo.Branch, want)
+	}
+	if main := gitRun(t, g, person, "rev-parse", "refs/heads/main"); main != start {
+		t.Errorf("the checked-out main moved to %s, want %s", main, start)
+	}
+	if !slices.ContainsFunc(got.Notes, func(n string) bool { return strings.Contains(n, "checked out") }) {
+		t.Errorf("Notes = %q, want a line saying main is checked out", got.Notes)
+	}
+}
+
+// TestLandNamesASanitisedBranch is a branch whose name git takes but the landing
+// charset does not. It lands under the sanitised name, and a note names the
+// change.
+func TestLandNamesASanitisedBranch(t *testing.T) {
+	g := testGit(t)
+	person, work, start := landSetup(t, g)
+	gitRun(t, g, work, "checkout", "--quiet", "-b", "feat+x", start)
+	commit(t, g, work, "b.txt", "b")
+	bundle := landBundle(t, g, work, "feat+x", "^"+start)
+
+	got, err := Land(context.Background(), g, landRequest(t, person, bundle, start))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repo.Err != "" {
+		t.Fatalf("Err = %q, want the branch to land", got.Repo.Err)
+	}
+	if want := "workspace/" + landID + "/feat-x"; got.Repo.Branch != want {
+		t.Errorf("Branch = %q, want %q", got.Repo.Branch, want)
+	}
+	if !slices.ContainsFunc(got.Notes, func(n string) bool { return strings.Contains(n, "feat-x") }) {
+		t.Errorf("Notes = %q, want a line naming the change", got.Notes)
+	}
+}
+
+// TestLandLandsADetachedHead is a detached head, held as a workspace-detached
+// ref in the bundle. It lands as workspace/<id>/HEAD-<7 of its oid>.
+func TestLandLandsADetachedHead(t *testing.T) {
+	g := testGit(t)
+	person, work, start := landSetup(t, g)
+	commit(t, g, work, "b.txt", "b")
+	head := gitRun(t, g, work, "rev-parse", "HEAD")
+	gitRun(t, g, work, "update-ref", "refs/workspace-detached/7", head)
+	bundle := landBundle(t, g, work, "refs/workspace-detached/7", "^"+start)
+
+	got, err := Land(context.Background(), g, landRequest(t, person, bundle, start))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repo.Err != "" {
+		t.Fatalf("Err = %q, want the detached head to land", got.Repo.Err)
+	}
+	if want := "workspace/" + landID + "/HEAD-" + head[:7]; got.Repo.Branch != want {
+		t.Errorf("Branch = %q, want %q", got.Repo.Branch, want)
+	}
+	if at := gitRun(t, g, person, "rev-parse", "refs/heads/"+got.Repo.Branch); at != head {
+		t.Errorf("the landed branch holds %s, want %s", at, head)
+	}
+}
+
+// TestLandReviewsAHookManagersConfig is a commit that adds a hook manager's
+// config. The repository still lands, and the review names the path.
+func TestLandReviewsAHookManagersConfig(t *testing.T) {
+	for _, p := range []string{".husky/pre-commit", "lefthook.yml", "tools/lefthook.yaml", ".pre-commit-config.yaml"} {
+		t.Run(p, func(t *testing.T) {
+			g := testGit(t)
+			person, work, start := landSetup(t, g)
+			landCommitFiles(t, g, work, map[string]string{p: "hook\n"})
+			bundle := landBundle(t, g, work, "main", "^"+start)
+
+			got, err := Land(context.Background(), g, landRequest(t, person, bundle, start))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Repo.Err != "" {
+				t.Fatalf("Err = %q, want the repository to land", got.Repo.Err)
+			}
+			want := agentworkspace.ReviewItem{Path: p}
+			if !slices.ContainsFunc(got.Review, func(r agentworkspace.ReviewItem) bool {
+				return r.Path == want.Path && r.Reason != ""
+			}) {
+				t.Errorf("Review = %+v, want an item for %s with a reason", got.Review, p)
+			}
+		})
+	}
+}
+
+// TestLandReviewsACommittedBareLayout is a commit that lays out a bare
+// repository in a directory: HEAD with objects/ and refs/, or config beside HEAD.
+// The review names the directory.
+func TestLandReviewsACommittedBareLayout(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+	}{
+		{name: "HEAD with objects and refs", files: map[string]string{
+			"sub/HEAD": "ref: refs/heads/main\n", "sub/objects/.keep": "", "sub/refs/.keep": "",
+		}},
+		{name: "config beside HEAD", files: map[string]string{
+			"sub/HEAD": "ref: refs/heads/main\n", "sub/config": "[core]\n",
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := testGit(t)
+			person, work, start := landSetup(t, g)
+			landCommitFiles(t, g, work, tc.files)
+			bundle := landBundle(t, g, work, "main", "^"+start)
+
+			got, err := Land(context.Background(), g, landRequest(t, person, bundle, start))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Repo.Err != "" {
+				t.Fatalf("Err = %q, want the repository to land", got.Repo.Err)
+			}
+			if !slices.ContainsFunc(got.Review, func(r agentworkspace.ReviewItem) bool { return r.Path == "sub" && r.Reason != "" }) {
+				t.Errorf("Review = %+v, want an item for sub", got.Review)
+			}
+		})
+	}
+}
+
+// TestFetchBundleLandsABranch is a bundle of two commits pulled into a branch
+// that does not exist yet. The branch holds the bundle's head, and no branch
+// was before.
+func TestFetchBundleLandsABranch(t *testing.T) {
+	g := testGit(t)
+	person, work, start := landSetup(t, g)
+	commit(t, g, work, "b.txt", "b")
+	commit(t, g, work, "c.txt", "c")
+	head := gitRun(t, g, work, "rev-parse", "HEAD")
+	bundle := landBundle(t, g, work, "main", "^"+start)
+
+	before, err := FetchBundle(context.Background(), g, person, bundle, "pulled", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before != "" {
+		t.Errorf("before = %q, want none for a new branch", before)
+	}
+	if at := gitRun(t, g, person, "rev-parse", "refs/heads/pulled"); at != head {
+		t.Errorf("pulled holds %s, want %s", at, head)
+	}
+}
+
+// TestFetchBundleRefusesATreeThatNamesGitsDirectory is a pull of a bundle whose
+// tree holds a .git/config. The pull is refused and no branch is made.
+func TestFetchBundleRefusesATreeThatNamesGitsDirectory(t *testing.T) {
+	g := testGit(t)
+	person, _, _ := landSetup(t, g)
+	bundle := hostileBundle(t, g, ".git")
+
+	if _, err := FetchBundle(context.Background(), g, person, bundle, "pulled", false); err == nil {
+		t.Fatal("FetchBundle accepted a tree that names .git")
+	}
+	if branches := branchesOf(t, g, person); slices.Contains(branches, "refs/heads/pulled") {
+		t.Errorf("branches = %q, want no pulled branch", branches)
+	}
+}

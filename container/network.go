@@ -21,9 +21,15 @@ import (
 )
 
 // EgressNetwork is the docker network every egress sidecar reaches out on. It
-// is an ordinary bridge, so a sidecar has a route to the internet, and it is
-// shared by the sidecars of every container; EgressCreateArgs makes it.
+// is an ordinary bridge, so a sidecar has a route to the internet, with
+// container-to-container traffic off (enableICC), so one sidecar cannot reach
+// another's proxy. It is shared by the sidecars of every container;
+// EgressCreateArgs makes it.
 const EgressNetwork = "agentworkspace-egress"
+
+// enableICC is the bridge option that turns container-to-container traffic on
+// the network off when it is "false".
+const enableICC = "com.docker.network.bridge.enable_icc"
 
 const (
 	// proxyBinaryPath is where the sidecar finds the program, mounted
@@ -67,9 +73,10 @@ type ProxySidecar struct {
 	// Image. It must be an image reference.
 	Image string
 	// Deny are address prefixes the proxy never dials, on top of the
-	// addresses it always refuses. A maker passes HostAddresses, so the
-	// proxy does not reach the docker host's own addresses. Each prefix
-	// is valid, written in IPv4 form when it names IPv4 addresses.
+	// addresses it always refuses and of the docker host's own addresses
+	// (HostAddresses), which startEgress always denies whatever Deny names.
+	// Each prefix is valid, written in IPv4 form when it names IPv4
+	// addresses.
 	Deny []netip.Prefix
 }
 
@@ -88,6 +95,7 @@ func (c Config) ProxyName() string {
 
 // ProxyRules are the rules the container's sidecar takes requests by: the
 // configuration's hosts as its allow list, and the sidecar's Deny prefixes.
+// startEgress adds the docker host's own addresses to the Deny it writes.
 func (c Config) ProxyRules() ProxyRules {
 	r := ProxyRules{Allow: slices.Clone(c.Network.Hosts)}
 	if c.Proxy != nil {
@@ -169,11 +177,12 @@ func (c Config) NetworkCreateArgs(owner string) []string {
 }
 
 // EgressCreateArgs are docker's arguments that make EgressNetwork, the shared
-// network the sidecars reach out on: an ordinary bridge, labelled as the
-// containers are. Unlike NetworkCreateArgs it has no owner, as no one container
-// owns it.
+// network the sidecars reach out on: an ordinary bridge with container-to-
+// container traffic off, so a sidecar cannot reach another's proxy, labelled as
+// the containers are. Unlike NetworkCreateArgs it has no owner, as no one
+// container owns it.
 func EgressCreateArgs() []string {
-	return []string{"network", "create", "--label", label + "=1", EgressNetwork}
+	return []string{"network", "create", "-o", enableICC + "=false", "--label", label + "=1", EgressNetwork}
 }
 
 // checkVia is the refusal RunArgsVia and OneShotArgsVia share: the

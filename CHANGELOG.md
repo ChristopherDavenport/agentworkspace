@@ -66,7 +66,13 @@ versions may break the API.
   gateway, Docker 28 or newer), and its rules; `Close`, `Remove` and `Sweep`
   clear what a box left, and `New` clears a crashed box's own leftovers under
   its name. The sidecar runs on runc, and a remote docker is refused for
-  `allow`.
+  `allow`. The proxy refuses a host that is not a host name or an address
+  without a zone (an IPv6 zone ending in an allowed suffix passed dax's
+  match), a zoned address when dialled, and NAT64 addresses; the rules always
+  deny this machine's own addresses; the shared egress network keeps its
+  containers apart (`enable_icc=false`); a writable bind holding the lock
+  directory or the sidecar's program is refused; label keys under the
+  package's prefix are reserved; `Remove` checks its name.
 - Added: the place statement, RFC 0001 draft 0.5 (section 13, "Place
   statement"): a JSON object describing the place where a workspace's
   tools act, carried as the MCP resource `workspace:///place`. Its

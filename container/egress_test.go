@@ -29,10 +29,11 @@ func allowConfig() Config {
 func egressRules(proxy string) []*rule {
 	return []*rule{
 		{prefix: "version --format", outs: []string{"29.1.0\n"}},
-		{prefix: "network inspect --format {{.Name}}", outs: []string{EgressNetwork + "\n"}},
-		{prefix: "network create --label", outs: []string{"egressid\n"}},
+		// The egress network is missing, then made with its option off.
+		{prefix: iccInspect, replies: []reply{{err: errors.New("Error: No such network: agentworkspace-egress")}, {out: "false\n"}}},
+		{prefix: "network create -o com.docker.network.bridge.enable_icc=false --label", outs: []string{"egressid\n"}},
 		{prefix: "network create --internal", outs: []string{"netid\n"}},
-		{prefix: "network inspect --format {{index .Options", outs: []string{"isolated\n"}},
+		{prefix: gatewayInspect, outs: []string{"isolated\n"}},
 		{prefix: "run -d --init --name " + proxy, outs: []string{"proxyid\n"}},
 		{prefix: "network connect", outs: []string{""}},
 		{prefix: "inspect --format {{(index .NetworkSettings", outs: []string{"172.18.0.5\n"}},
@@ -44,6 +45,22 @@ func egressRules(proxy string) []*rule {
 // and its container.
 func allowRules() []*rule {
 	return append(egressRules("aw-test-proxy"), startRules()...)
+}
+
+// iccInspect and gatewayInspect are the prefixes of docker's reads of the egress
+// network's container-to-container option and of an internal network's gateway
+// mode.
+const (
+	iccInspect     = `network inspect --format {{index .Options "com.docker.network.bridge.enable_icc"}}`
+	gatewayInspect = `network inspect --format {{index .Options "com.docker.network.bridge.gateway_mode_ipv4"}}`
+)
+
+// fakeHostAddresses replaces the docker host's addresses for one test.
+func fakeHostAddresses(t *testing.T, addrs ...netip.Prefix) {
+	t.Helper()
+	saved := hostAddresses
+	t.Cleanup(func() { hostAddresses = saved })
+	hostAddresses = func() ([]netip.Prefix, error) { return addrs, nil }
 }
 
 // startNoise are the calls a start makes that are not the sidecar's: the
@@ -88,6 +105,7 @@ func assertCalls(t *testing.T, got, want []string) {
 
 func TestNewWithAllowStartsTheSidecarFirst(t *testing.T) {
 	fastPolls(t)
+	fakeHostAddresses(t, netip.MustParsePrefix("203.0.113.7/32"))
 	f := &fakeDocker{rules: allowRules()}
 	dir, opts := testOpts(t, f)
 	c, err := New(context.Background(), allowConfig(), opts...)
@@ -100,9 +118,11 @@ func TestNewWithAllowStartsTheSidecarFirst(t *testing.T) {
 	}
 	assertCalls(t, sidecarCalls(f), []string{
 		"version --format {{.Server.Version}}",
-		"network inspect --format {{.Name}} agentworkspace-egress",
+		iccInspect + " agentworkspace-egress",
+		"network create -o com.docker.network.bridge.enable_icc=false --label",
+		iccInspect + " agentworkspace-egress",
 		"network create --internal",
-		"network inspect --format {{index .Options",
+		gatewayInspect + " aw-test-net",
 		"run -d --init --name aw-test-proxy",
 		"network connect aw-test-net aw-test-proxy",
 		"inspect --format {{(index .NetworkSettings",
@@ -122,13 +142,13 @@ func TestNewWithAllowStartsTheSidecarFirst(t *testing.T) {
 		}
 	}
 	// The rules file the sidecar reads: the allow list and the deny prefixes,
-	// readable by the sidecar's user.
+	// the configuration's and the docker host's, readable by the sidecar's user.
 	file := filepath.Join(dir, "aw-test.proxy", proxyRulesFile)
 	got, err := ReadProxyRules(file)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := ProxyRules{Allow: []string{"example.com", "*.example.org"}, Deny: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}}
+	want := ProxyRules{Allow: []string{"example.com", "*.example.org"}, Deny: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("203.0.113.7/32")}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("rules %+v, want %+v", got, want)
 	}
@@ -226,7 +246,7 @@ func TestEgressRefusesAnOldDocker(t *testing.T) {
 
 func TestEgressRefusesAnUnisolatedGateway(t *testing.T) {
 	fastPolls(t)
-	f := &fakeDocker{rules: append([]*rule{{prefix: "network inspect --format {{index .Options", outs: []string{"nat\n"}}}, allowRules()...)}
+	f := &fakeDocker{rules: append([]*rule{{prefix: gatewayInspect, outs: []string{"nat\n"}}}, allowRules()...)}
 	dir, opts := testOpts(t, f)
 	if _, err := New(context.Background(), allowConfig(), opts...); err == nil || !strings.Contains(err.Error(), "did not isolate") {
 		t.Fatalf("New = %v, want the gateway refused", err)
@@ -248,15 +268,14 @@ func TestEgressRefusesAnUnisolatedGateway(t *testing.T) {
 func TestEgressMadeOnceByAnother(t *testing.T) {
 	fastPolls(t)
 	f := &fakeDocker{rules: append([]*rule{
-		{prefix: "network inspect --format {{.Name}}", err: errors.New("Error: No such network: agentworkspace-egress")},
-		{prefix: "network create --label", err: errors.New("Error response from daemon: network with name agentworkspace-egress already exists")},
+		{prefix: "network create -o com.docker.network.bridge.enable_icc=false --label", err: errors.New("Error response from daemon: network with name agentworkspace-egress already exists")},
 	}, allowRules()...)}
 	_, opts := testOpts(t, f)
 	c, err := New(context.Background(), allowConfig(), opts...)
 	if err != nil {
 		t.Fatalf("New: %v; another process made the egress network, which is fine", err)
 	}
-	if got := f.callsWith("network create --label"); len(got) != 1 {
+	if got := f.callsWith("network create -o com.docker.network.bridge.enable_icc=false --label"); len(got) != 1 {
 		t.Fatalf("the egress network create calls %q, want one", got)
 	}
 	if err := c.Close(context.Background()); err != nil {
@@ -264,6 +283,133 @@ func TestEgressMadeOnceByAnother(t *testing.T) {
 	}
 	if got := f.callsWith("network rm agentworkspace-egress"); len(got) != 0 {
 		t.Fatalf("Close removed the shared egress network: %q", got)
+	}
+}
+
+// TestEgressNetworkIsApart: the shared egress network is made with its
+// container-to-container traffic off. One that is there with it on is replaced
+// when this package labelled it and no container uses it; one no one labelled,
+// or one docker will not remove, is refused, and so is a network docker keeps
+// with the traffic on after making it.
+func TestEgressNetworkIsApart(t *testing.T) {
+	fastPolls(t)
+	icc := func(replies ...reply) *rule { return &rule{prefix: iccInspect, replies: replies} }
+	labelled := func(v string) *rule {
+		return &rule{prefix: `network inspect --format {{index .Labels`, outs: []string{v + "\n"}}
+	}
+	missing := reply{err: errors.New("Error: No such network: agentworkspace-egress")}
+	on, off := reply{out: "true\n"}, reply{out: "false\n"}
+	tests := []struct {
+		name   string
+		first  []*rule // the answers ahead of allowRules'
+		rm     int     // removals of the egress network asked for
+		create int     // creations of the egress network asked for
+		want   string  // a fragment of the error; empty means the start succeeds
+	}{
+		{name: "made with the option off", create: 1},
+		{name: "kept when the option is off", first: []*rule{icc(off)}},
+		{name: "replaced when labelled and no container uses it", first: []*rule{icc(on, off), labelled("1")}, rm: 1, create: 1},
+		{name: "refused when a container still uses it", first: []*rule{icc(on), labelled("1"),
+			{prefix: "network rm " + EgressNetwork, err: errors.New("Error response from daemon: network agentworkspace-egress has active endpoints")}},
+			rm: 1, want: "remove agentworkspace-egress once no container uses it"},
+		{name: "refused when no one labelled it", first: []*rule{icc(on), labelled("")}, want: "is not one this package made"},
+		{name: "refused when docker keeps the traffic on after making it", first: []*rule{icc(missing, on)}, create: 1, want: "did not turn off container-to-container traffic"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &fakeDocker{rules: append(slices.Clone(tt.first), allowRules()...)}
+			dir, opts := testOpts(t, f)
+			c, err := New(context.Background(), allowConfig(), opts...)
+			if tt.want == "" {
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				if err := c.Close(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("New = %v, want an error containing %q", err, tt.want)
+			}
+			if got := f.callsWith("network rm " + EgressNetwork); len(got) != tt.rm {
+				t.Fatalf("removals of the egress network %q, want %d", got, tt.rm)
+			}
+			creates := f.callsWith("network create -o com.docker.network.bridge.enable_icc=false --label")
+			if len(creates) != tt.create {
+				t.Fatalf("creations of the egress network %q, want %d", creates, tt.create)
+			}
+			if tt.want != "" {
+				if got := f.callsWith("run -d --init --name aw-test-proxy"); len(got) != 0 {
+					t.Fatalf("the sidecar ran beside a refused egress network: %q", got)
+				}
+			}
+			if !lockFree(t, dir, "aw-test") {
+				t.Fatal("the lock is kept")
+			}
+		})
+	}
+}
+
+// TestEgressDeniesTheHostAddresses: the sidecar's rules deny the docker host's
+// own addresses, whatever the configuration's Deny names.
+func TestEgressDeniesTheHostAddresses(t *testing.T) {
+	fastPolls(t)
+	host := netip.MustParsePrefix("203.0.113.7/32")
+	for _, tt := range []struct {
+		name string
+		deny []netip.Prefix
+		want []netip.Prefix
+	}{
+		{"with no deny of its own", nil, []netip.Prefix{host}},
+		{"beside the configuration's deny", []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}, []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), host}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fakeHostAddresses(t, host)
+			f := &fakeDocker{rules: allowRules()}
+			dir, opts := testOpts(t, f)
+			cfg := allowConfig()
+			cfg.Proxy.Deny = tt.deny
+			c, err := New(context.Background(), cfg, opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := ReadProxyRules(filepath.Join(dir, "aw-test.proxy", proxyRulesFile))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got.Deny, tt.want) {
+				t.Fatalf("rules deny %v, want %v", got.Deny, tt.want)
+			}
+			if err := c.Close(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// TestStartEgressKeepsTheLockWhenASidecarIsLeft: a sidecar that does not start
+// and that cannot be removed may be left under the name, so the error carries
+// errEgressKept, which keeps a one-shot run's lock file for Sweep.
+func TestStartEgressKeepsTheLockWhenASidecarIsLeft(t *testing.T) {
+	fastPolls(t)
+	f := &fakeDocker{}
+	dir, _ := testOpts(t, f)
+	owner, err := ownerOf(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.rules = append([]*rule{
+		// Nothing is under the name when the start looks, then the sidecar the
+		// failed run left is found for its cleanup.
+		{prefix: "ps -a --no-trunc --filter name=^aw-test-proxy$", replies: []reply{{}, {out: "aw-test-proxy\tleft\trunning\t1\t" + owner + "\n"}}},
+		{prefix: "run -d --init --name aw-test-proxy", err: exitStatus(125), stderr: "docker: failed to start\n"},
+		{prefix: "rm -f -v left", err: errors.New("Error: device busy")},
+	}, egressRules("aw-test-proxy")...)
+	_, err = startEgress(context.Background(), f, allowConfig(), owner, dir)
+	if !errors.Is(err, errEgressKept) || !strings.Contains(err.Error(), "device busy") {
+		t.Fatalf("startEgress = %v, want the removal failure and errEgressKept", err)
+	}
+	if got := f.callsWith("rm -f -v left"); len(got) != 1 {
+		t.Fatalf("removals %q, want the left sidecar tried once", got)
 	}
 }
 

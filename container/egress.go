@@ -50,6 +50,10 @@ var errEgressKept = errors.New("container: the egress sidecar's parts were not a
 // of an allow run are checked, before the sidecar runs.
 var anyProxyAddr = netip.MustParseAddrPort("0.0.0.0:" + ProxyPort)
 
+// hostAddresses is the docker host's own addresses, which every sidecar's rules
+// deny (writeRules). A test replaces it.
+var hostAddresses = HostAddresses
+
 // egress is one container's egress: its sidecar, joined to the container's
 // internal network, and the rules directory the sidecar reads.
 type egress struct {
@@ -69,9 +73,10 @@ type egress struct {
 // answers its check. It runs under the container's lock. In order: the docker
 // engine must be Docker 28 or newer; a stale sidecar and network of the name
 // that this owner made are cleared, and another owner's or an unlabelled one
-// is refused (clearLeftovers); the shared egress network must exist (made
-// once, never removed); the internal network is made and must report an
-// isolated gateway; the rules are written; the sidecar runs and joins the
+// is refused (clearLeftovers); the shared egress network must exist with its
+// containers apart (ensureEgressNetwork); the internal network is made and must
+// report an isolated gateway; the rules are written, denying the docker host's
+// own addresses whatever the configuration's Deny names; the sidecar runs and joins the
 // internal network; its address is read; and its proxy answers. Whatever it
 // made is removed again when a step fails, and a failed cleanup is joined into
 // the error with errEgressKept.
@@ -171,19 +176,65 @@ func checkEngine(ctx context.Context, d Docker) error {
 	return nil
 }
 
-// ensureEgressNetwork makes the shared egress network when it is missing. Another
-// process may make it first, which is fine.
+// ensureEgressNetwork makes sure the shared egress network exists and keeps its
+// containers apart, with container-to-container traffic off (enableICC). A
+// network that is there without that is replaced (replaceEgressNetwork), and a
+// network that is made is read back. Another process may make the network
+// first, which is fine, as long as it is apart.
 func (e *egress) ensureEgressNetwork(ctx context.Context) error {
-	_, err := dockerOutput(ctx, e.d, []string{"network", "inspect", "--format", "{{.Name}}", EgressNetwork}, nil)
-	switch {
-	case err == nil:
-		return nil
-	case !missingNetwork(err):
-		return fmt.Errorf("container: the egress network: %w", err)
+	found, apart, err := egressNetworkApart(ctx, e.d)
+	if err != nil {
+		return err
 	}
-	_, err = dockerOutput(ctx, e.d, EgressCreateArgs(), nil)
-	if err != nil && !strings.Contains(err.Error(), "already exists") {
+	if apart {
+		return nil
+	}
+	if found {
+		if err := e.replaceEgressNetwork(ctx); err != nil {
+			return err
+		}
+	}
+	if _, err := dockerOutput(ctx, e.d, EgressCreateArgs(), nil); err != nil && !strings.Contains(err.Error(), "already exists") {
 		return fmt.Errorf("container: making the egress network: %w", err)
+	}
+	if _, apart, err = egressNetworkApart(ctx, e.d); err != nil {
+		return err
+	}
+	if !apart {
+		return fmt.Errorf("container: docker did not turn off container-to-container traffic on %s (its %s option is not false)", EgressNetwork, enableICC)
+	}
+	return nil
+}
+
+// egressNetworkApart reports whether the egress network exists (found), and
+// whether its container-to-container traffic is off (apart). A missing network
+// is neither.
+func egressNetworkApart(ctx context.Context, d Docker) (found, apart bool, err error) {
+	out, err := dockerOutput(ctx, d, []string{"network", "inspect", "--format", `{{index .Options "` + enableICC + `"}}`, EgressNetwork}, nil)
+	switch {
+	case missingNetwork(err):
+		return false, false, nil
+	case err != nil:
+		return false, false, fmt.Errorf("container: the egress network: %w", err)
+	}
+	return true, strings.TrimSpace(string(out)) == "false", nil
+}
+
+// replaceEgressNetwork removes the egress network that lets its containers reach
+// each other, so it can be made again. Only one this package labelled is
+// removed: one no one labelled is refused, and so is one a container still
+// uses (docker refuses its removal), which the person removes once no container
+// uses it.
+func (e *egress) replaceEgressNetwork(ctx context.Context) error {
+	out, err := dockerOutput(ctx, e.d, []string{"network", "inspect", "--format", `{{index .Labels "` + label + `"}}`, EgressNetwork}, nil)
+	if err != nil {
+		return fmt.Errorf("container: the egress network's labels: %w", err)
+	}
+	if strings.TrimSpace(string(out)) != "1" {
+		return fmt.Errorf("container: the egress network %s lets its containers reach each other, and it is not one this package made (it has no %s label); remove %s yourself, then run again", EgressNetwork, label, EgressNetwork)
+	}
+	if _, err := dockerOutput(ctx, e.d, []string{"network", "rm", EgressNetwork}, nil); err != nil && !missingNetwork(err) {
+		return fmt.Errorf("container: the egress network %s lets its containers reach each other, and it cannot be remade while a container uses it; remove %s once no container uses it: %w", EgressNetwork, EgressNetwork, err)
 	}
 	return nil
 }
@@ -215,7 +266,15 @@ func (e *egress) writeRules() error {
 		return fmt.Errorf("container: the egress rules directory: %w", err)
 	}
 	file := filepath.Join(e.rulesDir, proxyRulesFile)
-	if err := WriteProxyRules(file, e.cfg.ProxyRules()); err != nil {
+	rules := e.cfg.ProxyRules()
+	// The docker host's own addresses are always denied, whatever the sidecar's
+	// Deny names, so a caller cannot forget them.
+	host, err := hostAddresses()
+	if err != nil {
+		return fmt.Errorf("container: the docker host's addresses: %w", err)
+	}
+	rules.Deny = append(rules.Deny, host...)
+	if err := WriteProxyRules(file, rules); err != nil {
 		return err
 	}
 	if err := os.Chmod(file, 0o644); err != nil {
@@ -240,8 +299,12 @@ func (e *egress) runSidecar(ctx context.Context) error {
 	}
 	if _, err := dockerOutput(ctx, e.d, args, nil); err != nil {
 		// A failed run may have left a sidecar under the name. Only one this
-		// owner made is removed, by its id.
-		return errors.Join(err, removeOwnNamed(e.d, cfg.ProxyName(), e.owner))
+		// owner made is removed, by its id. When that removal fails the sidecar
+		// may be left, so the lock is kept for Sweep (errEgressKept).
+		if rerr := removeOwnNamed(e.d, cfg.ProxyName(), e.owner); rerr != nil {
+			return errors.Join(err, rerr, errEgressKept)
+		}
+		return err
 	}
 	e.proxyMade = true
 	if _, err := dockerOutput(ctx, e.d, []string{"network", "connect", cfg.NetworkName(), cfg.ProxyName()}, nil); err != nil {

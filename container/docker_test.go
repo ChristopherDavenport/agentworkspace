@@ -8,7 +8,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -223,10 +226,52 @@ func dockerOut(t *testing.T, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
+// hostService serves HTTP 200 on every address of this machine, on a port of
+// its own, until the test ends, and returns the port. A box must not reach it
+// through its network's gateway.
+func hostService(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "host\n")
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { srv.Close() })
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+// hostTargets are the addresses a box could try to reach this machine's
+// services at: this machine's own IPv4 addresses but loopback, which in the
+// box is the box, and its network's gateway when docker reports one (an
+// isolated network has none).
+func hostTargets(t *testing.T, own []netip.Prefix, network string) []string {
+	t.Helper()
+	var out []string
+	for _, p := range own {
+		if a := p.Addr(); a.Is4() && !a.IsLoopback() {
+			out = append(out, a.String())
+		}
+	}
+	gw := dockerOut(t, "network", "inspect", "--format", "{{(index .IPAM.Config 0).Gateway}}", network)
+	if a, err := netip.ParseAddr(strings.TrimSpace(gw)); err == nil && !slices.Contains(out, a.String()) {
+		out = append(out, a.String())
+	} else if err != nil {
+		t.Logf("network %s reports no gateway address (%q)", network, gw)
+	}
+	if len(out) == 0 {
+		t.Fatal("no address of this machine to try from the box")
+	}
+	return out
+}
+
 // TestDockerAllow: a network allow box, with its egress proxy sidecar on the
 // box's own network, on each runtime docker lists. From the box, example.com
 // is reached through the proxy when this machine reaches it, example.org is
-// refused by the proxy, and a direct connection past the proxy fails. Close
+// refused by the proxy, and a direct connection past the proxy fails. The box
+// cannot reach a service on this machine through its network's gateway. Close
 // removes the box, its sidecar, its network and its rules. A one-shot run
 // whose request is refused exits non-zero and leaves nothing behind.
 func TestDockerAllow(t *testing.T) {
@@ -275,6 +320,23 @@ func TestDockerAllow(t *testing.T) {
 					t.Fatalf("exec %q: %v", argv, err)
 				}
 				return string(out), exit
+			}
+			// The box's network is isolated: neither its gateway nor any of this
+			// machine's own IPv4 addresses is a way to this machine's services.
+			// Each address is first shown to answer from this machine, so a
+			// refusal from the box is the network's and not a dead address.
+			port := hostService(t)
+			for _, target := range hostTargets(t, deny, cfg.NetworkName()) {
+				hp := net.JoinHostPort(target, fmt.Sprint(port))
+				resp, err := (&http.Client{Timeout: 3 * time.Second}).Get("http://" + hp + "/")
+				if err != nil {
+					t.Logf("this machine does not answer itself at %s (%v): not tried from the box", hp, err)
+					continue
+				}
+				resp.Body.Close()
+				if out, exit := run("sh", "-c", "unset http_proxy HTTP_PROXY; wget -q -O - -T 3 http://"+hp+"/"); exit == 0 {
+					t.Errorf("the box reached this machine's service at %s: %q", hp, out)
+				}
 			}
 			if reach {
 				out, exit := run("wget", "-q", "-O", "-", "-T", "10", "http://example.com/")

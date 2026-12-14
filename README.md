@@ -569,8 +569,10 @@ through, ported from dax's box proxy. A `ProxyRules` has `Allow`, host
 names taken exactly, as `*.domain` (every name below `domain`, not `domain`
 itself) or as `*` (any name), and `Deny`, address prefixes the proxy never
 dials on top of the addresses it always refuses (this machine, private and
-link-local ones, CGNAT). `HostAddresses` lists this machine's own addresses,
-for the docker host to put in `Deny`. `NewProxy` and `ServeProxy` serve the
+link-local ones, CGNAT, NAT64, and any address with an IPv6 zone). A request's
+host must be a host name or an address with no zone before the allow list is
+asked, so a zone cannot end in an allowed suffix. `HostAddresses` lists this
+machine's own addresses. `NewProxy` and `ServeProxy` serve the
 proxy (CONNECT and absolute-URI plain HTTP, ports 80 and 443 only), and
 `ReadProxyRules` and `WriteProxyRules` hold its rules file. A bad or missing
 file refuses every request. `ProxyMain` is what a program's hidden subcommand
@@ -582,9 +584,9 @@ an egress proxy the package runs as a sidecar. `Config.Proxy` is a
 program, which is mounted read-only into the sidecar; `Args`, the program's
 arguments before the proxy's own flags (such as `box proxy` for a program
 whose subcommand is that); `Image`, the sidecar's image, which is the
-container's when empty; and `Deny`, address prefixes the proxy never dials. A
-maker passes `HostAddresses()` in `Deny`, so a name that resolves to the
-docker host's own address does not reach it. The proxy listens on port 3128
+container's when empty; and `Deny`, address prefixes the proxy never dials.
+The rules always deny `HostAddresses()` as well, so a name that resolves to
+the docker host's own address does not reach it. The proxy listens on port 3128
 and serves only the allow list, on ports 80 and 443.
 
 `New` makes an allow container's parts in this order, under the container's
@@ -593,7 +595,9 @@ so a refused name makes no sidecar; then both clear the sidecar and network a
 crashed `New` or `Run` left under the name, when this owner made them (one
 another owner made, or no one labelled, is refused, naming it). Then they make
 the shared network
-`agentworkspace-egress`, if it is missing (an ordinary bridge, never removed),
+`agentworkspace-egress`, if it is missing (a bridge whose containers cannot
+reach each other, `enable_icc=false`, read back; one of this package's made
+without it is made again when no container uses it; never removed),
 the internal network `<name>-net`, which must report an isolated gateway, and
 the rules file `egress.json` in `<lock dir>/<name>.proxy`. The sidecar
 `<name>-proxy` runs on runc with the program and the rules mounted read-only;
@@ -604,7 +608,12 @@ container runs. The container runs on `<name>-net` with `HTTP_PROXY`,
 `NO_PROXY` and `no_proxy` set to `localhost,127.0.0.1` and `NODE_USE_ENV_PROXY`
 set to `1`. The docker engine must be Docker 28 or newer, and a remote docker
 is refused, since the sidecar's program and rules are bind mounts on this
-machine.
+machine. A writable bind that holds or lies inside the lock directory, or that
+holds the sidecar's program, is refused, since a container could then rewrite
+the proxy's rules or the program the next sidecar runs. The docker test checks
+that a box reaches none of this machine's IPv4 addresses or its network's
+gateway. Label keys under this package's prefix are reserved: `New` and `Run`
+refuse a caller's, so no caller can mark a container as a sidecar.
 
 `Close` removes the container, its sidecar, its network and its rules
 directory; the shared egress network stays. `Remove` ends a name's container,

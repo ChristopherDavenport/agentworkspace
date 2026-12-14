@@ -288,7 +288,8 @@ func TestNetworkNames(t *testing.T) {
 
 // TestNetworkCreateArgs pins the internal network's command line, with the
 // isolated gateway and the owner's label, and the egress network's, which has
-// no owner.
+// no owner and has container-to-container traffic off, so one sidecar cannot
+// reach another's proxy.
 func TestNetworkCreateArgs(t *testing.T) {
 	argvEqual(t, allowed().NetworkCreateArgs("owner-1"), []string{
 		"network", "create", "--internal",
@@ -299,6 +300,7 @@ func TestNetworkCreateArgs(t *testing.T) {
 	})
 	argvEqual(t, EgressCreateArgs(), []string{
 		"network", "create",
+		"-o", "com.docker.network.bridge.enable_icc=false",
 		"--label", label + "=1",
 		"agentworkspace-egress",
 	})

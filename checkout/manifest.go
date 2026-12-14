@@ -1,0 +1,186 @@
+package checkout
+
+// The manifest records what a place was made from, in the place's state
+// directory. It is written first, with fsync, and updated before each pin,
+// clone and volume, so a place that was not finished can be unmade and one
+// that was can be recovered. The design is docs/checkout.md, Recovery.
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/ChristopherDavenport/agentworkspace"
+)
+
+// manifestVersion is the version of the manifest format this package writes,
+// and the only one it reads.
+const manifestVersion = 1
+
+// Manifest is the record of one place: its identity, the container it runs
+// in, what the container was given, and what each repository was cloned from.
+type Manifest struct {
+	// ID names the place. It is also the name of the pins in the person's
+	// repositories.
+	ID string `json:"id"`
+	// Location is the absolute host path the place was made over.
+	Location string `json:"location"`
+	// Made is whether Make finished. An unfinished place is unmade, never
+	// packed.
+	Made bool `json:"made"`
+	// ContainerName is the container's name, recorded before the container is
+	// created, so a crash in between still finds it.
+	ContainerName string `json:"container_name,omitempty"`
+	// ContainerID is the container's id, recorded once it exists.
+	ContainerID string `json:"container_id,omitempty"`
+	// ImageID is the content id of the image the place runs.
+	ImageID string `json:"image_id,omitempty"`
+	// Runtime is the isolation runtime the place runs with.
+	Runtime agentworkspace.Runtime `json:"runtime,omitempty"`
+	// User is the user the place's processes run as.
+	User string `json:"user,omitempty"`
+	// Limits are the resource limits the place was made with.
+	Limits agentworkspace.MakeLimits `json:"limits"`
+	// Mounts are every mount the place has, object directories included, in
+	// the order they were made.
+	Mounts []Mount `json:"mounts,omitempty"`
+	// Repos are the repositories of the place, one entry for each clone.
+	Repos []ManifestRepo `json:"repos,omitempty"`
+	// Ignored are the directories the repositories ignore as a whole, relative
+	// to the location, as the walk found them. Their overlays are remounted
+	// when their volumes survive.
+	Ignored []string `json:"ignored,omitempty"`
+	// Version is the format version, which is 1.
+	Version int `json:"version"`
+}
+
+// Mount is one mount the place was given.
+type Mount struct {
+	// Source is the host path or volume name the mount is made from.
+	Source string `json:"source"`
+	// Target is the path the mount has in the container.
+	Target string `json:"target"`
+	// ReadOnly is whether the mount is read-only.
+	ReadOnly bool `json:"read_only,omitempty"`
+	// Kind is the kind of mount, as the container backend names it.
+	Kind string `json:"kind,omitempty"`
+}
+
+// ManifestRepo is one repository of a place, as the manifest records it: where
+// it is, its clone, and the state the clone started from.
+type ManifestRepo struct {
+	// Path is the repository's top level on the host.
+	Path string `json:"path"`
+	// Clone is the clone's directory on the host.
+	Clone string `json:"clone,omitempty"`
+	// Objects are the host object directories the clone borrows. Each is
+	// mounted in the place where the clone's alternates name it.
+	Objects []string `json:"objects,omitempty"`
+	// StartBranch is the full ref HEAD named at the start, such as
+	// refs/heads/main. It is "" when the start was detached.
+	StartBranch string `json:"start_branch,omitempty"`
+	// StartHead is the commit HEAD named at the start.
+	StartHead string `json:"start_head,omitempty"`
+	// StartRefs is every ref in the clone when it was made, by name, with the
+	// object each names.
+	StartRefs map[string]string `json:"start_refs,omitempty"`
+	// StartTree is the clone's working tree as a tree, before the place runs.
+	StartTree string `json:"start_tree,omitempty"`
+	// Stash is the commit git stash create made of the person's tracked
+	// changes, or "" on a clean tree.
+	Stash string `json:"stash,omitempty"`
+	// Pins are the refs the clone pinned in the person's repository, so gc
+	// keeps the objects the clone borrows.
+	Pins []string `json:"pins,omitempty"`
+	// From is the branch the clone started from, when a resume branch was
+	// used, and "" otherwise.
+	From string `json:"from,omitempty"`
+	// ReadOnly is whether the repository is bound read-only, not cloned.
+	ReadOnly bool `json:"read_only,omitempty"`
+}
+
+// WriteManifest writes m to dir/manifest.json. It writes the format version
+// this package reads, and it does so atomically: the manifest is written to a
+// temporary file in dir, fsynced, renamed over manifest.json, and then dir
+// itself is fsynced, so a crash leaves either the old manifest or the new one.
+func WriteManifest(dir string, m Manifest) error {
+	m.Version = manifestVersion
+	data, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return fmt.Errorf("checkout: encode the manifest: %w", err)
+	}
+	return writeAtomic(dir, filepath.Join(dir, "manifest.json"), append(data, '\n'))
+}
+
+// writeAtomic writes data to name, which lies in dir, by a temporary file that
+// is fsynced and renamed into place, and then fsyncs dir.
+func writeAtomic(dir, name string, data []byte) error {
+	tmp, err := os.CreateTemp(dir, "manifest-*.tmp")
+	if err != nil {
+		return fmt.Errorf("checkout: write %s: %w", name, err)
+	}
+	tmpName := tmp.Name()
+	_, err = tmp.Write(data)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmpName, name)
+	}
+	if err != nil {
+		os.Remove(tmpName)
+		return fmt.Errorf("checkout: write %s: %w", name, err)
+	}
+	return syncDir(dir)
+}
+
+// syncDir fsyncs the directory dir, so a rename in it is durable.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("checkout: sync %s: %w", dir, err)
+	}
+	err = d.Sync()
+	if cerr := d.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return fmt.Errorf("checkout: sync %s: %w", dir, err)
+	}
+	return nil
+}
+
+// ReadManifest reads dir/manifest.json. It refuses a manifest whose version is
+// not the one this package reads, so an older or newer format is never taken
+// for this one. A leftover temporary file in dir is ignored.
+func ReadManifest(dir string) (Manifest, error) {
+	file := filepath.Join(dir, "manifest.json")
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return Manifest{}, fmt.Errorf("checkout: read the manifest: %w", err)
+	}
+	var m Manifest
+	if err := json.Unmarshal(data, &m); err != nil {
+		return Manifest{}, fmt.Errorf("checkout: manifest in %s: %w", dir, err)
+	}
+	if m.Version != manifestVersion {
+		return Manifest{}, fmt.Errorf("checkout: manifest in %s has version %d; this package reads version %d", dir, m.Version, manifestVersion)
+	}
+	return m, nil
+}
+
+// UpdateManifest reads dir's manifest, applies update to it and writes it
+// back. It does not take the state directory's lock; a caller that needs one
+// holds it through LockDir.
+func UpdateManifest(dir string, update func(*Manifest)) error {
+	m, err := ReadManifest(dir)
+	if err != nil {
+		return err
+	}
+	update(&m)
+	return WriteManifest(dir, m)
+}

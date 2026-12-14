@@ -612,9 +612,18 @@ func fakeProcs(t *testing.T, procs map[string]string, threads map[string]int) st
 // fakeKill is a kill command for a fake process table: it logs each call's
 // signal and pid to $LOG, and under -KILL removes the pid's entry from the
 // table, whose path is formatted in, except for the pid $STUCK names, which it
-// never removes.
+// never removes. Under -CONT it counts the calls in $LOG.conts and runs $HOOK,
+// when one is set, with the count as its first argument: each pass's continue of
+// the sleep process is one call, so a hook sees the pass it runs in.
 const fakeKill = `#!/bin/sh
 echo "$1 $2" >> "$LOG"
+if [ "$1" = -CONT ] && [ -n "$HOOK" ]; then
+	n=0
+	if [ -f "$LOG.conts" ]; then read n < "$LOG.conts"; fi
+	n=$((n + 1))
+	echo "$n" > "$LOG.conts"
+	sh -c "$HOOK" hook "$n"
+fi
 if [ "$1" = -KILL ] && [ "$2" != "$STUCK" ]; then
 	rm -rf "%s/$2"
 fi
@@ -638,6 +647,9 @@ type killSetup struct {
 	stuck      string
 	path       string
 	unreadable []string
+	// hook is shell run on each continue of the sleep process, with the count
+	// of those continues as $1 and the proc root as $PROC (see fakeKill).
+	hook string
 }
 
 // runKill is killRun over the table s describes.
@@ -659,6 +671,8 @@ func runKill(t *testing.T, s killSetup) (out []byte, status int, proc, logFile s
 		"PATH=" + s.path,
 		"LOG=" + logFile,
 		"STUCK=" + s.stuck,
+		"PROC=" + proc,
+		"HOOK=" + s.hook,
 	}
 	// The delay is 0: no pass waits for a kill to land. KillArgs' own delay is
 	// checked by TestKillArgsCarriesTheProcRootAndTheKillCommand.
@@ -863,6 +877,65 @@ func TestKillDoesNotCountAZombieLeaderWithTwoTasksAsGone(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(proc, "80")); err == nil {
 		t.Error("the zombie leader with two tasks was counted gone and left running")
+	}
+}
+
+// continues is how many passes KillScript made: each pass sends the sleep process
+// one SIGCONT, and the fake kill logged them.
+func continues(t *testing.T, logFile string) int {
+	t.Helper()
+	return strings.Count(string(mustRead(t, logFile)), "-CONT 50\n")
+}
+
+// TestKillWaitsForAZombieToBeReaped: a zombie is still in the table for the
+// first two passes, so the script makes those passes with the delay between
+// them, and exits 0 on the pass where the entry is gone. The hook reaps it on
+// the third pass's continue, before that pass scans. A zombie is never signalled.
+func TestKillWaitsForAZombieToBeReaped(t *testing.T) {
+	out, status, proc, logFile := runKill(t, killSetup{
+		procs: map[string]string{
+			"1":  "1 (init) S 0 1 1",
+			"50": "50 (sleep) S 1 1 1",
+			"61": "61 (gone) Z 1 1 1",
+		},
+		hook: `if [ "$1" -eq 3 ]; then rm -rf "$PROC/61"; fi`,
+	})
+	if status != 0 {
+		t.Fatalf("exit %d, want 0; output %q", status, out)
+	}
+	if n := continues(t, logFile); n != 3 {
+		t.Fatalf("passes = %d, want 3: two while the zombie was there, one after it was reaped", n)
+	}
+	if _, err := os.Stat(filepath.Join(proc, "61")); err == nil {
+		t.Error("the reaped zombie is still in the table")
+	}
+	if signalled := signalsOf(t, logFile); len(signalled["61"]) != 0 {
+		t.Errorf("zombie 61 was signalled: %v", signalled["61"])
+	}
+}
+
+// TestKillGivesUpOnAZombieAfterTwentyPasses: a zombie that is never reaped holds
+// the script for 20 passes past its first scan, then the script exits 0 anyway,
+// since a zombie cannot write. The 21st pass is the one that exits.
+func TestKillGivesUpOnAZombieAfterTwentyPasses(t *testing.T) {
+	out, status, proc, logFile := runKill(t, killSetup{
+		procs: map[string]string{
+			"1":  "1 (init) S 0 1 1",
+			"50": "50 (sleep) S 1 1 1",
+			"61": "61 (gone) Z 1 1 1",
+		},
+	})
+	if status != 0 {
+		t.Fatalf("exit %d, want 0; output %q", status, out)
+	}
+	if n := continues(t, logFile); n != 21 {
+		t.Fatalf("passes = %d, want 21: the first scan and 20 more", n)
+	}
+	if _, err := os.Stat(filepath.Join(proc, "61")); err != nil {
+		t.Errorf("the zombie was removed by the script: %v", err)
+	}
+	if signalled := signalsOf(t, logFile); len(signalled["61"]) != 0 {
+		t.Errorf("zombie 61 was signalled: %v", signalled["61"])
 	}
 }
 

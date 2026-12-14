@@ -74,7 +74,10 @@ const hostGit = placePath + `g() { git -c core.hooksPath=/dev/null -c core.fsmon
 // sleep that cannot be forked exits the script with status 2, so the fallback may
 // not run; that is still never a false clean exit 0, since KillResult maps every
 // status but 0 and 3 to an error. The scan repeats until
-// no live process remains, at most 100 passes. It exits 0 when the place is
+// no live process remains, at most 100 passes. A zombie holds its pid until its
+// parent reaps it, so a pass that finds no live process but a zombie waits the
+// same delay and scans again, at most 20 such passes, then exits 0 anyway: a
+// zombie cannot write. It exits 0 when the place is
 // clean. It exits 3 when processes remain after 100 passes, and first prints a
 // survivor line for each one: survivor <pid> <state> <ppid> <comm>. Its arguments
 // are KillArgs: the sleep pid, the proc root, the kill command and the delay.
@@ -83,10 +86,12 @@ self=$$
 nl='
 '
 passes=0
+zpasses=0
 while :; do
 	"$killcmd" -STOP -1 2>/dev/null
 	"$killcmd" -CONT "$spare" 2>/dev/null
 	found=
+	zombies=
 	report=
 	for d in "$proc"/[0-9]*; do
 		pid=${d##*/}
@@ -124,13 +129,19 @@ while :; do
 			fi
 		done
 		if [ "$state" = Z ] && [ "$tasks" -eq 1 ]; then
+			zombies=1
 			continue
 		fi
 		found="$found $pid"
 		report="$report${nl}survivor $pid $state $ppid $comm"
 	done
 	if [ -z "$found" ]; then
-		exit 0
+		if [ -z "$zombies" ] || [ "$zpasses" -ge 20 ]; then
+			exit 0
+		fi
+		zpasses=$((zpasses + 1))
+		command -p sleep "$delay" 2>/dev/null || command -p sleep 1 2>/dev/null
+		continue
 	fi
 	if [ "$passes" -ge 100 ]; then
 		printf 'checkout: processes remain after 100 passes:%s\n' "$found"

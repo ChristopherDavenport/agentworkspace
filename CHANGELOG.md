@@ -5,6 +5,27 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added: `fetch`, the engine that brings outside files to a place with no
+  network, in the root module and standard library only. A `Request`
+  names the argv commands (no shell), their variables with `{staging}`,
+  the hosts they may reach (`Options.Hosts` refuses others), the project
+  files they start from (`Start`, `Stubs`), the directory they run in,
+  the caches they fill and what comes back (`Back`, whole files and JSON
+  members) and what refuses (`Refuse`). `Prepare` copies the start files
+  out of an `fs.FS` into a work directory, refusing links, files over
+  `Options.MaxFile`, too many files and refused content, and diffs each
+  copy against `Head`, a callback that gives the content at HEAD
+  (`Diff`, `Text`, `Changed`). A `Runner` (`RunnerFunc` adapts a
+  function) runs a `Job` in a confined place and returns a `Result`
+  (exit status, bounded output). `Fetch` runs once and brings back the
+  changed files into a project directory through `os.Root`, all or
+  nothing: staged beside their targets, renamed into place, undone on
+  any failure. `BringBack` is the bring-back alone. A failed command or
+  a cancelled context brings nothing back. `ExpandStaging` replaces
+  `{staging}` for a Runner.
+
 ## v0.0.15 - 2026-12-11
 
 - Added: read roots, directories outside the workspace a caller may

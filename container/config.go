@@ -28,21 +28,24 @@ const (
 	RuntimeRunc Runtime = "runc"
 )
 
-// NetworkMode is a container's network mode. Only NetworkNone is accepted so
-// far.
+// NetworkMode is a container's network mode: NetworkNone or NetworkAllow.
 type NetworkMode string
 
 // NetworkNone is no network at all: the container has no route out.
 const NetworkNone NetworkMode = "none"
 
+// NetworkAllow is the network to the hosts a Network names, reached through
+// the egress proxy sidecar a Config.Proxy describes, and nothing else.
+const NetworkAllow NetworkMode = "allow"
+
 // Network is a container's network: its mode and the hosts it may reach.
-// Validate accepts NetworkNone alone, with no hosts; an allow mode comes
-// with the proxy sidecar.
+// Validate accepts NetworkNone with no hosts, and NetworkAllow with hosts
+// that are valid Allow entries (see ProxyRules) and a Config.Proxy.
 type Network struct {
 	// Mode is the network mode.
 	Mode NetworkMode
-	// Hosts are the hosts an allow mode may reach. None is allowed beside
-	// NetworkNone.
+	// Hosts are the hosts an allow mode may reach, each an exact name, a
+	// *.domain, or * alone. None is allowed beside NetworkNone.
 	Hosts []string
 }
 
@@ -117,6 +120,9 @@ type Config struct {
 	Tmpfs []Tmpfs
 	// Network is the container's network.
 	Network Network
+	// Proxy is the egress sidecar an allow network goes through. It is
+	// required with NetworkAllow and refused with NetworkNone.
+	Proxy *ProxySidecar
 	// Limits are the container's resource limits.
 	Limits Limits
 	// Labels are docker labels the container carries, beside the one every
@@ -185,16 +191,38 @@ func (c Config) Validate() error {
 		bad("workdir %q is not an absolute, clean path without ':', ',' or quotes", c.WorkDir)
 	}
 
-	if c.Network.Mode != NetworkNone {
-		bad("network mode %q is not none, the only mode so far; allow comes with the proxy", c.Network.Mode)
-	}
-	if len(c.Network.Hosts) > 0 {
-		bad("network hosts %q need an allow mode, which does not exist yet", c.Network.Hosts)
+	switch c.Network.Mode {
+	case NetworkNone:
+		if len(c.Network.Hosts) > 0 {
+			bad("network hosts %q need an allow mode", c.Network.Hosts)
+		}
+		if c.Proxy != nil {
+			bad("a proxy needs network allow, and this network is none")
+		}
+	case NetworkAllow:
+		if len(c.Network.Hosts) == 0 {
+			bad("network allow names no hosts")
+		}
+		for _, h := range c.Network.Hosts {
+			if err := validHostPattern(h); err != nil {
+				bad("network host %q: %v", h, err)
+			}
+		}
+		if c.Proxy == nil {
+			bad("network allow needs a proxy")
+		} else if err := c.Proxy.validate(); err != nil {
+			errs = append(errs, err)
+		}
+	default:
+		bad("network mode %q is not none or allow", c.Network.Mode)
 	}
 
 	for _, e := range c.Env {
 		if !envEntryValid(e) {
 			bad("environment entry %q is not NAME=value", e)
+		}
+		if name, _, _ := strings.Cut(e, "="); c.Network.Mode == NetworkAllow && proxyEnvName[name] {
+			bad("environment entry %q sets %s, which the proxy sets for a network allow", e, name)
 		}
 	}
 
@@ -449,12 +477,19 @@ func dockerSafe(p string) bool {
 
 // Place is the made part of the place statement the container is: its
 // isolation (the runtime, as the place names it, and the user), its network
-// (none), its files (each mount at its target, each tmpfs as tmp) and its
-// limits. Every member is made by this configuration, so each one carries
-// workspace.SourceMade. Reach is empty, because the lifecycle, which ends
-// the container's processes, is what says how far that reaches. Place does
-// not validate c; call Validate first.
+// (none, or allow with its hosts, which carries one note saying what the
+// proxy lets through), its files (each mount at its target, each tmpfs as
+// tmp) and its limits. Every member is made by this configuration, so each
+// one carries workspace.SourceMade. Reach is empty, because the lifecycle,
+// which ends the container's processes, is what says how far that reaches.
+// Place does not validate c; call Validate first.
 func (c Config) Place() workspace.Place {
+	network := workspace.Network{Source: workspace.SourceMade, Mode: workspace.NetworkNone}
+	var notes []workspace.Note
+	if c.Network.Mode == NetworkAllow {
+		network = workspace.Network{Source: workspace.SourceMade, Mode: workspace.NetworkAllow, Hosts: slices.Clone(c.Network.Hosts)}
+		notes = []workspace.Note{{Source: workspace.SourceMade, Text: "only public addresses on ports 80 and 443 are reachable, through the egress proxy"}}
+	}
 	files := workspace.Files{Source: workspace.SourceMade}
 	for _, m := range c.Mounts {
 		role := m.Role
@@ -472,7 +507,7 @@ func (c Config) Place() workspace.Place {
 	}
 	return workspace.Place{
 		Isolation: &workspace.Isolation{Source: workspace.SourceMade, Runtime: c.Runtime.place(), User: c.User},
-		Network:   &workspace.Network{Source: workspace.SourceMade, Mode: workspace.NetworkNone},
+		Network:   &network,
 		Files:     &files,
 		Limits: &workspace.Limits{
 			Source:      workspace.SourceMade,
@@ -480,6 +515,7 @@ func (c Config) Place() workspace.Place {
 			MemoryBytes: c.Limits.MemoryBytes,
 			PIDs:        int(c.Limits.PIDs),
 		},
+		Notes: notes,
 	}
 }
 

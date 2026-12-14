@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"net/netip"
 	"os"
 	"slices"
 	"strconv"
@@ -18,12 +19,33 @@ const label = "io.github.christopherdavenport.agentworkspace.container"
 // detached run of the image whose process is sleep, under the hardening,
 // limits, network and mounts of the configuration. The tools run in the
 // processes docker exec starts (ExecArgv). It refuses a configuration that
-// Validate refuses, and one whose bind mounts cannot be resolved.
+// Validate refuses, one whose bind mounts cannot be resolved, and a network
+// allow, which needs the sidecar's address: RunArgsVia gives those.
 func (c Config) RunArgs() ([]string, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	shared, err := c.specArgs()
+	if c.Network.Mode == NetworkAllow {
+		return nil, errors.New("container: a network allow needs the proxy's address: call RunArgsVia")
+	}
+	return c.runArgs(netip.AddrPort{})
+}
+
+// RunArgsVia is RunArgs for a network allow: the same command line, with the
+// proxy variables set to proxyAddr, the address the sidecar listens on, which
+// is known only once the sidecar runs. It refuses a network other than allow,
+// an address that is not valid, and the configurations RunArgs refuses.
+func (c Config) RunArgsVia(proxyAddr netip.AddrPort) ([]string, error) {
+	if err := c.checkVia(proxyAddr); err != nil {
+		return nil, err
+	}
+	return c.runArgs(proxyAddr)
+}
+
+// runArgs is RunArgs' command line, with via as the proxy's address for an
+// allow network (zero for none).
+func (c Config) runArgs(via netip.AddrPort) ([]string, error) {
+	shared, err := c.specArgs(via)
 	if err != nil {
 		return nil, err
 	}
@@ -76,16 +98,36 @@ func (c Config) ExecArgv(argv []string, env []string, dir string) ([]string, err
 // their own (Run gives each a random one): a name that is already in use,
 // such as RunArgs' container's, makes docker refuse the run. Its hardening,
 // limits, network, mounts and labels are the same as RunArgs'. It refuses an
-// empty argv, an empty argv[0], a configuration that Validate refuses, and one
-// whose bind mounts cannot be resolved.
+// empty argv, an empty argv[0], a configuration that Validate refuses, one
+// whose bind mounts cannot be resolved, and a network allow, which needs the
+// sidecar's address: OneShotArgsVia gives those.
 func (c Config) OneShotArgs(argv []string) ([]string, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
+	if c.Network.Mode == NetworkAllow {
+		return nil, errors.New("container: a network allow needs the proxy's address: call OneShotArgsVia")
+	}
+	return c.oneShotArgs(netip.AddrPort{}, argv)
+}
+
+// OneShotArgsVia is OneShotArgs for a network allow: the same command line,
+// with the proxy variables set to proxyAddr, as RunArgsVia's are. It refuses
+// what RunArgsVia refuses, and an empty argv as OneShotArgs does.
+func (c Config) OneShotArgsVia(proxyAddr netip.AddrPort, argv []string) ([]string, error) {
+	if err := c.checkVia(proxyAddr); err != nil {
+		return nil, err
+	}
+	return c.oneShotArgs(proxyAddr, argv)
+}
+
+// oneShotArgs is OneShotArgs' command line, with via as the proxy's address
+// for an allow network (zero for none). argv is checked here.
+func (c Config) oneShotArgs(via netip.AddrPort, argv []string) ([]string, error) {
 	if len(argv) == 0 || argv[0] == "" {
 		return nil, errors.New("container: a command needs an argv, and its first word is empty or missing")
 	}
-	shared, err := c.specArgs()
+	shared, err := c.specArgs(via)
 	if err != nil {
 		return nil, err
 	}
@@ -98,9 +140,15 @@ func (c Config) OneShotArgs(argv []string) ([]string, error) {
 // specArgs are the arguments RunArgs and OneShotArgs have in common: the
 // labels, the runtime, the user, the hardening, the tmpfs and environment,
 // the limits, the network, the mounts, the work directory and the process
-// limit a sandbox needs. A bind mount's source is the resolved path its
-// check (Mount.source) gives, so a mount that check refuses has no arguments.
-func (c Config) specArgs() ([]string, error) {
+// limit a sandbox needs. A network allow adds the proxy variables after the
+// configuration's own environment, set to via, and joins the container to its
+// own internal network (NetworkName). A bind mount's source is the resolved
+// path its check (Mount.source) gives, so a mount that check refuses has no
+// arguments.
+func (c Config) specArgs(via netip.AddrPort) ([]string, error) {
+	if c.Network.Mode == NetworkAllow && !via.IsValid() {
+		return nil, errors.New("container: a network allow needs the proxy's address")
+	}
 	args := []string{"--label", label + "=1"}
 	for _, k := range slices.Sorted(maps.Keys(c.Labels)) {
 		args = append(args, "--label", k+"="+c.Labels[k])
@@ -120,6 +168,11 @@ func (c Config) specArgs() ([]string, error) {
 	}
 	for _, e := range c.Env {
 		args = append(args, "-e", e)
+	}
+	if c.Network.Mode == NetworkAllow {
+		for _, e := range proxyEnv(via) {
+			args = append(args, "-e", e)
+		}
 	}
 	if c.Runtime == RuntimeKata {
 		// Kata sizes the virtual machine by these annotations, which it
@@ -143,7 +196,7 @@ func (c Config) specArgs() ([]string, error) {
 	}
 	args = append(args,
 		"--pids-limit", strconv.FormatInt(c.Limits.PIDs, 10),
-		"--network", string(c.Network.Mode),
+		"--network", c.networkArg(),
 	)
 	for _, m := range c.Mounts {
 		flags, err := m.flags()
@@ -162,6 +215,15 @@ func (c Config) specArgs() ([]string, error) {
 		args = append(args, "--ulimit", "nproc="+pids+":"+pids)
 	}
 	return args, nil
+}
+
+// networkArg is the value of docker's --network: none, or for an allow
+// network the container's own internal network (NetworkName).
+func (c Config) networkArg() string {
+	if c.Network.Mode == NetworkAllow {
+		return c.NetworkName()
+	}
+	return string(c.Network.Mode)
 }
 
 // runtimeName is the runtime docker is told: RuntimeName when it is set,

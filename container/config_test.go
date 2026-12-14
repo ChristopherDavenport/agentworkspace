@@ -25,6 +25,8 @@ var fixture struct {
 	// sock is a directory holding socket, a regular file named docker.sock.
 	sock   string
 	socket string
+	// binary is a regular file, the program a proxy sidecar mounts.
+	binary string
 }
 
 // TestMain makes the fixture, runs the tests and removes the fixture.
@@ -58,6 +60,11 @@ func runWithFixture(m *testing.M) int {
 		}
 	}
 	if err := os.WriteFile(fixture.socket, nil, 0o600); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	fixture.binary = filepath.Join(root, "agentworkspace-proxy")
+	if err := os.WriteFile(fixture.binary, nil, 0o755); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
@@ -164,7 +171,7 @@ func TestValidate(t *testing.T) {
 		{name: "relative work directory", change: func(c *Config) { c.WorkDir = "work" }, want: `workdir "work" is not`},
 		{name: "unclean work directory", change: func(c *Config) { c.WorkDir = "/work/../x" }, want: `workdir "/work/../x" is not`},
 		{name: "no network", change: func(c *Config) { c.Network = Network{} }, want: `network mode "" is not none`},
-		{name: "network allow", change: func(c *Config) { c.Network.Mode = "allow" }, want: `network mode "allow" is not none`},
+		{name: "network allow without a proxy", change: func(c *Config) { c.Network.Mode = NetworkAllow; c.Network.Hosts = []string{"example.com"} }, want: "network allow needs a proxy"},
 		{name: "network hosts beside none", change: func(c *Config) { c.Network.Hosts = []string{"example.com"} }, want: "need an allow mode"},
 		{name: "env without a value", change: func(c *Config) { c.Env = []string{"NOEQUALS"} }, want: `environment entry "NOEQUALS" is not NAME=value`},
 		{name: "env with a bad name", change: func(c *Config) { c.Env = []string{"1BAD=x"} }, want: `environment entry "1BAD=x" is not NAME=value`},

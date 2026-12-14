@@ -38,7 +38,7 @@ func newDockerFixture(t *testing.T) *dockerFixture {
 	m, err := NewDocker(DockerOptions{
 		StateDir: f.state,
 		LockDir:  filepath.Join(root, "lock"),
-		User:     "1000:1000",
+		User:     currentUser(),
 		Docker:   f.docker,
 		Git:      g,
 	})
@@ -432,7 +432,7 @@ func TestNewDockerChecksUserRuntimeAndLimits(t *testing.T) {
 	}
 	g := testGit(t)
 	opts := func() DockerOptions {
-		return DockerOptions{StateDir: t.TempDir(), LockDir: t.TempDir(), User: "1000:1000", Docker: newFakeDocker(), Git: g}
+		return DockerOptions{StateDir: t.TempDir(), LockDir: t.TempDir(), User: currentUser(), Docker: newFakeDocker(), Git: g}
 	}
 	m, err := NewDocker(opts())
 	if err != nil {
@@ -707,6 +707,103 @@ func TestMakePlaceTellsOverlaysFromClones(t *testing.T) {
 	}
 	if !maps.Equal(got, want) {
 		t.Errorf("place mounts = %v, want %v", got, want)
+	}
+}
+
+// TestMakeRefusesWhatItCannotServe checks the refusals Make makes before any
+// place is made: ecosystems, which this maker does not build, an empty image, a
+// workdir and a location that are not directories. Each leaves no docker command
+// and no state directory.
+func TestMakeRefusesWhatItCannotServe(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		req  func(f *dockerFixture) agentworkspace.MakeRequest
+		want string
+	}{
+		{"ecosystems", func(f *dockerFixture) agentworkspace.MakeRequest {
+			r := makeRequest(f.ws)
+			r.Ecosystems = []string{"go"}
+			return r
+		}, "checkout: ecosystems are not supported by this maker yet"},
+		{"no image", func(f *dockerFixture) agentworkspace.MakeRequest {
+			r := makeRequest(f.ws)
+			r.Image = ""
+			return r
+		}, "the request names no image"},
+		{"a workdir that is missing", func(f *dockerFixture) agentworkspace.MakeRequest {
+			r := makeRequest(f.ws)
+			r.Workdir = "missing"
+			return r
+		}, "is not a directory of the location"},
+		{"a workdir that is a file", func(f *dockerFixture) agentworkspace.MakeRequest {
+			r := makeRequest(f.ws)
+			r.Workdir = "top.txt"
+			return r
+		}, "is not a directory of the location"},
+		{"a location that is a file", func(f *dockerFixture) agentworkspace.MakeRequest {
+			return makeRequest(filepath.Join(f.ws, "top.txt"))
+		}, "is not a directory"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDockerFixture(t)
+			writeFile(t, filepath.Join(f.ws, "top.txt"), "x\n")
+			_, err := f.m.Make(context.Background(), tc.req(f))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Make: %v, want a refusal containing %q", err, tc.want)
+			}
+			if len(f.docker.calls) != 0 {
+				t.Errorf("docker was called for a refused request: %v", f.docker.calls)
+			}
+			if _, serr := os.Stat(f.state); !os.IsNotExist(serr) {
+				t.Errorf("the state directory was made for a refused request: %v", serr)
+			}
+		})
+	}
+}
+
+// TestNewDockerRefusesAnotherUID checks that the user a place runs as must be
+// this process's uid: the clones are its files, so another uid could not write
+// them. The process's own uid is accepted.
+func TestNewDockerRefusesAnotherUID(t *testing.T) {
+	g := testGit(t)
+	other := fmt.Sprintf("%d:%d", os.Getuid()+1, os.Getgid())
+	if _, err := NewDocker(DockerOptions{StateDir: t.TempDir(), LockDir: t.TempDir(), User: other, Docker: newFakeDocker(), Git: g}); err == nil || !strings.Contains(err.Error(), "uid") {
+		t.Errorf("NewDocker with user %s: %v, want a refusal naming the uid", other, err)
+	}
+	if _, err := NewDocker(DockerOptions{StateDir: t.TempDir(), LockDir: t.TempDir(), User: currentUser(), Docker: newFakeDocker(), Git: g}); err != nil {
+		t.Errorf("NewDocker with this process's user: %v", err)
+	}
+}
+
+// TestMakeMatchesANestedRepoLiterally checks that a nested repository whose path
+// holds a glob character is matched as its own name. Here lib* is an untracked
+// nested repository, and the repository's index holds a gitlink libX, which the
+// pattern lib* would match. The clone's start tree must be the plain tree, with
+// no gitlink at lib*.
+func TestMakeMatchesANestedRepoLiterally(t *testing.T) {
+	ctx := context.Background()
+	f := newDockerFixture(t)
+	a := filepath.Join(f.ws, "a")
+	head := gitRun(t, f.g, a, "rev-parse", "HEAD")
+	gitRun(t, f.g, a, "update-index", "--add", "--cacheinfo", "160000,"+head+",libX")
+	gitRun(t, f.g, a, "commit", "--quiet", "-m", "a gitlink")
+	newRepo(t, f.g, filepath.Join(a, "lib*"))
+	if _, err := f.m.Make(ctx, makeRequest(f.ws)); err != nil {
+		t.Fatal(err)
+	}
+	clone := cloneOf(t, f.state, "a")
+	want, err := TreeOf(ctx, f.g, clone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mf, err := ReadManifest(onlyPlace(t, f.state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range mf.Repos {
+		if filepath.Base(r.Path) == "a" && r.StartTree != want {
+			t.Errorf("start tree of a = %s, want the plain tree %s: the glob lib* matched libX", r.StartTree, want)
+		}
 	}
 }
 

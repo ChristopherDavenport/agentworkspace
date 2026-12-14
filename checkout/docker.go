@@ -173,6 +173,11 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 	if err := checkUser(opts.User); err != nil {
 		return nil, err
 	}
+	// The clones are this process's files, so the place must run as its uid.
+	uid, _, _ := strings.Cut(opts.User, ":")
+	if n, _ := strconv.ParseUint(uid, 10, 32); n != uint64(os.Getuid()) {
+		return nil, fmt.Errorf("checkout: user %q is uid %d, but this process is uid %d: the clones would not be writable by this process", opts.User, n, os.Getuid())
+	}
 	switch opts.Runtime {
 	case "":
 		opts.Runtime = agentworkspace.RuntimeRunsc
@@ -242,13 +247,22 @@ func defaultStateDir() (string, error) {
 }
 
 // Make makes a place over the request's location and starts it in a container.
-// It refuses a request that does not Check; a location that is, holds or lies
-// in the state or lock directory; a docker endpoint that is not this machine's
-// socket; and a docker that cannot mount overlays. It returns the place's id,
+// It refuses a request that names ecosystems or no image, or that does not
+// Check; a location or workdir that is not a directory; a location that is,
+// holds or lies in the state or lock directory; a docker endpoint that is not
+// this machine's socket; and a docker that cannot mount overlays. It returns the place's id,
 // descriptor, place statement and repositories. On any error after the place's
 // directory is made, what was made is unmade (the container, the overlay
 // volumes, the pins, the clones), and the returned error says what failed.
 func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) (made agentworkspace.Made, err error) {
+	// What this maker cannot serve, or cannot start without, is refused before
+	// anything is made: ecosystems are not built yet, and a place needs an image.
+	if len(req.Ecosystems) > 0 {
+		return agentworkspace.Made{}, errors.New("checkout: ecosystems are not supported by this maker yet")
+	}
+	if req.Image == "" {
+		return agentworkspace.Made{}, errors.New("checkout: the request names no image")
+	}
 	if req.Mode == "" {
 		req.Mode = agentworkspace.ModeClone
 	}
@@ -275,6 +289,13 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	location, err := filepath.EvalSymlinks(req.Location)
 	if err != nil {
 		return agentworkspace.Made{}, fmt.Errorf("checkout: location %s: %w", req.Location, err)
+	}
+	if fi, serr := os.Stat(location); serr != nil || !fi.IsDir() {
+		return agentworkspace.Made{}, fmt.Errorf("checkout: location %s is not a directory", location)
+	}
+	// The place starts in the workdir, so it must be a directory of the location.
+	if fi, serr := os.Stat(filepath.Join(location, req.Workdir)); serr != nil || !fi.IsDir() {
+		return agentworkspace.Made{}, fmt.Errorf("checkout: workdir %q is not a directory of the location %s", req.Workdir, location)
 	}
 	stateDir, err := resolvedDir(m.o.StateDir)
 	if err != nil {
@@ -792,7 +813,8 @@ func (m *DockerMaker) refreshStartTrees(ctx context.Context, dir, location strin
 				return err
 			}
 			rel = filepath.ToSlash(rel)
-			listed, err := m.o.Git.Run(ctx, works[i].clone, "ls-files", "-s", "--", rel)
+			// A literal pathspec: a name with a glob character matches only itself.
+			listed, err := m.o.Git.Run(ctx, works[i].clone, "ls-files", "-s", "--", ":(literal)"+rel)
 			if err != nil {
 				return err
 			}

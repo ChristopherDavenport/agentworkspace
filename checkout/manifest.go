@@ -71,6 +71,11 @@ type Manifest struct {
 	// the first kill of a return, and stays set when the return must be tried
 	// again: a place being returned takes no Fetch.
 	Returning bool `json:"returning,omitempty"`
+	// Rerun is whether a return could not stop the place's processes, so its pack
+	// runs in fresh containers over the place's volumes (rerun.go). It is set
+	// before the place's container is removed, so a crash after that resumes with
+	// the rerun.
+	Rerun bool `json:"rerun,omitempty"`
 	// Ended is whether the place is over: its container and overlays are
 	// ended, and nothing is left for a return to do. A return or an abandon
 	// sets it when it keeps the state directory for the work kept in it, so a

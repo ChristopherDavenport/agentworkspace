@@ -618,15 +618,70 @@ func (m *DockerMaker) returnPlace(ctx context.Context, id string, lp *livePlace,
 	if err != nil {
 		return agentworkspace.Returned{}, err
 	}
-	if err := m.pack(ctx, lp, dir, &mf); err != nil {
+	pre, err := m.stopAndPack(ctx, id, dir, lp, &mf)
+	if err != nil {
 		return agentworkspace.Returned{}, fmt.Errorf("checkout: return %s: %w", id, err)
 	}
+	out, err := m.finishReturn(ctx, id, dir, mf, lp.c, pre)
+	if err != nil {
+		return out, err
+	}
+	m.forget(id)
+	if err := lp.lock.Unlock(); err != nil {
+		return out, fmt.Errorf("checkout: return %s: %w", id, err)
+	}
+	return out, nil
+}
 
+// stopAndPack stops the place id, whose container lp holds, and packs it. A kill
+// that cannot finish, cannot start or does not exit 0 leaves processes running in
+// the place, so the place's container is removed and the pack runs again in fresh
+// containers over the same volumes (rerun.go). Rerun is recorded in the manifest
+// before the container is removed, so a crash after that resumes with the rerun.
+// The result names the worktrees the rerun lost and says why it ran; it is
+// returned beside an error when the pack cannot finish.
+func (m *DockerMaker) stopAndPack(ctx context.Context, id, dir string, lp *livePlace, mf *Manifest) (agentworkspace.Returned, error) {
+	if err := m.beginReturn(dir, mf); err != nil {
+		return agentworkspace.Returned{}, err
+	}
+	if !mf.Rerun {
+		kerr := m.kill(ctx, lp, mf.SleepPID)
+		if kerr == nil {
+			return agentworkspace.Returned{}, m.packRepos(ctx, lp, dir, mf)
+		}
+		if ctx.Err() != nil {
+			return agentworkspace.Returned{}, kerr
+		}
+		if err := UpdateManifest(dir, func(d *Manifest) { d.Rerun = true }); err != nil {
+			return agentworkspace.Returned{}, errors.Join(kerr, err)
+		}
+		mf.Rerun = true
+	}
+	if err := lp.c.Close(context.WithoutCancel(ctx)); err != nil {
+		return agentworkspace.Returned{}, fmt.Errorf("end the container: %w", err)
+	}
+	ex, lost, err := m.oneShotOf(ctx, id, mf)
+	if err != nil {
+		return agentworkspace.Returned{}, err
+	}
+	pre := agentworkspace.Returned{
+		LostWorktrees: lost,
+		Notes:         []string{fmt.Sprintf("checkout: return %s: the place's processes could not be stopped, so its pack ran again in fresh containers over its volumes", id)},
+	}
+	return pre, m.packRepos(ctx, ex, dir, mf)
+}
+
+// finishReturn ends a return once its pack has run: each saved bundle lands, the
+// result reports each repository, and the place ends when nothing is left to retry.
+// c is the place's container, or nil when a rerun ran without one. pre is what
+// stopAndPack already reports. The caller releases the place's lock when no error
+// comes back, and holds it otherwise.
+func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manifest, c *container.Container, pre agentworkspace.Returned) (agentworkspace.Returned, error) {
 	// Each saved bundle lands, in manifest order. A refusal from an earlier
 	// return stays a refusal, so it is not landed again. The notes of the refs
 	// dropped so far come from the entries, so each return says them again.
-	var out agentworkspace.Returned
-	out.Notes = dropNotes(&mf)
+	out := pre
+	out.Notes = append(out.Notes, dropNotes(&mf)...)
 	for i, mr := range mf.Repos {
 		if mr.Landed || mr.Bundle == "" || (mr.Err != "" && !mr.Retryable) {
 			continue
@@ -696,8 +751,10 @@ func (m *DockerMaker) returnPlace(ctx context.Context, id string, lp *livePlace,
 	// keeps its bundle and its pins, and its clone too when its commit or its
 	// pack failed, or a ref of it was dropped.
 	cctx := context.WithoutCancel(ctx)
-	if err := lp.c.Close(cctx); err != nil {
-		return out, fmt.Errorf("checkout: return %s: end the container: %w", id, err)
+	if c != nil {
+		if err := c.Close(cctx); err != nil {
+			return out, fmt.Errorf("checkout: return %s: end the container: %w", id, err)
+		}
 	}
 	var errs []error
 	note, err := m.endOverlays(cctx, id, &mf, dir)
@@ -736,13 +793,14 @@ func (m *DockerMaker) returnPlace(ctx context.Context, id string, lp *livePlace,
 	if err := errors.Join(errs...); err != nil {
 		return out, fmt.Errorf("checkout: return %s: %w", id, err)
 	}
-	m.mu.Lock()
-	delete(m.live, id)
-	m.mu.Unlock()
-	if err := lp.lock.Unlock(); err != nil {
-		return out, fmt.Errorf("checkout: return %s: %w", id, err)
-	}
 	return out, nil
+}
+
+// forget drops the place id from the places the maker holds, once it has ended.
+func (m *DockerMaker) forget(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.live, id)
 }
 
 // endOverlays ends the overlays of place id, which a return or an abandon has

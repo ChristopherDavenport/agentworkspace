@@ -127,10 +127,6 @@ const (
 	sweepFailed   = "failed"
 )
 
-// errRerunNotBuilt is what rerun returns until it is built: the pack of a place
-// whose container is gone is not rerun yet.
-var errRerunNotBuilt = errors.New("checkout: rerunning the pack of a place whose container is gone is not built yet")
-
 // Sweep finds the places in the state directory and finishes each one by its
 // state, in id order. A place this maker holds is skipped and not listed. Any
 // other place is listed with one of these actions:
@@ -145,8 +141,10 @@ var errRerunNotBuilt = errors.New("checkout: rerunning the pack of a place whose
 //     Nothing is done, so the bundles and clones stay for the person.
 //   - returned: its container runs. Its return runs as the place's own call
 //     would; a return that fails leaves the place held by this maker.
-//   - failed, for a place whose container is gone (a stopped container is
-//     removed first): its pack is rerun, which is not built yet.
+//   - returned, for a place whose container is gone (a stopped container is
+//     removed first): its pack is rerun in fresh containers over its volumes,
+//     and it ends as a return does. A rerun that fails is failed, and a later
+//     sweep runs it again.
 //
 // Sweep goes on past a failed place. It returns every listed place beside the
 // errors.Join of the failures.
@@ -318,17 +316,29 @@ func (m *DockerMaker) rerunGone(ctx context.Context, id, dir string, mf Manifest
 	if err != nil {
 		return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: %w", id, err))
 	}
-	if err := m.rerun(ctx, id, dir, &mf); err != nil {
-		return sweepDone(lock, sweepFailed, err)
+	if _, err := m.rerun(ctx, id, dir, &mf); err != nil {
+		return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: rerun the pack, so a later sweep can try again: %w", id, err))
 	}
 	return sweepDone(lock, sweepReturned, nil)
 }
 
-// rerun packs again the place id whose container is gone, from the bundles it
-// saved and the clones it kept. The caller holds the place's state directory's
-// lock. Not built yet: it returns errRerunNotBuilt.
-func (m *DockerMaker) rerun(ctx context.Context, id, dir string, mf *Manifest) error {
-	return errRerunNotBuilt
+// rerun packs the place id whose container is gone, from the bundles it saved and
+// the clones it kept: the commit and each repository not bundled, in fresh
+// containers over the place's volumes (oneShotOf), then the place ends as a return
+// does (finishReturn). The caller holds the place's state directory's lock, and the
+// maker does not hold the place, so a failure leaves nothing held.
+func (m *DockerMaker) rerun(ctx context.Context, id, dir string, mf *Manifest) (agentworkspace.Returned, error) {
+	if err := m.beginReturn(dir, mf); err != nil {
+		return agentworkspace.Returned{}, err
+	}
+	ex, lost, err := m.oneShotOf(ctx, id, mf)
+	if err != nil {
+		return agentworkspace.Returned{}, err
+	}
+	if err := m.packRepos(ctx, ex, dir, mf); err != nil {
+		return agentworkspace.Returned{LostWorktrees: lost}, err
+	}
+	return m.finishReturn(ctx, id, dir, *mf, nil, agentworkspace.Returned{LostWorktrees: lost})
 }
 
 // unmakeRecorded removes what a place whose Make did not finish left behind: its

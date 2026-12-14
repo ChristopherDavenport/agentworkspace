@@ -249,9 +249,8 @@ func manifestBytes(t *testing.T, dir string) string {
 // holder has locked is busy, and one whose manifest is unreadable is failed,
 // both untouched. A place whose Make did not finish is unmade. A place that
 // ended with its work kept, and one that was abandoned, are kept. A place whose
-// container is gone, and one whose container is stopped, fail as rerun is not
-// built yet, the stopped container removed first. A place whose container runs
-// is returned, and its branch lands.
+// container runs is returned, and its branch lands. A place whose container is
+// gone is rerun (rerun_test.go).
 func TestSweepFinishesUnmakesOrKeepsEachPlace(t *testing.T) {
 	ctx := context.Background()
 	f, pd, sd := newSweepFixture(t)
@@ -300,16 +299,6 @@ func TestSweepFinishesUnmakesOrKeepsEachPlace(t *testing.T) {
 	}
 	abandonedBefore := manifestBytes(t, abandonedDir)
 
-	gone, goneDir := madePlace(t, f)
-	crashed(t, f, gone)
-	sd.drop(placePrefix + gone)
-	goneBefore := manifestBytes(t, goneDir)
-
-	stopped, stoppedDir := madePlace(t, f)
-	crashed(t, f, stopped)
-	sd.setRunning(placePrefix+stopped, false)
-	mfStopped := mustManifest(t, stoppedDir)
-
 	ret, retDir := madePlace(t, f)
 	crashed(t, f, ret)
 	mfRet := mustManifest(t, retDir)
@@ -341,8 +330,6 @@ func TestSweepFinishesUnmakesOrKeepsEachPlace(t *testing.T) {
 		unmade:    sweepUnmade,
 		ended:     sweepKept,
 		abandoned: sweepKept,
-		gone:      sweepFailed,
-		stopped:   sweepFailed,
 		ret:       sweepReturned,
 	}
 	if _, ok := got[live]; ok {
@@ -404,27 +391,6 @@ func TestSweepFinishesUnmakesOrKeepsEachPlace(t *testing.T) {
 	}
 	if manifestBytes(t, abandonedDir) != abandonedBefore {
 		t.Error("the abandoned place's manifest was changed")
-	}
-
-	// The gone place fails as rerun is not built yet, and keeps its directory.
-	if !strings.Contains(got[gone].Err, "not built yet") {
-		t.Errorf("the gone place's error = %q, want the rerun not built", got[gone].Err)
-	}
-	if _, err := os.Stat(goneDir); err != nil {
-		t.Errorf("the gone place's directory: %v", err)
-	}
-	if manifestBytes(t, goneDir) != goneBefore {
-		t.Error("the gone place's manifest was changed")
-	}
-
-	// The stopped place's container is removed first, then it fails as the gone
-	// place does.
-	requireCalls(t, f.docker, "rm -f -v "+mfStopped.ContainerID, true)
-	if sd.has(placePrefix + stopped) {
-		t.Error("the stopped place's container is kept")
-	}
-	if !strings.Contains(got[stopped].Err, "not built yet") {
-		t.Errorf("the stopped place's error = %q, want the rerun not built", got[stopped].Err)
 	}
 
 	// The returned place's work landed on its branch, and its directory is gone.

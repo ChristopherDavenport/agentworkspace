@@ -8,7 +8,6 @@ package checkout
 // internal/box PrepareClone (#283), ported here over container's Docker seam.
 
 import (
-	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -663,12 +662,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 			recs = append(recs, Mount{Source: b.Source, Target: b.Target, ReadOnly: b.ReadOnly, Kind: "bind"})
 		}
 	}
-	slices.SortStableFunc(binds, func(a, b container.Mount) int {
-		if n := cmp.Compare(strings.Count(a.Target, "/"), strings.Count(b.Target, "/")); n != 0 {
-			return n
-		}
-		return strings.Compare(a.Target, b.Target)
-	})
+	slices.SortStableFunc(binds, mountsByDepth)
 	mounts := append(first, binds...)
 	for i, d := range slots.Dirs() {
 		target := ObjectsMount + "/" + strconv.Itoa(i)

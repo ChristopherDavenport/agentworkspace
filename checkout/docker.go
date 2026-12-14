@@ -101,9 +101,11 @@ type DockerOptions struct {
 	LockDir string
 	// Network is the network every place runs on. Default: none.
 	Network container.Network
-	// User is the uid:gid the place's processes run as. Default: the uid and
-	// gid of this process, which must not be root: NewDocker refuses a root
-	// process unless User names a non-root uid:gid.
+	// User is the uid:gid, in decimal, the place's processes run as. Its uid must
+	// be this process's own uid, since the clones are this process's files, and
+	// neither its uid nor its gid may be 0: NewDocker refuses any other user.
+	// Default: the uid and gid of this process, which NewDocker refuses when it
+	// runs as root.
 	User string
 	// Runtime is the isolation runtime a request takes when it names none.
 	// Default: runsc.

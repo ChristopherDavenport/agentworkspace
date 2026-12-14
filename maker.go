@@ -305,8 +305,9 @@ type ReturnedRepo struct {
 	// Bundle is the host path of the kept bundle after a terminal Err.
 	Bundle string `json:"bundle,omitempty"`
 	// Clone is the host path of the kept clone when the repository's commit
-	// or pack failed, so its uncommitted work is not lost. It is set whether
-	// or not a bundle of earlier commits was kept.
+	// or pack failed, or a ref of it was dropped (its Err is then empty), so
+	// its uncommitted work or its refs are not lost. It is set whether or not
+	// a bundle of earlier commits was kept.
 	Clone string `json:"clone,omitempty"`
 }
 

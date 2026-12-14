@@ -285,6 +285,106 @@ func TestPackStopsWhenTheKillCannotFinish(t *testing.T) {
 	}
 }
 
+// TestBundledLeavesOutOnlyWhatAPackStillHas: a repository read-only, landed, or
+// refused for good needs no pack, and one whose error a retry may get past, or
+// that has none, does.
+func TestBundledLeavesOutOnlyWhatAPackStillHas(t *testing.T) {
+	tests := []struct {
+		name string
+		mr   ManifestRepo
+		want bool
+	}{
+		{"nothing yet", ManifestRepo{}, false},
+		{"a retryable error", ManifestRepo{Err: "disk", Retryable: true}, false},
+		{"a terminal error with no bundle", ManifestRepo{Err: errTooLarge.Error()}, true},
+		{"a terminal error with a bundle", ManifestRepo{Err: "refused", Bundle: "/nonexistent.bundle"}, true},
+		{"landed", ManifestRepo{Landed: true}, true},
+		{"read only", ManifestRepo{ReadOnly: true}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := bundled(tt.mr); got != tt.want {
+				t.Fatalf("bundled = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestPackDoesNotRepackATerminalRepo refuses a's pack for good on an earlier
+// return, with no bundle kept. A pack that runs again does not list its refs
+// or bundle it: a retry would refuse the same way.
+func TestPackDoesNotRepackATerminalRepo(t *testing.T) {
+	f, pd, dir, lp, mf := packFixture(t)
+	a, b := mf.Repos[0], mf.Repos[1]
+	refused := errTooLarge.Error()
+	if err := UpdateManifest(dir, func(d *Manifest) { d.Repos[0].Err = refused }); err != nil {
+		t.Fatal(err)
+	}
+	mf.Repos[0].Err = refused
+	answerScripts(t, pd, a, b, "BUNDLE OF A", nil, b.StartHead)
+
+	before := len(f.docker.find(""))
+	if err := f.m.pack(context.Background(), lp, dir, &mf); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range f.docker.find("")[before:] {
+		if isRefs(a.Path)(c) || isBundle(a.Path)(c) {
+			t.Errorf("a pack ran %q for a repository refused for good", c)
+		}
+	}
+	got, err := ReadManifest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repos[0].Err != refused || got.Repos[0].Bundle != "" {
+		t.Errorf("a: err %q, bundle %q; want the refusal kept and no bundle", got.Repos[0].Err, got.Repos[0].Bundle)
+	}
+}
+
+// TestReturnLeavesAnUnchangedOddRefAlone: the person's old branch with a name
+// validRef refuses was in the start refs, and it has not moved. The return drops
+// no name, so the repository is clean and its clone goes.
+func TestReturnLeavesAnUnchangedOddRefAlone(t *testing.T) {
+	f, pd, dir, _, mf := packFixture(t)
+	a, b := mf.Repos[0], mf.Repos[1]
+	id := filepath.Base(dir)
+	odd := "refs/heads/a b"
+	if err := UpdateManifest(dir, func(d *Manifest) {
+		if d.Repos[0].StartRefs == nil {
+			d.Repos[0].StartRefs = map[string]string{}
+		}
+		d.Repos[0].StartRefs[odd] = a.StartHead
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pd.answer = func(joined string, _ io.Reader) (int, string, bool) {
+		switch {
+		case isKill(joined):
+			return 0, "", true
+		case isCommit(joined):
+			return 0, "clean " + a.Path + "\nclean " + b.Path + "\n", true
+		case isRefs(a.Path)(joined):
+			return 0, a.StartHead + " refs/heads/main\n" + a.StartHead + " " + odd + "\n", true
+		case isRefs(b.Path)(joined):
+			return 0, b.StartHead + " refs/heads/main\n", true
+		}
+		return 0, "", false
+	}
+
+	out, err := f.m.Return(context.Background(), id)
+	if err != nil {
+		t.Fatalf("Return: %v", err)
+	}
+	for _, n := range out.Notes {
+		if strings.Contains(n, "dropped") {
+			t.Errorf("a note says a ref was dropped: %q", n)
+		}
+	}
+	if _, err := os.Stat(a.Clone); !os.IsNotExist(err) {
+		t.Errorf("a's clone is kept for an unchanged odd ref: %v", err)
+	}
+}
+
 // killsRun is how many kill scripts the place's docker has been asked to run.
 func killsRun(f *dockerFixture) int {
 	n := 0

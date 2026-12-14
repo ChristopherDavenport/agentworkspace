@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -101,9 +100,10 @@ func (m *DockerMaker) pack(ctx context.Context, lp *livePlace, dir string, mf *M
 }
 
 // bundled is whether a repository needs no pack: it is read-only, it has landed,
-// or an earlier return saved its bundle and the file is still there.
+// it was refused for good (a retry would pack the same thing again), or an
+// earlier return saved its bundle and the file is still there.
 func bundled(mr ManifestRepo) bool {
-	if mr.ReadOnly || mr.Landed {
+	if mr.ReadOnly || mr.Landed || (mr.Err != "" && !mr.Retryable) {
 		return true
 	}
 	if mr.Bundle == "" {
@@ -273,27 +273,27 @@ func longestDir(dirs []string, ok func(dir string) bool) int {
 func (m *DockerMaker) packRepo(ctx context.Context, lp *livePlace, dir string, mf *Manifest, i int) error {
 	mr := mf.Repos[i]
 	starts := startOIDs(mr.StartRefs, mr.StartHead)
-	current, dropped, err := m.listRefs(ctx, lp, mr.Path)
+	current, err := m.listRefs(ctx, lp, mr.Path)
 	if err != nil {
 		var big *refsTooLarge
 		return failRepo(dir, mf, i, err, !errors.As(err, &big))
 	}
+	// Only the refs that moved are carried back, so only their names are checked:
+	// an old branch of the person's with an odd name, unchanged, is not dropped.
+	moved, dropped := dropInvalidNames(MovedRefs(current, mr.StartRefs))
 	if err := recordDropped(dir, mf, i, dropped); err != nil {
 		return err
 	}
-	moved, bdropped, err := m.beyond(ctx, lp, mr.Path, starts, MovedRefs(current, mr.StartRefs))
-	if err := recordDropped(dir, mf, i, bdropped); err != nil {
-		return err
-	}
+	kept, err := m.beyond(ctx, lp, mr.Path, starts, moved)
 	if err != nil {
 		return failRepo(dir, mf, i, err, true)
 	}
-	if len(moved) == 0 {
+	if len(kept) == 0 {
 		return recordRepo(dir, mf, i, func(r *ManifestRepo) {
 			r.Landed, r.Bundle, r.Err, r.Retryable = true, "", "", false
 		})
 	}
-	bundle, err := m.bundle(ctx, lp, dir, mr, moved, starts)
+	bundle, err := m.bundle(ctx, lp, dir, mr, kept, starts)
 	if err != nil {
 		return failRepo(dir, mf, i, err, !errors.Is(err, errTooLarge))
 	}
@@ -331,45 +331,43 @@ func dropNotes(mf *Manifest) []string {
 }
 
 // listRefs lists the branches and detached-HEAD refs of the repository at repo
-// in the place, each with the object it names. A ref whose name validRef
-// refuses is removed, and its name is returned with the refs. A list the output
-// cut at its limit is a refsTooLarge error, since some refs are not in it.
-func (m *DockerMaker) listRefs(ctx context.Context, lp *livePlace, repo string) (map[string]string, []string, error) {
+// in the place, each with the object it names. A list the output cut at its
+// limit is a refsTooLarge error, since some refs are not in it.
+func (m *DockerMaker) listRefs(ctx context.Context, lp *livePlace, repo string) (map[string]string, error) {
 	rctx, cancel := context.WithTimeout(ctx, refsTimeout)
 	defer cancel()
 	argv := append([]string{"/bin/sh", "-c", RefsScript, "sh"}, RefsArgs(repo)...)
 	out, _, exit, err := lp.c.Exec(rctx, argv, nil, "", nil)
 	if terr := timedOut(ctx, rctx, "listing the refs of "+repo, refsTimeout); terr != nil {
-		return nil, nil, terr
+		return nil, terr
 	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("checkout: list the refs of %s: %w", repo, err)
+		return nil, fmt.Errorf("checkout: list the refs of %s: %w", repo, err)
 	}
 	if exit != 0 {
-		return nil, nil, fmt.Errorf("checkout: list the refs of %s: the script exited %d: %s", repo, exit, lastLine(string(out)))
+		return nil, fmt.Errorf("checkout: list the refs of %s: the script exited %d: %s", repo, exit, lastLine(string(out)))
 	}
 	refs, err := ParseRefs(out)
 	if errors.Is(err, errOutputCut) {
-		return nil, nil, &refsTooLarge{repo: repo}
+		return nil, &refsTooLarge{repo: repo}
 	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("checkout: list the refs of %s: %w", repo, err)
+		return nil, fmt.Errorf("checkout: list the refs of %s: %w", repo, err)
 	}
-	return refs, dropInvalidRefs(refs), nil
+	return refs, nil
 }
 
-// dropInvalidRefs removes from refs each name validRef refuses, and returns
-// those names in name order.
-func dropInvalidRefs[V any](refs map[string]V) []string {
-	var dropped []string
-	for _, name := range slices.Sorted(maps.Keys(refs)) {
+// dropInvalidNames splits names into those validRef accepts and those it
+// refuses, each in the order given.
+func dropInvalidNames(names []string) (valid, dropped []string) {
+	for _, name := range names {
 		if validRef(name) {
-			continue
+			valid = append(valid, name)
+		} else {
+			dropped = append(dropped, name)
 		}
-		delete(refs, name)
-		dropped = append(dropped, name)
 	}
-	return dropped
+	return valid, dropped
 }
 
 // validRef is whether name is a ref a return carries: a branch under refs/heads/
@@ -416,39 +414,38 @@ func validRef(name string) bool {
 
 // beyond keeps the refs, in the order given, that have commits past the start
 // oids in the repository at repo, by BeyondScript.
-func (m *DockerMaker) beyond(ctx context.Context, lp *livePlace, repo string, starts, refs []string) ([]string, []string, error) {
+func (m *DockerMaker) beyond(ctx context.Context, lp *livePlace, repo string, starts, refs []string) ([]string, error) {
 	if len(refs) == 0 {
-		return nil, nil, nil
+		return nil, nil
 	}
 	bctx, cancel := context.WithTimeout(ctx, beyondTimeout)
 	defer cancel()
 	argv := append([]string{"/bin/sh", "-c", BeyondScript, "sh"}, BeyondArgs(repo, starts, refs)...)
 	out, _, exit, err := lp.c.Exec(bctx, argv, nil, "", nil)
 	if terr := timedOut(ctx, bctx, "counting the commits of "+repo, beyondTimeout); terr != nil {
-		return nil, nil, terr
+		return nil, terr
 	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("checkout: count the commits of %s: %w", repo, err)
+		return nil, fmt.Errorf("checkout: count the commits of %s: %w", repo, err)
 	}
 	if exit != 0 {
-		return nil, nil, fmt.Errorf("checkout: count the commits of %s: the script exited %d: %s", repo, exit, lastLine(string(out)))
+		return nil, fmt.Errorf("checkout: count the commits of %s: the script exited %d: %s", repo, exit, lastLine(string(out)))
 	}
 	counts, err := ParseBeyond(out)
 	if err != nil {
-		return nil, nil, fmt.Errorf("checkout: count the commits of %s: %w", repo, err)
+		return nil, fmt.Errorf("checkout: count the commits of %s: %w", repo, err)
 	}
-	dropped := dropInvalidRefs(counts)
 	var keep []string
 	for _, ref := range refs {
 		n, ok := counts[ref]
 		if !ok {
-			return nil, dropped, fmt.Errorf("checkout: count the commits of %s: no count for %s", repo, ref)
+			return nil, fmt.Errorf("checkout: count the commits of %s: no count for %s", repo, ref)
 		}
 		if n > 0 {
 			keep = append(keep, ref)
 		}
 	}
-	return keep, dropped, nil
+	return keep, nil
 }
 
 // bundle writes the bundle of the moved refs of mr's repository, with the start

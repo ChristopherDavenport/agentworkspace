@@ -611,13 +611,24 @@ func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Ret
 	// Nothing is left to retry. The container goes first, then the overlays.
 	// A clean repository's pins and clone go; a repository refused for good
 	// keeps its bundle and its pins, and its clone too when its commit or its
-	// pack failed.
+	// pack failed, or a ref of it was dropped.
 	cctx := context.WithoutCancel(ctx)
 	if err := lp.c.Close(cctx); err != nil {
 		return out, fmt.Errorf("checkout: return %s: end the container: %w", id, err)
 	}
+	// A kept repository with no saved bundle, or whose commit failed, has work
+	// that lives only in its overlay, so the overlays stay with the state
+	// directory and the note says why.
 	var errs []error
-	if err := RemoveOverlays(cctx, m.o.Docker, id, mf.ContainerName, mf.ImageID, filepath.Join(dir, overlaysDir)); err != nil {
+	var unsaved []string
+	for _, mr := range mf.Repos {
+		if !isClean(mr) && (mr.Bundle == "" || strings.HasPrefix(mr.Committed, "failed")) {
+			unsaved = append(unsaved, relTo(mf.Location, mr.Path))
+		}
+	}
+	if len(unsaved) > 0 {
+		out.Notes = append(out.Notes, fmt.Sprintf("checkout: the overlays of %s are kept, since %s has work in no saved bundle (its commit failed or its work was not packed): a worktree under an ignored directory lives only in its overlay", id, strings.Join(unsaved, ", ")))
+	} else if err := RemoveOverlays(cctx, m.o.Docker, id, mf.ContainerName, mf.ImageID, filepath.Join(dir, overlaysDir)); err != nil {
 		errs = append(errs, err)
 	}
 	kept := false

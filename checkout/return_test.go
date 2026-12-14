@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -554,6 +555,10 @@ func TestReturnReportsAFailedCommit(t *testing.T) {
 				return 0, "", false
 			}
 
+			overlay := filepath.Join(dir, overlaysDir, "upper")
+			if err := os.MkdirAll(overlay, 0o700); err != nil {
+				t.Fatal(err)
+			}
 			out, err := f.m.Return(context.Background(), id)
 			if err != nil {
 				t.Fatalf("Return: %v", err)
@@ -572,7 +577,59 @@ func TestReturnReportsAFailedCommit(t *testing.T) {
 			if _, err := os.Stat(clean.Clone); !os.IsNotExist(err) {
 				t.Errorf("%s: its clone is kept, want it removed as clean: %v", clean.Path, err)
 			}
+			if _, err := os.Stat(overlay); err != nil {
+				t.Errorf("the overlays are gone although %s's commit failed: %v", failed.Path, err)
+			}
+			if !slices.ContainsFunc(out.Notes, func(n string) bool { return strings.Contains(n, "overlays") && strings.Contains(n, "kept") }) {
+				t.Errorf("notes = %q, want a line saying the overlays were kept", out.Notes)
+			}
 		})
+	}
+}
+
+// TestReturnKeepsOverlaysWhenAPackIsRefusedForGood has a's bundle pass MaxBundle,
+// so a is refused for good with no bundle, and its overlay holds the work. The
+// clone and the overlays stay, and the return is not retryable.
+func TestReturnKeepsOverlaysWhenAPackIsRefusedForGood(t *testing.T) {
+	f, pd, dir, _, mf := packFixture(t)
+	a, b := mf.Repos[0], mf.Repos[1]
+	id := filepath.Base(dir)
+	f.m.o.MaxBundle = 4
+	pd.answer = func(joined string, _ io.Reader) (int, string, bool) {
+		switch {
+		case isKill(joined):
+			return 0, "", true
+		case isCommit(joined):
+			return 0, "committed " + a.Path + "\nclean " + b.Path + "\n", true
+		case isRefs(a.Path)(joined):
+			return 0, strings.Repeat("1", 40) + " refs/heads/main\n", true
+		case isRefs(b.Path)(joined):
+			return 0, b.StartHead + " refs/heads/main\n", true
+		case isBeyond(joined):
+			return 0, "1 refs/heads/main\n", true
+		case isBundle(a.Path)(joined):
+			return 0, "0123456789", true
+		}
+		return 0, "", false
+	}
+	overlay := filepath.Join(dir, overlaysDir, "upper")
+	if err := os.MkdirAll(overlay, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := f.m.Return(context.Background(), id)
+	if err != nil {
+		t.Fatalf("Return: %v", err)
+	}
+	ra := out.Repos[0]
+	if ra.Err != errTooLarge.Error() || ra.Retryable {
+		t.Errorf("a: err %q, retryable %v; want the terminal overflow", ra.Err, ra.Retryable)
+	}
+	if _, err := os.Stat(a.Clone); err != nil {
+		t.Errorf("a's clone is gone although its pack failed: %v", err)
+	}
+	if _, err := os.Stat(overlay); err != nil {
+		t.Errorf("the overlays are gone although a's work is in no bundle: %v", err)
 	}
 }
 

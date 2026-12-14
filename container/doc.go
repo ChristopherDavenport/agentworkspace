@@ -10,6 +10,9 @@
 // root package alone. It runs docker through the Docker seam, so its tests
 // need no docker; the CLI is the default, and the docker build tag adds
 // tests that run real containers. The lifecycle locks with flock, so it
-// needs Unix. Only network none exists: a container has no route out of its
-// own network.
+// needs Unix. A container's network is none, which has no route out, or
+// allow, which reaches the hosts its configuration names through an egress
+// proxy sidecar. Allow's docker arguments exist (RunArgsVia, OneShotArgsVia,
+// ProxyArgs, NetworkCreateArgs and EgressCreateArgs); the lifecycle does not
+// start the sidecar yet, so New and Run refuse allow until it does.
 package container

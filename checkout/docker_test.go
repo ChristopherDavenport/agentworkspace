@@ -727,7 +727,7 @@ func TestMakePlaceTellsOverlaysFromClones(t *testing.T) {
 }
 
 // TestMakeRefusesWhatItCannotServe checks the refusals Make makes before any
-// place is made: ecosystems, which this maker does not build, an empty image, a
+// place is made: an ecosystem the maker's config does not name, an empty image, a
 // workdir and a location that are not directories. Each leaves no docker command
 // and no state directory.
 func TestMakeRefusesWhatItCannotServe(t *testing.T) {
@@ -736,11 +736,11 @@ func TestMakeRefusesWhatItCannotServe(t *testing.T) {
 		req  func(f *dockerFixture) agentworkspace.MakeRequest
 		want string
 	}{
-		{"ecosystems", func(f *dockerFixture) agentworkspace.MakeRequest {
+		{"an ecosystem the config does not name", func(f *dockerFixture) agentworkspace.MakeRequest {
 			r := makeRequest(f.ws)
 			r.Ecosystems = []string{"go"}
 			return r
-		}, "checkout: ecosystems are not supported by this maker yet"},
+		}, `checkout: ecosystem "go" is not in the maker's config`},
 		{"no image", func(f *dockerFixture) agentworkspace.MakeRequest {
 			r := makeRequest(f.ws)
 			r.Image = ""

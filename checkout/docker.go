@@ -27,6 +27,8 @@ import (
 
 	"github.com/ChristopherDavenport/agentworkspace"
 	"github.com/ChristopherDavenport/agentworkspace/container"
+	"github.com/ChristopherDavenport/agentworkspace/ecosystem"
+	"github.com/ChristopherDavenport/agentworkspace/fetch"
 )
 
 // placePrefix starts the name of every place's container; the place's id
@@ -126,6 +128,19 @@ type DockerOptions struct {
 	Docker container.Docker
 	// Git runs the host's git. Default: NewGit().
 	Git *Git
+	// Ecosystems are the languages the maker's config names. A request names
+	// some of them by Name; Make records each one with the hosts its fetch may
+	// reach, and Fetch brings files for it. Default: none, so a request that
+	// names an ecosystem is refused.
+	Ecosystems []ecosystem.Ecosystem
+	// FetchRunner runs a fetch's commands. Default: a container.FetchRunner over
+	// Docker, in the place's image, runtime, user and limits, reaching only the
+	// fetch's hosts through FetchProxy.
+	FetchRunner fetch.Runner
+	// FetchProxy is the egress sidecar the default FetchRunner's commands reach
+	// their hosts through, as container.Config.Proxy takes it. Default: none, so
+	// the default runner refuses a fetch that names a host.
+	FetchProxy *container.ProxySidecar
 }
 
 // DockerMaker makes places with the docker seam in its options. Make calls for
@@ -240,6 +255,19 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 		}
 		opts.Git = g
 	}
+	seen := map[string]bool{}
+	for _, e := range opts.Ecosystems {
+		switch {
+		case e == nil:
+			return nil, errors.New("checkout: an ecosystem is nil")
+		case e.Name() == "":
+			return nil, errors.New("checkout: an ecosystem has no name")
+		case seen[e.Name()]:
+			return nil, fmt.Errorf("checkout: ecosystem %q is listed twice", e.Name())
+		}
+		seen[e.Name()] = true
+	}
+	opts.Ecosystems = slices.Clone(opts.Ecosystems)
 	opts.Env = slices.Clone(opts.Env)
 	return &DockerMaker{o: opts}, nil
 }
@@ -286,10 +314,8 @@ func defaultStateDir() (string, error) {
 // volumes, the pins, the clones), and the returned error says what failed.
 func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) (made agentworkspace.Made, err error) {
 	// What this maker cannot serve, or cannot start without, is refused before
-	// anything is made: ecosystems are not built yet, and a place needs an image.
-	if len(req.Ecosystems) > 0 {
-		return agentworkspace.Made{}, errors.New("checkout: ecosystems are not supported by this maker yet")
-	}
+	// anything is made: a place needs an image, and each ecosystem must be one
+	// the maker's config names and can fetch with.
 	if req.Image == "" {
 		return agentworkspace.Made{}, errors.New("checkout: the request names no image")
 	}
@@ -298,6 +324,10 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	}
 	if cerr := req.Check(); cerr != nil {
 		return agentworkspace.Made{}, fmt.Errorf("checkout: the request is refused: %w", cerr)
+	}
+	hosts, err := m.fetchHostsFor(req.Ecosystems)
+	if err != nil {
+		return agentworkspace.Made{}, err
 	}
 	// A zero runtime or limit takes the maker's, so the place statement and the
 	// container carry what the place runs with.
@@ -395,6 +425,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		User:          m.o.User,
 		Limits:        req.Limits,
 		Tmpfs:         tmpfs,
+		Ecosystems:    slices.Clone(req.Ecosystems),
 	}); err != nil {
 		return agentworkspace.Made{}, err
 	}
@@ -667,9 +698,16 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		mounts = append(mounts, container.Mount{Source: d, Target: target, ReadOnly: true})
 		recs = append(recs, Mount{Source: d, Target: target, ReadOnly: true, Kind: "objects"})
 	}
+	var unclonable []string
+	for _, r := range tree.Repos {
+		if r.Unclonable != "" {
+			unclonable = append(unclonable, filepath.Join(location, r.Path))
+		}
+	}
 	if err = UpdateManifest(dir, func(mf *Manifest) {
 		mf.Mounts = append(mf.Mounts, recs...)
 		mf.Ignored = tree.Ignored
+		mf.Unclonable = unclonable
 	}); err != nil {
 		return agentworkspace.Made{}, err
 	}
@@ -775,6 +813,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		Place:      placeFiles(c.Config().Place(), mounts),
 		Repos:      repos,
 		DeepDirs:   tree.DeepDirs,
+		FetchHosts: hosts,
 		Notes:      notes,
 	}, nil
 }

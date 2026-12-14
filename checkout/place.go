@@ -148,7 +148,7 @@ func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Re
 		clean[i] = isClean(mr)
 		rr := agentworkspace.ReturnedRepo{Path: relTo(mf.Location, mr.Path), Head: mr.StartHead, Err: "abandoned"}
 		if !clean[i] {
-			keepClone[i] = mr.Bundle == "" || strings.HasPrefix(mr.Committed, "failed") || len(mr.DroppedRefs) > 0
+			keepClone[i] = keepsClone(mr)
 			if mr.Bundle != "" {
 				rr.Bundle = mr.Bundle
 				kept = true

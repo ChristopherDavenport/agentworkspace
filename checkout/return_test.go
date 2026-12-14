@@ -701,6 +701,32 @@ func TestReturnKeepsOverlaysWhenAPackIsRefusedForGood(t *testing.T) {
 	}
 }
 
+// TestReturnNamesNoCloneThatCleanupRemoves has a's landing refuse its bundle for
+// good, since the bundle is not one. The bundle is kept and a's clone is not:
+// its commit and refs are sound, so cleanup removes it. The result names the
+// bundle and no clone.
+func TestReturnNamesNoCloneThatCleanupRemoves(t *testing.T) {
+	f, pd, dir, _, mf := packFixture(t)
+	a, b := mf.Repos[0], mf.Repos[1]
+	id := filepath.Base(dir)
+	answerScripts(t, pd, a, b, "BUNDLE OF A", nil, b.StartHead)
+
+	out, err := f.m.Return(context.Background(), id)
+	if err != nil {
+		t.Fatalf("Return: %v", err)
+	}
+	ra := out.Repos[0]
+	if ra.Err == "" || ra.Retryable || ra.Bundle == "" {
+		t.Fatalf("a = %+v, want a refused landing that keeps its bundle", ra)
+	}
+	if _, err := os.Stat(a.Clone); !os.IsNotExist(err) {
+		t.Fatalf("a's clone is kept, so this test does not reach the case it names: %v", err)
+	}
+	if ra.Clone != "" {
+		t.Errorf("a names the clone %q, which the return removed", ra.Clone)
+	}
+}
+
 // TestCommitScriptThatDidNotFinishRecordsNothing has the commit script die with
 // status 137, as an out-of-memory kill would. The return is retryable, records no
 // commit state, and closes nothing. A second return runs the commit again and

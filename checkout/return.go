@@ -567,6 +567,7 @@ func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Ret
 	// so a repository that landed in an earlier return reports what that landing
 	// made, and each review item is said once.
 	out.Repos = make([]agentworkspace.ReturnedRepo, len(mf.Repos))
+	pending := slices.ContainsFunc(mf.Repos, func(mr ManifestRepo) bool { return mr.Retryable })
 	var retried []string
 	for i, mr := range mf.Repos {
 		out.Review = append(out.Review, mr.LandedReview...)
@@ -585,8 +586,14 @@ func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Ret
 			}
 			rr.Err = cerr
 		}
+		// A clone is named only when it is on disk after this return, and only
+		// for a repository that is not clean. A return that must be tried again
+		// removes nothing; otherwise cleanup removes every clone keepsClone does
+		// not name.
 		if !isClean(mr) {
-			rr.Clone = mr.Clone
+			if pending || keepsClone(mr) {
+				rr.Clone = mr.Clone
+			}
 			if !mr.Retryable {
 				rr.Bundle = mr.Bundle
 			}
@@ -638,7 +645,7 @@ func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Ret
 			continue
 		}
 		kept = true
-		if mr.Bundle == "" || strings.HasPrefix(mr.Committed, "failed") || len(mr.DroppedRefs) > 0 {
+		if keepsClone(mr) {
 			continue
 		}
 		errs = append(errs, removeTree(mr.Clone))
@@ -721,6 +728,13 @@ func (m *DockerMaker) land(ctx context.Context, dir, id string, mf *Manifest, i 
 // keeps what it needs.
 func isClean(mr ManifestRepo) bool {
 	return mr.Landed && mr.Err == "" && !strings.HasPrefix(mr.Committed, "failed") && len(mr.DroppedRefs) == 0
+}
+
+// keepsClone is whether a finished return keeps repository mr's clone: the
+// repository is not clean, and it has no saved bundle, its commit failed, or a
+// ref of it was dropped. Any other clone is removed.
+func keepsClone(mr ManifestRepo) bool {
+	return !isClean(mr) && (mr.Bundle == "" || strings.HasPrefix(mr.Committed, "failed") || len(mr.DroppedRefs) > 0)
 }
 
 // removeTree removes the file or directory at p. A p that is already gone is not

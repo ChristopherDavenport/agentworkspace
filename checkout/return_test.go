@@ -780,9 +780,9 @@ func TestReturnKeepsOverlaysWhenAPackIsRefusedForGood(t *testing.T) {
 	}
 }
 
-// packAnswers answers a pack's scripts for a place whose a moved to a commit of
-// 1s and whose b did not move, with a's bundle as bundle. Each count is 1.
-func packAnswers(a, b ManifestRepo, bundle string) func(string, io.Reader) (int, string, bool) {
+// packAnswers answers a pack's scripts for a place whose a's main is moved and
+// whose b did not move, with a's bundle as bundle. Each count is 1.
+func packAnswers(a, b ManifestRepo, moved, bundle string) func(string, io.Reader) (int, string, bool) {
 	return func(joined string, _ io.Reader) (int, string, bool) {
 		switch {
 		case isKill(joined):
@@ -790,7 +790,7 @@ func packAnswers(a, b ManifestRepo, bundle string) func(string, io.Reader) (int,
 		case isCommit(joined):
 			return 0, "committed " + a.Path + "\nclean " + b.Path + "\n", true
 		case isRefs(a.Path)(joined):
-			return 0, strings.Repeat("1", 40) + " refs/heads/main\n", true
+			return 0, moved + " refs/heads/main\n", true
 		case isRefs(b.Path)(joined):
 			return 0, b.StartHead + " refs/heads/main\n", true
 		case isBeyond(joined):
@@ -810,7 +810,7 @@ func TestAKeptPlaceIsMarkedEnded(t *testing.T) {
 	f, pd, dir, _, mf := packFixture(t)
 	a, b := mf.Repos[0], mf.Repos[1]
 	f.m.o.MaxBundle = 4
-	pd.answer = packAnswers(a, b, "0123456789")
+	pd.answer = packAnswers(a, b, strings.Repeat("1", 40), "0123456789")
 	if _, err := f.m.Return(ctx, filepath.Base(dir)); err != nil {
 		t.Fatalf("Return: %v", err)
 	}
@@ -823,7 +823,7 @@ func TestAKeptPlaceIsMarkedEnded(t *testing.T) {
 	}
 
 	f2, pd2, dir2, _, mf2 := packFixture(t)
-	pd2.answer = packAnswers(mf2.Repos[0], mf2.Repos[1], "0123456789")
+	pd2.answer = packAnswers(mf2.Repos[0], mf2.Repos[1], strings.Repeat("1", 40), "0123456789")
 	if _, err := f2.m.Abandon(ctx, filepath.Base(dir2)); err != nil {
 		t.Fatalf("Abandon: %v", err)
 	}

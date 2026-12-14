@@ -564,6 +564,14 @@ func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Ret
 	if !mf.Made {
 		return agentworkspace.Returned{}, fmt.Errorf("checkout: place %s is not made: its Make did not finish, so there is no work to return", id)
 	}
+	return m.returnPlace(ctx, id, lp, mf)
+}
+
+// returnPlace is Return's work on the made place id, which the maker holds as
+// lp with the manifest mf. The caller holds the place's turn. On success, or when
+// no repository is left to retry, the place ends and lp's lock is released; when
+// the return must be tried again, or fails, the place stays held.
+func (m *DockerMaker) returnPlace(ctx context.Context, id string, lp *livePlace, mf Manifest) (agentworkspace.Returned, error) {
 	dir, err := m.placeDir(id)
 	if err != nil {
 		return agentworkspace.Returned{}, err

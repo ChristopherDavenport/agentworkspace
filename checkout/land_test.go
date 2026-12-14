@@ -521,6 +521,27 @@ func TestAFailedRefCheckIsNotABadName(t *testing.T) {
 	}
 }
 
+// TestLandRetriesWhenAFromBranchIsGone is a From branch the person deleted after
+// the place started. That is the repository's state, not the work's, so the
+// repository is retryable and the bundle is not kept.
+func TestLandRetriesWhenAFromBranchIsGone(t *testing.T) {
+	g := testGit(t)
+	person, work, start := landSetup(t, g)
+	gitRun(t, g, person, "branch", "feature", start)
+	gitRun(t, g, work, "checkout", "--quiet", "-b", "feature", start)
+	commit(t, g, work, "b.txt", "b")
+	bundle := landBundle(t, g, work, "feature", "^"+start)
+	gitRun(t, g, person, "branch", "-D", "feature")
+
+	got, err := Land(context.Background(), g, landRequest(t, person, bundle, start, "feature"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repo.Err == "" || !got.Repo.Retryable || got.Repo.Bundle != "" {
+		t.Fatalf("Err = %q, Retryable = %t, Bundle = %q; want a retryable failure with no bundle kept", got.Repo.Err, got.Repo.Retryable, got.Repo.Bundle)
+	}
+}
+
 // TestRefusesWorkClassifiesGitsStderr is the classification of a failed git
 // call. The stderr that refuses the work (an object check's failure, a bundle
 // git cannot read) refuses it; a full disk, a ref lock or an I/O error does not.

@@ -725,7 +725,7 @@ func (l *lander) preflightFrom(heads []landHead, checked map[string]bool) (map[s
 			return nil, err
 		}
 		if !ok {
-			return nil, refusef("branch %s is gone from the repository, so the work cannot fast-forward it", h.name)
+			return nil, retry(fmt.Errorf("branch %s is gone from the repository, so the work cannot fast-forward it", h.name))
 		}
 		ff, err := l.isAncestor(old, h.oid)
 		if err != nil {
@@ -803,7 +803,7 @@ func (l *lander) place(base, oid string, checked map[string]bool) (string, strin
 			return branch, old, nil
 		}
 	}
-	return "", "", refusef("no free branch for %s: -2 to -99 are all taken", base)
+	return "", "", retry(fmt.Errorf("no free branch for %s: -2 to -99 are all taken", base))
 }
 
 // update moves ref to oid, and only from old: zeroOID means the ref must not

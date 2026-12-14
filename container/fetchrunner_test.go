@@ -164,9 +164,11 @@ func TestFetchRunnerRunsWithHosts(t *testing.T) {
 	}
 	assertCalls(t, calls[:len(calls)-3], []string{
 		"version --format {{.Server.Version}}",
-		"network inspect --format {{.Name}} agentworkspace-egress",
+		iccInspect + " agentworkspace-egress",
+		"network create -o com.docker.network.bridge.enable_icc=false --label",
+		iccInspect + " agentworkspace-egress",
 		"network create --internal",
-		"network inspect --format {{index .Options",
+		gatewayInspect + " aw-fetch-test-net",
 		"run -d --init --name aw-fetch-test-proxy",
 		"network connect aw-fetch-test-net aw-fetch-test-proxy",
 		"inspect --format {{(index .NetworkSettings",

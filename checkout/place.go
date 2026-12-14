@@ -164,14 +164,17 @@ func (m *DockerMaker) Sweep(ctx context.Context) ([]agentworkspace.Swept, error)
 	var errs []error
 	for _, e := range entries {
 		id := e.Name()
-		if !e.IsDir() || !placeIDPattern.MatchString(id) || m.holds(id) {
+		if !e.IsDir() || !placeIDPattern.MatchString(id) {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
 			errs = append(errs, err)
 			break
 		}
-		o := m.sweepPlace(ctx, id)
+		o, listed := m.sweepPlace(ctx, id)
+		if !listed {
+			continue
+		}
 		s := agentworkspace.Swept{ID: id, Action: o.action, Returned: o.returned}
 		switch {
 		case o.err != nil:
@@ -202,20 +205,35 @@ type sweepOutcome struct {
 	refused  string
 }
 
+// sweepHook is called between a sweep's reading of a place's manifest and its
+// taking the place again, so a test can change the place in that window. A run
+// does nothing in it.
+var sweepHook = func(id string) {}
+
 // sweepPlace finishes the place id, which this maker does not hold, and returns
-// its outcome. It takes the place's state directory's lock without waiting, and
-// holds it while it reads the manifest and decides.
-func (m *DockerMaker) sweepPlace(ctx context.Context, id string) sweepOutcome {
+// its outcome, and whether the sweep lists it at all. It takes the place's turn
+// first, so no call of this maker runs on the place meanwhile, and then rechecks
+// that the maker does not hold it. It takes the place's state directory's lock
+// without waiting, and holds it while it reads the manifest and decides.
+func (m *DockerMaker) sweepPlace(ctx context.Context, id string) (sweepOutcome, bool) {
+	release, err := m.takeTurn(ctx, id)
+	if err != nil {
+		return sweepOutcome{action: sweepFailed, err: fmt.Errorf("checkout: sweep %s: %w", id, err)}, true
+	}
+	defer release()
+	if m.holds(id) {
+		return sweepOutcome{}, false
+	}
 	dir, err := m.placeDir(id)
 	if err != nil {
-		return sweepOutcome{action: sweepFailed, err: fmt.Errorf("checkout: sweep %s: %w", id, err)}
+		return sweepOutcome{action: sweepFailed, err: fmt.Errorf("checkout: sweep %s: %w", id, err)}, true
 	}
 	lock, err := LockDir(dir)
 	if errors.Is(err, ErrLocked) {
-		return sweepOutcome{action: sweepBusy}
+		return sweepOutcome{action: sweepBusy}, true
 	}
 	if err != nil {
-		return sweepOutcome{action: sweepFailed, err: fmt.Errorf("checkout: sweep %s: %w", id, err)}
+		return sweepOutcome{action: sweepFailed, err: fmt.Errorf("checkout: sweep %s: %w", id, err)}, true
 	}
 	mf, err := ReadManifest(dir)
 	if err != nil {
@@ -223,27 +241,27 @@ func (m *DockerMaker) sweepPlace(ctx context.Context, id string) sweepOutcome {
 		// its directory holds the lock alone, and that goes.
 		if errors.Is(err, os.ErrNotExist) {
 			if empty, serr := holdsOnlyLock(dir); serr == nil && empty {
-				return removeEmptyPlace(dir, lock)
+				return removeEmptyPlace(dir, lock), true
 			}
 		}
-		return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: the manifest cannot be read, so nothing is touched: %w", id, err))
+		return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: the manifest cannot be read, so nothing is touched: %w", id, err)), true
 	}
 	switch {
 	case !mf.Made:
 		if err := m.unmakeRecorded(ctx, id, dir, mf); err != nil {
-			return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: unmake it, so a later sweep can try again: %w", id, err))
+			return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: unmake it, so a later sweep can try again: %w", id, err)), true
 		}
-		return sweepDone(lock, sweepUnmade, nil)
+		return sweepDone(lock, sweepUnmade, nil), true
 	case mf.Ended || mf.Abandoned:
-		return sweepDone(lock, sweepKept, nil)
+		return sweepDone(lock, sweepKept, nil), true
 	}
-	// The place's container is recorded. Its lock is given back, since place
-	// takes it again, and the place is then returned or, when its container is
-	// gone, rerun.
+	// The place's container is recorded. Its lock is given back, since the place
+	// is taken again, and then it is returned or, when its container is gone, rerun.
 	if err := lock.Unlock(); err != nil {
-		return sweepOutcome{action: sweepFailed, err: fmt.Errorf("checkout: sweep %s: %w", id, err)}
+		return sweepOutcome{action: sweepFailed, err: fmt.Errorf("checkout: sweep %s: %w", id, err)}, true
 	}
-	return m.sweepContainer(ctx, id, dir)
+	sweepHook(id)
+	return m.sweepContainer(ctx, id, dir), true
 }
 
 // holdsOnlyLock is whether dir holds no file but its lock file.
@@ -300,46 +318,17 @@ func unlanded(out agentworkspace.Returned) string {
 	return "checkout: these repositories did not land: " + strings.Join(parts, "; ")
 }
 
-// sweepContainer returns the made place id whose container is recorded: it takes
-// the place's turn and attaches the container, as Return does, and returns it when
-// the container runs. A container that is gone, or stopped, is removed and the place
-// is rerun instead.
+// sweepContainer finishes the made place id, whose container the sweep read the
+// state of. The caller holds the place's turn. The state directory's lock is taken
+// again, and the manifest read again under it, before anything is done: a place
+// that ended, was abandoned or was not made in the meantime is kept, not acted on.
+// Its container is attached and the place returned, and a return that fails leaves
+// the place held by this maker. A container that is gone, or stopped, is removed
+// and the place is rerun instead.
 func (m *DockerMaker) sweepContainer(ctx context.Context, id, dir string) sweepOutcome {
-	release, err := m.takeTurn(ctx, id)
-	if err != nil {
-		return sweepOutcome{action: sweepFailed, err: fmt.Errorf("checkout: sweep %s: %w", id, err)}
-	}
-	defer release()
-	lp, mf, err := m.place(ctx, id)
-	switch {
-	case errors.Is(err, ErrLocked), errors.Is(err, container.ErrLocked):
-		return sweepOutcome{action: sweepBusy}
-	case errors.Is(err, container.ErrNotRunning):
-		return m.rerunGone(ctx, id, dir, mf)
-	case err != nil:
-		return sweepOutcome{action: sweepFailed, err: fmt.Errorf("checkout: sweep %s: %w; a later sweep can try again", id, err)}
-	}
-	out, err := m.returnPlace(ctx, id, lp, mf)
-	if err != nil {
-		return sweepOutcome{action: sweepFailed, err: fmt.Errorf("checkout: sweep %s: return failed: %w; the place stays held by this maker, so Return can try it again", id, err), returned: &out}
-	}
-	return sweepOutcome{action: sweepReturned, returned: &out, refused: unlanded(out)}
-}
-
-// rerunGone reruns the place id whose container is gone or stopped. A stopped
-// container is removed first, as container.Remove ends it, and then the place's
-// lock is taken again, its manifest read, and rerun called under it.
-func (m *DockerMaker) rerunGone(ctx context.Context, id, dir string, mf Manifest) sweepOutcome {
 	lockDir, err := resolvedDir(m.o.LockDir)
 	if err != nil {
 		return sweepOutcome{action: sweepFailed, err: fmt.Errorf("checkout: sweep %s: %w", id, err)}
-	}
-	// A container that docker does not hold is gone only on this machine.
-	if err := m.checkEndpoint(ctx); err != nil {
-		return sweepOutcome{action: sweepFailed, err: fmt.Errorf("checkout: sweep %s: nothing is touched: %w", id, err)}
-	}
-	if err := container.Remove(ctx, mf.ContainerName, container.WithDocker(m.o.Docker), container.WithLockDir(lockDir)); err != nil {
-		return sweepOutcome{action: sweepFailed, err: fmt.Errorf("checkout: sweep %s: remove the stopped container, so a later sweep can try again: %w", id, err)}
 	}
 	lock, err := LockDir(dir)
 	if errors.Is(err, ErrLocked) {
@@ -348,43 +337,59 @@ func (m *DockerMaker) rerunGone(ctx context.Context, id, dir string, mf Manifest
 	if err != nil {
 		return sweepOutcome{action: sweepFailed, err: fmt.Errorf("checkout: sweep %s: %w", id, err)}
 	}
-	mf, err = ReadManifest(dir)
+	mf, err := ReadManifest(dir)
 	if err != nil {
 		return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: %w", id, err))
 	}
-	out, err := m.rerun(ctx, id, dir, &mf)
+	if !mf.Made || mf.Ended || mf.Abandoned {
+		return sweepDone(lock, sweepKept, nil)
+	}
+	lp := &livePlace{lock: lock}
+	c, err := container.Attach(ctx, mf.ContainerID, container.WithDocker(m.o.Docker), container.WithLockDir(lockDir))
+	switch {
+	case err == nil:
+		lp.c = c
+		m.keep(id, lp)
+		out, err := m.returnPlace(ctx, id, lp, mf)
+		if err != nil {
+			return sweepOutcome{action: sweepFailed, err: fmt.Errorf("checkout: sweep %s: return failed: %w; the place stays held by this maker, so Return can try it again", id, err), returned: &out}
+		}
+		return sweepOutcome{action: sweepReturned, returned: &out, refused: unlanded(out)}
+	case errors.Is(err, container.ErrLocked):
+		return sweepDone(lock, sweepBusy, nil)
+	case errors.Is(err, container.ErrNotRunning):
+		return m.rerunGone(ctx, id, dir, lp, mf)
+	default:
+		return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: %w; a later sweep can try again", id, err))
+	}
+}
+
+// rerunGone reruns the made place id, whose container is gone or stopped, with
+// the state directory's lock lp holds and the manifest mf read under it. A stopped
+// container is removed first, as container.Remove ends it. The place is not held
+// by the maker: a return that fails leaves nothing held, and its lock is given back.
+func (m *DockerMaker) rerunGone(ctx context.Context, id, dir string, lp *livePlace, mf Manifest) sweepOutcome {
+	lockDir, err := resolvedDir(m.o.LockDir)
 	if err != nil {
-		o := sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: rerun the pack, so a later sweep can try again: %w", id, err))
+		return sweepDone(lp.lock, sweepFailed, fmt.Errorf("checkout: sweep %s: %w", id, err))
+	}
+	// A container that docker does not hold is gone only on this machine.
+	if err := m.checkEndpoint(ctx); err != nil {
+		return sweepDone(lp.lock, sweepFailed, fmt.Errorf("checkout: sweep %s: nothing is touched: %w", id, err))
+	}
+	if err := container.Remove(ctx, mf.ContainerName, container.WithDocker(m.o.Docker), container.WithLockDir(lockDir)); err != nil {
+		if errors.Is(err, container.ErrLocked) {
+			return sweepDone(lp.lock, sweepBusy, nil)
+		}
+		return sweepDone(lp.lock, sweepFailed, fmt.Errorf("checkout: sweep %s: remove the stopped container, so a later sweep can try again: %w", id, err))
+	}
+	out, err := m.returnPlace(ctx, id, lp, mf)
+	if err != nil {
+		o := sweepDone(lp.lock, sweepFailed, fmt.Errorf("checkout: sweep %s: rerun the pack, so a later sweep can try again: %w", id, err))
 		o.returned = &out
 		return o
 	}
-	o := sweepDone(lock, sweepReturned, nil)
-	o.returned, o.refused = &out, unlanded(out)
-	return o
-}
-
-// rerun packs the place id whose container is gone, from the bundles it saved and
-// the clones it kept: the commit and each repository not bundled, in fresh
-// containers over the place's volumes (oneShotOf), then the place ends as a return
-// does (finishReturn). The caller holds the place's state directory's lock, and the
-// maker does not hold the place, so a failure leaves nothing held.
-func (m *DockerMaker) rerun(ctx context.Context, id, dir string, mf *Manifest) (agentworkspace.Returned, error) {
-	if err := m.beginReturn(dir, mf); err != nil {
-		return agentworkspace.Returned{}, err
-	}
-	// A pack that is done already runs no container.
-	var lost []string
-	if !packed(mf) {
-		ex, l, err := m.oneShotOf(ctx, id, mf)
-		if err != nil {
-			return agentworkspace.Returned{}, err
-		}
-		lost = l
-		if err := m.packRepos(ctx, ex, dir, mf); err != nil {
-			return agentworkspace.Returned{LostWorktrees: lost}, err
-		}
-	}
-	return m.finishReturn(ctx, id, dir, *mf, nil, agentworkspace.Returned{LostWorktrees: lost})
+	return sweepOutcome{action: sweepReturned, returned: &out, refused: unlanded(out)}
 }
 
 // unmakeRecorded removes what a place whose Make did not finish left behind: its

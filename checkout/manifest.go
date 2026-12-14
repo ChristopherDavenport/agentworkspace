@@ -63,6 +63,11 @@ type Manifest struct {
 	// to the location, as the walk found them. Their overlays are remounted
 	// when their volumes survive.
 	Ignored []string `json:"ignored,omitempty"`
+	// StartBareLike are the directories of the location, relative to it, that
+	// looked like a bare repository at Make (rwBareLike) and were not recorded
+	// git directories. A return does not rename their HEAD: the person's tree had
+	// them before the place. Empty for a clone-mode place.
+	StartBareLike []string `json:"start_bare_like,omitempty"`
 	// Unclonable are the absolute host paths of the repositories the place does
 	// not clone: those bound read-only, and those left out of the place. A fetch
 	// refuses a directory in one of them.
@@ -166,6 +171,13 @@ type ManifestRepo struct {
 	GitDir   string `json:"git_dir,omitempty"`
 	GitFile  string `json:"git_file,omitempty"`
 	GitOwner string `json:"git_owner,omitempty"`
+	// GitHead is the state-directory path of the HEAD file of the repository's own
+	// git directory: gitdirs/<n>/HEAD for a repository with a git directory,
+	// gitdirs/<n>/worktrees/<w>/HEAD for a linked worktree and
+	// gitdirs/<n>/modules/<name>/HEAD for a submodule, each under its owner's
+	// git directory. A return reads what the place's HEAD names from it as data.
+	// "" when the place built no git directory for the repository.
+	GitHead string `json:"git_head,omitempty"`
 	// Objects are the host object directories the clone borrows. Each is
 	// mounted in the place where the clone's alternates name it.
 	Objects []string `json:"objects,omitempty"`
@@ -219,6 +231,10 @@ type ManifestRepo struct {
 	LandedBranch  string `json:"landed_branch,omitempty"`
 	LandedHead    string `json:"landed_head,omitempty"`
 	LandedCommits int    `json:"landed_commits,omitempty"`
+	// LandedRefs are the heads of the clone's bundle that landed, each with the
+	// branch it landed on. A return moves the person's HEAD only to one of these,
+	// never to the first of them.
+	LandedRefs []LandedRef `json:"landed_refs,omitempty"`
 	// LandedReview is the review items the landing raised, which a later return
 	// reports again with the rest.
 	LandedReview []agentworkspace.ReviewItem `json:"landed_review,omitempty"`

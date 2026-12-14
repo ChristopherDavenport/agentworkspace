@@ -231,6 +231,14 @@ versions may break the API.
   tree; a place being abandoned is not returned; after-fetch steps run with the
   image's PATH; and `Tracked` asks the start head, not the clone.
 
+- Fixed: an rw return moves each of the person's worktrees' HEAD only to the
+  work the place's own HEAD of that worktree names (read from the state
+  directory as data), never to the first landed branch. A linked worktree's
+  commit or a switched-back branch no longer moves the main checkout's HEAD,
+  the index is reset without refreshing its stat information, and the staged
+  check sees submodule pointers `.gitmodules` ignores. A bare-looking directory
+  in the person's tree at Make keeps its HEAD at the return.
+
 ## v0.0.15 - 2026-12-11
 
 - Added: read roots, directories outside the workspace a caller may

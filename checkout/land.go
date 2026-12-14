@@ -54,7 +54,10 @@ type Landed struct {
 // Branch the branch it landed on, without refs/heads/, Old the oid that branch
 // held before ("" for a new branch), and New the oid it now holds.
 type LandedRef struct {
-	Name, Branch, Old, New string
+	Name   string `json:"name"`
+	Branch string `json:"branch"`
+	Old    string `json:"old,omitempty"`
+	New    string `json:"new"`
 }
 
 // gitlinkMode is the mode git gives a submodule's entry in a tree.

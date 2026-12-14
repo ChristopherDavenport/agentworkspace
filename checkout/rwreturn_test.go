@@ -400,7 +400,9 @@ func TestRWStatusPassesThePersonsPaths(t *testing.T) {
 func TestRWRefreshMovesHEADOnlyWhenSafe(t *testing.T) {
 	const id = "0123456789ab"
 	ctx := context.Background()
-	setup := func(t *testing.T) (*Git, string, string, string) {
+	// setup makes app on main at start, with the agent's commit landed as
+	// workspace/<id>/main, and the place's HEAD (gitdirs/0/HEAD) on main.
+	setup := func(t *testing.T) (*Git, string, string, string, string) {
 		g := testGit(t)
 		app := filepath.Join(t.TempDir(), "app")
 		newRepo(t, g, app)
@@ -411,15 +413,18 @@ func TestRWRefreshMovesHEADOnlyWhenSafe(t *testing.T) {
 		landed := gitRun(t, g, app, "rev-parse", "HEAD")
 		gitRun(t, g, app, "checkout", "-q", "main")
 		writeFile(t, filepath.Join(app, "agent.txt"), "agent work\n")
-		return g, app, start, landed
+		dir := t.TempDir()
+		writeFile(t, filepath.Join(dir, "gitdirs", "0", "HEAD"), "ref: refs/heads/main\n")
+		return g, app, dir, start, landed
 	}
 	mr := func(app, start, landed string) ManifestRepo {
-		return ManifestRepo{Path: app, StartHead: start, StartBranch: "refs/heads/main", LandedBranch: "workspace/" + id + "/main", LandedHead: landed, Landed: true}
+		return ManifestRepo{Path: app, StartHead: start, StartBranch: "refs/heads/main", GitDir: "gitdirs/0", GitHead: "gitdirs/0/HEAD", Landed: true,
+			LandedRefs: []LandedRef{{Name: "refs/heads/main", Branch: "workspace/" + id + "/main", New: landed}}}
 	}
 
 	t.Run("clean: HEAD names the landed branch and the status is empty", func(t *testing.T) {
-		g, app, start, landed := setup(t)
-		notes := rwRefresh(ctx, g, mr(app, start, landed))
+		g, app, dir, start, landed := setup(t)
+		notes := rwRefresh(ctx, g, dir, mr(app, start, landed))
 		if len(notes) != 1 || !strings.Contains(notes[0], "HEAD now names workspace/"+id+"/main") {
 			t.Fatalf("notes = %q", notes)
 		}
@@ -431,10 +436,10 @@ func TestRWRefreshMovesHEADOnlyWhenSafe(t *testing.T) {
 		}
 	})
 	t.Run("a staged change leaves HEAD", func(t *testing.T) {
-		g, app, start, landed := setup(t)
+		g, app, dir, start, landed := setup(t)
 		writeFile(t, filepath.Join(app, "staged.txt"), "x\n")
 		gitRun(t, g, app, "add", "staged.txt")
-		notes := rwRefresh(ctx, g, mr(app, start, landed))
+		notes := rwRefresh(ctx, g, dir, mr(app, start, landed))
 		if len(notes) != 1 || !strings.Contains(notes[0], "the index has staged changes") || !strings.Contains(notes[0], "left as it is") {
 			t.Fatalf("notes = %q", notes)
 		}
@@ -443,9 +448,9 @@ func TestRWRefreshMovesHEADOnlyWhenSafe(t *testing.T) {
 		}
 	})
 	t.Run("a HEAD that moved since Make leaves HEAD", func(t *testing.T) {
-		g, app, start, landed := setup(t)
+		g, app, dir, start, landed := setup(t)
 		gitRun(t, g, app, "checkout", "-q", "-b", "other")
-		notes := rwRefresh(ctx, g, mr(app, start, landed))
+		notes := rwRefresh(ctx, g, dir, mr(app, start, landed))
 		if len(notes) != 1 || !strings.Contains(notes[0], "HEAD moved since the place was made") {
 			t.Fatalf("notes = %q", notes)
 		}
@@ -454,9 +459,9 @@ func TestRWRefreshMovesHEADOnlyWhenSafe(t *testing.T) {
 		}
 	})
 	t.Run("a merge in progress leaves HEAD", func(t *testing.T) {
-		g, app, start, landed := setup(t)
+		g, app, dir, start, landed := setup(t)
 		writeFile(t, filepath.Join(app, ".git", "MERGE_HEAD"), start+"\n")
-		notes := rwRefresh(ctx, g, mr(app, start, landed))
+		notes := rwRefresh(ctx, g, dir, mr(app, start, landed))
 		if len(notes) != 1 || !strings.Contains(notes[0], "(MERGE_HEAD)") {
 			t.Fatalf("notes = %q", notes)
 		}
@@ -465,10 +470,12 @@ func TestRWRefreshMovesHEADOnlyWhenSafe(t *testing.T) {
 		}
 	})
 	t.Run("a detached start moves the detached HEAD", func(t *testing.T) {
-		g, app, start, landed := setup(t)
+		g, app, dir, start, landed := setup(t)
 		gitRun(t, g, app, "checkout", "-q", "--detach", start)
-		m := ManifestRepo{Path: app, StartHead: start, LandedHead: landed, Landed: true}
-		notes := rwRefresh(ctx, g, m)
+		writeFile(t, filepath.Join(dir, "gitdirs", "0", "HEAD"), landed+"\n")
+		m := ManifestRepo{Path: app, StartHead: start, GitDir: "gitdirs/0", GitHead: "gitdirs/0/HEAD", Landed: true,
+			LandedRefs: []LandedRef{{Name: "HEAD", Branch: "workspace/" + id + "/HEAD-" + landed[:7], New: landed}}}
+		notes := rwRefresh(ctx, g, dir, m)
 		if len(notes) != 1 || !strings.Contains(notes[0], "HEAD now names commit "+landed) {
 			t.Fatalf("notes = %q", notes)
 		}

@@ -222,6 +222,7 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 		Ecosystems:    slices.Clone(req.Ecosystems),
 		FetchHosts:    hosts,
 		RW:            &plan,
+		StartBareLike: rwStartBareLike(location, plan),
 	}); err != nil {
 		return agentworkspace.Made{}, err
 	}
@@ -287,6 +288,9 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 					mf.Repos[k].StartBranch = start.branch
 					mf.Repos[k].StartRefs = start.refs
 					mf.Repos[k].GitDir = gitDirs[c]
+					if gitDirs[c] != "" {
+						mf.Repos[k].GitHead = gitDirs[c] + "/HEAD"
+					}
 				}
 			}
 		}); err != nil {
@@ -338,6 +342,13 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 				if mf.Repos[k].Path == filepath.Dir(gitFile) {
 					mf.Repos[k].GitFile = filepath.ToSlash(filepath.Join(rwGitFilesDir, strconv.Itoa(i)))
 					mf.Repos[k].GitOwner = gitDirs[f.owner]
+					// A submodule's git directory is under its owner's modules/, a
+					// linked worktree's under its owner's worktrees/, both named f.name.
+					if f.module {
+						mf.Repos[k].GitHead = gitDirs[f.owner] + "/modules/" + f.name + "/HEAD"
+					} else {
+						mf.Repos[k].GitHead = gitDirs[f.owner] + "/worktrees/" + f.name + "/HEAD"
+					}
 				}
 			}
 		}); err != nil {

@@ -127,9 +127,10 @@ func rwRefused(mf Manifest, err error) []agentworkspace.ReturnedRepo {
 // the record, and the note gives the mv that restores it; a rename that fails
 // replaces that note. A return tried again says the notes again.
 func (m *DockerMaker) rwDisable(id, dir string, mf *Manifest) error {
-	recorded := map[string]bool{}
-	for _, gi := range mf.RW.Identity {
-		recorded[gi.Path] = true
+	recorded := recordedGitPaths(mf.RW.Identity)
+	startBare := map[string]bool{}
+	for _, p := range mf.StartBareLike {
+		startBare[p] = true
 	}
 	root, err := os.OpenRoot(mf.Location)
 	if err != nil {
@@ -137,7 +138,7 @@ func (m *DockerMaker) rwDisable(id, dir string, mf *Manifest) error {
 	}
 	defer root.Close()
 	tag := rwDisabledTag + id
-	cands, notes := scanForDisable(mf.Location, recorded, tag)
+	cands, notes := scanForDisable(mf.Location, recorded, tag, startBare)
 	for _, n := range notes {
 		mf.Disabled = appendNote(mf.Disabled, n)
 	}
@@ -182,23 +183,132 @@ func saveDisabled(dir string, mf *Manifest) error {
 	return UpdateManifest(dir, func(d *Manifest) { d.Disabled = slices.Clone(mf.Disabled) })
 }
 
-// rwRefresh is step F for one repository. Its HEAD moves to the branch the return
-// landed, or for a detached start to the commit it landed, when the person's HEAD
-// still names the start, the index equals HEAD, and no merge, cherry-pick, revert
-// or rebase is in progress. Otherwise HEAD stays, and the note says why and the
-// commands that move it. A HEAD that already names the landed work is done, and
-// says nothing.
-func rwRefresh(ctx context.Context, g *Git, mr ManifestRepo) []string {
-	if !mr.Landed || mr.Err != "" || mr.LandedHead == "" || mr.LandedHead == mr.StartHead {
+// rwRefresh is step F for one of the person's repositories, a linked worktree's
+// included. What the place's HEAD of it names is read from the state directory as
+// data (rwPlaceHead), never by git in the place's git directory, and the person's
+// HEAD moves only to work the return landed:
+//   - a branch the place's HEAD names moves the person's HEAD to the branch that
+//     branch landed on (workspace/<id>/<branch>). A branch that did not land has no
+//     work to move to: HEAD stays, with a note unless it is the start branch.
+//   - a commit the place's HEAD is detached at moves a detached start's HEAD to
+//     that commit, when a detached head of the bundle landed at it.
+//
+// The person's HEAD moves only when it still names the start, the index has no
+// staged changes and no merge, cherry-pick, revert or rebase is in progress
+// (rwMoveHead). Otherwise HEAD stays, and the note says why. Nothing else is
+// picked: a first landed branch is not the work the place ended on.
+func rwRefresh(ctx context.Context, g *Git, dir string, mr ManifestRepo) []string {
+	if !mr.Landed || mr.Err != "" {
 		return nil
 	}
-	if mr.StartBranch != "" && mr.LandedBranch == "" {
+	ph, why := rwPlaceHead(dir, mr)
+	if why != "" {
+		return []string{fmt.Sprintf("checkout: %s: HEAD is left as it is, because %s", mr.Path, why)}
+	}
+	if ph.ref != "" {
+		return rwRefreshBranch(ctx, g, mr, ph.ref)
+	}
+	return rwRefreshDetached(ctx, g, mr, ph.oid)
+}
+
+// placeHead is what the place's HEAD names: a branch's full ref, or else a commit.
+type placeHead struct {
+	ref, oid string
+}
+
+// maxPlaceHead is the size a place's HEAD file may have: a ref line or a full
+// object id is far smaller.
+const maxPlaceHead = 1024
+
+// rwPlaceHead reads the place's HEAD of mr's repository, at mr.GitHead under the
+// state directory dir, as plain data. The file must be a regular file holding
+// exactly "ref: refs/heads/<name>" with a valid name, or exactly a full object
+// id (40 or 64 lowercase hex digits), each followed by a newline. Anything else
+// is why, and the HEAD is not refreshed: a link, another ref namespace, other
+// text, a missing file, or no recorded path.
+func rwPlaceHead(dir string, mr ManifestRepo) (placeHead, string) {
+	if mr.GitHead == "" {
+		return placeHead{}, "the place recorded no git directory for this repository"
+	}
+	file := filepath.Join(dir, filepath.FromSlash(mr.GitHead))
+	fi, err := os.Lstat(file)
+	if err != nil {
+		return placeHead{}, "the place's HEAD cannot be read: " + err.Error()
+	}
+	if !fi.Mode().IsRegular() || fi.Size() > maxPlaceHead {
+		return placeHead{}, "the place's HEAD is not a plain file of a HEAD's size"
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return placeHead{}, "the place's HEAD cannot be read: " + err.Error()
+	}
+	text, ok := strings.CutSuffix(string(data), "\n")
+	if !ok {
+		return placeHead{}, "the place's HEAD is not one line"
+	}
+	if name, ok := strings.CutPrefix(text, "ref: "); ok {
+		if !strings.HasPrefix(name, "refs/heads/") || !validRef(name) {
+			return placeHead{}, "the place's HEAD names a ref that is not a branch"
+		}
+		return placeHead{ref: name}, ""
+	}
+	if isFullOID(text) {
+		return placeHead{oid: text}, ""
+	}
+	return placeHead{}, "the place's HEAD is neither a branch nor a commit"
+}
+
+// isFullOID is whether s is a full object id: 40 digits for SHA-1, 64 for
+// SHA-256, lowercase hex.
+func isFullOID(s string) bool {
+	return (len(s) == 40 || len(s) == 64) && strings.Trim(s, "0123456789abcdef") == ""
+}
+
+// rwRefreshBranch is rwRefresh for a place whose HEAD names the branch ref. The
+// person's HEAD moves to the branch the return landed ref on, when ref landed.
+func rwRefreshBranch(ctx context.Context, g *Git, mr ManifestRepo, ref string) []string {
+	var landed *LandedRef
+	for i := range mr.LandedRefs {
+		if mr.LandedRefs[i].Name == ref {
+			landed = &mr.LandedRefs[i]
+		}
+	}
+	if landed == nil {
+		if ref == mr.StartBranch {
+			return nil // the start branch did not move: nothing to move to, and nothing to say
+		}
+		return []string{fmt.Sprintf("checkout: %s: HEAD is left as it is, because the place ended on %s with no new work", mr.Path, strings.TrimPrefix(ref, "refs/heads/"))}
+	}
+	return rwMoveHead(ctx, g, mr, "refs/heads/"+landed.Branch, "")
+}
+
+// rwRefreshDetached is rwRefresh for a place whose HEAD is detached at commit. A
+// detached start moves to it when a detached head of the bundle landed at it.
+func rwRefreshDetached(ctx context.Context, g *Git, mr ManifestRepo, commit string) []string {
+	if commit == mr.StartHead {
 		return nil
 	}
-	target := "refs/heads/" + mr.LandedBranch
-	cmds := fmt.Sprintf("git symbolic-ref HEAD %s && git reset --quiet", target)
-	if mr.StartBranch == "" {
-		cmds = fmt.Sprintf("git update-ref --no-deref HEAD %s && git reset --quiet", mr.LandedHead)
+	if mr.StartBranch != "" {
+		return []string{fmt.Sprintf("checkout: %s: HEAD is left as it is, because the place's HEAD is detached at %s and the start was on %s", mr.Path, commit, strings.TrimPrefix(mr.StartBranch, "refs/heads/"))}
+	}
+	for _, lr := range mr.LandedRefs {
+		if (lr.Name == "HEAD" || strings.HasPrefix(lr.Name, "refs/workspace-detached/")) && lr.New == commit {
+			return rwMoveHead(ctx, g, mr, "", commit)
+		}
+	}
+	return []string{fmt.Sprintf("checkout: %s: HEAD is left as it is, because the place's HEAD is detached at %s, which did not land", mr.Path, commit)}
+}
+
+// rwMoveHead moves the person's HEAD in mr's repository to the branch target, or,
+// when target is "", detaches it at commit. It moves only when HEAD still names
+// the start (the branch, or the detached start commit), the index has no staged
+// changes and no merge, cherry-pick, revert or rebase is in progress. The index is
+// reset without refreshing its stat information, so no clean filter runs on the
+// agent's files. Otherwise HEAD stays and the note gives the commands that move it.
+func rwMoveHead(ctx context.Context, g *Git, mr ManifestRepo, target, commit string) []string {
+	cmds := fmt.Sprintf("git update-ref --no-deref HEAD %s && git reset --no-refresh --quiet", commit)
+	if target != "" {
+		cmds = fmt.Sprintf("git symbolic-ref HEAD %s && git reset --no-refresh --quiet", target)
 	}
 	left := func(why string) []string {
 		return []string{fmt.Sprintf("checkout: %s: HEAD is left as it is, because %s; to move it to the work the return landed, run in %s: %s", mr.Path, why, mr.Path, cmds)}
@@ -212,7 +322,7 @@ func rwRefresh(ctx context.Context, g *Git, mr ManifestRepo) []string {
 	if err != nil {
 		return left("git could not read HEAD's commit: " + err.Error())
 	}
-	if (mr.StartBranch == "" && cur == "" && head == mr.LandedHead) || (mr.StartBranch != "" && cur == target) {
+	if (target != "" && cur == target) || (target == "" && cur == "" && head == commit) {
 		return nil // already moved to the work it landed
 	}
 	if cur != mr.StartBranch || head != mr.StartHead {
@@ -224,27 +334,32 @@ func rwRefresh(ctx context.Context, g *Git, mr ManifestRepo) []string {
 		return left(why)
 	}
 
-	if mr.StartBranch != "" {
+	if target != "" {
 		if _, err := g.Run(ctx, mr.Path, "symbolic-ref", "HEAD", target); err != nil {
 			return left("git could not move HEAD: " + err.Error())
 		}
-	} else if _, err := g.Run(ctx, mr.Path, "update-ref", "--no-deref", "HEAD", mr.LandedHead); err != nil {
+	} else if _, err := g.Run(ctx, mr.Path, "update-ref", "--no-deref", "HEAD", commit); err != nil {
 		return left("git could not move HEAD: " + err.Error())
 	}
-	if _, err := g.Run(ctx, mr.Path, "reset", "--quiet"); err != nil {
-		return []string{fmt.Sprintf("checkout: %s: HEAD moved to the work the return landed, but its index was not reset: run in %s: git reset --quiet (%v)", mr.Path, mr.Path, err)}
+	if _, err := g.Run(ctx, mr.Path, "reset", "--no-refresh", "--quiet"); err != nil {
+		return []string{fmt.Sprintf("checkout: %s: HEAD moved to the work the return landed, but its index was not reset: run in %s: git reset --no-refresh --quiet (%v)", mr.Path, mr.Path, err)}
 	}
-	if mr.StartBranch == "" {
-		return []string{fmt.Sprintf("checkout: %s: HEAD now names commit %s, where the return landed the work", mr.Path, mr.LandedHead)}
+	if target == "" {
+		return []string{fmt.Sprintf("checkout: %s: HEAD now names commit %s, where the return landed the work", mr.Path, commit)}
 	}
-	return []string{fmt.Sprintf("checkout: %s: HEAD now names %s, where the return landed the work; %s is unchanged", mr.Path, mr.LandedBranch, strings.TrimPrefix(mr.StartBranch, "refs/heads/"))}
+	note := fmt.Sprintf("checkout: %s: HEAD now names %s, where the return landed the work", mr.Path, strings.TrimPrefix(target, "refs/heads/"))
+	if mr.StartBranch != "" {
+		note += fmt.Sprintf("; %s is unchanged", strings.TrimPrefix(mr.StartBranch, "refs/heads/"))
+	}
+	return []string{note}
 }
 
 // rwBlocked is why HEAD must not move in the repository at repo, or "" when
-// nothing blocks it: the index has staged changes, or a merge, cherry-pick,
-// revert or rebase is in progress in its git directory.
+// nothing blocks it: the index has staged changes (submodule changes included,
+// even where .gitmodules says to ignore them), or a merge, cherry-pick, revert or
+// rebase is in progress in its git directory.
 func rwBlocked(ctx context.Context, g *Git, repo string) (string, error) {
-	if _, err := g.Run(ctx, repo, "diff", "--cached", "--quiet"); err != nil {
+	if _, err := g.Run(ctx, repo, "diff", "--cached", "--quiet", "--ignore-submodules=none"); err != nil {
 		if exitStatus(err) != 1 {
 			return "", err
 		}

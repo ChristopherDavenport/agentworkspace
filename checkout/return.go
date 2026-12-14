@@ -880,7 +880,7 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 	// (rwRefresh). Each attempt tries again, since a later one may find it safe.
 	if mf.Mode == rwModeName {
 		for _, mr := range mf.Repos {
-			out.Notes = append(out.Notes, rwRefresh(ctx, m.o.Git, mr)...)
+			out.Notes = append(out.Notes, rwRefresh(ctx, m.o.Git, dir, mr)...)
 		}
 	}
 
@@ -1054,6 +1054,7 @@ func (m *DockerMaker) land(ctx context.Context, dir, id string, mf *Manifest, i 
 		r.Err, r.Retryable = landed.Repo.Err, landed.Repo.Retryable
 		r.LandedBranch, r.LandedHead, r.LandedCommits = landed.Repo.Branch, landed.Repo.Head, landed.Repo.Commits
 		r.LandedReview = landed.Review
+		r.LandedRefs = landed.Refs
 	}); err != nil {
 		return landed, err
 	}

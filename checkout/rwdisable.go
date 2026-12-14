@@ -31,6 +31,47 @@ type disableCandidate struct {
 	// with the tag appended. For a .git directory it is the HEAD inside it; for
 	// any other entry, and for a bare directory, it is the entry itself.
 	from, to string
+	// bare is whether the candidate is a bare-looking directory's HEAD (bareLike),
+	// not a .git entry's.
+	bare bool
+}
+
+// bareLike is whether a directory whose entries are ents looks like a bare
+// repository: it has a HEAD of any type, and either a commondir, or both objects
+// and refs, of any type. It is the one test of that look, shared by the disable
+// scan at a return and by Make's record of the directories that have it.
+func bareLike(ents map[string]fs.DirEntry) bool {
+	_, hasHEAD := ents["HEAD"]
+	_, hasCommondir := ents["commondir"]
+	_, hasObjects := ents["objects"]
+	_, hasRefs := ents["refs"]
+	return hasHEAD && (hasCommondir || (hasObjects && hasRefs))
+}
+
+// recordedGitPaths is the set of the plan's recorded git paths, relative to the
+// root, which a scan does not enter.
+func recordedGitPaths(ids []GitIdentity) map[string]bool {
+	recorded := map[string]bool{}
+	for _, gi := range ids {
+		recorded[gi.Path] = true
+	}
+	return recorded
+}
+
+// rwStartBareLike is the StartBareLike a place made from plan records: the
+// directories of location that bareLike finds and that are not recorded git
+// directories, sorted, relative to location. Make records them, and a return's
+// disable scan does not rename their HEAD.
+func rwStartBareLike(location string, plan RWPlan) []string {
+	cands, _ := scanForDisable(location, recordedGitPaths(plan.Identity), "", nil)
+	var out []string
+	for _, c := range cands {
+		if c.bare {
+			out = append(out, c.repo)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 // scanForDisable walks the tree at root and returns the git entries the plan did
@@ -44,16 +85,17 @@ type disableCandidate struct {
 //     directory is disabled by its HEAD, of any type; a .git directory with no
 //     HEAD is noted, not renamed, unless an earlier return disabled its HEAD. Any
 //     other .git (a file, link or other entry) is disabled by its own name.
-//   - D itself is a candidate bare repository when it has a HEAD of any type and
-//     either a commondir, or both objects and refs, of any type; its HEAD is
-//     renamed. This is checked on its own, so it runs even when D's .git matched.
-//     A directory named .git is not checked, since its parent's .git check
-//     already names it.
+//   - D itself is a candidate bare repository when bareLike finds it and D is not
+//     in startBare (the place's StartBareLike: a directory the person's tree had
+//     at Make); its HEAD is renamed. This is checked on its own, so it runs even
+//     when D's .git matched. A directory named .git is not checked, since its
+//     parent's .git check already names it.
 //
-// Every directory entry is entered, except the recorded ones; a link is not, since
-// it is not a directory to ReadDir. A directory that cannot be read is noted and
-// not entered further. Entries named with the disabled tag are not candidates.
-func scanForDisable(root string, recorded map[string]bool, tag string) ([]disableCandidate, []string) {
+// Every directory entry is entered, except the recorded ones, startBare ones
+// included; a link is not, since it is not a directory to ReadDir. A directory
+// that cannot be read is noted and not entered further. Entries named with the
+// disabled tag are not candidates.
+func scanForDisable(root string, recorded map[string]bool, tag string, startBare map[string]bool) ([]disableCandidate, []string) {
 	var cands []disableCandidate
 	var notes []string
 	queue := []string{"."}
@@ -92,13 +134,9 @@ func scanForDisable(root string, recorded map[string]bool, tag string) ([]disabl
 				}
 			}
 		}
-		_, hasHEAD := byName["HEAD"]
-		_, hasCommondir := byName["commondir"]
-		_, hasObjects := byName["objects"]
-		_, hasRefs := byName["refs"]
-		if path.Base(rel) != ".git" && hasHEAD && (hasCommondir || (hasObjects && hasRefs)) {
+		if path.Base(rel) != ".git" && bareLike(byName) && !startBare[rel] {
 			head := joinRel(rel, "HEAD")
-			cands = append(cands, disableCandidate{repo: rel, entry: rel, from: head, to: head + tag})
+			cands = append(cands, disableCandidate{repo: rel, entry: rel, from: head, to: head + tag, bare: true})
 		}
 		for _, e := range ents {
 			if e.IsDir() && !recorded[joinRel(rel, e.Name())] {

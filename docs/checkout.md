@@ -551,14 +551,31 @@ before anything is written. Then:
   becomes `.git.agentworkspace-disabled-<id>`. Nothing is moved whole. Each
   disable is saved as a note before its rename, with the `mv` restoring it; a
   rename that fails is noted with the repository git must not be run in. A
-  `.git` directory with no `HEAD` is not renamed, and a note says so.
+  `.git` directory with no `HEAD` is not renamed, and a note says so. A
+  bare-looking directory that the Make found in the person's tree (the
+  place's `StartBareLike`, the same test) keeps its `HEAD`, since the person
+  had it before the place.
 - The work lands as `workspace/<id>/<branch>`, or `workspace/<id>/HEAD-<short>`
   for a detached start.
-- HEAD moves to the landed work only when HEAD still names the start, the
-  index has no staged changes, and no merge, cherry-pick, revert or rebase is
-  in progress. Otherwise HEAD stays, and a note gives the commands that move
-  it. A detached start moves the detached HEAD to the landed commit, and the
-  index is reset after a move.
+- What the place's own HEAD names decides where HEAD moves, for each of the
+  person's worktrees (the main checkout and each linked one). The place's HEAD
+  is read from its state directory as plain data, never by git: a file holding
+  exactly `ref: refs/heads/<name>` or a full commit id. Anything else (a link,
+  another ref namespace, other text, a missing file) leaves HEAD, with a note
+  that says why. A branch the place's HEAD names moves the person's HEAD of
+  that worktree to `workspace/<id>/<branch>`, the branch it landed on, when it
+  has new work. A branch with no new work leaves HEAD alone, and the note says
+  the place ended there with no new work, unless it is the start branch. A
+  commit the place's HEAD is detached at moves a detached start's HEAD to that
+  commit, when a detached head landed there. The first landed branch is never
+  picked: a linked worktree's commit, or a commit on a new branch the agent
+  switched back from, leaves the main checkout's HEAD where it was.
+- HEAD moves only when it still names the start, the index has no staged
+  changes (submodule pointers included, whatever `.gitmodules` says), and no
+  merge, cherry-pick, revert or rebase is in progress. The index is then reset
+  without refreshing its stat information, so no clean filter runs on the
+  agent's files. Otherwise HEAD stays, and a note gives the commands that move
+  it.
 
 The start trees are taken at Make into each place git directory, with the
 person's object directories as alternates, so the person's object store gains

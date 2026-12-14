@@ -157,6 +157,11 @@ versions may break the API.
   network. After a fetch, a cache's staged directory replaces its warm copy
   only when the fetch filled it. The shipped languages have
   been run against the fakes only so far, not against a real place (#55).
+- Added: `container.FetchRunner`, `fetch`'s first real runner: a `fetch.Runner`
+  that runs a job's commands in a fresh container made from its template
+  `Config`, with the job's input and staging mounted read-write at
+  `/fetch/input` and `/fetch/staging`, no network for a job with no hosts, and
+  an allow network through the template's `Proxy` for one with hosts.
 
 ## v0.0.15 - 2026-12-11
 

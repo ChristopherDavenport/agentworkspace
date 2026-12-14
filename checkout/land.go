@@ -92,11 +92,14 @@ func retry(err error) error {
 }
 
 // refusalWords are the words in a failed git call's standard error that refuse
-// the work itself: an object check that failed (fsck and its messages), or a
-// bundle git could not read, including one whose pack is cut short ("early
-// EOF"). "index-pack died" is not here: git also says it when the disk is full.
+// the work itself: an object check that failed (fsck's messages, and the
+// "missing" lines git gives for an object its objects do not hold), or a bundle
+// git could not read, including one whose pack is cut short ("early EOF").
+// "missing" alone is not here, since a path or a branch name can hold it.
+// "index-pack died" is not here either: git also says it when the disk is full.
 var refusalWords = []string{
-	"fsck", "hasDotgit", "bad object", "missing", "error in object",
+	"fsck error", "hasDotgit", "bad object", "error: object ", "error in object",
+	"missing blob", "missing tree", "missing commit", "missing tag",
 	"does not look like a v2 or v3 bundle", "unrecognized header",
 	"lacks these prerequisite commits", "early EOF",
 }

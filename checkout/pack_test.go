@@ -891,7 +891,8 @@ func continues(t *testing.T, logFile string) int {
 // first two passes, so the script makes those passes with the delay between
 // them, and exits 0 on the pass where the entry is gone. The hook reaps it on
 // the third pass's continue, before that pass scans. A zombie is never signalled.
-// The reaped pass is the first of two clean passes, so the script makes one more.
+// The two zombie passes are clean too, so the reaped pass is the third clean one
+// in a row, and the script exits on it.
 func TestKillWaitsForAZombieToBeReaped(t *testing.T) {
 	out, status, proc, logFile := runKill(t, killSetup{
 		procs: map[string]string{
@@ -904,8 +905,8 @@ func TestKillWaitsForAZombieToBeReaped(t *testing.T) {
 	if status != 0 {
 		t.Fatalf("exit %d, want 0; output %q", status, out)
 	}
-	if n := continues(t, logFile); n != 4 {
-		t.Fatalf("passes = %d, want 4: two while the zombie was there, one clean, one more clean", n)
+	if n := continues(t, logFile); n != 3 {
+		t.Fatalf("passes = %d, want 3: two while the zombie was there, then the reaped pass, the third clean one", n)
 	}
 	if _, err := os.Stat(filepath.Join(proc, "61")); err == nil {
 		t.Error("the reaped zombie is still in the table")
@@ -937,6 +938,52 @@ func TestKillGivesUpOnAZombieAfterTwentyPasses(t *testing.T) {
 	}
 	if signalled := signalsOf(t, logFile); len(signalled["61"]) != 0 {
 		t.Errorf("zombie 61 was signalled: %v", signalled["61"])
+	}
+}
+
+// TestKillTakesTwoCleanPassesAfterTheZombieCap: once 20 zombie passes have gone,
+// a zombie no longer holds the script, but two clean passes in a row still come
+// first. A live process that appears on a pass restarts the count. The row where
+// it appears on the pass right after the cap is the one that matters: the zombie
+// pass after that has zpasses at 20 but only one clean pass, so the script must
+// not exit there. It exits on the next pass, the second clean one.
+func TestKillTakesTwoCleanPassesAfterTheZombieCap(t *testing.T) {
+	cases := []struct {
+		name   string
+		appear int // the pass whose continue makes the live process appear
+		passes int // the passes the script makes
+	}{
+		{name: "a live process on the pass after the zombie cap", appear: 21, passes: 23},
+		{name: "a live process on the pass that reaches the cap", appear: 20, passes: 22},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hook := fmt.Sprintf(`if [ "$1" -eq %d ]; then mkdir -p "$PROC/70/task/1" && printf '%%s\n' '70 (late) S 1 1 1' > "$PROC/70/stat"; fi`, tc.appear)
+			out, status, proc, logFile := runKill(t, killSetup{
+				procs: map[string]string{
+					"1":  "1 (init) S 0 1 1",
+					"50": "50 (sleep) S 1 1 1",
+					"61": "61 (gone) Z 1 1 1",
+				},
+				hook: hook,
+			})
+			if status != 0 {
+				t.Fatalf("exit %d, want 0; output %q", status, out)
+			}
+			if n := continues(t, logFile); n != tc.passes {
+				t.Fatalf("passes = %d, want %d", n, tc.passes)
+			}
+			signalled := signalsOf(t, logFile)
+			if !signalled["70"]["-STOP"] || !signalled["70"]["-KILL"] {
+				t.Errorf("pid 70 got %v, want SIGSTOP then SIGKILL", signalled["70"])
+			}
+			if _, err := os.Stat(filepath.Join(proc, "70")); err == nil {
+				t.Error("pid 70 survived the kill")
+			}
+			if len(signalled["61"]) != 0 {
+				t.Errorf("zombie 61 was signalled: %v", signalled["61"])
+			}
+		})
 	}
 }
 

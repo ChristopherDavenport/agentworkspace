@@ -80,10 +80,13 @@ const hostGit = placePath + `g() { git -c core.hooksPath=/dev/null -c core.fsmon
 // a second chance to be seen by the next. This narrows a race under runsc, where
 // kill(-1) is not atomic against fork; it does not close it. What a process that
 // the race lets through can do is write the place's own files, which is all the
-// pack reads. A zombie holds its pid until its
-// parent reaps it, so a pass that finds no live process but a zombie waits the
-// same delay and scans again, at most 20 such passes, then exits 0 anyway: a
-// zombie cannot write. A zombie pass does not count as clean. It exits 3 when
+// pack reads. A pass that finds no live process is clean, zombies or not; a pass
+// that finds a live process starts the count again. A zombie holds its pid until
+// its parent reaps it, so a pass that finds only zombies waits the same delay and
+// scans again, and counts in zpasses. The script exits 0 after two clean passes in
+// a row, but a pass that sees a zombie exits 0 only once zpasses has reached 20,
+// since a zombie cannot write: a zombie reaped in time is waited for, and one
+// never reaped holds the kill for 20 passes. It exits 3 when
 // processes remain after 100 passes, and first prints a
 // survivor line for each one: survivor <pid> <state> <ppid> <comm>. Its arguments
 // are KillArgs: the sleep pid, the proc root, the kill command and the delay.
@@ -142,23 +145,18 @@ while :; do
 		found="$found $pid"
 		report="$report${nl}survivor $pid $state $ppid $comm"
 	done
-	if [ -z "$found" ] && [ -z "$zombies" ]; then
+	if [ -z "$found" ]; then
 		clean=$((clean + 1))
-		if [ "$clean" -ge 2 ]; then
+		if [ "$clean" -ge 2 ] && { [ -z "$zombies" ] || [ "$zpasses" -ge 20 ]; }; then
 			exit 0
+		fi
+		if [ -n "$zombies" ]; then
+			zpasses=$((zpasses + 1))
 		fi
 		command -p sleep "$delay" 2>/dev/null || command -p sleep 1 2>/dev/null
 		continue
 	fi
 	clean=0
-	if [ -z "$found" ]; then
-		if [ "$zpasses" -ge 20 ]; then
-			exit 0
-		fi
-		zpasses=$((zpasses + 1))
-		command -p sleep "$delay" 2>/dev/null || command -p sleep 1 2>/dev/null
-		continue
-	fi
 	if [ "$passes" -ge 100 ]; then
 		printf 'checkout: processes remain after 100 passes:%s\n' "$found"
 		printf '%s\n' "$report"

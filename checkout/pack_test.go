@@ -252,8 +252,12 @@ func TestCommitClearsTheLocksAKilledGitLeft(t *testing.T) {
 	}
 	// The locks a git killed mid-write leaves: the index, a branch's ref and
 	// packed-refs. The repository's own git directory holds each of them.
+	// The lock of the temporary index tree_of writes is left by a commit killed
+	// while it writes that index; every rerun then fails on it.
 	index := filepath.Join(repo, ".git", "index.lock")
+	tempIndex := filepath.Join(repo, ".git", "agentworkspace-pack.index.lock")
 	writeFile(t, index, "")
+	writeFile(t, tempIndex, "")
 	writeFile(t, filepath.Join(repo, ".git", "refs", "heads", "main.lock"), "")
 	writeFile(t, filepath.Join(repo, ".git", "packed-refs.lock"), "")
 	writeFile(t, filepath.Join(repo, "README"), "changed")
@@ -265,7 +269,7 @@ func TestCommitClearsTheLocksAKilledGitLeft(t *testing.T) {
 	if want := []CommitLine{{State: "committed", Dir: repo}}; !slices.Equal(lines, want) {
 		t.Fatalf("lines = %v, want %v", lines, want)
 	}
-	for _, lock := range []string{index, filepath.Join(repo, ".git", "refs", "heads", "main.lock"), filepath.Join(repo, ".git", "packed-refs.lock")} {
+	for _, lock := range []string{index, tempIndex, filepath.Join(repo, ".git", "refs", "heads", "main.lock"), filepath.Join(repo, ".git", "packed-refs.lock")} {
 		if _, err := os.Stat(lock); !os.IsNotExist(err) {
 			t.Errorf("%s is left behind: %v", lock, err)
 		}

@@ -283,7 +283,7 @@ tree_of() {
 	shift 2
 	t_gd=$(g -C "$t_dir" rev-parse --absolute-git-dir) || return 1
 	t_idx=$t_gd/agentworkspace-pack.index
-	rm -f "$t_idx"
+	rm -f "$t_idx" "$t_idx.lock"
 	GIT_INDEX_FILE=$t_idx
 	export GIT_INDEX_FILE
 	t_ok=0
@@ -302,7 +302,7 @@ tree_of() {
 	if [ "$t_ok" -eq 1 ]; then
 		t_tree=$(g -C "$t_dir" write-tree) || t_ok=0
 	fi
-	rm -f "$t_idx"
+	rm -f "$t_idx" "$t_idx.lock"
 	unset GIT_INDEX_FILE
 	[ "$t_ok" -eq 1 ]
 }
@@ -461,10 +461,11 @@ lock_walk() {
 }
 
 # clear_lock_dir GITDIR: removes the stale locks of one git directory: its
-# index.lock, HEAD.lock and packed-refs.lock, and each *.lock under refs/.
+# index.lock, HEAD.lock, packed-refs.lock and the lock of tree_of's temporary
+# index, and each *.lock under refs/.
 clear_lock_dir() {
 	c_gd=$1
-	rm -f "$c_gd/index.lock" "$c_gd/HEAD.lock" "$c_gd/packed-refs.lock"
+	rm -f "$c_gd/index.lock" "$c_gd/HEAD.lock" "$c_gd/packed-refs.lock" "$c_gd/agentworkspace-pack.index.lock"
 	if command -v find >/dev/null 2>&1; then
 		find "$c_gd/refs" -name '*.lock' -type f -exec rm -f {} + 2>/dev/null
 		return 0

@@ -13,11 +13,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/ChristopherDavenport/agentworkspace"
 )
@@ -208,15 +208,10 @@ func (w *walk) addRepo(p string, ignored bool) error {
 			return err
 		}
 	}
-	untracked, err := w.collapsedDirs(p)
-	if err != nil {
-		return err
-	}
-	for _, d := range untracked {
-		if err := w.visit(filepath.Join(p, d), ignored); err != nil {
-			return err
-		}
-	}
+	// The ignored directories are visited first. A repository below one that
+	// is also inside an untracked directory is then reached as ignored, so it
+	// keeps the ignored mark; visited the other way round, it would be
+	// recorded as untracked and refuse the walk.
 	ignoredDirs, err := w.collapsedDirs(p, "--ignored")
 	if err != nil {
 		return err
@@ -227,6 +222,15 @@ func (w *walk) addRepo(p string, ignored bool) error {
 			w.ignored = append(w.ignored, full)
 		}
 		if err := w.visit(full, true); err != nil {
+			return err
+		}
+	}
+	untracked, err := w.collapsedDirs(p)
+	if err != nil {
+		return err
+	}
+	for _, d := range untracked {
+		if err := w.visit(filepath.Join(p, d), ignored); err != nil {
 			return err
 		}
 	}
@@ -333,7 +337,7 @@ func (w *walk) inspect(p string) (agentworkspace.Repo, string, error) {
 		return repo, "", err
 	}
 	if ok {
-		repo.Remote = withoutUserinfo(remote)
+		repo.Remote = redactRemote(remote)
 	}
 	unmerged, err := w.g.Run(w.ctx, p, "ls-files", "-u")
 	if err != nil {
@@ -409,16 +413,38 @@ func (w *walk) config(p, key string) (value string, ok bool, err error) {
 	return value, true, nil
 }
 
-// withoutUserinfo drops the user and password of a URL, so a token in a
-// remote's address never reaches a Repo. A value that is not a URL with a
-// user is returned as it is.
-func withoutUserinfo(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.User == nil {
+// redactRemote is a remote's address with the user and password of a URL
+// taken out, so a token in it never reaches a Repo. A helper prefix such as
+// "hg::" is kept. The text is cut by hand rather than parsed: the userinfo ends
+// at the authority's last '@', so a '#' or '?' in it is not a fragment. An
+// address with a control character or white space, or with a '#' or '?' in its
+// host once the userinfo is out, is odd, and "" is returned for it. An address
+// that is not a URL (a scp-like one, say) is returned as it is.
+func redactRemote(raw string) string {
+	if strings.IndexFunc(raw, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) >= 0 {
+		return ""
+	}
+	prefix, rest := "", raw
+	// A helper prefix names a helper, which holds no '/'; an address's "::"
+	// inside a URL, as in an IPv6 host, is not one.
+	if i := strings.LastIndex(raw, "::"); i >= 0 && !strings.Contains(raw[:i], "/") {
+		prefix, rest = raw[:i+2], raw[i+2:]
+	}
+	scheme, after, ok := strings.Cut(rest, "://")
+	if !ok {
 		return raw
 	}
-	u.User = nil
-	return u.String()
+	authority, path := after, ""
+	if i := strings.IndexByte(after, '/'); i >= 0 {
+		authority, path = after[:i], after[i:]
+	}
+	if i := strings.LastIndexByte(authority, '@'); i >= 0 {
+		authority = authority[i+1:]
+	}
+	if strings.ContainsAny(authority, "#?") {
+		return ""
+	}
+	return prefix + scheme + "://" + authority + path
 }
 
 // submodules are the paths, relative to the repository at p, of the gitlinks

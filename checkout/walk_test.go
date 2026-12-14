@@ -258,6 +258,29 @@ func TestWalkRecordsTheStartOfEachRepository(t *testing.T) {
 	}
 }
 
+// TestRedactRemote checks the address a Repo keeps: a URL's user and password
+// are gone, a helper prefix stays, and an odd address is dropped.
+func TestRedactRemote(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"https://u:tok#en@host/r", "https://host/r"},
+		{"hg::https://u:token@host/r", "hg::https://host/r"},
+		{"git@github.com:o/r.git", "git@github.com:o/r.git"},
+		{"https://host/r", "https://host/r"},
+		{"ssh://git@host:22/r", "ssh://host:22/r"},
+		{"https://u:p@a@host/r", "https://host/r"},
+		{"https://u:p@[::1]/r", "https://[::1]/r"},
+		{"https://u:tok::en@host/r", "https://host/r"},
+		{"https://host#x/r", ""},
+		{"https://host?x/r", ""},
+		{"https://host/r\nx", ""},
+		{"https://host /r", ""},
+	} {
+		if got := redactRemote(tc.in); got != tc.want {
+			t.Errorf("redactRemote(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
 // TestAFolderOfSiblingRepositoriesListsBoth checks a folder that is not a
 // repository itself: each repository it holds is listed.
 func TestAFolderOfSiblingRepositoriesListsBoth(t *testing.T) {
@@ -322,6 +345,31 @@ func TestAShallowCloneNotIgnoredFailsTheWalk(t *testing.T) {
 	want := "/clone: shallow clone: fetch its full history"
 	if err == nil || !strings.Contains(err.Error(), want) {
 		t.Fatalf("Walk = %v; want an error containing %q", err, want)
+	}
+}
+
+// TestAShallowCloneInAnIgnoredDirectoryOfAnUntrackedFolderIsReadOnly checks
+// that a repository below an ignored directory keeps its ignored mark when its
+// untracked parent is walked too. The ignored directory is visited first, so
+// the clone is listed read-only rather than refusing the walk.
+func TestAShallowCloneInAnIgnoredDirectoryOfAnUntrackedFolderIsReadOnly(t *testing.T) {
+	g := testGit(t)
+	root := resolvedTemp(t)
+	newRepo(t, g, root)
+	commit(t, g, root, ".gitignore", "tools/cache/\n")
+	writeFile(t, filepath.Join(root, "tools", "notes.txt"), "x")
+	mkdir(t, filepath.Join(root, "tools", "cache"))
+	shallowClone(t, g, filepath.Join(root, "tools", "cache"), "clone")
+	tr, err := Walk(context.Background(), g, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []listing{
+		{path: "."},
+		{path: "tools/cache/clone", unclonable: "shallow clone: fetch its full history", readOnly: true},
+	}
+	if got := listed(tr); !slices.Equal(got, want) {
+		t.Errorf("repos = %+v, want %+v", got, want)
 	}
 }
 

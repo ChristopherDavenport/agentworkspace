@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // envValues are the entries of env named name, without the name.
@@ -157,6 +158,36 @@ func TestRunErrorWrapsTheExitStatus(t *testing.T) {
 	}
 	if !gitMissing(err) {
 		t.Errorf("gitMissing(%v) = false, want true", err)
+	}
+}
+
+// TestRunBoundsTheWaitForAKilledCommand checks that a command whose child keeps
+// its output pipe open cannot hang the call: once the context ends, the call
+// returns after waitDelay, not when the child exits (here, after 20 seconds).
+func TestRunBoundsTheWaitForAKilledCommand(t *testing.T) {
+	g := testGit(t)
+	script := filepath.Join(t.TempDir(), "git")
+	writeFile(t, script, "#!/bin/sh\nsleep 20 &\nsleep 20\n")
+	if err := os.Chmod(script, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stuck := &Git{Path: script, Env: g.Env}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := stuck.Run(ctx, t.TempDir(), "status"); err == nil {
+		t.Fatal("a command past its context did not fail")
+	}
+	if elapsed := time.Since(start); elapsed > 12*time.Second {
+		t.Errorf("Run returned after %v; want it bounded by waitDelay, not the child's 20 seconds", elapsed)
+	}
+}
+
+// TestCleanTextKeepsTabs checks that the cleaned standard error keeps its tabs
+// and newlines, and drops other control bytes and terminal escapes.
+func TestCleanTextKeepsTabs(t *testing.T) {
+	if got, want := cleanText("a\tb\x01c\nd\x1b[31me\x1b[0m\x07f"), "a\tbc\ndef"; got != want {
+		t.Errorf("cleanText = %q, want %q", got, want)
 	}
 }
 

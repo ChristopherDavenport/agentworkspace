@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -28,6 +29,10 @@ const maxStderr = 64 << 10
 
 // errorLines is how many lines of standard error a failed call names.
 const errorLines = 5
+
+// waitDelay is how long a call waits, once its context has ended and git is
+// killed, for its output pipes to close before they are closed by force.
+const waitDelay = 5 * time.Second
 
 // hostFlags are the options every host git call carries: no file system
 // monitor, no hooks, no ssh command from the configuration, and no external
@@ -131,6 +136,10 @@ func (g *Git) run(ctx context.Context, dir string, stdin io.Reader, env []string
 	stderr := &capture{max: maxStderr, quiet: true}
 	cmd.Stdout = out
 	cmd.Stderr = stderr
+	// A killed git can leave a child holding its pipes open, which would hold
+	// Wait back until the child exits. After the context ends, the pipes are
+	// closed once waitDelay has passed.
+	cmd.WaitDelay = waitDelay
 	err := cmd.Run()
 	if out.over {
 		return nil, &gitError{verb: verb, msg: fmt.Sprintf("its output passed %d bytes", maxStdout), cause: errOverflow}
@@ -223,7 +232,7 @@ func lastLines(stderr string, err error) string {
 }
 
 // cleanText removes terminal escape sequences and control characters from s,
-// keeping newlines.
+// keeping newlines and tabs.
 func cleanText(s string) string {
 	var b strings.Builder
 	for i := 0; i < len(s); {
@@ -233,7 +242,7 @@ func cleanText(s string) string {
 		}
 		r, size := utf8.DecodeRuneInString(s[i:])
 		i += size
-		if r == '\n' || !unicode.IsControl(r) {
+		if r == '\n' || r == '\t' || !unicode.IsControl(r) {
 			b.WriteRune(r)
 		}
 	}

@@ -151,11 +151,14 @@ func (g *Git) run(ctx context.Context, dir string, stdin io.Reader, env []string
 }
 
 // subcommand is the git subcommand in args: the first argument that is not
-// the value of a -c option.
+// the value of a -c option, nor a --git-dir or --work-tree option.
 func subcommand(args []string) string {
 	for i := 0; i < len(args); i++ {
-		if args[i] == "-c" {
+		switch {
+		case args[i] == "-c":
 			i++
+			continue
+		case strings.HasPrefix(args[i], "--git-dir=") || strings.HasPrefix(args[i], "--work-tree="):
 			continue
 		}
 		return args[i]

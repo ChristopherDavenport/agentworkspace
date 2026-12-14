@@ -426,3 +426,38 @@ over the person's tree before any place exists, with no docker:
 
 Host git runs in the person's clones only, in this plan. Making the place
 from the plan, the generated files and the return are later stages.
+
+**The place's own git directory (`rwgit.go`, `BuildPlaceGitDir`).** Built on
+the host before the place starts, so no working tree or git directory a place
+could write exists yet, and host git runs in the person's repository and in
+the new directory only.
+- `dst`, an empty directory in the maker's state, becomes the git directory
+  the place mounts over the person's `.git`. Its `HEAD` is the person's: a
+  `ref: refs/heads/<branch>` with that branch set to the person's commit in
+  `dst`, or the detached commit. An unborn `HEAD` is refused.
+- `objects/info/alternates` names the person's object directories (its own,
+  then each its alternates name, as `Clone` lists them). The place mounts
+  each read-only. `Alternates` returns them.
+- The index is `read-tree HEAD`, run with `--git-dir=dst --work-tree=person`,
+  so uncommitted changes show as modifications and the place's `status`
+  sees the person's tree.
+- `info/exclude` and the global excludes file are copied (a file over 1 MiB
+  is refused, since a cut copy ignores other files); the global copy is named
+  in `dst/config` by its place path.
+- `config` is written from nothing: the repository format, `bare = false`,
+  `core.filemode` and the person's `user.name` and `user.email` when set,
+  `core.hooksPath = /dev/null`, `core.fsmonitor = false`. The person's own
+  configuration is not copied.
+- The start commit is pinned in the person's repository under
+  `refs/workspace-pin/<place id>/<dst's base name>/start`, as `Clone` pins.
+  `dst`'s base name is the pin's key, so the caller names each git directory
+  uniquely, as `CloneDirName` does for clones.
+- An error leaves `dst` empty and deletes the pin.
+
+*Open, found while building it:* the person's object directory sits under
+the person's `.git`, which the place's git directory covers. Mounted
+read-only at its host path, it would shadow `dst/objects`, so the place's
+new commits could not be written. The alternates need the place's own paths
+(`ObjectsMount` slots, as `Clone`'s step 8 sets them, with host paths only
+for the host's runs, as `WithHostObjects` does) before RW2b mounts anything.
+The same holds for a submodule's objects under `.git/modules`.

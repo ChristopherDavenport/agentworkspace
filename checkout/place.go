@@ -57,6 +57,9 @@ func (m *DockerMaker) Status(ctx context.Context, id string) (agentworkspace.Pla
 	if err != nil {
 		return agentworkspace.PlaceStatus{}, err
 	}
+	if lp.c == nil {
+		return agentworkspace.PlaceStatus{}, fmt.Errorf("checkout: status of place %s: its container is stopped or gone, and its work is in saved bundles; Return finishes it", id)
+	}
 	var repos []StatusRepo
 	var dirs []string
 	for _, mr := range mf.Repos {
@@ -171,7 +174,8 @@ const (
 //   - returned, for a place whose container is gone (a stopped container is
 //     removed first): its pack is rerun in fresh containers over its volumes,
 //     and it ends as a return does. A rerun that fails is failed, and a later
-//     sweep runs it again.
+//     sweep runs it again. An rw place has no rerun: when its container is gone
+//     it is failed, with the not-recovered error, and everything is kept.
 //   - abandoned: an Abandon began on it and a crash interrupted it. It is
 //     finished as Abandon finishes: its work is packed, kept, and nothing lands.
 //
@@ -284,11 +288,6 @@ func (m *DockerMaker) sweepPlace(ctx context.Context, id string) (sweepOutcome, 
 			return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: unmake it, so a later sweep can try again: %w", id, err)), true
 		}
 		return sweepDone(lock, sweepUnmade, nil), true
-	case mf.Mode == rwModeName:
-		// Returning an rw place is a later part, so Sweep leaves it as it is and says so.
-		o := sweepDone(lock, sweepKept, nil)
-		o.refused = errRWNotBuilt.Error()
-		return o, true
 	case mf.Ended || mf.Abandoned:
 		return sweepDone(lock, sweepKept, nil), true
 	}
@@ -390,6 +389,14 @@ func (m *DockerMaker) sweepContainer(ctx context.Context, id, dir string) sweepO
 		return m.sweepFinish(ctx, id, dir, lp, mf)
 	case errors.Is(err, container.ErrLocked):
 		return sweepDone(lock, sweepBusy, nil)
+	case errors.Is(err, container.ErrNotRunning) && mf.Mode == rwModeName && packed(&mf):
+		// Its work is all in saved bundles, so nothing is left to stop or pack: the
+		// return finishes it with no container (rwreturn.go).
+		return m.sweepFinish(ctx, id, dir, lp, mf)
+	case errors.Is(err, container.ErrNotRunning) && mf.Mode == rwModeName:
+		// An rw place has no rerun: its processes cannot be stopped from here, so
+		// nothing is returned, and its work stays in its git directories.
+		return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: %w", id, rwNotRecovered(dir, nil)))
 	case errors.Is(err, container.ErrNotRunning):
 		return m.rerunGone(ctx, id, dir, lp, mf)
 	default:
@@ -504,9 +511,6 @@ func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Re
 	if !mf.Made {
 		return agentworkspace.Returned{}, fmt.Errorf("checkout: place %s is not made: its Make did not finish, so Sweep unmakes it", id)
 	}
-	if mf.Mode == rwModeName {
-		return agentworkspace.Returned{}, errRWNotBuilt
-	}
 	dir, err := m.placeDir(id)
 	if err != nil {
 		return agentworkspace.Returned{}, err
@@ -519,6 +523,9 @@ func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Re
 // in the middle leaves a place that a sweep abandons, never returns. Its pack runs as
 // a return's does (stopAndPack), with the same fallback to fresh containers.
 func (m *DockerMaker) abandonPlace(ctx context.Context, id, dir string, lp *livePlace, mf Manifest) (agentworkspace.Returned, error) {
+	if mf.Mode == rwModeName {
+		return m.rwAbandonPlace(ctx, id, dir, lp, mf)
+	}
 	if !lp.noContainer() {
 		if err := m.checkEndpoint(ctx); err != nil {
 			return agentworkspace.Returned{}, err

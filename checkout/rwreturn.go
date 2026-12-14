@@ -1,0 +1,466 @@
+package checkout
+
+// The return and the abandon of a place made in rw mode. The place's git
+// directories are the person's repositories' own, built on the host
+// (rwgit.go), so its pack runs over the person's paths and its bundles carry
+// the work back as clone mode's do. What differs is the landing: the work is in
+// the person's tree already, so each git entry the session made is disabled,
+// the person's HEAD moves to the work only when that is safe, and nothing is
+// recovered from a place whose container cannot be stopped. The design is
+// docs/checkout.md, "rw mode".
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/ChristopherDavenport/agentworkspace"
+)
+
+// rwDisabledTag is what a disabled git entry is renamed with, followed by the
+// place's id.
+const rwDisabledTag = ".agentworkspace-disabled-"
+
+// rwGitStates are the entries of a git directory that say a merge, a
+// cherry-pick, a revert or a rebase is in progress.
+var rwGitStates = []string{"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"}
+
+// rwNotRecovered is the error of an rw place whose container cannot be stopped,
+// or is gone, while its pack is not done. Nothing is recovered from it yet, and
+// everything is kept: its work is in its git directories.
+func rwNotRecovered(dir string, cause error) error {
+	err := fmt.Errorf("checkout: an rw place whose container cannot be stopped is not recovered yet; its work is in %s", filepath.Join(dir, rwGitDirsDir))
+	if cause != nil {
+		return fmt.Errorf("%w: %w", err, cause)
+	}
+	return err
+}
+
+// rwCollect is step A of an rw return or abandon: the place's processes are
+// killed and its work is packed, as clone mode packs it. The commit and the
+// bundles run over the person's paths, which are the place's own git
+// directories. A place whose container runs is killed and packed; a place whose
+// container is gone, or cannot be killed, has nothing run, so that is an error
+// unless its pack is done already. A pack step's error is returned, and the
+// container keeps running for the next call to kill and pack again.
+func (m *DockerMaker) rwCollect(ctx context.Context, dir string, lp *livePlace, mf *Manifest) error {
+	if err := m.beginReturn(dir, mf); err != nil {
+		return err
+	}
+	if !lp.noContainer() {
+		running, err := m.containerRunning(ctx, lp.c.ID())
+		if err != nil {
+			return err
+		}
+		if running {
+			if err := m.kill(ctx, lp, mf.SleepPID); err != nil {
+				if ctx.Err() != nil {
+					return err
+				}
+				return rwNotRecovered(dir, err)
+			}
+			return m.packRepos(ctx, lp, dir, mf)
+		}
+	}
+	if packed(mf) {
+		return nil
+	}
+	return rwNotRecovered(dir, nil)
+}
+
+// rwCloseContainer ends the container of lp, unless this maker ended it already.
+// It runs once the pack is done, so a return tried again needs no container.
+func rwCloseContainer(ctx context.Context, lp *livePlace) error {
+	if lp.c == nil || lp.ended {
+		return nil
+	}
+	if err := lp.c.Close(ctx); err != nil {
+		return fmt.Errorf("end the container: %w", err)
+	}
+	lp.ended = true
+	return nil
+}
+
+// rwPrepare is steps C and D. Before host git runs in any of the person's
+// repositories, each git directory and .git file the plan recorded is checked
+// to be the one it was (CheckIdentity): a mismatch refuses everything, and
+// nothing is landed, disabled or unpinned. Then each git entry the session made
+// is disabled.
+func (m *DockerMaker) rwPrepare(id, dir string, mf *Manifest) error {
+	if mf.RW == nil {
+		return fmt.Errorf("checkout: the rw place %s holds no plan to check its repositories against", id)
+	}
+	if err := CheckIdentity(mf.Location, mf.RW.Identity); err != nil {
+		return fmt.Errorf("refused: the person's repositories changed since the place was made, so nothing is landed or disabled: %w", err)
+	}
+	return m.rwDisable(id, dir, mf)
+}
+
+// rwRefused reports each repository of a refused rw return or abandon with the
+// refusal, and names its saved bundle.
+func rwRefused(mf Manifest, err error) []agentworkspace.ReturnedRepo {
+	repos := make([]agentworkspace.ReturnedRepo, len(mf.Repos))
+	for i, mr := range mf.Repos {
+		repos[i] = agentworkspace.ReturnedRepo{Path: relTo(mf.Location, mr.Path), Head: mr.StartHead, Err: err.Error(), Bundle: mr.Bundle}
+	}
+	return repos
+}
+
+// rwDisable disables each git entry of the person's tree that the plan did not
+// record, since the session made it, with one rename, so host git and the next
+// return do not read it as a repository. A git directory has its HEAD renamed; a
+// .git file, link or other entry has its own name renamed. Nothing is moved
+// whole. A directory with no HEAD is no repository to git: it is not renamed, and a .git
+// directory among them is named in the notes as not disabled.
+// Each rename is a note in the manifest, which gives the mv that restores it, so
+// a return tried again says it again.
+func (m *DockerMaker) rwDisable(id, dir string, mf *Manifest) error {
+	entries, err := FindGitDirs(mf.Location)
+	if err != nil {
+		return err
+	}
+	recorded := map[string]bool{}
+	for _, gi := range mf.RW.Identity {
+		recorded[gi.Path] = true
+	}
+	root, err := os.OpenRoot(mf.Location)
+	if err != nil {
+		return fmt.Errorf("checkout: open %s to disable what the session made: %w", mf.Location, err)
+	}
+	defer root.Close()
+	tag := rwDisabledTag + id
+	var notes []string
+	for _, e := range entries {
+		if recorded[e.Path] {
+			continue
+		}
+		from, to := e.Path, e.Path+tag
+		isDir := e.Kind == DotGitDir || e.Kind == BareDir
+		if isDir {
+			from = path.Join(e.Path, "HEAD")
+			to = from + tag
+		}
+		if err := root.Rename(from, to); err != nil {
+			if isDir && errors.Is(err, fs.ErrNotExist) {
+				// No HEAD. An earlier return disabled it, which leaves the renamed HEAD
+				// beside it; otherwise git cannot open it as a repository, and the person
+				// is told it was not disabled, since there is nothing to rename.
+				if rwIsFile(filepath.Join(mf.Location, filepath.FromSlash(to))) {
+					continue
+				}
+				if e.Kind == DotGitDir {
+					note := fmt.Sprintf("checkout: %s is a git directory with no HEAD, so git cannot open it as a repository; not disabled: no HEAD", e.Path)
+					if !slices.Contains(mf.Disabled, note) {
+						notes = append(notes, note)
+					}
+				}
+				continue
+			}
+			return fmt.Errorf("checkout: disable %s: %w", e.Path, err)
+		}
+		notes = append(notes, fmt.Sprintf("checkout: %s is a git entry the session made, so it is disabled; to restore it, run: mv %s %s",
+			e.Path, filepath.Join(mf.Location, filepath.FromSlash(to)), filepath.Join(mf.Location, filepath.FromSlash(from))))
+	}
+	if len(notes) == 0 {
+		return nil
+	}
+	mf.Disabled = append(mf.Disabled, notes...)
+	return UpdateManifest(dir, func(d *Manifest) { d.Disabled = slices.Clone(mf.Disabled) })
+}
+
+// rwRefresh is step F for one repository. Its HEAD moves to the branch the return
+// landed, or for a detached start to the commit it landed, when the person's HEAD
+// still names the start, the index equals HEAD, and no merge, cherry-pick, revert
+// or rebase is in progress. Otherwise HEAD stays, and the note says why and the
+// commands that move it. A HEAD that already names the landed work is done, and
+// says nothing.
+func rwRefresh(ctx context.Context, g *Git, mr ManifestRepo) []string {
+	if !mr.Landed || mr.Err != "" || mr.LandedHead == "" || mr.LandedHead == mr.StartHead {
+		return nil
+	}
+	if mr.StartBranch != "" && mr.LandedBranch == "" {
+		return nil
+	}
+	target := "refs/heads/" + mr.LandedBranch
+	cmds := fmt.Sprintf("git symbolic-ref HEAD %s && git reset --quiet", target)
+	if mr.StartBranch == "" {
+		cmds = fmt.Sprintf("git update-ref --no-deref HEAD %s && git reset --quiet", mr.LandedHead)
+	}
+	left := func(why string) []string {
+		return []string{fmt.Sprintf("checkout: %s: HEAD is left as it is, because %s; to move it to the work the return landed, run in %s: %s", mr.Path, why, mr.Path, cmds)}
+	}
+
+	cur, err := symbolicHead(ctx, g, mr.Path)
+	if err != nil {
+		return left("git could not read HEAD: " + err.Error())
+	}
+	head, err := gitText(ctx, g, mr.Path, "rev-parse", "--verify", "-q", "HEAD")
+	if err != nil {
+		return left("git could not read HEAD's commit: " + err.Error())
+	}
+	if (mr.StartBranch == "" && cur == "" && head == mr.LandedHead) || (mr.StartBranch != "" && cur == target) {
+		return nil // already moved to the work it landed
+	}
+	if cur != mr.StartBranch || head != mr.StartHead {
+		return left("HEAD moved since the place was made")
+	}
+	if why, err := rwBlocked(ctx, g, mr.Path); err != nil {
+		return left("git could not check the index and the repository's state: " + err.Error())
+	} else if why != "" {
+		return left(why)
+	}
+
+	if mr.StartBranch != "" {
+		if _, err := g.Run(ctx, mr.Path, "symbolic-ref", "HEAD", target); err != nil {
+			return left("git could not move HEAD: " + err.Error())
+		}
+	} else if _, err := g.Run(ctx, mr.Path, "update-ref", "--no-deref", "HEAD", mr.LandedHead); err != nil {
+		return left("git could not move HEAD: " + err.Error())
+	}
+	if _, err := g.Run(ctx, mr.Path, "reset", "--quiet"); err != nil {
+		return []string{fmt.Sprintf("checkout: %s: HEAD moved to the work the return landed, but its index was not reset: run in %s: git reset --quiet (%v)", mr.Path, mr.Path, err)}
+	}
+	if mr.StartBranch == "" {
+		return []string{fmt.Sprintf("checkout: %s: HEAD now names commit %s, where the return landed the work", mr.Path, mr.LandedHead)}
+	}
+	return []string{fmt.Sprintf("checkout: %s: HEAD now names %s, where the return landed the work; %s is unchanged", mr.Path, mr.LandedBranch, strings.TrimPrefix(mr.StartBranch, "refs/heads/"))}
+}
+
+// rwBlocked is why HEAD must not move in the repository at repo, or "" when
+// nothing blocks it: the index has staged changes, or a merge, cherry-pick,
+// revert or rebase is in progress in its git directory.
+func rwBlocked(ctx context.Context, g *Git, repo string) (string, error) {
+	if _, err := g.Run(ctx, repo, "diff", "--cached", "--quiet"); err != nil {
+		if exitStatus(err) != 1 {
+			return "", err
+		}
+		return "the index has staged changes", nil
+	}
+	gd, err := gitText(ctx, g, repo, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return "", err
+	}
+	for _, name := range rwGitStates {
+		if _, err := os.Lstat(filepath.Join(gd, name)); err == nil {
+			return "a merge, cherry-pick, revert or rebase is in progress (" + name + ")", nil
+		}
+	}
+	return "", nil
+}
+
+// symbolicHead is the full name of the branch HEAD names in repo, or "" when HEAD
+// is detached.
+func symbolicHead(ctx context.Context, g *Git, repo string) (string, error) {
+	out, err := g.Run(ctx, repo, "symbolic-ref", "-q", "HEAD")
+	if exitStatus(err) == 1 {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// exitStatus is the status git exited with, or -1 when err is not a git exit.
+func exitStatus(err error) int {
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode()
+	}
+	return -1
+}
+
+// rwReturnPlace is Return's work on the rw place id, which the maker holds as lp
+// with the manifest mf: the pack (step A), the container ended once the pack is
+// done (B), the checks and the disabling (C, D), the landings and the HEAD
+// refreshes (E, F), and the end (G). It is held until it ends, as clone mode's
+// return is, and a return tried again runs from its first step.
+func (m *DockerMaker) rwReturnPlace(ctx context.Context, id, dir string, lp *livePlace, mf Manifest) (agentworkspace.Returned, error) {
+	if err := m.rwCollect(ctx, dir, lp, &mf); err != nil {
+		return agentworkspace.Returned{}, fmt.Errorf("checkout: return %s: %w", id, err)
+	}
+	if packed(&mf) {
+		if err := rwCloseContainer(context.WithoutCancel(ctx), lp); err != nil {
+			return agentworkspace.Returned{}, fmt.Errorf("checkout: return %s: %w", id, err)
+		}
+	}
+	if err := m.rwPrepare(id, dir, &mf); err != nil {
+		return agentworkspace.Returned{Repos: rwRefused(mf, err)}, fmt.Errorf("checkout: return %s: %w", id, err)
+	}
+	out, err := m.finishReturn(ctx, id, dir, mf, lp, agentworkspace.Returned{Notes: slices.Clone(mf.Disabled)})
+	if err != nil {
+		return out, err
+	}
+	m.forget(id)
+	if err := lp.lock.Unlock(); err != nil {
+		return out, fmt.Errorf("checkout: return %s: %w", id, err)
+	}
+	return out, nil
+}
+
+// rwEnd is step G of an rw return whose landings are all done, with no repository
+// left to retry. The container goes first. A clean repository is unpinned and its
+// saved bundle removed; the others keep their bundles and pins. When every
+// repository is clean the state directory goes, git directories included.
+// Otherwise it stays with its manifest, marked ended. Of the git entries, only
+// those of the repositories that are kept stay (rwPruneGitDirs).
+func (m *DockerMaker) rwEnd(ctx context.Context, id, dir string, lp *livePlace, mf Manifest, out agentworkspace.Returned) (agentworkspace.Returned, error) {
+	cctx := context.WithoutCancel(ctx)
+	if err := rwCloseContainer(cctx, lp); err != nil {
+		return out, fmt.Errorf("checkout: return %s: %w", id, err)
+	}
+	var errs []error
+	kept := false
+	for _, mr := range mf.Repos {
+		if !isClean(mr) {
+			kept = true
+			continue
+		}
+		if err := Unpin(cctx, m.o.Git, mr.Path, id); err != nil {
+			errs = append(errs, err)
+		}
+		if mr.Bundle != "" {
+			errs = append(errs, removeTree(mr.Bundle))
+		}
+	}
+	errs = append(errs, removeTree(filepath.Join(dir, scratchDir)), rwPruneGitDirs(dir, mf))
+	// The bundles directory goes only when every bundle in it was removed.
+	os.Remove(filepath.Join(dir, bundlesDir))
+	if err := errors.Join(errs...); err != nil {
+		return out, fmt.Errorf("checkout: return %s: %w", id, err)
+	}
+	if !kept {
+		if err := removeTree(dir); err != nil {
+			return out, fmt.Errorf("checkout: return %s: %w", id, err)
+		}
+		return out, nil
+	}
+	if err := UpdateManifest(dir, func(d *Manifest) { d.Ended = true }); err != nil {
+		return out, fmt.Errorf("checkout: return %s: %w", id, err)
+	}
+	return out, nil
+}
+
+// rwPruneGitDirs removes the place's git entries that no kept repository needs.
+// A repository keeps (keepsClone) its own git directory and generated .git file,
+// and the git directory its .git file names, which is another repository's when it
+// is a linked worktree's or a submodule's. Every other repository's entries are
+// removed; the gitdirs and gitfiles directories go when they are empty.
+func rwPruneGitDirs(dir string, mf Manifest) error {
+	keep := map[string]bool{}
+	for _, mr := range mf.Repos {
+		if !keepsClone(mr) {
+			continue
+		}
+		for _, p := range []string{mr.GitDir, mr.GitFile, mr.GitOwner} {
+			if p != "" {
+				keep[p] = true
+			}
+		}
+	}
+	var errs []error
+	seen := map[string]bool{}
+	for _, mr := range mf.Repos {
+		for _, p := range []string{mr.GitDir, mr.GitFile} {
+			if p == "" || keep[p] || seen[p] {
+				continue
+			}
+			seen[p] = true
+			errs = append(errs, removeTree(filepath.Join(dir, filepath.FromSlash(p))))
+		}
+	}
+	for _, d := range []string{rwGitFilesDir, rwGitDirsDir} {
+		os.Remove(filepath.Join(dir, d)) // goes only when empty
+	}
+	return errors.Join(errs...)
+}
+
+// rwAbandonPlace is Abandon's work on the rw place id, which the caller holds as
+// lp with the manifest mf. The abandon is recorded before anything runs, as clone
+// mode records it. Then the pack (step A), the container ended (B), the checks
+// and the disabling (C, D). Nothing lands and no HEAD moves. A clean repository is
+// unpinned and its bundle removed; the others keep their bundles and pins. The git
+// directories go when every repository's work is in a saved bundle, and stay
+// otherwise, as a kept clone does. A place with work kept is marked abandoned and
+// ended, and one with nothing kept is removed.
+func (m *DockerMaker) rwAbandonPlace(ctx context.Context, id, dir string, lp *livePlace, mf Manifest) (agentworkspace.Returned, error) {
+	if !lp.noContainer() {
+		if err := m.checkEndpoint(ctx); err != nil {
+			return agentworkspace.Returned{}, err
+		}
+	}
+	if err := UpdateManifest(dir, func(d *Manifest) { d.Abandoning = true }); err != nil {
+		return agentworkspace.Returned{}, err
+	}
+	mf.Abandoning = true
+	cctx := context.WithoutCancel(ctx)
+	if err := m.rwCollect(ctx, dir, lp, &mf); err != nil {
+		return agentworkspace.Returned{}, fmt.Errorf("checkout: abandon %s: %w", id, err)
+	}
+	if err := rwCloseContainer(cctx, lp); err != nil {
+		return agentworkspace.Returned{}, fmt.Errorf("checkout: abandon %s: %w", id, err)
+	}
+	if err := m.rwPrepare(id, dir, &mf); err != nil {
+		return agentworkspace.Returned{Repos: rwRefused(mf, err)}, fmt.Errorf("checkout: abandon %s: %w", id, err)
+	}
+
+	out := agentworkspace.Returned{Notes: slices.Clone(mf.Disabled)}
+	out.Notes = append(out.Notes, dropNotes(&mf)...)
+	out.Repos = make([]agentworkspace.ReturnedRepo, len(mf.Repos))
+	kept, gitKept := false, false
+	var keptRepos []string
+	for i, mr := range mf.Repos {
+		rr := agentworkspace.ReturnedRepo{Path: relTo(mf.Location, mr.Path), Head: mr.StartHead, Err: "abandoned"}
+		if !isClean(mr) {
+			kept = true
+			rr.Bundle = mr.Bundle
+			if keepsClone(mr) {
+				gitKept = true
+				keptRepos = append(keptRepos, rr.Path)
+			}
+		}
+		out.Repos[i] = rr
+	}
+	if gitKept {
+		out.Notes = append(out.Notes, fmt.Sprintf("checkout: abandon %s: the git directories of the place are kept in %s, since %s has work in no saved bundle", id, filepath.Join(dir, rwGitDirsDir), strings.Join(keptRepos, ", ")))
+	}
+
+	var errs []error
+	for _, mr := range mf.Repos {
+		if !isClean(mr) {
+			continue
+		}
+		if err := Unpin(cctx, m.o.Git, mr.Path, id); err != nil {
+			errs = append(errs, err)
+		}
+		if mr.Bundle != "" {
+			errs = append(errs, removeTree(mr.Bundle))
+		}
+	}
+	errs = append(errs, rwPruneGitDirs(dir, mf), removeTree(filepath.Join(dir, scratchDir)))
+	os.Remove(filepath.Join(dir, bundlesDir))
+	if err := errors.Join(errs...); err != nil {
+		return out, fmt.Errorf("checkout: abandon %s: %w", id, err)
+	}
+	if !kept {
+		if err := removeTree(dir); err != nil {
+			return out, fmt.Errorf("checkout: abandon %s: %w", id, err)
+		}
+	} else if err := UpdateManifest(dir, func(d *Manifest) { d.Abandoned, d.Ended = true, true }); err != nil {
+		return out, fmt.Errorf("checkout: abandon %s: %w", id, err)
+	}
+	m.mu.Lock()
+	delete(m.live, id)
+	m.mu.Unlock()
+	if err := lp.lock.Unlock(); err != nil {
+		return out, fmt.Errorf("checkout: abandon %s: %w", id, err)
+	}
+	return out, nil
+}

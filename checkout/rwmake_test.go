@@ -256,13 +256,7 @@ func TestMakeInRWModeMountsThePersonsRepositories(t *testing.T) {
 		}
 	})
 
-	t.Run("returning, abandoning and fetching wait for their build", func(t *testing.T) {
-		if _, err := m.Return(ctx, made.ID); err == nil || !strings.Contains(err.Error(), "returning an rw place is not built yet") {
-			t.Errorf("Return = %v, want the not-built refusal", err)
-		}
-		if _, err := m.Abandon(ctx, made.ID); err == nil || !strings.Contains(err.Error(), "returning an rw place is not built yet") {
-			t.Errorf("Abandon = %v, want the not-built refusal", err)
-		}
+	t.Run("fetching waits for its build, and the discards are empty", func(t *testing.T) {
 		if _, err := m.Fetch(ctx, made.ID, agentworkspace.FetchRequest{Ecosystem: "go"}); err == nil || !strings.Contains(err.Error(), "fetch in rw mode is not built yet") {
 			t.Errorf("Fetch = %v, want the not-built refusal", err)
 		}

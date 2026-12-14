@@ -33,10 +33,6 @@ const rwModeName = string(agentworkspace.ModeRW)
 // the place works in is the person's own, not a copy.
 const rwNotIsolated = "rw: the person's tree is live and writable; not isolated"
 
-// errRWNotBuilt is what Return and Abandon give an rw place: returning one is a
-// later part.
-var errRWNotBuilt = errors.New("checkout: returning an rw place is not built yet")
-
 // The place's state directory holds, for an rw place, the git directory of
 // each covered repository (gitdirs/<n>) and each generated .git file
 // (gitfiles/<n>), numbered in the order they are built.
@@ -49,6 +45,7 @@ const (
 // its commit, and the full ref of its branch, "" when detached.
 type rwStart struct {
 	head, branch string
+	refs         map[string]string // every ref of the repository, with the object it names
 }
 
 // gitDirAlts is a git directory of the place and the host object directories it
@@ -240,6 +237,11 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 	// clone's manifest entry is recorded before it is built, so a failure unpins it.
 	pgs := map[string]PlaceGitDir{}
 	starts := map[string]rwStart{}
+	// gitDirs names each clone's own git directory in the state directory, and
+	// objs is the git directory a clone's new objects go to, with the host object
+	// directories it borrows (its start tree is taken into it, before the place).
+	gitDirs := map[string]string{}
+	objs := map[string]gitDirAlts{}
 	var finish []gitDirAlts
 	for _, c := range clones {
 		abs := filepath.Join(location, filepath.FromSlash(c))
@@ -260,6 +262,8 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 				return agentworkspace.Made{}, berr
 			}
 			pgs[c] = pg
+			gitDirs[c] = filepath.ToSlash(filepath.Join(rwGitDirsDir, strconv.Itoa(len(pgs)-1)))
+			objs[c] = gitDirAlts{dst: pg.Dir, objects: pg.Alternates}
 			start.head = pg.Head
 			if pg.Branch != "" {
 				start.branch = "refs/heads/" + pg.Branch
@@ -272,12 +276,17 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 			}
 			start = rwStart{head: oid, branch: branch}
 		}
+		if start.refs, err = startRefsOf(ctx, m.o.Git, abs); err != nil {
+			return agentworkspace.Made{}, err
+		}
 		starts[c] = start
 		if err = UpdateManifest(dir, func(mf *Manifest) {
 			for k := range mf.Repos {
 				if mf.Repos[k].Path == abs {
 					mf.Repos[k].StartHead = start.head
 					mf.Repos[k].StartBranch = start.branch
+					mf.Repos[k].StartRefs = start.refs
+					mf.Repos[k].GitDir = gitDirs[c]
 				}
 			}
 		}); err != nil {
@@ -310,17 +319,54 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 				return agentworkspace.Made{}, aerr
 			}
 			finish = append(finish, gitDirAlts{dst: modDst, objects: objects})
+			objs[path.Dir(f.entry.Path)] = gitDirAlts{dst: modDst, objects: objects}
 		} else {
 			generated, err = AddPlaceWorktree(ctx, m.o.Git, owner, filepath.Dir(gitFile), f.name, f.entry.Content)
 			if err != nil {
 				return agentworkspace.Made{}, err
 			}
+			// A linked worktree's objects are its common directory's: the owner's.
+			objs[path.Dir(f.entry.Path)] = gitDirAlts{dst: owner.Dir, objects: owner.Alternates}
 		}
 		state := filepath.Join(dir, rwGitFilesDir, strconv.Itoa(i))
 		if err = os.WriteFile(state, []byte(generated), 0o600); err != nil {
 			return agentworkspace.Made{}, err
 		}
 		gitFileState[gitFile] = state
+		if err = UpdateManifest(dir, func(mf *Manifest) {
+			for k := range mf.Repos {
+				if mf.Repos[k].Path == filepath.Dir(gitFile) {
+					mf.Repos[k].GitFile = filepath.ToSlash(filepath.Join(rwGitFilesDir, strconv.Itoa(i)))
+					mf.Repos[k].GitOwner = gitDirs[f.owner]
+				}
+			}
+		}); err != nil {
+			return agentworkspace.Made{}, err
+		}
+	}
+
+	// Step 3b: each repository's start tree and the gitlinks its nested
+	// repositories stand for, as clone mode records them. A return's commit
+	// compares the worktree with the tree it had here, so the person's own
+	// uncommitted changes are not committed as the agent's work. It runs after the
+	// git files, so each clone's git directory exists, and its new objects are
+	// written into that directory, never into the person's object store.
+	trees, err := rwStartTrees(ctx, m.o.Git, location, clones, starts, objs)
+	if err != nil {
+		return agentworkspace.Made{}, err
+	}
+	for _, c := range clones {
+		abs := filepath.Join(location, filepath.FromSlash(c))
+		if err = UpdateManifest(dir, func(mf *Manifest) {
+			for k := range mf.Repos {
+				if mf.Repos[k].Path == abs {
+					mf.Repos[k].StartTree = trees[c].tree
+					mf.Repos[k].Gitlinks = trees[c].links
+				}
+			}
+		}); err != nil {
+			return agentworkspace.Made{}, err
+		}
 	}
 
 	// Step 4: the object directories take their slots, and each git directory's
@@ -487,4 +533,84 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 		FetchHosts: hosts,
 		Notes:      notes,
 	}, nil
+}
+
+// rwTree is a repository's start tree and the gitlinks it was taken with.
+type rwTree struct {
+	tree  string
+	links map[string]string
+}
+
+// startRefsOf lists every ref of the repository at dir, with the object each
+// names. Clone mode records the same list at Make: a return finds the refs that
+// moved against it, so the person's other branches are not carried back.
+func startRefsOf(ctx context.Context, g *Git, dir string) (map[string]string, error) {
+	out, err := gitText(ctx, g, dir, "for-each-ref", "--format=%(refname) %(objectname)")
+	if err != nil {
+		return nil, err
+	}
+	refs := map[string]string{}
+	for _, line := range strings.Split(out, "\n") {
+		if name, target, ok := strings.Cut(line, " "); ok {
+			refs[name] = target
+		}
+	}
+	return refs, nil
+}
+
+// rwStartTrees computes each cloned repository's start tree, through TreeOfWith
+// on the person's repository. Its gitlinks are the nested clones its index holds
+// as gitlinks, each at its start head, as refreshStartTrees gives them in clone
+// mode: a nested repository is counted by the nearest repository whose index
+// holds it. Host git writes the temporary index and the objects of the tree
+// only, and its new objects go to the clone's place git directory (objs), never
+// to the person's object store; the person's index is not changed.
+func rwStartTrees(ctx context.Context, g *Git, location string, clones []string, starts map[string]rwStart, objs map[string]gitDirAlts) (map[string]rwTree, error) {
+	out := map[string]rwTree{}
+	for _, c := range clones {
+		abs := filepath.Join(location, filepath.FromSlash(c))
+		od, ok := objs[c]
+		if !ok {
+			return nil, fmt.Errorf("checkout: rw mode: %s has no git directory of the place to take its start tree into", c)
+		}
+		env := []string{"GIT_OBJECT_DIRECTORY=" + filepath.Join(od.dst, "objects")}
+		if len(od.objects) > 0 {
+			env = append(env, "GIT_ALTERNATE_OBJECT_DIRECTORIES="+strings.Join(od.objects, string(filepath.ListSeparator)))
+		}
+		links := map[string]string{}
+		for _, o := range clones {
+			rel, inside := nestedRel(c, o)
+			if !inside {
+				continue
+			}
+			listed, err := g.Run(ctx, abs, "ls-files", "-s", "--", ":(literal)"+rel)
+			if err != nil {
+				return nil, err
+			}
+			if strings.HasPrefix(string(listed), gitlinkMode+" ") {
+				links[rel] = starts[o].head
+			}
+		}
+		tree, err := treeOfWithEnv(ctx, g, abs, links, env)
+		if err != nil {
+			return nil, err
+		}
+		out[c] = rwTree{tree: tree, links: links}
+	}
+	return out, nil
+}
+
+// nestedRel is o's path relative to the clone c when o lies inside c, and
+// whether it does. The root "." holds every other clone.
+func nestedRel(c, o string) (string, bool) {
+	if o == c {
+		return "", false
+	}
+	if c == "." {
+		return o, true
+	}
+	if rest, ok := strings.CutPrefix(o, c+"/"); ok {
+		return rest, true
+	}
+	return "", false
 }

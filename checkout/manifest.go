@@ -91,6 +91,10 @@ type Manifest struct {
 	// An abandoned place keeps its state directory only when a repository's
 	// bundle or clone is kept in it.
 	Abandoned bool `json:"abandoned,omitempty"`
+	// Disabled are the notes of the git entries an rw return or abandon disabled
+	// because the session made them: each names the rename that restores it. A
+	// return tried again says them again. Empty for a clone-mode place.
+	Disabled []string `json:"disabled,omitempty"`
 	// Abandoning is whether an Abandon has begun on the place. It is set before the
 	// abandon packs anything, so a crash in the middle leaves a place a sweep
 	// finishes by abandoning it, never by returning it: the work it packed is not
@@ -148,8 +152,19 @@ type Tmpfs struct {
 type ManifestRepo struct {
 	// Path is the repository's top level on the host.
 	Path string `json:"path"`
-	// Clone is the clone's directory on the host.
+	// Clone is the clone's directory on the host. An rw place has no clone: its
+	// repositories' git directories are the place's own (gitdirs/<n>), and Clone
+	// is "" for each. Such a repository is named in the state directory by its
+	// index (repoName).
 	Clone string `json:"clone,omitempty"`
+	// GitDir is the state-directory path (gitdirs/<n>) of the repository's own
+	// git directory in an rw place, "" when it has none. GitFile is the path
+	// (gitfiles/<i>) of the generated .git file at the repository, and GitOwner
+	// the path of the git directory that file names (the owner's). An rw return
+	// keeps only the git entries of the repositories it keeps, and their owners'.
+	GitDir   string `json:"git_dir,omitempty"`
+	GitFile  string `json:"git_file,omitempty"`
+	GitOwner string `json:"git_owner,omitempty"`
 	// Objects are the host object directories the clone borrows. Each is
 	// mounted in the place where the clone's alternates name it.
 	Objects []string `json:"objects,omitempty"`

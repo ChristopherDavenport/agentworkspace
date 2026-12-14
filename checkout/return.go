@@ -15,6 +15,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -354,7 +355,7 @@ func (m *DockerMaker) packRepo(ctx context.Context, ex placeExec, dir string, mf
 			r.Landed, r.Bundle, r.Err, r.Retryable = true, "", "", false
 		})
 	}
-	bundle, err := m.bundle(ctx, ex, dir, mr, kept, starts)
+	bundle, err := m.bundle(ctx, ex, dir, repoName(mr, i), mr, kept, starts)
 	if err != nil {
 		return failRepo(dir, mf, i, err, !errors.Is(err, errTooLarge))
 	}
@@ -509,17 +510,27 @@ func (m *DockerMaker) beyond(ctx context.Context, ex placeExec, repo string, sta
 	return keep, nil
 }
 
+// repoName is the name a repository's bundle and scratch directory take in the
+// state directory: its clone's base name, or, for an rw repository that has no
+// clone, its index in the manifest.
+func repoName(mr ManifestRepo, i int) string {
+	if mr.Clone != "" {
+		return filepath.Base(mr.Clone)
+	}
+	return "r" + strconv.Itoa(i)
+}
+
 // bundle writes the bundle of the moved refs of mr's repository, with the start
 // oids as its prerequisites, by BundleScript, into dir's bundles directory under
-// the clone's base name. It streams to a temporary file that is renamed when
+// name (repoName). It streams to a temporary file that is renamed when
 // complete. A bundle larger than MaxBundle cancels the exec and returns
 // errTooLarge. Any other failure removes the temporary file.
-func (m *DockerMaker) bundle(ctx context.Context, ex placeExec, dir string, mr ManifestRepo, moved, starts []string) (string, error) {
+func (m *DockerMaker) bundle(ctx context.Context, ex placeExec, dir, name string, mr ManifestRepo, moved, starts []string) (string, error) {
 	bdir := filepath.Join(dir, bundlesDir)
 	if err := os.MkdirAll(bdir, 0o700); err != nil {
 		return "", fmt.Errorf("checkout: bundles directory: %w", err)
 	}
-	final := filepath.Join(bdir, filepath.Base(mr.Clone)+".bundle")
+	final := filepath.Join(bdir, name+".bundle")
 	tmp := final + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -631,9 +642,6 @@ func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Ret
 	if !mf.Made {
 		return agentworkspace.Returned{}, fmt.Errorf("checkout: place %s is not made: its Make did not finish, so there is no work to return", id)
 	}
-	if mf.Mode == rwModeName {
-		return agentworkspace.Returned{}, errRWNotBuilt
-	}
 	// An abandon that began packs and keeps the work, and lands none of it; a
 	// return of that place would land it, so it is finished by Abandon alone.
 	if mf.Abandoning {
@@ -650,6 +658,9 @@ func (m *DockerMaker) returnPlace(ctx context.Context, id string, lp *livePlace,
 	dir, err := m.placeDir(id)
 	if err != nil {
 		return agentworkspace.Returned{}, err
+	}
+	if mf.Mode == rwModeName {
+		return m.rwReturnPlace(ctx, id, dir, lp, mf)
 	}
 	pre, err := m.stopAndPack(ctx, id, dir, lp, &mf)
 	pre.LostWorktrees = slices.Clone(mf.LostWorktrees)
@@ -811,6 +822,14 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 		out.Notes = append(out.Notes, landed.Notes...)
 	}
 
+	// An rw repository's HEAD moves to the work it landed, when that is safe
+	// (rwRefresh). Each attempt tries again, since a later one may find it safe.
+	if mf.Mode == rwModeName {
+		for _, mr := range mf.Repos {
+			out.Notes = append(out.Notes, rwRefresh(ctx, m.o.Git, mr)...)
+		}
+	}
+
 	// Each repository reports from the manifest, where its landing is recorded,
 	// so a repository that landed in an earlier return reports what that landing
 	// made, and each review item is said once.
@@ -862,6 +881,9 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 
 	if len(retried) > 0 {
 		return out, fmt.Errorf("checkout: return %s is not finished, and %s can be returned again", id, strings.Join(retried, ", "))
+	}
+	if mf.Mode == rwModeName {
+		return m.rwEnd(ctx, id, dir, lp, mf, out)
 	}
 
 	// Nothing is left to retry. The container goes first, then the overlays.
@@ -952,7 +974,7 @@ func (m *DockerMaker) endOverlays(ctx context.Context, id string, mf *Manifest, 
 // refuses outright is an error.
 func (m *DockerMaker) land(ctx context.Context, dir, id string, mf *Manifest, i int) (Landed, error) {
 	mr := mf.Repos[i]
-	scratch := filepath.Join(dir, scratchDir, filepath.Base(mr.Clone))
+	scratch := filepath.Join(dir, scratchDir, repoName(mr, i))
 	if err := os.MkdirAll(scratch, 0o700); err != nil {
 		return Landed{}, fmt.Errorf("checkout: scratch directory: %w", err)
 	}
@@ -1054,13 +1076,14 @@ func makeWritable(p string) error {
 }
 
 // recordRepo applies update to repository i of mf, in memory and in the
-// manifest in dir. The manifest's entry is found by its clone.
+// manifest in dir. The manifest's entry is found by its path, which no two
+// repositories of a place share.
 func recordRepo(dir string, mf *Manifest, i int, update func(*ManifestRepo)) error {
-	clone := mf.Repos[i].Clone
+	repo := mf.Repos[i].Path
 	update(&mf.Repos[i])
 	return UpdateManifest(dir, func(d *Manifest) {
 		for j := range d.Repos {
-			if d.Repos[j].Clone == clone {
+			if d.Repos[j].Path == repo {
 				update(&d.Repos[j])
 			}
 		}

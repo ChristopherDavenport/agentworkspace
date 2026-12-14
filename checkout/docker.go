@@ -941,9 +941,19 @@ func (m *DockerMaker) place(ctx context.Context, id string) (*livePlace, Manifes
 		return nil, Manifest{}, errors.Join(err, lock.Unlock())
 	}
 	c, err := container.Attach(ctx, mf.ContainerID, container.WithDocker(m.o.Docker), container.WithLockDir(lockDir))
+	if err != nil && errors.Is(err, container.ErrNotRunning) && mf.Mode == rwModeName && packed(&mf) {
+		// An rw place whose container is stopped or gone, and whose work is all in
+		// saved bundles, has nothing left to stop: it is held with no container, and
+		// its return finishes it (rwreturn.go).
+		lp = &livePlace{lock: lock}
+		m.keep(id, lp)
+		return lp, mf, nil
+	}
 	if err != nil {
 		uerr := lock.Unlock()
-		if errors.Is(err, container.ErrNotRunning) {
+		if errors.Is(err, container.ErrNotRunning) && mf.Mode == rwModeName {
+			err = rwNotRecovered(dir, err)
+		} else if errors.Is(err, container.ErrNotRunning) {
 			err = fmt.Errorf("checkout: place %s has no running container, and Sweep recovers such a place: %w", id, err)
 		}
 		return nil, mf, errors.Join(err, uerr)

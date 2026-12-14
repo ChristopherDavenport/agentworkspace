@@ -56,6 +56,10 @@ versions may break the API.
   keep at most `MaxOutput` (1 MiB) of each stream, ending a cut stream with
   `[output cut at N bytes]`. The networks are `none` and `allow`; an `allow`
   container runs behind an egress proxy sidecar (the entry after this one).
+- Added: `container.CheckSource`, the check a bind source gets, for any host path
+  a caller mounts by other means (an overlay volume's lower directory), which
+  also refuses the lock directory; and `container.Attach`, which takes back a
+  running container by id under its lock, for recovery.
 - Added: the egress proxy in `container`, ported from dax's box proxy: `ProxyRules`
   is an allow list of host names (exact, `*.domain` for names below it, or `*` for any)
   plus `Deny` address prefixes the proxy never dials, with `HostAddresses` returning this

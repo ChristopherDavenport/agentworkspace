@@ -39,8 +39,11 @@ func sampleManifest() Manifest {
 			Pins:        []string{"refs/workspace-pin/place-1/app/start", "refs/workspace-pin/place-1/app/stash"},
 			From:        "feature",
 		}},
-		Ignored: []string{"build"},
-		Version: 1,
+		Ignored:      []string{"build"},
+		SleepPID:     4242,
+		OutsideUpper: "/state/place-1/upper",
+		Volumes:      []string{"place-1-upper", "place-1-ignored"},
+		Version:      1,
 	}
 }
 
@@ -63,6 +66,15 @@ func TestManifestRoundTrip(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("ReadManifest = %+v, want %+v", got, want)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{`"sleep_pid": 4242`, `"outside_upper": "/state/place-1/upper"`, `"volumes": [`} {
+		if !strings.Contains(string(raw), key) {
+			t.Errorf("the manifest lacks %s", key)
+		}
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
 		t.Errorf("the directory holds %d entries after a write, want the manifest alone", len(entries))

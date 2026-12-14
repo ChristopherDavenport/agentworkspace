@@ -325,6 +325,40 @@ func Clone(ctx context.Context, g *Git, id, repo, cloneDir string, slots *Object
 	return rc, nil
 }
 
+// CloneDirName is the base name of the clone directory for the repository at
+// repoPath, unique among the names in taken, which it marks as taken. The name
+// is the repository's base name with each character outside [A-Za-z0-9._-]
+// replaced by "-", and its leading dots removed, so it is one path element and
+// a valid ref component: a base name that is empty after that, such as ".", is
+// "root", and one ending in ".lock" gets a "-" more. A name already taken gets
+// a "-2", "-3", ... suffix. Clone's pins are keyed on the clone directory's base
+// name, so callers name their clone directories with this. taken must not be
+// nil.
+func CloneDirName(repoPath string, taken map[string]bool) string {
+	var b strings.Builder
+	for _, r := range filepath.Base(repoPath) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	base := strings.TrimLeft(b.String(), ".")
+	switch {
+	case base == "":
+		base = "root"
+	case strings.HasSuffix(base, ".lock"):
+		base += "-"
+	}
+	name := base
+	for n := 2; taken[name]; n++ {
+		name = base + "-" + strconv.Itoa(n)
+	}
+	taken[name] = true
+	return name
+}
+
 // ResolveFrom checks the branch of the person's repository repo that a place
 // resumes from, and returns the commit it names. It refuses a name that is not
 // a branch name, and a branch the repository does not have: a resume names a

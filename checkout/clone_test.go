@@ -571,6 +571,42 @@ func TestTreeOfOfAnUnchangedCloneIsTheStartTree(t *testing.T) {
 	}
 }
 
+// TestCloneDirName checks the clone directory's base name: the repository's
+// base name made of safe characters, a root name for a base name with nothing
+// left, and a -2, -3 suffix for each name taken.
+func TestCloneDirName(t *testing.T) {
+	for _, tc := range []struct {
+		name, repo string
+		taken      []string // names already taken, in order
+		want       string
+	}{
+		{name: "a plain name", repo: "/home/me/app", want: "app"},
+		{name: "a name taken", repo: "/home/me/app", taken: []string{"app"}, want: "app-2"},
+		{name: "a name taken twice", repo: "/home/me/app", taken: []string{"app", "app-2"}, want: "app-3"},
+		{name: "a space and a mark", repo: "/x/my app!", want: "my-app-"},
+		{name: "a non-ASCII letter", repo: "/x/café", want: "caf-"},
+		{name: "a dot", repo: "/x/.", want: "root"},
+		{name: "an empty path", repo: "", want: "root"},
+		{name: "a relative parent", repo: "..", want: "root"},
+		{name: "a leading dot", repo: "/x/.hidden", want: "hidden"},
+		{name: "a ref lock suffix", repo: "/x/app.lock", want: "app.lock-"},
+		{name: "dashes and dots", repo: "/x/my-app.v2_b", want: "my-app.v2_b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			taken := map[string]bool{}
+			for _, name := range tc.taken {
+				taken[name] = true
+			}
+			if got := CloneDirName(tc.repo, taken); got != tc.want {
+				t.Errorf("CloneDirName(%q) = %q, want %q", tc.repo, got, tc.want)
+			}
+			if !taken[tc.want] {
+				t.Errorf("CloneDirName(%q) did not mark %q taken", tc.repo, tc.want)
+			}
+		})
+	}
+}
+
 // TestResolveFrom checks the branch a place resumes from: an existing branch
 // gives its tip, and a branch the repository lacks, an empty name, one with a
 // leading dash, and names git does not take are all refused.

@@ -51,6 +51,15 @@ type Manifest struct {
 	// to the location, as the walk found them. Their overlays are remounted
 	// when their volumes survive.
 	Ignored []string `json:"ignored,omitempty"`
+	// SleepPID is the place's keep-alive process: the real sleep, recorded at
+	// Make before anything else runs in the place. Zero when none was recorded.
+	SleepPID int `json:"sleep_pid,omitempty"`
+	// OutsideUpper is the host path of the upper directory of the overlay of
+	// the Location, which the place gets when the Location is not itself one
+	// repository. It is "" when the Location is one repository.
+	OutsideUpper string `json:"outside_upper,omitempty"`
+	// Volumes are the overlay volumes the place made, by name.
+	Volumes []string `json:"volumes,omitempty"`
 	// Version is the format version, which is 1.
 	Version int `json:"version"`
 }

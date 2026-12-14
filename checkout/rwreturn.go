@@ -10,9 +10,11 @@ package checkout
 // docs/checkout.md, "rw mode".
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -470,6 +472,145 @@ func (m *DockerMaker) rwEnd(ctx context.Context, id, dir string, lp *livePlace, 
 	return out, nil
 }
 
+// rwStashNotes is the note a return gives a repository whose stashes landed: the
+// command that applies the newest, stash/0, and where the older ones are. A
+// repository with no stash, or whose stash/0 did not land (its Err says why), gets
+// none.
+func rwStashNotes(id string, mr ManifestRepo) []string {
+	n := stashCount(mr)
+	landed := false
+	for _, lr := range mr.LandedRefs {
+		if lr.Name == stashRefPrefix+"0" {
+			landed = true
+		}
+	}
+	if n == 0 || !landed {
+		return nil
+	}
+	q := shellQuote(mr.Path)
+	note := fmt.Sprintf("checkout: the place stashed changes in %s; apply with: git -C %s stash apply workspace/%s/stash/0", q, q, id)
+	if n > 1 {
+		note += fmt.Sprintf("; the older stashes are workspace/%s/stash/1 to stash/%d, newest first", id, n-1)
+	}
+	return []string{note}
+}
+
+// rwReportHead is where a return's report says repository mr's HEAD is, when the
+// person's HEAD moved to work the return landed: the branch it moved to and the
+// commit it names, or, for a detached HEAD that landed, the commit alone. When it
+// did not move, the start branch's landing is named if it landed. ok is false
+// otherwise, and the report keeps what landed.
+func rwReportHead(ctx context.Context, g *Git, mr ManifestRepo) (branch, head string, ok bool) {
+	if !mr.Landed || mr.Err != "" {
+		return "", "", false
+	}
+	cur, err := symbolicHead(ctx, g, mr.Path)
+	if err != nil {
+		return "", "", false
+	}
+	if cur != "" {
+		for _, lr := range mr.LandedRefs {
+			if "refs/heads/"+lr.Branch == cur {
+				return lr.Branch, lr.New, true
+			}
+		}
+	} else if head, err := gitText(ctx, g, mr.Path, "rev-parse", "--verify", "-q", "HEAD"); err == nil {
+		for _, lr := range mr.LandedRefs {
+			if (lr.Name == "HEAD" || strings.HasPrefix(lr.Name, "refs/workspace-detached/")) && lr.New == head {
+				return "", head, true
+			}
+		}
+	}
+	if mr.StartBranch != "" {
+		for _, lr := range mr.LandedRefs {
+			if lr.Name == mr.StartBranch {
+				return lr.Branch, lr.New, true
+			}
+		}
+	}
+	return "", "", false
+}
+
+// rwStashAbandonNote is the note an abandon gives a repository with stashes: the
+// stashes are in its place git directory, which is kept, and in the bundle when
+// one was saved, with the command that fetches them into the person's repository.
+// Without a bundle the directory's config is the agent's, so only the objects can
+// be copied out, with care.
+func rwStashAbandonNote(id, dir string, mr ManifestRepo) string {
+	q := shellQuote(mr.Path)
+	gd := shellQuote(filepath.Join(dir, filepath.FromSlash(mr.GitDir)))
+	if mr.Bundle != "" {
+		b := shellQuote(mr.Bundle)
+		return fmt.Sprintf("checkout: abandon %s: the place stashed the person's uncommitted changes in %s, and they are not landed; the stashes are in the bundle %s and in the kept git directory %s; to fetch them, run: git -C %s fetch %s %s", id, q, b, gd, q, b, shellQuote("refs/agentworkspace-stash/*:refs/heads/recovered-stash/*"))
+	}
+	return fmt.Sprintf("checkout: abandon %s: the place stashed the person's uncommitted changes in %s, and no bundle of them was saved; the stashes are in the kept git directory %s, whose config is agent-written: copy the objects out with care, and do not run git in it", id, q, gd)
+}
+
+// rwCountStashes counts the stashes of each rw repository that no pack counted
+// (its Stashes unset), as data: the stash reflog's lines in its place git
+// directory. The counts are recorded in the manifest, so a later call does not
+// count them again.
+func rwCountStashes(dir string, mf *Manifest) error {
+	if mf.Mode != rwModeName {
+		return nil
+	}
+	for i, mr := range mf.Repos {
+		if mr.ReadOnly || mr.Stashes != nil || mr.GitDir == "" {
+			continue
+		}
+		n, err := stashesOnDisk(filepath.Join(dir, filepath.FromSlash(mr.GitDir)))
+		if err != nil {
+			return err
+		}
+		if err := recordRepo(dir, mf, i, func(r *ManifestRepo) { r.Stashes = &n }); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// stashesOnDisk counts the stashes in the git directory gitDir without running
+// git: the non-empty lines of its refs/stash reflog, or 1 when refs/stash names a
+// stash and the reflog holds none, loose or in packed-refs.
+func stashesOnDisk(gitDir string) (int, error) {
+	data, err := os.ReadFile(filepath.Join(gitDir, "logs", "refs", "stash"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return 0, fmt.Errorf("checkout: read the stash reflog of %s: %w", gitDir, err)
+	}
+	n := 0
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.TrimSpace(line) != "" {
+			n++
+		}
+	}
+	if n > 0 {
+		return n, nil
+	}
+	if _, err := os.Lstat(filepath.Join(gitDir, "refs", "stash")); err == nil {
+		return 1, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return 0, fmt.Errorf("checkout: read the stash of %s: %w", gitDir, err)
+	}
+	packed, err := os.Open(filepath.Join(gitDir, "packed-refs"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("checkout: read the packed refs of %s: %w", gitDir, err)
+	}
+	defer packed.Close()
+	sc := bufio.NewScanner(packed)
+	for sc.Scan() {
+		if strings.HasSuffix(sc.Text(), " refs/stash") {
+			return 1, nil
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return 0, fmt.Errorf("checkout: read the packed refs of %s: %w", gitDir, err)
+	}
+	return 0, nil
+}
+
 // rwPruneGitDirs removes the place's git entries that no kept repository needs.
 // A repository keeps (keepsClone) its own git directory and generated .git file,
 // and the git directory its .git file names, which is another repository's when it
@@ -533,10 +674,13 @@ func (m *DockerMaker) rwAbandonPlace(ctx context.Context, id, dir string, lp *li
 		return agentworkspace.Returned{Repos: rwRefused(mf, err), Notes: slices.Clone(mf.Disabled)}, fmt.Errorf("checkout: abandon %s: %w", id, err)
 	}
 
+	if err := rwCountStashes(dir, &mf); err != nil {
+		return agentworkspace.Returned{Notes: slices.Clone(mf.Disabled)}, fmt.Errorf("checkout: abandon %s: %w", id, err)
+	}
 	out := agentworkspace.Returned{Notes: slices.Clone(mf.Disabled)}
 	out.Notes = append(out.Notes, dropNotes(&mf)...)
 	out.Repos = make([]agentworkspace.ReturnedRepo, len(mf.Repos))
-	kept, gitKept := false, false
+	kept := false
 	var keptRepos []string
 	for i, mr := range mf.Repos {
 		rr := agentworkspace.ReturnedRepo{Path: relTo(mf.Location, mr.Path), Head: mr.StartHead, Err: "abandoned"}
@@ -544,13 +688,19 @@ func (m *DockerMaker) rwAbandonPlace(ctx context.Context, id, dir string, lp *li
 			kept = true
 			rr.Bundle = mr.Bundle
 			if keepsClone(mr) {
-				gitKept = true
-				keptRepos = append(keptRepos, rr.Path)
+				// A repository with stashes keeps its git directory even when its
+				// bundle is saved: the note says where the stashes are.
+				if stashCount(mr) > 0 {
+					out.Notes = append(out.Notes, rwStashAbandonNote(id, dir, mr))
+				}
+				if mr.Bundle == "" || strings.HasPrefix(mr.Committed, "failed") || len(mr.DroppedRefs) > 0 {
+					keptRepos = append(keptRepos, rr.Path)
+				}
 			}
 		}
 		out.Repos[i] = rr
 	}
-	if gitKept {
+	if len(keptRepos) > 0 {
 		out.Notes = append(out.Notes, fmt.Sprintf("checkout: abandon %s: the git directories of the place are kept in %s, since %s has work in no saved bundle", id, filepath.Join(dir, rwGitDirsDir), strings.Join(keptRepos, ", ")))
 	}
 

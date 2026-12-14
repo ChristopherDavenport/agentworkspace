@@ -189,6 +189,10 @@ type ManifestRepo struct {
 	// StartRefs is every ref in the clone when it was made, by name, with the
 	// object each names.
 	StartRefs map[string]string `json:"start_refs,omitempty"`
+	// StartStashes are the commits of the stash list when an rw place was made,
+	// newest first: the person's own stashes. A return does not carry them back,
+	// since they are in the person's repository already. Empty for clone mode.
+	StartStashes []string `json:"start_stashes,omitempty"`
 	// StartTree is the clone's working tree as a tree, before the place runs.
 	StartTree string `json:"start_tree,omitempty"`
 	// Stash is the commit git stash create made of the person's tracked
@@ -217,6 +221,10 @@ type ManifestRepo struct {
 	// their names are not ones a return carries. The clone keeps them, so the
 	// repository is not clean while any remains.
 	DroppedRefs []string `json:"dropped_refs,omitempty"`
+	// Stashes is how many stashes the place's git directory held when the pack
+	// counted them (StashScript), for an rw repository: each is bundled under a
+	// temporary ref. nil when no pack or abandon has counted them.
+	Stashes *int `json:"stashes,omitempty"`
 	// Landed is whether the clone's work is in the person's repository, or
 	// whether there was none to land.
 	Landed bool `json:"landed,omitempty"`

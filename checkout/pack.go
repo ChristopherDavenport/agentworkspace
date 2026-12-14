@@ -731,15 +731,103 @@ func ParseCommitOutput(out []byte) ([]CommitLine, error) {
 	return lines, nil
 }
 
-// RefsScript prints each branch and each detached-HEAD ref of the repository
-// its argument names, as <oid> <refname> a line.
+// RefsScript prints each branch, each detached-HEAD ref and each temporary stash
+// ref StashScript made (refs/agentworkspace-stash/) of the repository its
+// argument names, as <oid> <refname> a line.
 const RefsScript = hostGit + `dir=$1
-g -C "$dir" for-each-ref --format='%(objectname) %(refname)' refs/heads/ refs/workspace-detached/
+g -C "$dir" for-each-ref --format='%(objectname) %(refname)' refs/heads/ refs/workspace-detached/ refs/agentworkspace-stash/
 `
 
 // RefsArgs are the arguments of RefsScript: the repository's directory.
 func RefsArgs(dir string) []string {
 	return []string{dir}
+}
+
+// stashRefPrefix is the namespace of the temporary refs StashScript points each
+// stash at: refs/agentworkspace-stash/<n>, n the stash's index in the stash list.
+const stashRefPrefix = "refs/agentworkspace-stash/"
+
+// StashScript points each stash of the repository its argument names at a
+// temporary ref, refs/agentworkspace-stash/<n>, where n is the stash's index in
+// the stash list (stash@{n}, newest first), so the pack can bundle them. The list
+// is read from refs/stash's reflog; a refs/stash with no reflog is one stash, its
+// tip. refs/stash itself is not changed. Each run first deletes the temporary
+// refs an earlier run made, so they name only the stashes there are now. It
+// prints stashes <count> <dir> once, and exits 0. Its arguments are StashArgs.
+const StashScript = hostGit + `dir=$1
+old=$(g -C "$dir" for-each-ref --format='%(refname)' refs/agentworkspace-stash/) || exit 1
+while IFS= read -r s_ref; do
+	if [ -n "$s_ref" ]; then
+		g -C "$dir" update-ref -d "$s_ref" || exit 1
+	fi
+done <<S_OLD
+$old
+S_OLD
+s_rc=0
+s_top=$(g -C "$dir" rev-parse -q --verify refs/stash) || s_rc=$?
+case $s_rc in
+0) ;;
+1)
+	printf 'stashes 0 %s\n' "$dir"
+	exit 0
+	;;
+*) exit 1 ;;
+esac
+s_list=$(g -C "$dir" reflog show --format=%H refs/stash) || exit 1
+if [ -z "$s_list" ]; then
+	s_list=$s_top
+fi
+s_n=0
+while IFS= read -r s_oid; do
+	if [ -n "$s_oid" ]; then
+		g -C "$dir" update-ref "refs/agentworkspace-stash/$s_n" "$s_oid" || exit 1
+		s_n=$((s_n + 1))
+	fi
+done <<S_LIST
+$s_list
+S_LIST
+printf 'stashes %s %s\n' "$s_n" "$dir"
+exit 0
+`
+
+// StashArgs are the arguments of StashScript: the repository's directory.
+func StashArgs(dir string) []string {
+	return []string{dir}
+}
+
+// ParseStash reads the line StashScript printed for dir: the repository's stash
+// count. The output must hold exactly one stashes line, naming dir. A line of
+// another form, a second line, or a cut output is an error (errOutputCut).
+func ParseStash(out []byte, dir string) (int, error) {
+	if outputCut(out) {
+		return 0, errOutputCut
+	}
+	count, seen := 0, false
+	for _, line := range strings.Split(string(out), "\n") {
+		if line == "" {
+			continue
+		}
+		rest, ok := strings.CutPrefix(line, "stashes ")
+		if !ok {
+			return 0, fmt.Errorf("checkout: stash output line %q is not a stashes line", line)
+		}
+		num, named, ok := strings.Cut(rest, " ")
+		if !ok || named != dir {
+			return 0, fmt.Errorf("checkout: stash output line %q does not name %s", line, dir)
+		}
+		n, err := statusCount(num)
+		if err != nil {
+			return 0, fmt.Errorf("checkout: stash output line %q: %w", line, err)
+		}
+		if seen {
+			return 0, fmt.Errorf("checkout: stash output names %s twice", dir)
+		}
+		seen, count = true, n
+	}
+	if !seen {
+		return 0, fmt.Errorf("checkout: stash output names no stash count for %s", dir)
+	}
+	return count, nil
 }
 
 // MovedRefs is what a repository brings back: the refs in current that are

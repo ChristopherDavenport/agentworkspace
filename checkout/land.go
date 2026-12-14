@@ -351,6 +351,11 @@ func (l *lander) headOf(oid, ref string) (landHead, bool, error) {
 			return landHead{}, false, err
 		}
 		return landHead{ref: ref, oid: oid, short: "HEAD-" + oid[:7], key: "workspace-detached/" + clean, detached: true}, true, nil
+	case strings.HasPrefix(ref, stashRefPrefix) && isDigits(strings.TrimPrefix(ref, stashRefPrefix)):
+		// A stash the pack made lands as a branch of its own, by its index; it is
+		// not a head the person's HEAD moves to (summarize skips it).
+		n := strings.TrimPrefix(ref, stashRefPrefix)
+		return landHead{ref: ref, oid: oid, short: "stash/" + n, key: "agentworkspace-stash/" + n}, true, nil
 	}
 	l.notes = append(l.notes, fmt.Sprintf("checkout: the bundle's %s is neither a branch nor a detached head, so it does not land", ref))
 	return landHead{}, false, nil
@@ -921,7 +926,7 @@ func (l *lander) isAncestor(old, oid string) (bool, error) {
 // head), its branch as it landed, its oid, and the commits the bundle brought,
 // counted in the person's repository.
 func (l *lander) summarize(res *Landed, heads []landHead, starts []string) error {
-	pick := 0
+	pick := -1
 	if l.req.StartBranch != "" {
 		for i, h := range heads {
 			if h.ref == l.req.StartBranch {
@@ -937,8 +942,20 @@ func (l *lander) summarize(res *Landed, heads []landHead, starts []string) error
 			}
 		}
 	}
-	res.Repo.Branch = res.Refs[pick].Branch
-	res.Repo.Head = heads[pick].oid
+	if pick < 0 {
+		// The first head that is not a stash: a stash is named in the return's
+		// note, not taken for the work the place ended on.
+		for i, h := range heads {
+			if !strings.HasPrefix(h.ref, stashRefPrefix) {
+				pick = i
+				break
+			}
+		}
+	}
+	if pick >= 0 {
+		res.Repo.Branch = res.Refs[pick].Branch
+		res.Repo.Head = heads[pick].oid
+	}
 	args := []string{"rev-list", "--count"}
 	for _, h := range heads {
 		args = append(args, h.oid)

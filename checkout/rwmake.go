@@ -280,6 +280,10 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 		if start.refs, err = startRefsOf(ctx, m.o.Git, abs); err != nil {
 			return agentworkspace.Made{}, err
 		}
+		stashes, err := startStashesOf(ctx, m.o.Git, abs)
+		if err != nil {
+			return agentworkspace.Made{}, err
+		}
 		starts[c] = start
 		if err = UpdateManifest(dir, func(mf *Manifest) {
 			for k := range mf.Repos {
@@ -287,6 +291,7 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 					mf.Repos[k].StartHead = start.head
 					mf.Repos[k].StartBranch = start.branch
 					mf.Repos[k].StartRefs = start.refs
+					mf.Repos[k].StartStashes = stashes
 					mf.Repos[k].GitDir = gitDirs[c]
 					if gitDirs[c] != "" {
 						mf.Repos[k].GitHead = gitDirs[c] + "/HEAD"
@@ -567,6 +572,29 @@ func startRefsOf(ctx context.Context, g *Git, dir string) (map[string]string, er
 		}
 	}
 	return refs, nil
+}
+
+// startStashesOf lists the commits of the stash list of the repository at dir,
+// newest first, as its refs/stash reflog holds them. A repository with no stash
+// has none.
+func startStashesOf(ctx context.Context, g *Git, dir string) ([]string, error) {
+	if _, err := g.Run(ctx, dir, "rev-parse", "--verify", "-q", "refs/stash"); err != nil {
+		if exitStatus(err) == 1 {
+			return nil, nil
+		}
+		return nil, err
+	}
+	out, err := gitText(ctx, g, dir, "reflog", "show", "--format=%H", "refs/stash")
+	if err != nil {
+		return nil, err
+	}
+	var oids []string
+	for _, line := range strings.Split(out, "\n") {
+		if isFullOID(line) {
+			oids = append(oids, line)
+		}
+	}
+	return oids, nil
 }
 
 // rwStartTrees computes each cloned repository's start tree, through TreeOfWith

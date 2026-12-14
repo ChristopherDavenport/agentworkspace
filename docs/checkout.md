@@ -577,6 +577,21 @@ before anything is written. Then:
   agent's files. Otherwise HEAD stays, and a note gives the commands that move
   it.
 
+Stashes. A `git stash` made in the place writes the place's own `refs/stash`,
+so the person's uncommitted changes can sit there, out of their live tree. The
+pack counts the place's stash list (StashScript, which prints
+`stashes <count> <dir>`) and points each stash at a temporary ref,
+`refs/agentworkspace-stash/<n>`, where n is its index in the list, newest
+first. The bundle carries those refs; `refs/stash` itself is not changed. A
+stash that was in the person's repository when the place was made (the
+manifest's `start_stashes`) is theirs already, and is left out. The return lands
+each new stash as `workspace/<id>/stash/<n>`, and its note for the repository
+names the command that applies the newest, `git -C <repo> stash apply
+workspace/<id>/stash/0`, and where the older ones are. A repository with new
+stashes is not clean: its place git directory and its bundle are kept, even
+when no branch moved. The count of new stashes is recorded per repository
+(`stashes`), and the count the pack gives is only a check on it.
+
 The start trees are taken at Make into each place git directory, with the
 person's object directories as alternates, so the person's object store gains
 nothing. The pins are refs in the person's repositories, as clone mode's are.
@@ -587,7 +602,15 @@ linked worktree's or submodule's `.git` file names.
 Abandon lands nothing and moves no HEAD. A repository that is not clean keeps
 its bundle and pins; a clean one is unpinned and its bundle removed. Its git
 directories stay only for a repository whose work is in no saved bundle, whose
-commit failed, or whose refs were dropped.
+commit failed, whose refs were dropped, or that has stashes. A repository with
+stashes keeps its place git directory and its bundle, and its note names the
+directory and how to get the stashes: a `git fetch` of the bundle's
+`refs/agentworkspace-stash/*` into `refs/heads/recovered-stash/*` when a bundle
+was saved, and otherwise only a copy of the objects out of the directory, with
+care, since its config is the agent's. An abandon that did not pack a
+repository counts its stashes from the files (the stash reflog's lines, or a
+`refs/stash` file or packed-refs line), read as data; that count includes the
+person's own stashes, so the directory is kept when in doubt.
 
 Sweep returns a running rw place as above. A stopped or gone container whose
 repositories are all packed is finished with no container. One with unpacked

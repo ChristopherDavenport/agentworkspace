@@ -38,6 +38,7 @@ const (
 	refsTimeout   = 10 * time.Minute
 	beyondTimeout = 10 * time.Minute
 	bundleTimeout = 10 * time.Minute
+	stashTimeout  = 10 * time.Minute
 	// unparsedCommit is the Committed state of a repository whose line in the
 	// commit script's output is missing or does not parse, when the script exited
 	// 0 or 4: its clone is kept, since the output does not say what was committed.
@@ -387,12 +388,26 @@ func longestDir(dirs []string, ok func(dir string) bool) int {
 // repository stays unclean. A failure is recorded in the entry too: a bundle
 // over MaxBundle is terminal, and anything else retryable.
 func (m *DockerMaker) packRepo(ctx context.Context, ex placeExec, dir string, mf *Manifest, i int) error {
+	// An rw repository's stashes are pointed at temporary refs first, so they are
+	// listed and bundled with the moved refs (StashScript). The stashes the place
+	// held at its start are the person's already, and are left out below.
+	stashes := -1
+	if mf.Mode == rwModeName {
+		n, err := m.packStashes(ctx, ex, mf.Repos[i].Path)
+		if err != nil {
+			return failRepo(dir, mf, i, err, true)
+		}
+		stashes = n
+	}
 	mr := mf.Repos[i]
 	starts := startOIDs(mr.StartRefs, mr.StartHead)
 	current, err := m.listRefs(ctx, ex, mr.Path)
 	if err != nil {
 		var big *refsTooLarge
 		return failRepo(dir, mf, i, err, !errors.As(err, &big))
+	}
+	if mf.Mode == rwModeName {
+		current = withoutStartStashes(current, mr.StartStashes)
 	}
 	// Only the refs that moved are carried back, so only their names are checked:
 	// an old branch of the person's with an odd name, unchanged, is not dropped.
@@ -403,6 +418,17 @@ func (m *DockerMaker) packRepo(ctx context.Context, ex placeExec, dir string, mf
 	kept, err := m.beyond(ctx, ex, mr.Path, starts, moved)
 	if err != nil {
 		return failRepo(dir, mf, i, err, true)
+	}
+	if stashes >= 0 {
+		// A stash is new when its commit lies past the start; only those are kept,
+		// and they are what the repository's stash count is.
+		k := stashRefCount(kept)
+		if k > stashes {
+			return failRepo(dir, mf, i, fmt.Errorf("checkout: %s has %d new stashes, but the place holds %d", mr.Path, k, stashes), true)
+		}
+		if err := recordRepo(dir, mf, i, func(r *ManifestRepo) { r.Stashes = &k }); err != nil {
+			return err
+		}
 	}
 	if len(kept) == 0 {
 		return recordRepo(dir, mf, i, func(r *ManifestRepo) {
@@ -416,6 +442,55 @@ func (m *DockerMaker) packRepo(ctx context.Context, ex placeExec, dir string, mf
 	return recordRepo(dir, mf, i, func(r *ManifestRepo) {
 		r.Bundle, r.Err, r.Retryable = bundle, "", false
 	})
+}
+
+// withoutStartStashes is current without the temporary stash refs that name a
+// stash the place started with (start holds those commits): they are the person's
+// own, so they are not moved and not carried back.
+func withoutStartStashes(current map[string]string, start []string) map[string]string {
+	out := make(map[string]string, len(current))
+	for name, oid := range current {
+		if strings.HasPrefix(name, stashRefPrefix) && slices.Contains(start, oid) {
+			continue
+		}
+		out[name] = oid
+	}
+	return out
+}
+
+// stashRefCount is how many of refs are temporary stash refs (stashRefPrefix).
+func stashRefCount(refs []string) int {
+	n := 0
+	for _, ref := range refs {
+		if strings.HasPrefix(ref, stashRefPrefix) {
+			n++
+		}
+	}
+	return n
+}
+
+// packStashes runs StashScript over the rw repository at repo in the place, and
+// returns how many stashes the place holds there, all of them, new or not. A
+// failure is returned, and a return tried again runs the script again.
+func (m *DockerMaker) packStashes(ctx context.Context, ex placeExec, repo string) (int, error) {
+	sctx, cancel := context.WithTimeout(ctx, stashTimeout)
+	defer cancel()
+	argv := append([]string{"/bin/sh", "-c", StashScript, "sh"}, StashArgs(repo)...)
+	out, _, exit, err := ex.Exec(sctx, argv, nil, "", nil)
+	if terr := timedOut(ctx, sctx, "counting the stashes of "+repo, stashTimeout); terr != nil {
+		return 0, terr
+	}
+	if err != nil {
+		return 0, fmt.Errorf("checkout: count the stashes of %s: %w", repo, err)
+	}
+	if exit != 0 {
+		return 0, fmt.Errorf("checkout: count the stashes of %s: the script exited %d: %s", repo, exit, lastLine(string(out)))
+	}
+	n, err := ParseStash(out, repo)
+	if err != nil {
+		return 0, fmt.Errorf("count the stashes of %s: %w", repo, err)
+	}
+	return n, nil
 }
 
 // recordDropped adds the names of the refs a return dropped from repository i's
@@ -502,6 +577,10 @@ func validRef(name string) bool {
 		return false
 	}
 	if digits, ok := strings.CutPrefix(name, "refs/workspace-detached/"); ok {
+		if !isDigits(digits) {
+			return false
+		}
+	} else if digits, ok := strings.CutPrefix(name, stashRefPrefix); ok {
 		if !isDigits(digits) {
 			return false
 		}
@@ -881,6 +960,7 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 	if mf.Mode == rwModeName {
 		for _, mr := range mf.Repos {
 			out.Notes = append(out.Notes, rwRefresh(ctx, m.o.Git, dir, mr)...)
+			out.Notes = append(out.Notes, rwStashNotes(id, mr)...)
 		}
 	}
 
@@ -893,6 +973,11 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 	for i, mr := range mf.Repos {
 		out.Review = append(out.Review, mr.LandedReview...)
 		rr := agentworkspace.ReturnedRepo{Path: relTo(mf.Location, mr.Path), Branch: mr.LandedBranch, Head: mr.LandedHead, Commits: mr.LandedCommits}
+		if mf.Mode == rwModeName {
+			if branch, head, ok := rwReportHead(ctx, m.o.Git, mr); ok {
+				rr.Branch, rr.Head = branch, head
+			}
+		}
 		if rr.Head == "" {
 			rr.Head = mr.StartHead
 		}
@@ -1079,17 +1164,28 @@ func locationReview(location, repo string, items []agentworkspace.ReviewItem) []
 }
 
 // isClean is whether a repository is done: it landed without an error, its
-// commit step did not fail, and no ref of it was dropped. Any other repository
-// keeps what it needs.
+// commit step did not fail, no ref of it was dropped, and its place git directory
+// holds no stash (a stash is work the person's tree no longer shows). Any other
+// repository keeps what it needs.
 func isClean(mr ManifestRepo) bool {
-	return mr.Landed && mr.Err == "" && !strings.HasPrefix(mr.Committed, "failed") && len(mr.DroppedRefs) == 0
+	return mr.Landed && mr.Err == "" && !strings.HasPrefix(mr.Committed, "failed") && len(mr.DroppedRefs) == 0 && stashCount(mr) == 0
+}
+
+// stashCount is how many stashes the pack counted in repository mr's place git
+// directory, or 0 when none was counted.
+func stashCount(mr ManifestRepo) int {
+	if mr.Stashes == nil {
+		return 0
+	}
+	return *mr.Stashes
 }
 
 // keepsClone is whether a finished return keeps repository mr's clone: the
-// repository is not clean, and it has no saved bundle, its commit failed, or a
-// ref of it was dropped. Any other clone is removed.
+// repository is not clean, and it has no saved bundle, its commit failed, a ref
+// of it was dropped, or it has stashes, whose bundle is no reason to lose the
+// place git directory they are in. Any other clone is removed.
 func keepsClone(mr ManifestRepo) bool {
-	return !isClean(mr) && (mr.Bundle == "" || strings.HasPrefix(mr.Committed, "failed") || len(mr.DroppedRefs) > 0)
+	return !isClean(mr) && (mr.Bundle == "" || strings.HasPrefix(mr.Committed, "failed") || len(mr.DroppedRefs) > 0 || stashCount(mr) > 0)
 }
 
 // removeTree removes the file or directory at p. A p that is already gone is not

@@ -84,6 +84,22 @@ func (m *DockerMaker) Status(ctx context.Context, id string) (agentworkspace.Pla
 	return agentworkspace.PlaceStatus{Repos: rows}, nil
 }
 
+// Fetch brings files into the place id, as the request asks. It refuses a request
+// that does not Check. Fetch is not built yet, so a valid request is refused
+// with that error.
+func (m *DockerMaker) Fetch(ctx context.Context, id string, req agentworkspace.FetchRequest) (agentworkspace.FetchResult, error) {
+	if err := req.Check(); err != nil {
+		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: the fetch request is refused: %w", err)
+	}
+	return agentworkspace.FetchResult{}, errors.New("checkout: fetch is not built yet")
+}
+
+// Sweep finds the places left behind and recovers or removes them. It is not
+// built yet, so it refuses with that error.
+func (m *DockerMaker) Sweep(ctx context.Context) ([]agentworkspace.Swept, error) {
+	return nil, errors.New("checkout: sweep is not built yet")
+}
+
 // Abandon ends the place id without landing anything, and keeps the work. It
 // packs the place first, as Return does, so the agent's commits and uncommitted
 // work are saved where they can be; a pack that fails is noted and Abandon goes

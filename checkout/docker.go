@@ -3,8 +3,7 @@ package checkout
 // The docker maker. Make turns a location on the computer into a place: a
 // clone of each repository the location holds, an overlay of the rest, and a
 // container that runs them, with the place's work carried back as git objects
-// later. Return is in return.go; Fetch, Discards, Status, Abandon and Sweep are
-// not here yet.
+// later. Return is in return.go; the other calls of the Maker are in place.go.
 // The design is docs/checkout.md; the mounts and their order are dax's
 // internal/box PrepareClone (#283), ported here over container's Docker seam.
 
@@ -154,6 +153,9 @@ type livePlace struct {
 	c    *container.Container
 	lock *Lock
 }
+
+// The docker maker is a Maker.
+var _ agentworkspace.Maker = (*DockerMaker)(nil)
 
 // NewDocker resolves the options' defaults and returns the maker. The
 // directories it names must be absolute; the others are checked when a place

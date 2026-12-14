@@ -474,7 +474,7 @@ func TestLandLandsADetachedHead(t *testing.T) {
 // TestLandReviewsAHookManagersConfig is a commit that adds a hook manager's
 // config. The repository still lands, and the review names the path.
 func TestLandReviewsAHookManagersConfig(t *testing.T) {
-	for _, p := range []string{".husky/pre-commit", "lefthook.yml", "tools/lefthook.yaml", ".pre-commit-config.yaml"} {
+	for _, p := range []string{".husky/pre-commit", "packages/app/.husky/pre-commit", "lefthook.yml", "tools/lefthook.yaml", ".pre-commit-config.yaml"} {
 		t.Run(p, func(t *testing.T) {
 			g := testGit(t)
 			person, work, start := landSetup(t, g)

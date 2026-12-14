@@ -637,27 +637,28 @@ func (l *lander) review(q string, heads []landHead, changes []rawChange) ([]agen
 			dirs[d] = true
 		}
 	}
+	trees, err := l.readTrees(q, heads)
+	if err != nil {
+		return nil, err
+	}
 	for _, d := range slices.Sorted(maps.Keys(dirs)) {
-		layout, err := l.bareLayout(q, heads, d)
-		if err != nil {
-			return nil, err
+		if !slices.ContainsFunc(trees, func(t headTree) bool { return t.bareLayout(d) }) {
+			continue
 		}
-		if layout {
-			p := d
-			if p == "" {
-				p = "."
-			}
-			add(p, "the commits lay out a bare repository here (HEAD with objects/ and refs/, or config beside HEAD); git takes it for one once it is checked out")
+		p := d
+		if p == "" {
+			p = "."
 		}
+		add(p, "the commits lay out a bare repository here (HEAD with objects/ and refs/, or config beside HEAD); git takes it for one once it is checked out")
 	}
 	return items, nil
 }
 
 // hookConfig says why a committed path is a hook manager's config, and whether
-// it is one: a .husky/ hook at the top, or a lefthook or pre-commit config at
-// any depth.
+// it is one: a husky hook in a .husky directory at any depth, or a lefthook or
+// pre-commit config at any depth.
 func hookConfig(p string) (string, bool) {
-	if strings.HasPrefix(p, ".husky/") {
+	if slices.Contains(strings.Split(path.Dir(p), "/"), ".husky") {
 		return "a husky hook: it runs on this person's commits", true
 	}
 	switch path.Base(p) {
@@ -667,47 +668,52 @@ func hookConfig(p string) (string, bool) {
 	return "", false
 }
 
-// bareLayout reports whether dir, in the tree of one of the heads, holds a bare
-// repository's layout: HEAD, objects/ and refs/, or config beside HEAD.
-func (l *lander) bareLayout(q string, heads []landHead, dir string) (bool, error) {
-	for _, h := range heads {
-		typ := func(name string) (string, error) {
-			return l.objectType(q, h.oid, path.Join(dir, name))
-		}
-		head, err := typ("HEAD")
-		if err != nil {
-			return false, err
-		}
-		objects, err := typ("objects")
-		if err != nil {
-			return false, err
-		}
-		refs, err := typ("refs")
-		if err != nil {
-			return false, err
-		}
-		config, err := typ("config")
-		if err != nil {
-			return false, err
-		}
-		if head == "blob" && objects == "tree" && refs == "tree" || head == "blob" && config == "blob" {
-			return true, nil
-		}
-	}
-	return false, nil
+// headTree is one head's tree as the review reads it: the type of each entry
+// that is not a directory (blob or commit), by its path, and each directory
+// that holds an entry. Git lists no empty directory, so a directory is there
+// exactly when an entry lies under it.
+type headTree struct {
+	types map[string]string
+	dirs  map[string]bool
 }
 
-// objectType is the type git gives the tree entry at p in commit oid: "blob",
-// "tree" and so on. It is "" when there is no such entry.
-func (l *lander) objectType(q, oid, p string) (string, error) {
-	out, err := l.g.Run(l.ctx, q, "cat-file", "-t", oid+":"+p)
-	if err != nil {
-		if l.ctx.Err() != nil {
-			return "", retry(l.ctx.Err())
+// readTrees reads the tree of each head with one git ls-tree -r per head.
+func (l *lander) readTrees(q string, heads []landHead) ([]headTree, error) {
+	var trees []headTree
+	for _, h := range heads {
+		out, err := l.g.Run(l.ctx, q, "ls-tree", "-r", "--full-tree", "-z", h.oid)
+		if err != nil {
+			return nil, retry(err)
 		}
-		return "", nil
+		t := headTree{types: map[string]string{}, dirs: map[string]bool{}}
+		for _, rec := range strings.Split(string(out), "\x00") {
+			if rec == "" {
+				continue
+			}
+			meta, p, ok := strings.Cut(rec, "\t")
+			f := strings.Fields(meta)
+			if !ok || len(f) != 3 {
+				return nil, retry(fmt.Errorf("ls-tree: %q is not a tree entry", rec))
+			}
+			t.types[p] = f[1]
+			for d := path.Dir(p); d != "."; d = path.Dir(d) {
+				t.dirs[d] = true
+			}
+		}
+		trees = append(trees, t)
 	}
-	return strings.TrimSpace(string(out)), nil
+	return trees, nil
+}
+
+// bareLayout reports whether dir, in this tree, holds a bare repository's
+// layout: HEAD as a file with objects/ and refs/ beside it, or HEAD and config
+// as files beside each other.
+func (t headTree) bareLayout(dir string) bool {
+	head := t.types[path.Join(dir, "HEAD")]
+	objects := t.dirs[path.Join(dir, "objects")]
+	refs := t.dirs[path.Join(dir, "refs")]
+	config := t.types[path.Join(dir, "config")]
+	return head == "blob" && objects && refs || head == "blob" && config == "blob"
 }
 
 // fetchHeads fetches the quarantine's heads into the person's repository under

@@ -152,8 +152,8 @@ type Made struct {
 // Repo is one repository a place holds, or a directory the walk found that
 // is not one.
 type Repo struct {
-	// Path is the repository's path relative to the location. "" or "."
-	// is the location itself, so Path is always present.
+	// Path is the repository's path relative to the location. "." is the
+	// location itself, so Path is always present.
 	Path string `json:"path"`
 	// Head is the start oid.
 	Head string `json:"head,omitempty"`
@@ -260,6 +260,10 @@ type ReturnedRepo struct {
 	Retryable bool `json:"retryable,omitempty"`
 	// Bundle is the host path of the kept bundle after a terminal Err.
 	Bundle string `json:"bundle,omitempty"`
+	// Clone is the host path of the kept clone when the repository's commit
+	// or pack failed, so its uncommitted work is not lost. It is set whether
+	// or not a bundle of earlier commits was kept.
+	Clone string `json:"clone,omitempty"`
 }
 
 // DiscardList is the files changed outside the repositories, which a
@@ -341,8 +345,10 @@ type Maker interface {
 	Discards(ctx context.Context, id string) (DiscardList, error)
 	// Status reports the place id's repositories.
 	Status(ctx context.Context, id string) (PlaceStatus, error)
-	// Abandon ends the place id. It keeps the bundles already saved, and it
-	// returns what was kept beside the place's removal.
+	// Abandon ends the place id. It keeps what Return would keep for a
+	// terminal repository (saved bundles and their pins, and the clone of a
+	// repository whose commit or pack failed) and reports where in the
+	// result.
 	Abandon(ctx context.Context, id string) (Returned, error)
 	// Sweep finds the places left behind and recovers or removes them. It
 	// reports what it did with each.

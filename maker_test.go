@@ -54,7 +54,7 @@ func fullReturned() Returned {
 	return Returned{
 		Repos: []ReturnedRepo{
 			{Path: ".", Branch: "workspace/a1b2c3/main", Head: "def", Commits: 2},
-			{Path: "sub", Branch: "workspace/a1b2c3/HEAD-abc", Head: "fed", Err: "refused", Retryable: true, Bundle: "/state/sub.bundle"},
+			{Path: "sub", Branch: "workspace/a1b2c3/HEAD-abc", Head: "fed", Err: "refused", Retryable: true, Bundle: "/state/sub.bundle", Clone: "/state/sub.clone"},
 		},
 		Discards: DiscardList{
 			Items: []Discard{{Path: "notes.txt", Size: 12, Kind: "file"}},

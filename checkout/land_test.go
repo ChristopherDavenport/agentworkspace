@@ -208,6 +208,31 @@ func TestLandRefusesANewGitlink(t *testing.T) {
 	}
 }
 
+// TestLandSkipsAStartRefThatIsNotACommit is a start ref that names an annotated
+// tag of a blob. The work adds a submodule pointer, so the landing reads the
+// start's trees. The blob tag is left out of those reads, and the refusal of
+// the new gitlink stays terminal and names its path.
+func TestLandSkipsAStartRefThatIsNotACommit(t *testing.T) {
+	g := testGit(t)
+	person, work, start := landSetup(t, g)
+	blob := gitInput(t, g, person, "data\n", "hash-object", "-w", "--stdin")
+	gitRun(t, g, person, "tag", "-a", "-m", "a blob", "blobtag", blob)
+	tag := gitRun(t, g, person, "rev-parse", "refs/tags/blobtag")
+	gitRun(t, g, work, "update-index", "--add", "--cacheinfo", "160000,"+start+",sub")
+	gitRun(t, g, work, "commit", "--quiet", "-m", "submodule")
+	bundle := landBundle(t, g, work, "main", "^"+start)
+	req := landRequest(t, person, bundle, start)
+	req.StartRefs["refs/tags/blobtag"] = tag
+
+	got, err := Land(context.Background(), g, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got.Repo.Err, `"sub"`) || got.Repo.Retryable {
+		t.Fatalf("Err = %q, Retryable = %t; want a terminal refusal naming sub", got.Repo.Err, got.Repo.Retryable)
+	}
+}
+
 // TestLandAcceptsAMovedGitlink is a commit that moves the pointer of a submodule
 // the start already had. It lands.
 func TestLandAcceptsAMovedGitlink(t *testing.T) {

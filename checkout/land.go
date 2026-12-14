@@ -242,7 +242,10 @@ func (l *lander) land(res *Landed) error {
 	if err := l.quarantine(q, heads); err != nil {
 		return err
 	}
-	starts := startOIDs(l.req.StartRefs, l.req.StartHead)
+	starts, err := l.peelStarts(q, startOIDs(l.req.StartRefs, l.req.StartHead))
+	if err != nil {
+		return err
+	}
 	changes, err := l.rangeChanges(q, heads, starts)
 	if err != nil {
 		return err
@@ -478,6 +481,29 @@ func startOIDs(refs map[string]string, head string) []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+// peelStarts is each of the start oids peeled to the commit it names, sorted and
+// distinct. An oid that does not peel to a commit, such as a tag of a blob or a
+// tree, is left out: the commit-based steps cannot use it.
+func (l *lander) peelStarts(q string, oids []string) ([]string, error) {
+	var out []string
+	for _, oid := range oids {
+		c, err := l.g.Run(l.ctx, q, "rev-parse", "--verify", "--quiet", oid+"^{commit}")
+		if err != nil {
+			if l.ctx.Err() != nil {
+				return nil, retry(l.ctx.Err())
+			}
+			var exit *exec.ExitError
+			if errors.As(err, &exit) {
+				continue
+			}
+			return nil, retry(err)
+		}
+		out = append(out, strings.TrimSpace(string(c)))
+	}
+	slices.Sort(out)
+	return slices.Compact(out), nil
 }
 
 // rangeChanges is every path changed by a commit reachable from the heads and

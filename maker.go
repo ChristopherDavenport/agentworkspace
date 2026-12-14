@@ -1,0 +1,350 @@
+package agentworkspace
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"unicode"
+)
+
+// MakeMode is how a location on the computer is given to the agent: as
+// clones of its repositories, or, reserved for later, as the repositories
+// themselves. The design is docs/checkout.md.
+type MakeMode string
+
+const (
+	// ModeClone is the default. The place holds clones of the person's
+	// repositories, and the work comes back as git objects only.
+	ModeClone MakeMode = "clone"
+	// ModeRW would give the agent the person's repositories to write.
+	// It is reserved: a Maker refuses it with ErrModeUnsupported for now.
+	ModeRW MakeMode = "rw"
+)
+
+// ErrModeUnsupported is the error a Maker returns, wrapped with the mode's
+// name, for a mode it does not support. Test it with errors.Is.
+var ErrModeUnsupported = errors.New("agentworkspace: mode not supported")
+
+// Valid reports whether m is a mode a request may name: the empty mode,
+// which means ModeClone, or ModeClone or ModeRW. Valid does not decide
+// whether a Maker supports the mode; MakeRequest.Check does that.
+func (m MakeMode) Valid() bool {
+	return m == "" || m == ModeClone || m == ModeRW
+}
+
+// MakeRequest asks a Maker to make a place over a location on the
+// computer. It is what a caller sends, so it serialises to JSON, and a
+// caller cannot widen the place through it: the network, the user, the
+// environment and the read-only offering binary are options of the
+// Maker's constructor, not fields here.
+type MakeRequest struct {
+	// Location is the absolute, clean host path the place is made over:
+	// one repository, or a folder holding several.
+	Location string `json:"location"`
+	// Mode is how the location is given to the agent. The empty mode
+	// means ModeClone.
+	Mode MakeMode `json:"mode,omitempty"`
+	// Image is the container image the place runs.
+	Image string `json:"image,omitempty"`
+	// Runtime is the place's isolation runtime, as the place statement
+	// names it.
+	Runtime Runtime `json:"runtime,omitempty"`
+	// Limits are the resource limits the place asks for. Its zero fields
+	// are not set. The place statement's Limits, which carries a Source,
+	// is a different type.
+	Limits MakeLimits `json:"limits"`
+	// Ecosystems names the ecosystems to set up, from the maker's config.
+	// Each name is non-empty and appears once.
+	Ecosystems []string `json:"ecosystems,omitempty"`
+	// Labels are labels the place's container carries.
+	Labels map[string]string `json:"labels,omitempty"`
+	// From names earlier work to resume, each on a branch in one of the
+	// person's repositories.
+	From []ResumeFrom `json:"from,omitempty"`
+}
+
+// MakeLimits are the resource limits a request asks a place for. A zero
+// field is not set. It is not the place statement's Limits, which says
+// who knows the limits and so carries a Source.
+type MakeLimits struct {
+	// CPUs is the number of CPUs the place may use.
+	CPUs float64 `json:"cpus,omitempty"`
+	// MemoryBytes is the memory the place may use, in bytes.
+	MemoryBytes int64 `json:"memory_bytes,omitempty"`
+	// PIDs is the number of processes the place may run.
+	PIDs int `json:"pids,omitempty"`
+}
+
+// ResumeFrom names earlier work to resume: a branch in one of the person's
+// repositories, which the new place's work fast-forwards.
+type ResumeFrom struct {
+	// Path is the repository's path relative to the location. "." is the
+	// location itself.
+	Path string `json:"path"`
+	// Branch is the branch in that repository. It must exist there before
+	// anything is made.
+	Branch string `json:"branch"`
+}
+
+// Check reports every way r breaks the request rules, joined. It returns
+// nil for a valid request. The location must be an absolute, clean path.
+// The mode must be a known one, and ModeRW is refused as unsupported: an
+// error for it wraps ErrModeUnsupported and names the mode. A resume path
+// must be local to the location, or ".", and a resume branch must be
+// named. An ecosystem name must be non-empty and listed once.
+func (r MakeRequest) Check() error {
+	var errs []error
+	if r.Location == "" || !filepath.IsAbs(r.Location) || filepath.Clean(r.Location) != r.Location {
+		errs = append(errs, fmt.Errorf("agentworkspace: location %q is not an absolute, clean path", r.Location))
+	}
+	switch {
+	case !r.Mode.Valid():
+		errs = append(errs, fmt.Errorf("agentworkspace: mode %q is not clone or rw", string(r.Mode)))
+	case r.Mode == ModeRW:
+		errs = append(errs, fmt.Errorf("%w: %q is reserved", ErrModeUnsupported, string(r.Mode)))
+	}
+	for i, f := range r.From {
+		if f.Path != "." && !filepath.IsLocal(f.Path) {
+			errs = append(errs, fmt.Errorf("agentworkspace: resume %d path %q is not local to the location", i, f.Path))
+		}
+		if f.Branch == "" {
+			errs = append(errs, fmt.Errorf("agentworkspace: resume %d at %q names no branch", i, f.Path))
+		}
+	}
+	listed := map[string]bool{}
+	for _, e := range r.Ecosystems {
+		switch {
+		case e == "":
+			errs = append(errs, errors.New("agentworkspace: an ecosystem name is empty"))
+		case listed[e]:
+			errs = append(errs, fmt.Errorf("agentworkspace: ecosystem %q is listed twice", e))
+		}
+		listed[e] = true
+	}
+	return errors.Join(errs...)
+}
+
+// Made is what Make returns: the place it made, and what the maker found
+// while making it.
+type Made struct {
+	// ID names the place in later calls: Fetch, Return, Discards, Status,
+	// Abandon.
+	ID string `json:"id"`
+	// Descriptor is what the session records about the place.
+	Descriptor Descriptor `json:"descriptor"`
+	// Place is the place statement of the place.
+	Place Place `json:"place"`
+	// Repos are the repositories the place holds.
+	Repos []Repo `json:"repos,omitempty"`
+	// DeepDirs counts the directories past the walk depth. They are
+	// counted, not walked, so the repositories in them are not seen.
+	DeepDirs int `json:"deep_dirs,omitempty"`
+	// FetchHosts maps each ecosystem to the hosts its fetch may reach. The
+	// maker's config is the only source of it.
+	FetchHosts map[string][]string `json:"fetch_hosts,omitempty"`
+	// Notes say what was left out of the place: overlays, files not
+	// copied, and a resume branch that is gone.
+	Notes []string `json:"notes,omitempty"`
+}
+
+// Repo is one repository a place holds, or a directory the walk found that
+// is not one.
+type Repo struct {
+	// Path is the repository's path relative to the location. "" or "."
+	// is the location itself, so Path is always present.
+	Path string `json:"path"`
+	// Head is the start oid.
+	Head string `json:"head,omitempty"`
+	// Branch is the start branch, and "" when the start is detached.
+	Branch string `json:"branch,omitempty"`
+	// Remote is the repository's remote, as the person's repository names
+	// it.
+	Remote string `json:"remote,omitempty"`
+	// Unclonable is the reason the repository could not be cloned. Only an
+	// ignored repository that is unclonable reaches a Made.
+	Unclonable string `json:"unclonable,omitempty"`
+	// ReadOnly is whether an ignored, unclonable repository is bound
+	// read-only.
+	ReadOnly bool `json:"read_only,omitempty"`
+}
+
+// FetchRequest is what the model may ask for through its fetch tool: an
+// ecosystem, a directory and the packages to add, and nothing else. It
+// never carries commands, hosts, environment or host paths. The maker
+// builds the fetch job from its own ecosystem config, so a request cannot
+// change what runs or where it reaches. Dir is relative to the location.
+type FetchRequest struct {
+	// Ecosystem names the ecosystem, from the maker's config.
+	Ecosystem string `json:"ecosystem"`
+	// Dir is the directory the dependencies are added in, relative to the
+	// location. "" and "." are the location itself.
+	Dir string `json:"dir,omitempty"`
+	// Add lists the packages to add, as the ecosystem names them.
+	Add []string `json:"add,omitempty"`
+}
+
+// Check reports every way r breaks the fetch request rules, joined. It
+// returns nil for a valid request. The ecosystem must be named. Dir must be
+// local to the location, and "" or "." is the location itself. Each Add
+// entry must be non-empty, must not start with "-", and must hold no
+// control character and no whitespace.
+func (r FetchRequest) Check() error {
+	var errs []error
+	if r.Ecosystem == "" {
+		errs = append(errs, errors.New("agentworkspace: a fetch names no ecosystem"))
+	}
+	if r.Dir != "" && r.Dir != "." && !filepath.IsLocal(r.Dir) {
+		errs = append(errs, fmt.Errorf("agentworkspace: fetch directory %q is not local to the location", r.Dir))
+	}
+	for _, a := range r.Add {
+		switch {
+		case a == "":
+			errs = append(errs, errors.New("agentworkspace: a fetch adds an empty package"))
+		case strings.HasPrefix(a, "-"):
+			errs = append(errs, fmt.Errorf("agentworkspace: fetch package %q starts with -", a))
+		case strings.IndexFunc(a, func(c rune) bool { return unicode.IsControl(c) || unicode.IsSpace(c) }) >= 0:
+			errs = append(errs, fmt.Errorf("agentworkspace: fetch package %q holds a control character or whitespace", a))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// FetchResult is what a fetch reports: whether it ran, and what it brought.
+type FetchResult struct {
+	// Ran is whether the fetch's commands ran.
+	Ran bool `json:"ran"`
+	// Failed is why the fetch did not land, and "" when it did.
+	Failed string `json:"failed,omitempty"`
+	// Exit is the exit code of the fetch's last command.
+	Exit int `json:"exit"`
+	// Output is the last bytes of the fetch's output, at most the fetch
+	// package's MaxOutput.
+	Output string `json:"output,omitempty"`
+	// Files are the files the fetch brought, relative to the location. No
+	// staging path is named.
+	Files []string `json:"files,omitempty"`
+}
+
+// Returned is what a return carries back: the repositories it landed or
+// refused, what was dropped, and what needs a person's review. A Return
+// may return a partial result beside an error, and it can be called again.
+type Returned struct {
+	// Repos are the repositories the return handled.
+	Repos []ReturnedRepo `json:"repos,omitempty"`
+	// Discards lists the files changed outside the repositories, which
+	// are dropped.
+	Discards DiscardList `json:"discards"`
+	// LostWorktrees are the worktrees the return could not find, by path.
+	LostWorktrees []string `json:"lost_worktrees,omitempty"`
+	// Review lists what a person must look at before anything lands.
+	Review []ReviewItem `json:"review,omitempty"`
+	// Notes are short notes on the return.
+	Notes []string `json:"notes,omitempty"`
+}
+
+// ReturnedRepo is one repository's part of a return.
+type ReturnedRepo struct {
+	// Path is the repository's path relative to the location.
+	Path string `json:"path"`
+	// Branch is the branch the work landed on, as workspace/<id>/<branch>.
+	Branch string `json:"branch,omitempty"`
+	// Head is the commit the work landed at.
+	Head string `json:"head,omitempty"`
+	// Commits is the number of commits the return carried back.
+	Commits int `json:"commits,omitempty"`
+	// Err is why the repository did not land, and "" when it did.
+	Err string `json:"err,omitempty"`
+	// Retryable says whether Err is worth another Return.
+	Retryable bool `json:"retryable,omitempty"`
+	// Bundle is the host path of the kept bundle after a terminal Err.
+	Bundle string `json:"bundle,omitempty"`
+}
+
+// DiscardList is the files changed outside the repositories, which a
+// return drops.
+type DiscardList struct {
+	// Items are the discards, capped. Total says how many there are.
+	Items []Discard `json:"items,omitempty"`
+	// Total is the number of discards, which Items may not all list.
+	Total int `json:"total,omitempty"`
+	// Bytes is the size of all the discards together.
+	Bytes int64 `json:"bytes,omitempty"`
+}
+
+// Discard is one file, directory or link a return drops.
+type Discard struct {
+	// Path is the discard's path relative to the location.
+	Path string `json:"path"`
+	// Size is the discard's size in bytes.
+	Size int64 `json:"size,omitempty"`
+	// Kind is file, dir, link or deleted.
+	Kind string `json:"kind"`
+}
+
+// ReviewItem is something a person must look at before a return lands: a
+// gitlink, a bare-repository layout, or a hook manager's config.
+type ReviewItem struct {
+	// Path is the item's path relative to the location.
+	Path string `json:"path"`
+	// Reason says why it needs a review.
+	Reason string `json:"reason"`
+}
+
+// PlaceStatus is a place's status: one entry for each repository it holds.
+type PlaceStatus struct {
+	// Repos are the status of each repository.
+	Repos []RepoStatus `json:"repos,omitempty"`
+}
+
+// RepoStatus is one repository's status in a place.
+type RepoStatus struct {
+	// Path is the repository's path relative to the location.
+	Path string `json:"path"`
+	// Head is the repository's current commit.
+	Head string `json:"head,omitempty"`
+	// Branch is the current branch, and "" when detached.
+	Branch string `json:"branch,omitempty"`
+	// Dirty is the number of changed or untracked paths.
+	Dirty int `json:"dirty,omitempty"`
+	// Ahead is the number of commits past the start oid.
+	Ahead int `json:"ahead,omitempty"`
+}
+
+// Swept is what a sweep did with one place it found: the place's ID, the
+// action it took, and the error, if the action failed.
+type Swept struct {
+	// ID is the place's ID.
+	ID string `json:"id"`
+	// Action is what the sweep did, such as removed or kept.
+	Action string `json:"action"`
+	// Err is why the action failed, and "" when it did not.
+	Err string `json:"err,omitempty"`
+}
+
+// Maker makes places over locations on the computer and carries their work
+// back as git objects. The model is offered only Fetch; the other methods
+// belong to the harness. Each method takes a context, and a cancelled
+// context ends the work it started. The design is docs/checkout.md.
+type Maker interface {
+	// Make makes a place over the request's location. It refuses a request
+	// that does not Check.
+	Make(ctx context.Context, req MakeRequest) (Made, error)
+	// Fetch brings files into the place id, as the request asks.
+	Fetch(ctx context.Context, id string, req FetchRequest) (FetchResult, error)
+	// Return carries the place id's work back. It returns the partial
+	// result beside an error, and it can be called again.
+	Return(ctx context.Context, id string) (Returned, error)
+	// Discards lists the files the place id changed outside its
+	// repositories, which a return drops.
+	Discards(ctx context.Context, id string) (DiscardList, error)
+	// Status reports the place id's repositories.
+	Status(ctx context.Context, id string) (PlaceStatus, error)
+	// Abandon ends the place id. It keeps the bundles already saved, and it
+	// returns what was kept beside the place's removal.
+	Abandon(ctx context.Context, id string) (Returned, error)
+	// Sweep finds the places left behind and recovers or removes them. It
+	// reports what it did with each.
+	Sweep(ctx context.Context) ([]Swept, error)
+}

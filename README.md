@@ -637,6 +637,17 @@ image's own environment (`ImageEnv`) is passed in there, not added. The first
 command that exits non-zero ends the job and is named in its result. A
 template that sets mounts, a name, a work directory or a network is refused.
 `TestDockerFetchNoHosts` and `TestDockerFetchHosts` run it on runc.
+`TestDockerEcosystem` runs the ecosystem conformance table on real containers
+for the four shipped languages, go, npm, cargo and uv, with `container` as the
+place and `FetchRunner` as the fetch runner: `AGENTWORKSPACE_ECOSYSTEM_IMAGE=<image>
+go test -tags docker ./container/ -run DockerEcosystem -timeout 60m`. It skips
+when the variable is unset. The image must already be on the docker host and
+hold go, node and npm, cargo and rustup, uv, and a uv-managed python under
+`UV_PYTHON_INSTALL_DIR`, which the test copies out as uv's warm interpreters;
+`AGENTWORKSPACE_ECOSYSTEM_RUNTIME` names the runtime (runsc when docker lists
+it, else runc). Each language's project is in `testdata/ecosystems`; its warm
+caches are what a fetch of one dependency brings, from a fetch run first, so
+the fetch needs that language's hosts reachable from this machine.
 
 ## Planned
 

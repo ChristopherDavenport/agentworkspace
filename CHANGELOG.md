@@ -168,6 +168,7 @@ versions may break the API.
   `Config`, with the job's input and staging mounted read-write at
   `/fetch/input` and `/fetch/staging`, no network for a job with no hosts, and
   an allow network through the template's `Proxy` for one with hosts.
+- Added: `TestDockerEcosystem` runs the ecosystem conformance table on real containers for go, npm, cargo and uv under `-tags docker`, with `AGENTWORKSPACE_ECOSYSTEM_IMAGE` naming the image (it skips when unset).
 
 ## v0.0.15 - 2026-12-11
 

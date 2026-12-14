@@ -307,3 +307,217 @@ func cleanupGitDir(ctx context.Context, g *Git, work, dst, pinned string) error 
 	}
 	return errors.Join(errs...)
 }
+
+// AddPlaceWorktree adds the git directory of the person's linked worktree at
+// wtPath, whose .git file gitFileContent is (what the plan read), to pg: the
+// directory dst/worktrees/<name>, with the worktree's HEAD as the person's
+// records it, commondir "../..", gitdir pointing at the worktree's .git file,
+// and an index read from that HEAD. A branch HEAD names is set in dst to the
+// person's commit, since the place's refs are the person's shared ones. The
+// commit is pinned under the worktree's own pin key in the person's
+// repository. It returns the .git file to mount over wtPath: "gitdir:" the
+// place path of the worktree's directory, which is pg.PlaceDir/worktrees/<name>.
+// Nothing runs in the worktree or in dst that the place could write: host git
+// reads the person's repository and writes dst before the place starts. On
+// error the worktree's directory and pin are removed; refs it set in dst stay,
+// so a caller discards the place's git directory when this fails.
+func AddPlaceWorktree(ctx context.Context, g *Git, pg PlaceGitDir, wtPath, name, gitFileContent string) (generated string, err error) {
+	if err := checkID(pg.ID); err != nil {
+		return "", err
+	}
+	if err := checkElement("the worktree's name", name); err != nil {
+		return "", err
+	}
+	wt, err := filepath.Abs(wtPath)
+	if err != nil {
+		return "", err
+	}
+	if err := sameGitFile(filepath.Join(wt, ".git"), gitFileContent); err != nil {
+		return "", err
+	}
+	want := filepath.Join(pg.Person, ".git", "worktrees", name)
+	target, err := gitFileTarget(gitFileContent, wt)
+	if err != nil {
+		return "", err
+	}
+	if target != want || !rwIsDir(want) {
+		return "", fmt.Errorf("checkout: the .git file of %s does not name the person's worktree directory %s", wt, want)
+	}
+	wd := filepath.Join(pg.Dir, "worktrees", name)
+	if _, err := os.Lstat(wd); err == nil {
+		return "", fmt.Errorf("checkout: %s already exists", wd)
+	}
+
+	// What the worktree's HEAD names, in the person's repository.
+	head, err := os.ReadFile(filepath.Join(want, "HEAD"))
+	if err != nil {
+		return "", err
+	}
+	headText := strings.TrimSpace(string(head))
+	ref := ""
+	var named string
+	switch {
+	case strings.HasPrefix(headText, "ref: refs/heads/"):
+		ref = strings.TrimPrefix(headText, "ref: ")
+		named = ref
+	case isOID(headText):
+		named = headText
+	default:
+		return "", fmt.Errorf("checkout: the HEAD of %s is neither a branch nor a commit", wt)
+	}
+	oid, err := gitText(ctx, g, pg.Person, "rev-parse", "-q", "--verify", named+"^{commit}")
+	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return "", cerr
+		}
+		return "", fmt.Errorf("checkout: %s has no commit yet", wt)
+	}
+
+	if err := os.MkdirAll(filepath.Join(pg.Dir, "worktrees"), 0o700); err != nil {
+		return "", err
+	}
+	if err := os.Mkdir(wd, 0o700); err != nil {
+		return "", err
+	}
+	pin := ""
+	defer func() {
+		if err == nil {
+			return
+		}
+		errs := []error{err}
+		if rerr := os.RemoveAll(wd); rerr != nil {
+			errs = append(errs, rerr)
+		}
+		if pin != "" {
+			if _, uerr := gitText(context.WithoutCancel(ctx), g, pg.Person, "update-ref", "-d", pin); uerr != nil {
+				errs = append(errs, uerr)
+			}
+		}
+		generated, err = "", errors.Join(errs...)
+	}()
+
+	if ref != "" {
+		if _, err := gitText(ctx, g, pg.Person, "--git-dir="+pg.Dir, "update-ref", ref, oid); err != nil {
+			return "", err
+		}
+	}
+	files := map[string]string{
+		"HEAD":      headText + "\n",
+		"commondir": "../..\n",
+		"gitdir":    wt + "/.git\n",
+	}
+	for f, content := range files {
+		if err := os.WriteFile(filepath.Join(wd, f), []byte(content), 0o600); err != nil {
+			return "", err
+		}
+	}
+	if _, err := gitText(ctx, g, pg.Person, "--git-dir="+wd, "--work-tree="+wt, "read-tree", "HEAD"); err != nil {
+		return "", err
+	}
+	p := pinRefs(pg.ID, filepath.Join(pg.Dir, "worktrees", "worktree-"+name))[0]
+	if _, err := gitText(ctx, g, pg.Person, "update-ref", p, oid); err != nil {
+		return "", err
+	}
+	pin = p
+	return "gitdir: " + filepath.Join(pg.PlaceDir, "worktrees", name) + "\n", nil
+}
+
+// AddPlaceModule adds the git directory of the checked-out submodule at
+// subPath (a slash path under the person's tree) to pg, as BuildPlaceGitDir
+// builds the person's own: dst/modules/<name> holds its HEAD, index, config
+// and excludes, its objects are borrowed from the person's
+// .git/modules/<name>, and its start commit is pinned in that repository. The
+// submodule's .git file must name the person's .git/modules/<name>. It returns
+// the .git file to mount over the submodule's own .git: "gitdir:" the place
+// path of that directory, pg.PlaceDir/modules/<name>. Like AddPlaceWorktree,
+// it runs before the place starts, and on error removes what it made.
+func AddPlaceModule(ctx context.Context, g *Git, pg PlaceGitDir, subPath, moduleName string) (generated string, err error) {
+	if err := checkID(pg.ID); err != nil {
+		return "", err
+	}
+	if err := checkElement("the module's name", moduleName); err != nil {
+		return "", err
+	}
+	if subPath == "." || !filepath.IsLocal(subPath) || filepath.Clean(subPath) != subPath {
+		return "", fmt.Errorf("checkout: %q is not a submodule path under the tree", subPath)
+	}
+	sub := filepath.Join(pg.Person, filepath.FromSlash(subPath))
+	dotGit := filepath.Join(sub, ".git")
+	fi, err := os.Lstat(dotGit)
+	if err != nil || !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("checkout: the submodule at %s is not checked out: it has no .git file", subPath)
+	}
+	content, err := readCapped(dotGit, maxGitFile+1)
+	if err != nil {
+		return "", err
+	}
+	modDir := filepath.Join(pg.Person, ".git", "modules", moduleName)
+	target, err := gitFileTarget(content, sub)
+	if err != nil {
+		return "", err
+	}
+	if target != modDir || !rwIsDir(modDir) {
+		return "", fmt.Errorf("checkout: the .git file of %s does not name the person's module directory %s", subPath, modDir)
+	}
+	common, err := gitText(ctx, g, sub, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return "", err
+	}
+	realCommon, cerr := filepath.EvalSymlinks(common)
+	realMod, merr := filepath.EvalSymlinks(modDir)
+	if cerr != nil || merr != nil || realCommon != realMod {
+		return "", fmt.Errorf("checkout: the git directory of %s is not %s", subPath, modDir)
+	}
+
+	dst := filepath.Join(pg.Dir, "modules", moduleName)
+	if _, err := os.Lstat(dst); err == nil {
+		return "", fmt.Errorf("checkout: %s already exists", dst)
+	}
+	if err := os.MkdirAll(dst, 0o700); err != nil {
+		return "", err
+	}
+	placeDir := filepath.Join(pg.PlaceDir, "modules", moduleName)
+	if _, err := buildGitDir(ctx, g, sub, dst, placeDir, pg.ID); err != nil {
+		return "", errors.Join(err, os.RemoveAll(dst))
+	}
+	return "gitdir: " + placeDir + "\n", nil
+}
+
+// checkElement refuses a name that is not one path element: empty, "." or
+// "..", or one with a slash. kind names it in the error.
+func checkElement(kind, name string) error {
+	if name == "" || name == "." || name == ".." || filepath.Base(name) != name {
+		return fmt.Errorf("checkout: %s %q is not one name", kind, name)
+	}
+	return nil
+}
+
+// gitFileTarget is the directory a .git file's "gitdir:" line names. A
+// relative path is resolved from base, the directory that holds the file.
+func gitFileTarget(content, base string) (string, error) {
+	line, ok := strings.CutPrefix(strings.TrimSpace(content), "gitdir: ")
+	if !ok || line == "" {
+		return "", errors.New("checkout: a .git file does not begin with \"gitdir: \"")
+	}
+	if !filepath.IsAbs(line) {
+		line = filepath.Join(base, line)
+	}
+	return filepath.Clean(line), nil
+}
+
+// sameGitFile is nil when path is a regular .git file of at most maxGitFile
+// bytes whose content is content: the file the plan read, still in place.
+func sameGitFile(path, content string) error {
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() {
+		return fmt.Errorf("checkout: %s is not a .git file", path)
+	}
+	disk, err := readCapped(path, maxGitFile+1)
+	if err != nil {
+		return err
+	}
+	if disk != content {
+		return fmt.Errorf("checkout: the .git file %s changed since the plan read it", path)
+	}
+	return nil
+}

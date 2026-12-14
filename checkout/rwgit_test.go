@@ -231,3 +231,115 @@ func TestBuildPlaceGitDirRefusesWhatItCannotCover(t *testing.T) {
 		t.Errorf("the refused destination lost its content: %v", err)
 	}
 }
+
+func TestAddPlaceWorktree(t *testing.T) {
+	g := rwGit(t)
+	ctx := context.Background()
+	person := filepath.Join(t.TempDir(), "person")
+	newRepo(t, g, person)
+	commit(t, g, person, "more", "y")
+	wt := filepath.Join(person, "wt")
+	gitRun(t, g, person, "worktree", "add", "--quiet", "-b", "wt", wt)
+	wtHead := gitRun(t, g, wt, "rev-parse", "HEAD")
+
+	dst := emptyPlaceDir(t)
+	pg, err := BuildPlaceGitDir(ctx, g, person, dst, "p5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	generated, err := AddPlaceWorktree(ctx, g, pg, wt, "wt", fileText(t, filepath.Join(wt, ".git")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "gitdir: " + filepath.Join(person, ".git", "worktrees", "wt") + "\n"; generated != want {
+		t.Errorf("generated .git = %q, want %q", generated, want)
+	}
+	wd := filepath.Join(dst, "worktrees", "wt")
+	for file, want := range map[string]string{
+		"HEAD":      "ref: refs/heads/wt\n",
+		"commondir": "../..\n",
+		"gitdir":    filepath.Join(wt, ".git") + "\n",
+	} {
+		if got := fileText(t, filepath.Join(wd, file)); got != want {
+			t.Errorf("%s = %q, want %q", file, got, want)
+		}
+	}
+
+	// The worktree's status through the place's directory: its change shows,
+	// and its commondir resolves to the place's git directory.
+	writeFile(t, filepath.Join(wt, "README"), "changed")
+	if status := gitRun(t, g, wt, "--git-dir="+wd, "--work-tree="+wt, "status", "--porcelain"); !strings.Contains(status, "M README") {
+		t.Errorf("status of the worktree = %q", status)
+	}
+	common := gitRun(t, g, wt, "--git-dir="+wd, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if realPath(t, common) != realPath(t, dst) {
+		t.Errorf("the worktree's common directory is %s, want %s", common, dst)
+	}
+	// The worktree's commit is pinned under its own key.
+	if got := gitRun(t, g, person, "rev-parse", pinRefs("p5", filepath.Join(dst, "worktrees", "worktree-wt"))[0]); got != wtHead {
+		t.Errorf("the worktree's pin is %s, want %s", got, wtHead)
+	}
+
+	// A .git file that is not the one on disk, or names another directory, is
+	// refused and leaves nothing behind.
+	if _, err := AddPlaceWorktree(ctx, g, pg, wt, "other", "gitdir: /elsewhere\n"); err == nil {
+		t.Error("a .git file that is not on disk was accepted")
+	}
+	if _, err := os.Lstat(filepath.Join(dst, "worktrees", "other")); err == nil {
+		t.Error("a refused worktree left its directory")
+	}
+}
+
+func TestAddPlaceModule(t *testing.T) {
+	g := rwGit(t)
+	ctx := context.Background()
+	sub := upstream(t, g)
+	person := filepath.Join(t.TempDir(), "person")
+	newRepo(t, g, person)
+	gitRun(t, g, person, "-c", "protocol.file.allow=always", "submodule", "add", "--quiet", sub, "sub")
+	subDir := filepath.Join(person, "sub")
+	subHead := gitRun(t, g, subDir, "rev-parse", "HEAD")
+
+	dst := emptyPlaceDir(t)
+	pg, err := BuildPlaceGitDir(ctx, g, person, dst, "p6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	generated, err := AddPlaceModule(ctx, g, pg, "sub", "sub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	modPlace := filepath.Join(person, ".git", "modules", "sub")
+	if want := "gitdir: " + modPlace + "\n"; generated != want {
+		t.Errorf("generated .git = %q, want %q", generated, want)
+	}
+	md := filepath.Join(dst, "modules", "sub")
+	if got := fileText(t, filepath.Join(md, "HEAD")); got != "ref: refs/heads/main\n" {
+		t.Errorf("the module's HEAD = %q", got)
+	}
+
+	// The submodule's change shows through its own place directory, and its
+	// history comes through the alternates to the person's module objects.
+	writeFile(t, filepath.Join(subDir, "README"), "changed")
+	args := []string{"--git-dir=" + md, "--work-tree=" + subDir}
+	if status := gitRun(t, g, subDir, append(args, "status", "--porcelain")...); !strings.Contains(status, "M README") {
+		t.Errorf("status of the submodule = %q", status)
+	}
+	if log := gitRun(t, g, subDir, append(args, "log", "--format=%s")...); !strings.Contains(log, "add more") {
+		t.Errorf("log of the submodule = %q", log)
+	}
+	// Its start commit is pinned in its own repository.
+	if got := gitRun(t, g, subDir, "rev-parse", pinRefs("p6", md)[0]); got != subHead {
+		t.Errorf("the module's pin is %s, want %s", got, subHead)
+	}
+
+	// Not a submodule, and a path out of the tree: refused.
+	for _, bad := range []string{"README", "../person", "nothere"} {
+		if _, err := AddPlaceModule(ctx, g, pg, bad, "sub"); err == nil {
+			t.Errorf("AddPlaceModule(%q) was accepted", bad)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(dst, "modules", "nothere")); err == nil {
+		t.Error("a refused module left its directory")
+	}
+}

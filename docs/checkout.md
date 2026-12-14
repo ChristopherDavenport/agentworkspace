@@ -454,10 +454,30 @@ the new directory only.
   uniquely, as `CloneDirName` does for clones.
 - An error leaves `dst` empty and deletes the pin.
 
+**Linked worktrees and submodules (`AddPlaceWorktree`, `AddPlaceModule`).**
+Both add to a `PlaceGitDir` before the place starts, and each returns the
+generated `.git` file that RW2b mounts over the worktree's or submodule's
+own `.git`. The file names the place path, so it resolves once the place's
+git directory is mounted.
+- A linked worktree: `dst/worktrees/<name>` holds `HEAD` (the person's
+  worktree HEAD, read from the person's `.git/worktrees/<name>`), `commondir`
+  (`../..`), `gitdir` (the worktree's `.git` file) and an index read from
+  that HEAD. The worktree's branch is set in `dst`, since the refs are shared.
+  Its commit is pinned under the key `worktree-<name>`. The `.git` file must
+  match the one on disk, and must name the person's worktree directory.
+- A submodule: `dst/modules/<name>` is the same git directory as the
+  person's own, built over the submodule's working tree and its
+  `.git/modules/<name>` objects. Its pin is in its own repository. The `.git`
+  file must name `.git/modules/<name>`.
+- Each refuses before it writes anything it cannot undo; an error removes its
+  directory and pin.
+
 *Open, found while building it:* the person's object directory sits under
 the person's `.git`, which the place's git directory covers. Mounted
 read-only at its host path, it would shadow `dst/objects`, so the place's
 new commits could not be written. The alternates need the place's own paths
 (`ObjectsMount` slots, as `Clone`'s step 8 sets them, with host paths only
 for the host's runs, as `WithHostObjects` does) before RW2b mounts anything.
-The same holds for a submodule's objects under `.git/modules`.
+The same holds for a submodule's objects under `.git/modules`, which
+`AddPlaceModule` does not return: RW2b needs its object directories, and the
+signature gives no place for them yet.

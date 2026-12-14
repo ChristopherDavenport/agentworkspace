@@ -3,7 +3,7 @@
 This note is the design of the root `Maker` contract and of the `checkout`
 package, which implements it over `container`. Like `container`, `checkout`
 uses the standard library alone (it runs the git and docker command lines), so
-it is a package of the root module, released with it, not a nested module. It was settled in two review
+it is a package of the root module, released with it, not a nested module. It was settled in four review
 rounds. The workspace offering plan (dax `docs/plans/proposals/workspace-offering.md`,
 sections on checkout and the Maker) is its source.
 
@@ -12,7 +12,7 @@ sections on checkout and the Maker) is its source.
 A person points at a location: one repository, or a folder holding several
 (such as a workspace of sibling repositories). `Make` builds a place that
 holds clones of the repositories and an overlay of everything else, runs it in
-a container with no network, and returns what the place is. The agent works
+a container (with no network by default), and returns what the place is. The agent works
 inside it, and may commit as often as it likes. `Return` carries the work back
 as git objects only: each repository is packed into a bundle inside the
 container, and the host checks the bundle's objects before any of them reach
@@ -96,6 +96,7 @@ type ReturnedRepo struct {
     Err                string // "" when it landed
     Retryable          bool   // Err is worth another Return
     Bundle             string // host path of the kept bundle after a terminal Err
+    Clone              string // host path of the kept clone, when its commit or pack failed
 }
 type DiscardList struct {
     Items []Discard // capped
@@ -213,8 +214,10 @@ identity and `safe.directory` come from there), and sets:
    (`.husky/`, `lefthook.yml`, `.pre-commit-config.yaml`) go to `Review`.
 5. Pins and overlays are removed only after every repository has landed or
    ended terminally. A terminal repository with a bundle keeps the bundle and
-   its pins (gc would otherwise drop its prerequisites); one with no bundle
-   (its commit or pack failed) keeps its clone and overlays too. `Abandon`
+   its pins (gc would otherwise drop its prerequisites); one whose commit or
+   pack failed keeps its clone and overlays too, whether or not a bundle of
+   its earlier commits was made (test: a failed commit after agent commits
+   keeps the clone). `Abandon`
    keeps the same. `Return` returns the partial result beside an error and
    can be called again. `Abandon` ends a place whose repositories keep failing.
 

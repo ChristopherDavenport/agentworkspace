@@ -3,7 +3,6 @@ package container
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -27,11 +27,16 @@ import (
 var ErrLocked = errors.New("container: the lock is held")
 
 // OwnerLabel is the label every container this package makes carries with its
-// owner: the first 16 hex characters of the SHA-256 of the host's name, a NUL
-// byte and the absolute lock directory. List, Remove and Sweep act only on
-// the containers whose owner is the one their lock directory gives, so two
-// hosts, or two lock directories, never touch each other's containers.
+// owner: the owner ID the lock directory keeps (see ownerOf). List, Remove and
+// Sweep act only on the containers whose owner is the one their lock directory
+// gives, so two lock directories never touch each other's containers.
 const OwnerLabel = "io.github.christopherdavenport.agentworkspace.container.owner"
+
+// ownerFile is the file in a lock directory that holds its owner ID.
+const ownerFile = "owner"
+
+// ownerIDPattern is an owner ID: 16 lowercase hex digits.
+var ownerIDPattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
 
 // runPrefix starts the name of every one-shot run's container.
 const runPrefix = "agentworkspace-run-"
@@ -106,18 +111,52 @@ func (o options) scope() (dir, owner string, err error) {
 }
 
 // ownerOf is the owner label of the containers made with the lock directory
-// dir on this host.
+// dir. The owner is a random ID, made the first time and kept in the
+// directory's owner file, so it does not depend on the host's name: a renamed
+// machine keeps its containers. The directory is made when it is missing. A
+// file that is not an owner ID is an error, not overwritten.
 func ownerOf(dir string) (string, error) {
-	host, err := os.Hostname()
-	if err != nil {
-		return "", fmt.Errorf("container: owner: %w", err)
-	}
-	abs, err := filepath.Abs(dir)
-	if err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", fmt.Errorf("container: lock directory: %w", err)
 	}
-	sum := sha256.Sum256([]byte(host + "\x00" + abs))
-	return hex.EncodeToString(sum[:])[:16], nil
+	file := filepath.Join(dir, ownerFile)
+	f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	switch {
+	case err == nil:
+		id, err := newOwnerID()
+		if err == nil {
+			_, err = f.WriteString(id + "\n")
+		}
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			os.Remove(file)
+			return "", fmt.Errorf("container: owner file: %w", err)
+		}
+		return id, nil
+	case errors.Is(err, fs.ErrExist):
+		b, err := os.ReadFile(file)
+		if err != nil {
+			return "", fmt.Errorf("container: owner file: %w", err)
+		}
+		id := strings.TrimSpace(string(b))
+		if !ownerIDPattern.MatchString(id) {
+			return "", fmt.Errorf("container: owner file %s does not hold an owner ID of 16 lowercase hex digits", file)
+		}
+		return id, nil
+	default:
+		return "", fmt.Errorf("container: owner file: %w", err)
+	}
+}
+
+// newOwnerID is a random owner ID: 16 lowercase hex digits.
+func newOwnerID() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("container: owner ID: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
 }
 
 // withOwner is a copy of labels with the owner label set to owner. A caller
@@ -151,10 +190,36 @@ type Container struct {
 	docker Docker
 	id     string
 	image  string // the content id of the image the container runs
+	host   string // the remote docker endpoint's host name, or ""
 
 	mu     sync.Mutex
 	lock   *os.File // nil once released
 	closed bool
+}
+
+// dockerEndpoint is the docker endpoint the CLI uses, as docker context inspect
+// reports it: DOCKER_HOST's when that is set, the current context's otherwise.
+func dockerEndpoint(ctx context.Context, d Docker) (string, error) {
+	out, err := dockerOutput(ctx, d, []string{"context", "inspect", "--format", "{{.Endpoints.docker.Host}}"}, nil)
+	if err != nil {
+		return "", fmt.Errorf("container: the docker endpoint: %w", err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// checkEndpoint refuses a configuration with a bind mount when the endpoint is
+// not this machine's socket: a bind's source is checked on this machine, and a
+// remote docker would mount its own paths. Volumes are fine on any endpoint.
+func checkEndpoint(cfg Config, endpoint string) error {
+	if strings.HasPrefix(endpoint, "unix://") || strings.HasPrefix(endpoint, "npipe://") {
+		return nil
+	}
+	for _, m := range cfg.Mounts {
+		if !m.Volume {
+			return errors.New("container: bind sources are checked on this machine, and a remote docker would mount its own paths; use volumes, or a local docker")
+		}
+	}
+	return nil
 }
 
 // New makes the container cfg describes and waits until it runs. It takes the
@@ -162,10 +227,11 @@ type Container struct {
 // holds it. It refuses a container of the name that this package did not make,
 // one another owner made, and one this owner made (remove that with Remove
 // first). It refuses a name that starts with the prefix one-shot runs are
-// given, which is reserved for them. Every container New makes carries
-// OwnerLabel. A container New makes is removed again when it does not start,
-// and only when this owner made it. The lock is released by Close, or when
-// New fails.
+// given, which is reserved for them. It reads the docker endpoint once, and
+// refuses a bind mount when the endpoint is remote (see checkEndpoint). Every
+// container New makes carries OwnerLabel. A container New makes is removed
+// again when it does not start, and only when this owner made it. The lock is
+// released by Close, or when New fails.
 func New(ctx context.Context, cfg Config, opts ...Option) (*Container, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -178,6 +244,13 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Container, error) {
 	if err != nil {
 		return nil, err
 	}
+	endpoint, err := dockerEndpoint(ctx, o.docker)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEndpoint(cfg, endpoint); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("container: lock directory: %w", err)
 	}
@@ -188,7 +261,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Container, error) {
 		}
 		return nil, fmt.Errorf("container: lock %q: %w", cfg.Name, err)
 	}
-	c := &Container{cfg: cfg.clone(), docker: o.docker, lock: f}
+	c := &Container{cfg: cfg.clone(), docker: o.docker, lock: f, host: dockerHostName(endpoint)}
 	if err := c.start(ctx, owner); err != nil {
 		c.release()
 		return nil, err
@@ -253,20 +326,20 @@ func (c *Container) start(ctx context.Context, owner string) error {
 // Descriptor says what the session records of the container: kind
 // container, ref the content id of the image it runs, instance the
 // container's id, new with every New, root its WorkDir, and host the docker
-// host when DOCKER_HOST names one that is not a local socket (its host name
-// alone, never its user or path).
+// endpoint's host name when the endpoint New read is a remote one (its host
+// name alone, never its user or path).
 func (c *Container) Descriptor() workspace.Descriptor {
 	return workspace.Descriptor{
 		Kind:     workspace.KindContainer,
 		Ref:      c.image,
 		Instance: c.id,
 		Root:     c.cfg.WorkDir,
-		Host:     dockerHostName(os.Getenv("DOCKER_HOST")),
+		Host:     c.host,
 	}
 }
 
-// dockerHostName is the host name of a DOCKER_HOST that names a remote
-// docker (tcp, ssh, http, https), or "" for a local socket or none.
+// dockerHostName is the host name of a docker endpoint that is remote (tcp,
+// ssh, http, https), or "" for a local socket or none.
 func dockerHostName(v string) string {
 	u, err := url.Parse(v)
 	if err != nil || u.Scheme == "" || u.Scheme == "unix" || u.Scheme == "npipe" {
@@ -464,6 +537,13 @@ func RunStream(ctx context.Context, cfg Config, argv []string, stdin io.Reader, 
 	cfg.Labels = labels
 	oneShot, err := cfg.OneShotArgs(argv)
 	if err != nil {
+		return -1, err
+	}
+	endpoint, err := dockerEndpoint(ctx, o.docker)
+	if err != nil {
+		return -1, err
+	}
+	if err := checkEndpoint(cfg, endpoint); err != nil {
 		return -1, err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {

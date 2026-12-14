@@ -147,8 +147,8 @@ func TestDockerRunCancelRemovesTheContainer(t *testing.T) {
 	if left := strings.TrimSpace(string(out)); left != "" {
 		t.Errorf("containers left after the cancelled run: %s", left)
 	}
-	if entries, _ := os.ReadDir(lockDir); len(entries) != 0 {
-		t.Errorf("lock files left after the cancelled run: %v", entries)
+	if names := lockFiles(t, lockDir); len(names) != 0 {
+		t.Errorf("lock files left after the cancelled run: %v", names)
 	}
 }
 

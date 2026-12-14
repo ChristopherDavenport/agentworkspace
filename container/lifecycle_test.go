@@ -2,13 +2,13 @@ package container
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -50,7 +50,8 @@ type reply struct {
 
 // fakeDocker records the docker calls it is given and answers them from its
 // rules, the first whose prefix matches. A call no rule matches answers
-// nothing, with exit 0 and no error.
+// nothing, with exit 0 and no error, except docker context inspect, which
+// answers this machine's socket: the endpoint a fake is assumed to have.
 type fakeDocker struct {
 	mu    sync.Mutex
 	rules []*rule
@@ -71,10 +72,12 @@ func (f *fakeDocker) Run(ctx context.Context, args []string, stdin io.Reader, st
 	var out, errOut string
 	var err error
 	var block bool
+	matched := false
 	for _, r := range f.rules {
 		if !strings.HasPrefix(joined, r.prefix) {
 			continue
 		}
+		matched = true
 		if len(r.replies) > 0 {
 			rp := r.replies[min(r.seen, len(r.replies)-1)]
 			out, errOut, err = rp.out, rp.stderr, rp.err
@@ -96,6 +99,9 @@ func (f *fakeDocker) Run(ctx context.Context, args []string, stdin io.Reader, st
 			r.ctxErr <- ctx.Err()
 		}
 		break
+	}
+	if !matched && strings.HasPrefix(joined, "context inspect") {
+		out = unixEndpoint + "\n"
 	}
 	f.mu.Unlock()
 	if block {
@@ -181,10 +187,22 @@ func testConfig() Config {
 	return c
 }
 
-// startRules are the answers to a New that makes a container and sees it run
-// at its second poll.
-func startRules() []*rule {
+// unixEndpoint is the docker endpoint the fakes report: this machine's socket.
+const unixEndpoint = "unix:///var/run/docker.sock"
+
+// endpointRule answers docker context inspect with endpoint.
+func endpointRule(endpoint string) *rule {
+	return &rule{prefix: "context inspect", outs: []string{endpoint + "\n"}}
+}
+
+// startRules are the answers to a New that makes a container on this machine's
+// socket and sees it run at its second poll.
+func startRules() []*rule { return startRulesAt(unixEndpoint) }
+
+// startRulesAt is startRules with the docker endpoint given.
+func startRulesAt(endpoint string) []*rule {
 	return []*rule{
+		endpointRule(endpoint),
 		{prefix: "ps -a --no-trunc --filter name=", outs: []string{""}},
 		{prefix: "run -d", outs: []string{"abc123\n"}},
 		{prefix: "inspect -f", outs: []string{"false created", "true running"}},
@@ -206,17 +224,15 @@ func TestNewMakesAndWaits(t *testing.T) {
 	if c.ID() != "abc123" || c.Name() != "aw-test" {
 		t.Fatalf("ID %q, Name %q", c.ID(), c.Name())
 	}
-	t.Setenv("DOCKER_HOST", "ssh://me@build.example:22")
-	want := workspace.Descriptor{Kind: workspace.KindContainer, Ref: testImageID, Instance: "abc123", Root: testConfig().WorkDir, Host: "build.example"}
+	want := workspace.Descriptor{Kind: workspace.KindContainer, Ref: testImageID, Instance: "abc123", Root: testConfig().WorkDir}
 	if d := c.Descriptor(); d != want {
 		t.Fatalf("Descriptor() = %+v, want %+v", d, want)
 	}
-	t.Setenv("DOCKER_HOST", "unix:///var/run/docker.sock")
-	if d := c.Descriptor(); d.Host != "" {
-		t.Fatalf("a local socket gave host %q", d.Host)
-	}
 	if n := len(f.callsWith("inspect -f")); n != 2 {
 		t.Fatalf("waited with %d inspections, want 2", n)
+	}
+	if n := len(f.callsWith("context inspect")); n != 1 {
+		t.Fatalf("New read the docker endpoint %d times, want once", n)
 	}
 	owner, err := ownerOf(dir)
 	if err != nil {
@@ -270,6 +286,7 @@ func TestNewRefusesAHeldLock(t *testing.T) {
 func TestNewRefusesAContainerItDidNotMake(t *testing.T) {
 	fastPolls(t)
 	f := &fakeDocker{rules: []*rule{
+		endpointRule(unixEndpoint),
 		{prefix: "ps -a --no-trunc --filter name=", outs: []string{"aw-test\tid9\trunning\t\t\n"}},
 	}}
 	dir, opts := testOpts(t, f)
@@ -304,6 +321,7 @@ func TestNewRefusesAnExistingContainer(t *testing.T) {
 				owner, _ = ownerOf(dir)
 			}
 			f.rules = []*rule{
+				endpointRule(unixEndpoint),
 				{prefix: "ps -a --no-trunc --filter name=", outs: []string{"aw-test\tid9\trunning\t1\t" + owner + "\n"}},
 			}
 			_, err := New(context.Background(), testConfig(), opts...)
@@ -378,6 +396,7 @@ func TestNewRemovesAFailedStart(t *testing.T) {
 				row = "aw-test\tid9\trunning\t1\tfeedfacefeedface\n"
 			}
 			f.rules = []*rule{
+				endpointRule(unixEndpoint),
 				{prefix: "ps -a --no-trunc --filter name=", replies: []reply{{}, {out: row}}},
 				{prefix: "run -d", err: exitStatus(125), stderr: tt.stderr},
 			}
@@ -437,6 +456,97 @@ func TestDockerOutputKeepsTheLastLines(t *testing.T) {
 	}
 }
 
+// TestDescriptorHostFromTheEndpoint: the descriptor's host is the name of the
+// endpoint docker reports, not DOCKER_HOST, which is set here to another host
+// to show it is not read.
+func TestDescriptorHostFromTheEndpoint(t *testing.T) {
+	fastPolls(t)
+	tests := []struct {
+		name     string
+		endpoint string
+		host     string
+	}{
+		{"a local socket", unixEndpoint, ""},
+		{"an ssh endpoint", "ssh://me@build.example:22", "build.example"},
+		{"a tcp endpoint", "tcp://10.0.0.5:2376", "10.0.0.5"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("DOCKER_HOST", "ssh://other@elsewhere.example")
+			f := &fakeDocker{rules: startRulesAt(tt.endpoint)}
+			_, opts := testOpts(t, f)
+			cfg := testConfig()
+			// Volumes alone: a remote endpoint refuses binds.
+			cfg.Mounts = []Mount{{Source: "gocache", Target: "/home/box/.cache", Volume: true}}
+			c, err := New(context.Background(), cfg, opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close(context.Background())
+			if got := c.Descriptor().Host; got != tt.host {
+				t.Fatalf("Descriptor().Host = %q, want %q", got, tt.host)
+			}
+		})
+	}
+}
+
+// TestRemoteEndpointRefusesBinds: a bind source is checked on this machine, so
+// a configuration with a bind is refused on a remote endpoint, before anything
+// is run or locked; volumes are fine there.
+func TestRemoteEndpointRefusesBinds(t *testing.T) {
+	fastPolls(t)
+	tests := []struct {
+		name     string
+		endpoint string
+		volumes  bool // the configuration mounts a volume alone, no bind
+		refused  bool
+	}{
+		{"a local socket with binds", unixEndpoint, false, false},
+		{"a tcp endpoint with binds", "tcp://10.0.0.5:2376", false, true},
+		{"an ssh endpoint with binds", "ssh://me@build.example", false, true},
+		{"a tcp endpoint with volumes alone", "tcp://10.0.0.5:2376", true, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := typical()
+			if tt.volumes {
+				cfg.Mounts = []Mount{{Source: "gocache", Target: "/home/box/.cache", Volume: true}}
+			}
+			f := &fakeDocker{rules: startRulesAt(tt.endpoint)}
+			dir, opts := testOpts(t, f)
+			c, err := New(context.Background(), cfg, opts...)
+			if !tt.refused {
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				c.Close(context.Background())
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "bind sources are checked on this machine") {
+				t.Fatalf("New = %v, want the binds refused", err)
+			}
+			if got := f.callsWith("run"); len(got) != 0 {
+				t.Fatalf("ran %q beside the refusal", got)
+			}
+			if names := lockFiles(t, dir); len(names) != 0 {
+				t.Fatalf("a refused New made lock files: %v", names)
+			}
+		})
+	}
+}
+
+func TestRunRefusesBindsOnARemoteDocker(t *testing.T) {
+	f := &fakeDocker{rules: []*rule{endpointRule("tcp://10.0.0.5:2376")}}
+	_, opts := testOpts(t, f)
+	_, _, exit, err := Run(context.Background(), typical(), []string{"true"}, nil, opts...)
+	if err == nil || !strings.Contains(err.Error(), "bind sources are checked on this machine") || exit != -1 {
+		t.Fatalf("Run = exit %d, err %v; want -1 and the binds refused", exit, err)
+	}
+	if got := f.callsWith("run"); len(got) != 0 {
+		t.Fatalf("ran %q beside the refusal", got)
+	}
+}
+
 func TestNewRefusesARunName(t *testing.T) {
 	fastPolls(t)
 	tests := []struct {
@@ -459,8 +569,8 @@ func TestNewRefusesARunName(t *testing.T) {
 			if len(f.calls) != 0 {
 				t.Fatalf("docker was called for a refused name: %q", f.calls)
 			}
-			if entries, _ := os.ReadDir(dir); len(entries) != 0 {
-				t.Fatalf("a refused name left lock files: %v", entries)
+			if names := lockFiles(t, dir); len(names) != 0 {
+				t.Fatalf("a refused name left lock files: %v", names)
 			}
 		})
 	}
@@ -469,6 +579,7 @@ func TestNewRefusesARunName(t *testing.T) {
 func TestNewRemovesAContainerThatStopsOnStart(t *testing.T) {
 	fastPolls(t)
 	f := &fakeDocker{rules: []*rule{
+		endpointRule(unixEndpoint),
 		{prefix: "ps -a --no-trunc --filter name=", outs: []string{""}},
 		{prefix: "run -d", outs: []string{"abc123\n"}},
 		{prefix: "inspect -f", outs: []string{"false exited"}},
@@ -490,6 +601,7 @@ func TestNewTimesOutWaitingForARun(t *testing.T) {
 	fastPolls(t)
 	startWait = 20 * time.Millisecond
 	f := &fakeDocker{rules: []*rule{
+		endpointRule(unixEndpoint),
 		{prefix: "ps -a --no-trunc --filter name=", outs: []string{""}},
 		{prefix: "run -d", outs: []string{"abc123\n"}},
 		{prefix: "inspect -f", outs: []string{"false created"}},
@@ -506,10 +618,7 @@ func TestNewTimesOutWaitingForARun(t *testing.T) {
 
 func TestOwnerOf(t *testing.T) {
 	a, b := t.TempDir(), t.TempDir()
-	wd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Chdir(a)
 	tests := []struct {
 		name       string
 		dir, other string
@@ -517,7 +626,7 @@ func TestOwnerOf(t *testing.T) {
 	}{
 		{"the same directory", a, a, true},
 		{"another directory", a, b, false},
-		{"a relative name is its absolute path", ".", wd, true},
+		{"a relative name is its absolute path", ".", a, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -529,8 +638,8 @@ func TestOwnerOf(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := hex.DecodeString(x); err != nil || len(x) != 16 {
-				t.Fatalf("owner %q is not 16 hex characters", x)
+			if !ownerIDPattern.MatchString(x) {
+				t.Fatalf("owner %q is not 16 lowercase hex digits", x)
 			}
 			if (x == y) != tt.wantSame {
 				t.Fatalf("owners %q and %q: same = %v, want %v", x, y, x == y, tt.wantSame)
@@ -538,6 +647,72 @@ func TestOwnerOf(t *testing.T) {
 		})
 	}
 }
+
+// TestOwnerFile pins the owner file: made once with a random ID, read back
+// after, and an existing file that holds no owner ID is refused, not
+// overwritten.
+func TestOwnerFile(t *testing.T) {
+	const good = "0123456789abcdef"
+	tests := []struct {
+		name    string
+		content *string // the file's content before ownerOf; nil for no file
+		wantErr bool
+	}{
+		{"no file: one is made", nil, false},
+		{"a file with an owner ID is read", ptr(good + "\n"), false},
+		{"a file with an owner ID and no newline is read", ptr(good), false},
+		{"an empty file", ptr(""), true},
+		{"uppercase hex", ptr("0123456789ABCDEF\n"), true},
+		{"15 digits", ptr("0123456789abcde\n"), true},
+		{"17 digits", ptr("0123456789abcdef0\n"), true},
+		{"a non-hex digit", ptr("0123456789abcdeg\n"), true},
+		{"a second line", ptr(good + "\nx\n"), true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "locks")
+			file := filepath.Join(dir, ownerFile)
+			if tt.content != nil {
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(file, []byte(*tt.content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			id, err := ownerOf(dir)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ownerOf = %q, %v; want an error: %v", id, err, tt.wantErr)
+			}
+			if tt.wantErr {
+				if b, _ := os.ReadFile(file); string(b) != *tt.content {
+					t.Fatalf("the owner file was overwritten: %q", b)
+				}
+				return
+			}
+			if !ownerIDPattern.MatchString(id) {
+				t.Fatalf("owner %q is not 16 lowercase hex digits", id)
+			}
+			if tt.content != nil && id != good {
+				t.Fatalf("owner %q, want the one the file holds, %q", id, good)
+			}
+			b, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.TrimSpace(string(b)) != id {
+				t.Fatalf("the file holds %q, not the owner %q", b, id)
+			}
+			again, err := ownerOf(dir)
+			if err != nil || again != id {
+				t.Fatalf("ownerOf again = %q, %v; want %q kept", again, err, id)
+			}
+		})
+	}
+}
+
+// ptr is a pointer to s, for a table's optional string.
+func ptr(s string) *string { return &s }
 
 func TestExecExitCodes(t *testing.T) {
 	cfg := testConfig()
@@ -654,6 +829,7 @@ func TestRunKillsOnCancel(t *testing.T) {
 	started := make(chan struct{}, 1)
 	removeCtx := make(chan error, 1)
 	f := &fakeDocker{rules: []*rule{
+		endpointRule(unixEndpoint),
 		{prefix: "run --rm", block: true, started: started},
 		{prefix: "rm -f -v agentworkspace-run-", ctxErr: removeCtx},
 	}}
@@ -699,11 +875,14 @@ func TestRunKillsOnCancel(t *testing.T) {
 }
 
 func TestRunReturnsOutputAndExit(t *testing.T) {
-	f := &fakeDocker{rules: []*rule{{prefix: "run --rm", outs: []string{"hi\n"}, err: exitStatus(2)}}}
+	f := &fakeDocker{rules: []*rule{endpointRule(unixEndpoint), {prefix: "run --rm", outs: []string{"hi\n"}, err: exitStatus(2)}}}
 	dir, opts := testOpts(t, f)
 	out, _, exit, err := Run(context.Background(), testConfig(), []string{"echo", "hi"}, nil, opts...)
 	if err != nil || exit != 2 || string(out) != "hi\n" {
 		t.Fatalf("out %q exit %d err %v", out, exit, err)
+	}
+	if n := len(f.callsWith("context inspect")); n != 1 {
+		t.Fatalf("Run read the docker endpoint %d times, want once", n)
 	}
 	runs := f.callsWith("run --rm")
 	if len(runs) != 1 || strings.Contains(runs[0], "aw-test") || !strings.Contains(runs[0], "--name agentworkspace-run-") {
@@ -1012,7 +1191,7 @@ func lockFiles(t *testing.T, dir string) []string {
 
 func TestRunLockFile(t *testing.T) {
 	t.Run("a run that ends on its own with exit 0 leaves no lock file", func(t *testing.T) {
-		f := &fakeDocker{rules: []*rule{{prefix: "run --rm", outs: []string{"hi\n"}}}}
+		f := &fakeDocker{rules: []*rule{endpointRule(unixEndpoint), {prefix: "run --rm", outs: []string{"hi\n"}}}}
 		dir, opts := testOpts(t, f)
 		if _, _, _, err := Run(context.Background(), testConfig(), []string{"echo", "hi"}, nil, opts...); err != nil {
 			t.Fatal(err)
@@ -1025,7 +1204,7 @@ func TestRunLockFile(t *testing.T) {
 		}
 	})
 	t.Run("a run that exits with a code is removed by name, and its lock file goes", func(t *testing.T) {
-		f := &fakeDocker{rules: []*rule{{prefix: "run --rm", err: exitStatus(1)}}}
+		f := &fakeDocker{rules: []*rule{endpointRule(unixEndpoint), {prefix: "run --rm", err: exitStatus(1)}}}
 		dir, opts := testOpts(t, f)
 		_, _, exit, err := Run(context.Background(), testConfig(), []string{"false"}, nil, opts...)
 		if err != nil || exit != 1 {
@@ -1042,6 +1221,7 @@ func TestRunLockFile(t *testing.T) {
 	})
 	t.Run("a run that exits with a code whose container cannot be removed keeps its lock file, free", func(t *testing.T) {
 		f := &fakeDocker{rules: []*rule{
+			endpointRule(unixEndpoint),
 			{prefix: "run --rm", err: exitStatus(1)},
 			{prefix: "rm -f -v agentworkspace-run-", err: errors.New("docker is down")},
 		}}
@@ -1060,6 +1240,7 @@ func TestRunLockFile(t *testing.T) {
 	})
 	t.Run("a cut-short run whose container cannot be removed keeps its lock file, free", func(t *testing.T) {
 		f := &fakeDocker{rules: []*rule{
+			endpointRule(unixEndpoint),
 			{prefix: "run --rm", block: true},
 			{prefix: "rm -f -v agentworkspace-run-", err: errors.New("docker is down")},
 		}}

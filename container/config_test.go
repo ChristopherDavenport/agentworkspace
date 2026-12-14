@@ -238,7 +238,8 @@ func TestValidateReportsEveryProblem(t *testing.T) {
 // TestBindSources runs the bind check over real trees: a link to the home
 // directory, to its parent, to the root and to a socket is refused, as are a
 // directory holding a socket and a missing path. A project under the home
-// directory is allowed and mounted by its resolved path, through a link too.
+// directory is allowed when it is given by its resolved path; a link to it is
+// refused, with the resolved path named.
 func TestBindSources(t *testing.T) {
 	root := resolvedTempDir(t)
 	home := filepath.Join(root, "home")
@@ -274,7 +275,7 @@ func TestBindSources(t *testing.T) {
 		resolved string
 	}{
 		{name: "a project under home", src: project, resolved: project},
-		{name: "a link to the project", src: filepath.Join(root, "project-link"), resolved: project},
+		{name: "a link to the project", src: filepath.Join(root, "project-link"), want: `give the resolved path "` + project + `"`},
 		{name: "a link to home", src: filepath.Join(root, "home-link"), want: "the user's home directory"},
 		{name: "home itself", src: home, want: "the user's home directory"},
 		{name: "home's parent", src: root, want: "a directory holding it"},
@@ -306,9 +307,14 @@ func TestBindSources(t *testing.T) {
 		})
 	}
 
-	// The builders mount the resolved path, and refuse a refused one.
+	// The builders refuse a link, and mount the resolved path given in its
+	// place, and refuse a refused one.
 	c := typical()
 	c.Mounts[0].Source = filepath.Join(root, "project-link")
+	if _, err := c.RunArgs(); err == nil || !strings.Contains(err.Error(), "the resolved path") {
+		t.Errorf("RunArgs mounted a link: %v", err)
+	}
+	c.Mounts[0].Source = project
 	if got := built(t)(c.RunArgs()); !slices.Contains(got, "type=bind,src="+project+",dst=/work") {
 		t.Errorf("RunArgs does not mount the resolved project: %q", got)
 	}
@@ -354,6 +360,53 @@ func TestRefusedSource(t *testing.T) {
 		{"a directory holding a socket", "/srv/docker", socket},
 		{"a socket", "/srv/docker/docker.sock", socket},
 		{"a sibling of a socket's directory", "/srv/docker2", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := refusedSource(tt.src)
+			if tt.want == "" {
+				if got != "" {
+					t.Fatalf("refusedSource(%q) = %q, want allowed", tt.src, got)
+				}
+				return
+			}
+			if !strings.Contains(got, tt.want) {
+				t.Fatalf("refusedSource(%q) = %q, want %q", tt.src, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestSystemTreesThroughLinks: a system tree that is itself a link (macOS's
+// /var/run is one, to /private/var/run) refuses what lies under the path it
+// resolves to, as it refuses what lies under its own name.
+func TestSystemTreesThroughLinks(t *testing.T) {
+	root := resolvedTempDir(t)
+	target := filepath.Join(root, "target")
+	tree := filepath.Join(root, "tree")
+	home := filepath.Join(root, "home")
+	for _, d := range []string{target, home} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(target, tree); err != nil {
+		t.Fatal(err)
+	}
+	saved := systemTrees
+	systemTrees = []string{tree}
+	t.Cleanup(func() { systemTrees = saved })
+	setHost(t, homeAt(home), nil, nil)
+	tests := []struct {
+		name string
+		src  string
+		want string // a fragment of the refusal; empty means allowed
+	}{
+		{"under the tree's name", filepath.Join(tree, "x"), "a system directory: " + tree},
+		{"under the tree's target", filepath.Join(target, "x"), "a system directory: " + tree},
+		{"the tree's target", target, "a system directory: " + tree},
+		{"a sibling of the target", target + "x", ""},
+		{"a plain tree", filepath.Join(root, "other"), ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

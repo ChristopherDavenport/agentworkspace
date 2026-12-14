@@ -18,7 +18,8 @@ var imageID = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 // the environment the container's processes are started with, and an image's
 // ENV is never put in behind the caller's back. A caller that wants the
 // image's variables reads them here and passes them in, as Config.Env or as
-// ExecArgv's env. d is the docker CLI when it is nil.
+// ExecArgv's env. The image must already be on the docker host: ImageEnv does
+// not pull it. d is the docker CLI when it is nil.
 func ImageEnv(ctx context.Context, d Docker, image string) ([]string, error) {
 	if err := checkImage(image); err != nil {
 		return nil, err
@@ -43,7 +44,8 @@ func ImageEnv(ctx context.Context, d Docker, image string) ([]string, error) {
 // it, which is what a workspace descriptor records as its ref. A reference
 // such as a tag names an image that can be moved to another; the id does not
 // change with the tag. It refuses output that is not "sha256:" and 64 lowercase
-// hex digits. d is the docker CLI when it is nil.
+// hex digits. The image must already be on the docker host: ImageDigest does
+// not pull it. d is the docker CLI when it is nil.
 func ImageDigest(ctx context.Context, d Docker, image string) (string, error) {
 	if err := checkImage(image); err != nil {
 		return "", err

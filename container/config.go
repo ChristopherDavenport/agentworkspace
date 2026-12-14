@@ -286,15 +286,21 @@ var host = hostEnv{
 }
 
 // systemTrees are the host's trees a container may not mount, nor anything
-// in: the runtime and kernel directories.
+// in: the runtime and kernel directories. A tree may itself be a link (macOS's
+// /var/run is one, to /private/var/run), so refusedSource also compares a
+// source with what each tree resolves to.
 var systemTrees = []string{"/run", "/var/run", "/proc", "/sys", "/dev"}
 
-// source is the resolved host path of the bind mount m: its Source with every
-// symbolic link followed, which is the path docker mounts and the one the
-// refusal is decided on. It refuses a Source that is not absolute or has
-// docker's separators in it, one that does not exist, one whose resolved path
-// has them, and one refusedSource refuses. A Source docker would read as a
-// volume name is refused, not mounted.
+// source is the resolved host path of the bind mount m. It refuses a Source
+// that is not absolute or has docker's separators in it, one that does not
+// exist, one whose resolved path has them, one refusedSource refuses, and one
+// that is a link or goes through one: the error names the resolved path to
+// give instead, which is the only path mounted. A Source docker would read as
+// a volume name is refused, not mounted.
+//
+// A link is refused, not followed: the box could swap a directory in its
+// project for a link to ~/.config, and a later mount of that path would follow
+// it.
 func (m Mount) source() (string, error) {
 	if !path.IsAbs(m.Source) || !dockerSafe(m.Source) {
 		return "", fmt.Errorf("source %q is not an absolute host path without ':', ',' or quotes; docker reads a bare name as a volume", m.Source)
@@ -308,6 +314,9 @@ func (m Mount) source() (string, error) {
 	}
 	if why := refusedSource(resolved); why != "" {
 		return "", fmt.Errorf("source %q is refused: %s", m.Source, why)
+	}
+	if resolved != path.Clean(m.Source) {
+		return "", fmt.Errorf("source %q goes through a link; give the resolved path %q instead", m.Source, resolved)
 	}
 	return resolved, nil
 }
@@ -336,6 +345,9 @@ func refusedSource(src string) string {
 	}
 	for _, tree := range systemTrees {
 		if within(src, tree) {
+			return "a system directory: " + tree
+		}
+		if r, err := filepath.EvalSymlinks(tree); err == nil && within(src, r) {
 			return "a system directory: " + tree
 		}
 	}

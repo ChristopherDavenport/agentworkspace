@@ -451,13 +451,17 @@ valid name: an entry with no `=` would make docker copy the host's variable of
 that name into the container. It refuses a path with a `:`, a `,` or a double
 quote in it, where docker reads those as separators. It refuses two mounts or
 tmpfs paths at one target. A bind source must be an absolute path that
-exists; it is resolved through its links, and the resolved path is both what
-is checked and what is mounted. It is refused when it is the root, the user's
-home directory or a directory holding it (every bind is refused when the home
-directory cannot be found), `/run`, `/var/run`, `/proc`, `/sys`, `/dev` or a
-path under one of them, or when it is or holds a docker socket: the usual
-ones, the one `DOCKER_HOST` names and the one under `XDG_RUNTIME_DIR`. A
-directory under the home directory, such as a project, may be bound.
+exists, given as its resolved path: one that is a link, or goes through one,
+is refused, since a box could swap a directory in its project for a link to
+`~/.config` and a later mount of that path would follow it. The resolved path
+is both what is checked and what is mounted. It is refused when it is the
+root, the user's home directory or a directory holding it (every bind is
+refused when the home directory cannot be found), `/run`, `/var/run`, `/proc`,
+`/sys`, `/dev` or a path under one of them (a tree that is itself a link is
+also checked by what it resolves to), or when it is or holds a docker socket:
+the usual ones, the one `DOCKER_HOST` names and the one under
+`XDG_RUNTIME_DIR`. A directory under the home directory, such as a project,
+may be bound.
 `ExecArgv` checks its name and user the same way.
 
 What the arguments set, for every container:
@@ -502,15 +506,21 @@ or not, is refused, and so is a second `New` of a held name, with
 runs, which `New` refuses. A container that does not start is removed again.
 A run that failed to start removes only a container this owner made under the
 name, by its id, so another owner's container of the name is never removed.
-Each container carries `OwnerLabel`,
-naming this machine and the lock directory, so one owner's calls never touch
-another's containers. `Exec` runs a command in it and returns its exit code,
+`New` and `Run` read the docker endpoint once, with `docker context inspect`;
+a remote endpoint (anything but `unix://` or `npipe://`) refuses a
+configuration with a bind mount, since a bind's source is checked on this
+machine and a remote docker would mount its own paths. Volumes are fine there.
+Each container carries `OwnerLabel`, the owner of its lock directory: a random
+ID the directory keeps in its `owner` file, made the first time, so a renamed
+machine keeps its containers and one owner's calls never touch another's. Two
+hosts that share a lock directory are one owner. `Exec` runs a command in it
+and returns its exit code,
 which is not an error; cancelling its context ends the docker client only,
 and the command runs on until `Close`. `Close` ends the container with
 `docker rm -f -v`, by its id, and releases the lock. `Descriptor` is what a
 session records: kind `container`, ref the content id of the image the
-container runs, instance its id, root its work directory, and host the
-docker host's name when `DOCKER_HOST` names a remote one.
+container runs, instance its id, root its work directory, and host the name
+of the docker endpoint's host when that endpoint is a remote one.
 
 `Run` runs a command once in a fresh container, holding a lock of its own for
 the run. A run that ends with exit 0 removes its lock file. Any other end (a
@@ -532,7 +542,8 @@ crashed session's container is taken back before it goes; `recover` is not run
 for a one-shot run's container, which is removed with its lock file.
 
 `ImageEnv` reads an image's own environment, which `Config.Env` never adds
-behind the caller's back, and `ImageDigest` an image's content id.
+behind the caller's back, and `ImageDigest` an image's content id. Both need
+the image to be on the docker host already; neither pulls it.
 
 Output: `Exec` and `Run` return each of a command's standard output and
 standard error bounded at `MaxOutput` (1 MiB). A stream longer than that keeps

@@ -297,6 +297,31 @@ func TestARerunFirstRemovesAnEarlierOneShot(t *testing.T) {
 	}
 }
 
+// TestReturnRefusesAPlaceBeingAbandoned: a place whose Abandon began is not
+// returned. The refusal names Abandon, and no kill or pack runs for it.
+func TestReturnRefusesAPlaceBeingAbandoned(t *testing.T) {
+	f, pd, dir, _, mf := packFixture(t)
+	id := filepath.Base(dir)
+	_, answers := agentWork(t, f, mf.Repos[0], mf.Repos[1])
+	stopped := false
+	pd.answer = func(joined string, stdin io.Reader) (int, string, bool) {
+		if isKill(joined) {
+			stopped = true
+		}
+		return answers(joined, stdin)
+	}
+	if err := UpdateManifest(dir, func(d *Manifest) { d.Abandoning = true }); err != nil {
+		t.Fatal(err)
+	}
+	_, err := f.m.Return(context.Background(), id)
+	if err == nil || !strings.Contains(err.Error(), "is being abandoned; call Abandon again to finish") {
+		t.Fatalf("Return = %v, want the place refused as being abandoned", err)
+	}
+	if stopped {
+		t.Error("a Return of an abandoning place stopped it")
+	}
+}
+
 // TestAReturnRerunLeavesOutAVolumeThatIsGone has the kill exit 3 and the place's
 // overlay volumes gone. The rerun mounts no volume (docker would make each one
 // empty), and the worktrees under the gone location's mount are reported lost.

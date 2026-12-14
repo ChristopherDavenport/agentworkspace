@@ -440,7 +440,11 @@ func (m *DockerMaker) sweepFinish(ctx context.Context, id, dir string, lp *liveP
 		o.returned = &out
 		return o
 	}
-	return sweepOutcome{action: sweepFailed, err: fmt.Errorf("%w; the place stays held by this maker, so Return or Abandon can try it again", ferr), returned: &out}
+	retry := "Return or Abandon can try it again"
+	if mf.Abandoning {
+		retry = "Abandon can try it again"
+	}
+	return sweepOutcome{action: sweepFailed, err: fmt.Errorf("%w; the place stays held by this maker, so %s", ferr, retry), returned: &out}
 }
 
 // unmakeRecorded removes what a place whose Make did not finish left behind: its

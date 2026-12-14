@@ -713,7 +713,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		ID:         id,
 		Workdir:    req.Workdir,
 		Descriptor: desc,
-		Place:      c.Config().Place(),
+		Place:      placeFiles(c.Config().Place(), mounts),
 		Repos:      repos,
 		DeepDirs:   tree.DeepDirs,
 		Notes:      notes,
@@ -840,6 +840,34 @@ func containerTmpfs(ts []Tmpfs) []container.Tmpfs {
 		out = append(out, container.Tmpfs{Path: t.Target, SizeBytes: t.Size, Mode: t.Mode})
 	}
 	return out
+}
+
+// placeFiles is p with the access and role of its mounts that the container's
+// statement does not know: each volume is an overlay, whose writes are not
+// kept, and each object directory is read-only and a cache, a store the clones
+// borrow. A clone stays read-write, a project. The container's statement gives
+// every writable mount the project role, so the place's files say what the
+// overlays are, not that they are the project's own writable clones.
+func placeFiles(p agentworkspace.Place, mounts []container.Mount) agentworkspace.Place {
+	if p.Files == nil {
+		return p
+	}
+	volumes := map[string]bool{}
+	for _, m := range mounts {
+		if m.Volume {
+			volumes[m.Target] = true
+		}
+	}
+	for i, m := range p.Files.Mounts {
+		switch {
+		case volumes[m.Path]:
+			p.Files.Mounts[i].Access = agentworkspace.AccessOverlay
+		case strings.HasPrefix(m.Path, ObjectsMount+"/"):
+			p.Files.Mounts[i].Access = agentworkspace.AccessRO
+			p.Files.Mounts[i].Role = agentworkspace.RoleCache
+		}
+	}
+	return p
 }
 
 // placeEnv is the environment a place runs with: env, with HOME set to the

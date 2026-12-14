@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -669,6 +670,43 @@ func TestMakeSkipsWhatTheStartTracks(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(cloneOf(t, f.state, "a"), ".env"))
 	if err != nil || string(got) != "branch\n" {
 		t.Errorf("the clone's .env = %q, %v; want the start's content", got, err)
+	}
+}
+
+// TestMakePlaceTellsOverlaysFromClones makes a place over a folder with an
+// outside overlay, and an ignored directory build/ in repository a, and checks
+// the place statement's mounts: the outside overlay and build/ are overlays,
+// the clones stay read-write projects, each object directory is read-only and a
+// cache, and /tmp and the home are read-write tmp mounts.
+func TestMakePlaceTellsOverlaysFromClones(t *testing.T) {
+	f := newDockerFixture(t)
+	a := filepath.Join(f.ws, "a")
+	commit(t, f.g, a, ".gitignore", "build/\n")
+	writeFile(t, filepath.Join(a, "build", "out.txt"), "built\n")
+	made, err := f.m.Make(context.Background(), makeRequest(f.ws))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, err := filepath.EvalSymlinks(f.ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		ws:                              "overlay/project",
+		filepath.Join(ws, "a"):          "rw/project",
+		filepath.Join(ws, "b"):          "rw/project",
+		filepath.Join(ws, "a", "build"): "overlay/project",
+		ObjectsMount + "/0":             "ro/cache",
+		ObjectsMount + "/1":             "ro/cache",
+		"/tmp":                          "rw/tmp",
+		"/home/agent":                   "rw/tmp",
+	}
+	got := map[string]string{}
+	for _, m := range made.Place.Files.Mounts {
+		got[m.Path] = string(m.Access) + "/" + string(m.Role)
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("place mounts = %v, want %v", got, want)
 	}
 }
 

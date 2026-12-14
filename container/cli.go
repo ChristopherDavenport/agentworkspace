@@ -42,6 +42,10 @@ func (CLI) Run(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		return 0, nil
 	case ctx.Err() != nil:
 		return -1, ctx.Err()
+	case errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() >= 0:
+		// docker exited, and a process of its own kept its pipes open past
+		// WaitDelay: docker's exit code is the result, as it is without that.
+		return cmd.ProcessState.ExitCode(), nil
 	}
 	var ee *exec.ExitError
 	if errors.As(err, &ee) && ee.ExitCode() >= 0 {

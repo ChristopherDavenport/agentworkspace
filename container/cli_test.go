@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -103,6 +104,39 @@ func TestCLIRunCancelled(t *testing.T) {
 	}
 	if d := time.Since(start); d > 10*time.Second {
 		t.Fatalf("the cancelled command held the call for %s", d)
+	}
+}
+
+// TestCLIExitWithAHeldPipe: docker's exit code is its result even when a
+// process it started holds its standard output past the wait delay
+// (exec.ErrWaitDelay). The held cases keep the pipe open after docker exits,
+// so each takes about the wait delay.
+func TestCLIExitWithAHeldPipe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake docker is a shell script")
+	}
+	tests := []struct {
+		name     string
+		script   string
+		wantExit int
+	}{
+		{"exit 0, a pipe held past the wait delay", "(sleep 7) &\necho out\nexit 0\n", 0},
+		{"exit 3, a pipe held past the wait delay", "(sleep 7) &\necho out\nexit 3\n", 3},
+		{"exit 3 at once", "echo out\nexit 3\n", 3},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			script := filepath.Join(dir, "docker")
+			if err := os.WriteFile(script, []byte("#!/bin/sh\n"+tt.script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			exit, err := CLI{}.Run(context.Background(), []string{"version"}, nil, nil, nil)
+			if err != nil || exit != tt.wantExit {
+				t.Fatalf("Run = exit %d, err %v; want exit %d and no error", exit, err, tt.wantExit)
+			}
+		})
 	}
 }
 

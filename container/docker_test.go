@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -106,7 +107,7 @@ func TestDockerLifecycle(t *testing.T) {
 			if err := c.Close(ctx); err != nil {
 				t.Fatal(err)
 			}
-			infos, err := List(ctx, CLI{})
+			infos, err := List(ctx, WithLockDir(t.TempDir()))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -116,7 +117,7 @@ func TestDockerLifecycle(t *testing.T) {
 				}
 			}
 
-			out, _, exit, err := Run(ctx, cfg, []string{"echo", "hi"}, nil)
+			out, _, exit, err := Run(ctx, cfg, []string{"echo", "hi"}, nil, WithLockDir(t.TempDir()))
 			if err != nil || exit != 0 || string(out) != "hi\n" {
 				t.Errorf("Run echo: out %q exit %d err %v", out, exit, err)
 			}
@@ -125,7 +126,8 @@ func TestDockerLifecycle(t *testing.T) {
 }
 
 // TestDockerRunCancelRemovesTheContainer: a one-shot run whose context ends
-// is removed by name, so no container of the configuration's label is left.
+// is removed by name, so no container of the configuration's label is left,
+// and its lock file goes with it.
 func TestDockerRunCancelRemovesTheContainer(t *testing.T) {
 	if !dockerRuntimes(t)[string(RuntimeRunc)] {
 		t.Skip("docker does not list the runc runtime")
@@ -133,7 +135,8 @@ func TestDockerRunCancelRemovesTheContainer(t *testing.T) {
 	cfg := dockerConfig(t, RuntimeRunc)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	exit, err := RunStream(ctx, cfg, []string{"sleep", "60"}, nil, nil, nil, WithLockDir(t.TempDir()))
+	lockDir := t.TempDir()
+	exit, err := RunStream(ctx, cfg, []string{"sleep", "60"}, nil, nil, nil, WithLockDir(lockDir))
 	if exit != -1 || err == nil {
 		t.Fatalf("a cancelled run gave exit %d, err %v; want -1 and an error", exit, err)
 	}
@@ -143,5 +146,46 @@ func TestDockerRunCancelRemovesTheContainer(t *testing.T) {
 	}
 	if left := strings.TrimSpace(string(out)); left != "" {
 		t.Errorf("containers left after the cancelled run: %s", left)
+	}
+	if entries, _ := os.ReadDir(lockDir); len(entries) != 0 {
+		t.Errorf("lock files left after the cancelled run: %v", entries)
+	}
+}
+
+// TestDockerSweepRemovesAFreeLock: a container whose lock is free (its process
+// is gone, here simulated by dropping the lock) is swept: its recover runs
+// first, and docker removes it.
+func TestDockerSweepRemovesAFreeLock(t *testing.T) {
+	if !dockerRuntimes(t)[string(RuntimeRunc)] {
+		t.Skip("docker does not list the runc runtime")
+	}
+	cfg := dockerConfig(t, RuntimeRunc)
+	ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
+	defer cancel()
+	lockDir := t.TempDir()
+	c, err := New(ctx, cfg, WithLockDir(lockDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(context.Background())
+	c.release()
+
+	var recovered []string
+	removed, err := Sweep(ctx, cfg.Labels, func(_ context.Context, name string) error {
+		recovered = append(recovered, name)
+		return nil
+	}, WithLockDir(lockDir))
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if !slices.Equal(removed, []string{cfg.Name}) || !slices.Equal(recovered, []string{cfg.Name}) {
+		t.Fatalf("removed %q, recovered %q; want %s for both", removed, recovered, cfg.Name)
+	}
+	out, err := exec.Command("docker", "ps", "-a", "-q", "--filter", "name=^"+cfg.Name+"$").Output()
+	if err != nil {
+		t.Fatalf("docker ps: %v", err)
+	}
+	if left := strings.TrimSpace(string(out)); left != "" {
+		t.Errorf("%s still there after the sweep: %s", cfg.Name, left)
 	}
 }

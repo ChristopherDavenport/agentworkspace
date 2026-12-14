@@ -371,10 +371,16 @@ type Swept struct {
 	// so it was removed), "returned" (its container ran, so its work was
 	// returned), "kept" (it ended or was abandoned with work kept, so nothing was
 	// done), "busy" (another holder has its lock, so nothing was done) or
-	// "failed" (Err says why). A place the maker holds is not listed.
+	// "failed" (Err says why). A place the maker holds is not listed. A returned
+	// place whose Err is set did not land every repository: Err names those that
+	// did not, and the return itself did not fail.
 	Action string `json:"action"`
 	// Err is why the action failed, and "" when it did not.
 	Err string `json:"err,omitempty"`
+	// Returned is what the return a sweep ran carried back: its repositories,
+	// discards, review items and notes. On a failed return it is the partial
+	// result. It is nil for an action that ran no return.
+	Returned *Returned `json:"returned,omitempty"`
 }
 
 // Maker makes places over locations on the computer and carries their work

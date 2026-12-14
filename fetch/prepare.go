@@ -28,6 +28,34 @@ type Options struct {
 	MaxEntries int
 	// MaxDepth is how many directories deep the walk goes. The default is 6.
 	MaxDepth int
+	// Never are the directory names the walk never enters, at any depth,
+	// whatever HEAD tracks under them. nil takes DefaultNever; an empty slice
+	// names none. The name .git is never entered in any case.
+	Never []string
+	// OnlyTracked are the directory names the walk enters only when Tracked
+	// reports that HEAD tracks a file under them. nil takes DefaultOnlyTracked;
+	// an empty slice names none.
+	OnlyTracked []string
+	// Tracked reports whether HEAD tracks a file under dir, a slash-separated
+	// directory relative to the project's root. nil reports none. The walk
+	// asks only about a directory OnlyTracked names, and an error fails the
+	// preparation.
+	Tracked func(dir string) (bool, error)
+}
+
+// DefaultNever are the directory names a walk never enters: a node_modules
+// holds every installed package's package.json, which is never the project's
+// own. The list is the one the box's snapshot uses.
+var DefaultNever = []string{".git", "node_modules"}
+
+// DefaultOnlyTracked are the directory names a walk enters only when HEAD
+// tracks a file under them: package managers and builds put other projects'
+// manifests in them, but a project may keep its own under one of these names
+// (packages/build, or a local path dependency under vendor/). The list is the
+// one the box's snapshot uses.
+var DefaultOnlyTracked = []string{
+	"target", ".venv", "venv", "__pycache__", ".tox", ".pnpm-store", "vendor",
+	"dist", "build", ".next", ".cache",
 }
 
 const (
@@ -50,6 +78,12 @@ func (o Options) withDefaults() Options {
 	}
 	if o.MaxDepth == 0 {
 		o.MaxDepth = defaultMaxDepth
+	}
+	if o.Never == nil {
+		o.Never = DefaultNever
+	}
+	if o.OnlyTracked == nil {
+		o.OnlyTracked = DefaultOnlyTracked
 	}
 	return o
 }
@@ -78,30 +112,44 @@ type Prepared struct {
 	// Diffs are each copied file's difference from HEAD, sorted by path, for
 	// the person to read before the fetch runs.
 	Diffs []Diff
+	// Skipped names what the walk left out, in walk order: the directories it
+	// did not enter and the entries it did not open, each with its reason.
+	Skipped []Skip
 
-	opt Options
+	opt     Options
+	diffDir string // the work directory's diffs, where a whole difference is written
 }
 
-// Diff is one copied file's difference from its content at HEAD.
-type Diff struct {
-	// Path is the file's path, relative to the project's root.
-	Path string
-	// Changed is how many lines the difference removes or adds.
-	Changed int
-	// Text is the difference, one line per changed line: "-" for a line HEAD has
-	// and the copy does not, "+" for the reverse, with control bytes shown as
-	// escapes. Empty when the file is unchanged.
-	Text string
+// Skip is a directory or entry the walk left out of the project.
+type Skip struct {
+	Path string // slash-separated, relative to the project's root
+	Why  string
 }
 
-// Prepare copies the start files of req out of fsys into work, a directory that
-// exists and is empty, and returns the prepared fetch. The walk never follows a
-// link or opens a file that is not regular. A start file that is a link, a
-// file over MaxFile, more than MaxFiles files, a host the Options do not allow,
-// and a refusal of the request all fail the preparation. Each copy is diffed
-// against its content at head. On an error the work directory is left as it
-// is; the caller removes it.
-func Prepare(fsys fs.FS, req Request, head Head, work string, opt Options) (*Prepared, error) {
+// options returns the options a preparation or a bring-back uses. A Prepared
+// decoded from JSON has none of its own, so its zero limits take the defaults.
+func (p *Prepared) options() Options {
+	return p.opt.withDefaults()
+}
+
+// Prepare copies the start files of req out of the project at root into work,
+// a directory that exists and is empty, and returns the prepared fetch. The
+// walk never follows a link, and a copy is opened only after it is checked to be
+// the regular file the walk saw, so a file swapped for a link or a FIFO after
+// the walk is refused. The walk does not enter the directories Options.Never
+// names, the OnlyTracked ones HEAD tracks nothing under, nested repositories,
+// mount points of another device, or directories past MaxDepth; each one it
+// leaves out is named in Prepared.Skipped. The request's Dir must be a real
+// directory of the project the walk would enter; the input gets it whether or
+// not a start file lies under it. A start file that is a link, a file over
+// MaxFile, more than MaxFiles files, a host the Options do not allow, and a
+// refusal of the request all fail the preparation. Each copy is diffed against
+// its content at head; a long difference is written whole to work/diffs. On an
+// error the work directory is left as it is; the caller removes it.
+func Prepare(root *os.Root, req Request, head Head, work string, opt Options) (*Prepared, error) {
+	if root == nil {
+		return nil, errors.New("the project: want an *os.Root")
+	}
 	if err := req.Check(); err != nil {
 		return nil, err
 	}
@@ -126,6 +174,7 @@ func Prepare(fsys fs.FS, req Request, head Head, work string, opt Options) (*Pre
 		Staging: filepath.Join(work, "staging"),
 		Files:   map[string]string{},
 		opt:     opt,
+		diffDir: filepath.Join(work, "diffs"),
 	}
 	if err := os.Mkdir(p.Input, 0o700); err != nil {
 		return nil, fmt.Errorf("the fetch's input: %w", err)
@@ -138,12 +187,21 @@ func Prepare(fsys fs.FS, req Request, head Head, work string, opt Options) (*Pre
 			return nil, fmt.Errorf("cache %s: %w", c, err)
 		}
 	}
-	root, err := os.OpenRoot(p.Input)
+	if err := os.Mkdir(p.diffDir, 0o700); err != nil {
+		return nil, fmt.Errorf("the differences' directory: %w", err)
+	}
+	in, err := os.OpenRoot(p.Input)
 	if err != nil {
 		return nil, fmt.Errorf("the fetch's input: %w", err)
 	}
-	defer root.Close()
-	s := &scan{fsys: fsys, root: root, p: p}
+	defer in.Close()
+	s := &scan{project: root, in: in, p: p}
+	if err := s.setRootDevice(); err != nil {
+		return nil, err
+	}
+	if err := s.checkDir(req.Dir); err != nil {
+		return nil, err
+	}
 	if err := s.walk(".", 1); err != nil {
 		return nil, err
 	}
@@ -159,18 +217,121 @@ func Prepare(fsys fs.FS, req Request, head Head, work string, opt Options) (*Pre
 
 // scan is one preparation's walk of the project.
 type scan struct {
-	fsys    fs.FS
-	root    *os.Root
-	p       *Prepared
-	visited int
-	seen    []string // the path of every regular file the walk met, copied or not
+	project   *os.Root // the project, read only
+	in        *os.Root // the fetch's input, which the copies are written into
+	p         *Prepared
+	visited   int
+	seen      []string // the path of every regular file the walk met, copied or not
+	rootDev   uint64   // the project's device, when the platform reports one
+	rootDevOK bool
+}
+
+// copyHook, when a test sets it, is called for each entry the walk reads, just
+// before the walk acts on it: a test swaps the entry in that gap to see that the
+// copy refuses it.
+var copyHook func(rel string)
+
+// deviceHook, when a test sets it, replaces the device of a directory: rel is
+// slash-separated and relative to the project's root, "." the root.
+var deviceHook func(rel string, fi fs.FileInfo) (uint64, bool)
+
+// device returns the device rel lies on, when the platform reports one.
+func (s *scan) device(rel string, fi fs.FileInfo) (uint64, bool) {
+	if deviceHook != nil {
+		return deviceHook(rel, fi)
+	}
+	return deviceOf(fi)
+}
+
+// setRootDevice records the project's device, against which mount points are
+// told.
+func (s *scan) setRootDevice() error {
+	fi, err := s.project.Lstat(".")
+	if err != nil {
+		return fmt.Errorf("the project: %w", err)
+	}
+	s.rootDev, s.rootDevOK = s.device(".", fi)
+	return nil
+}
+
+// checkDir checks the request's Dir: a real directory of the project that the
+// walk would enter. Its path in the input is made, whether or not a start file
+// lies under it, so the commands find their directory.
+func (s *scan) checkDir(dir string) error {
+	if dir == "" || dir == "." {
+		return nil
+	}
+	fi, err := lstatIn(s.project, dir)
+	if err != nil {
+		return fmt.Errorf("dir %q: %w", dir, err)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("dir %q: want a directory in the project, not a link or a file", dir)
+	}
+	parts := strings.Split(dir, "/")
+	for i, name := range parts {
+		rel := strings.Join(parts[:i+1], "/")
+		// The walk enters a directory at depth i+1 only while i+1 is below MaxDepth.
+		if i+1 >= s.p.opt.MaxDepth {
+			return fmt.Errorf("dir %q is deeper than %d directories, which a fetch does not enter", dir, s.p.opt.MaxDepth)
+		}
+		why, err := s.enterWhy(rel, name)
+		if err != nil {
+			return err
+		}
+		if why != "" {
+			return fmt.Errorf("dir %q is under %s, which a fetch does not enter (%s)", dir, rel, why)
+		}
+	}
+	if err := s.in.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("dir %q in the fetch's input: %w", dir, err)
+	}
+	return nil
+}
+
+// enterWhy returns why the walk does not enter the directory rel, whose name is
+// name, or "" when it enters it: a name Never or .git names, an OnlyTracked name
+// HEAD tracks nothing under, a nested repository, or a mount point of another
+// device. An error is a failure to ask, not a reason.
+func (s *scan) enterWhy(rel, name string) (string, error) {
+	if name == ".git" || slices.Contains(s.p.opt.Never, name) {
+		return name + " is never entered", nil
+	}
+	if slices.Contains(s.p.opt.OnlyTracked, name) {
+		tracked := false
+		if s.p.opt.Tracked != nil {
+			var err error
+			if tracked, err = s.p.opt.Tracked(rel); err != nil {
+				return "", fmt.Errorf("the files HEAD tracks under %s: %w", rel, err)
+			}
+		}
+		if !tracked {
+			return "HEAD tracks no file under it", nil
+		}
+	}
+	if _, err := s.project.Lstat(path.Join(rel, ".git")); err == nil {
+		return "a nested repository", nil
+	}
+	fi, err := s.project.Lstat(rel)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", rel, err)
+	}
+	if dev, ok := s.device(rel, fi); ok && s.rootDevOK && dev != s.rootDev {
+		return "a mount point of another device", nil
+	}
+	return "", nil
+}
+
+// skip records that the walk left rel out, and why.
+func (s *scan) skip(rel, why string) {
+	s.p.Skipped = append(s.p.Skipped, Skip{Path: rel, Why: why})
 }
 
 // walk visits the directory dir, slash-separated and relative to the project's
 // root, whose entries are at depth. A link is never followed: one that a start
-// or stub pattern names is refused, the rest are skipped.
+// or stub pattern names is refused, the rest are skipped and named.
 func (s *scan) walk(dir string, depth int) error {
-	ents, err := fs.ReadDir(s.fsys, dir)
+	ents, err := fs.ReadDir(s.project.FS(), dir)
 	if err != nil {
 		return fmt.Errorf("the project's %s: %w", dir, err)
 	}
@@ -183,16 +344,30 @@ func (s *scan) walk(dir string, depth int) error {
 			continue
 		}
 		rel := path.Join(dir, e.Name())
+		if copyHook != nil {
+			copyHook(rel)
+		}
 		switch t := e.Type(); {
 		case t&fs.ModeSymlink != 0:
 			if s.starts(rel) || s.stubs(rel) {
 				return fmt.Errorf("%s is a link: a fetch copies no link", rel)
 			}
+			s.skip(rel, "a link, which a fetch does not follow")
 		case e.IsDir():
-			if depth < s.p.opt.MaxDepth {
-				if err := s.walk(rel, depth+1); err != nil {
-					return err
-				}
+			if depth >= s.p.opt.MaxDepth {
+				s.skip(rel, fmt.Sprintf("deeper than %d directories", s.p.opt.MaxDepth))
+				continue
+			}
+			why, err := s.enterWhy(rel, e.Name())
+			if err != nil {
+				return err
+			}
+			if why != "" {
+				s.skip(rel, why)
+				continue
+			}
+			if err := s.walk(rel, depth+1); err != nil {
+				return err
 			}
 		case t.IsRegular():
 			s.seen = append(s.seen, rel)
@@ -206,8 +381,9 @@ func (s *scan) walk(dir string, depth int) error {
 					return err
 				}
 			}
+		default:
+			s.skip(rel, "not a regular file or a directory: a FIFO or a device, which a fetch does not open")
 		}
-		// Any other entry, such as a FIFO or a device, is skipped unopened.
 	}
 	return nil
 }
@@ -223,32 +399,15 @@ func (s *scan) stubs(rel string) bool {
 }
 
 // copyStart copies the project's regular file rel into the input, and records
-// its sha256.
+// its sha256. The file is checked when it is opened, not only at the walk: see
+// readRegular.
 func (s *scan) copyStart(rel string) error {
 	if len(s.p.Files) >= s.p.opt.MaxFiles {
 		return fmt.Errorf("more than %d files match the fetch's start; a fetch copies no more than that", s.p.opt.MaxFiles)
 	}
-	f, err := s.fsys.Open(rel)
+	b, err := readRegular(s.project, rel, s.p.opt.MaxFile)
 	if err != nil {
-		return fmt.Errorf("%s: %w", rel, err)
-	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return fmt.Errorf("%s: %w", rel, err)
-	}
-	if !fi.Mode().IsRegular() {
-		return fmt.Errorf("%s: want a regular file, not a link, a FIFO or a device", rel)
-	}
-	if fi.Size() > s.p.opt.MaxFile {
-		return fmt.Errorf("%s is larger than %d bytes", rel, s.p.opt.MaxFile)
-	}
-	b, err := io.ReadAll(io.LimitReader(f, s.p.opt.MaxFile+1))
-	if err != nil {
-		return fmt.Errorf("%s: %w", rel, err)
-	}
-	if int64(len(b)) > s.p.opt.MaxFile {
-		return fmt.Errorf("%s is larger than %d bytes", rel, s.p.opt.MaxFile)
+		return err
 	}
 	if err := s.create(rel, b); err != nil {
 		return err
@@ -270,11 +429,11 @@ func (s *scan) stub(rel string) error {
 // directories. The file is new: it is never one that exists.
 func (s *scan) create(rel string, b []byte) error {
 	if dir := path.Dir(rel); dir != "." {
-		if err := s.root.MkdirAll(dir, 0o700); err != nil {
+		if err := s.in.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("the fetch's copy of %s: %w", rel, err)
 		}
 	}
-	f, err := s.root.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := s.in.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return fmt.Errorf("the fetch's copy of %s: %w", rel, err)
 	}
@@ -304,7 +463,7 @@ func (s *scan) refuse() error {
 			if !matchPath(p, rel) {
 				continue
 			}
-			b, err := readRegular(s.root, rel, s.p.opt.MaxFile)
+			b, err := readRegular(s.in, rel, s.p.options().MaxFile)
 			if err != nil {
 				return err
 			}
@@ -318,10 +477,12 @@ func (s *scan) refuse() error {
 	return nil
 }
 
-// diffs diffs each copied file against its content at head, in path order.
+// diffs diffs each copied file against its content at head, in path order. A
+// difference longer than its inline bounds is written whole to the work
+// directory's diffs, and its Diff names the file.
 func (s *scan) diffs(head Head) error {
 	for _, rel := range sortedKeys(s.p.Files) {
-		cur, err := readRegular(s.root, rel, s.p.opt.MaxFile)
+		cur, err := readRegular(s.in, rel, s.p.options().MaxFile)
 		if err != nil {
 			return err
 		}
@@ -337,7 +498,17 @@ func (s *scan) diffs(head Head) error {
 		}
 		d := Diff{Path: rel}
 		if !bytes.Equal(old, cur) {
-			d.Changed, d.Text = lineDiff(old, cur)
+			changed, all := lineDiff(old, cur)
+			d.Changed = changed
+			text, cut := clipDiff(all)
+			d.Text = text
+			if cut {
+				d.Truncated = true
+				d.Full = filepath.Join(s.p.diffDir, fmt.Sprintf("%02d-%s.diff", len(s.p.Diffs), diffFileName(rel)))
+				if err := writeNewFile(d.Full, []byte(all)); err != nil {
+					return fmt.Errorf("the whole difference of %s: %w", rel, err)
+				}
+			}
 		}
 		s.p.Diffs = append(s.p.Diffs, d)
 	}
@@ -345,7 +516,9 @@ func (s *scan) diffs(head Head) error {
 }
 
 // readRegular returns the content of rel in root. The file must be the regular
-// file lstat sees, not a link or a FIFO, and no larger than limit.
+// file lstat sees, not a link or a FIFO, and no larger than limit. The open is
+// non-blocking and refuses a final link, and the opened file is checked to be
+// the one lstat saw, so a file swapped between the two is refused.
 func readRegular(root *os.Root, rel string, limit int64) ([]byte, error) {
 	before, err := lstatIn(root, rel)
 	if err != nil {
@@ -357,7 +530,7 @@ func readRegular(root *os.Root, rel string, limit int64) ([]byte, error) {
 	if before.Size() > limit {
 		return nil, fmt.Errorf("%s is larger than %d bytes", rel, limit)
 	}
-	f, err := root.OpenFile(rel, os.O_RDONLY|openNonblock, 0)
+	f, err := root.OpenFile(rel, os.O_RDONLY|openFlags, 0)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", rel, err)
 	}

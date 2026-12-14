@@ -122,7 +122,7 @@ func (p *Prepared) plan(clone, in *os.Root, rel string) (*pending, error) {
 	if !sfi.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s: want a regular file in the fetch's copy", rel)
 	}
-	scr, err := readRegular(in, rel, p.opt.MaxFile)
+	scr, err := readRegular(in, rel, p.options().MaxFile)
 	if err != nil {
 		return nil, err
 	}
@@ -152,7 +152,7 @@ func (p *Prepared) plan(clone, in *os.Root, rel string) (*pending, error) {
 		}
 		return &pending{path: rel, how: how, data: scr, mode: 0o644}, nil
 	}
-	cfi, cur, err := cloneCopy(clone, rel, want, p.opt.MaxFile)
+	cfi, cur, err := cloneCopy(clone, rel, want, p.options().MaxFile)
 	if err != nil {
 		return nil, err
 	}
@@ -213,9 +213,26 @@ type pending struct {
 	placed    bool   // tmp was renamed to path
 }
 
+// renameHook, when a test sets it, is called before each rename that commit and
+// undo make; a non-nil error stands for that rename failing, so a test can
+// fail a step at a chosen point.
+var renameHook func(from, to string) error
+
+// rename renames from to to in root, through renameHook when a test set one.
+func rename(root *os.Root, from, to string) error {
+	if renameHook != nil {
+		if err := renameHook(from, to); err != nil {
+			return err
+		}
+	}
+	return root.Rename(from, to)
+}
+
 // commit writes the plan: each new file is staged beside its target, then each
 // replaced file is moved aside and the staged file renamed into its place. When
-// a step fails, every step made is undone and the error says so.
+// a step fails, every step made is undone. The error says that the undo worked,
+// so the project is as it was. When the undo fails too, the error says so and
+// names what was left, since the project may then be partly written.
 func commit(root *os.Root, plan []pending) error {
 	if len(plan) == 0 {
 		return nil
@@ -226,7 +243,10 @@ func commit(root *os.Root, plan []pending) error {
 	}
 	var created []string // the directories made for the writes, outermost first
 	fail := func(err error) error {
-		return errors.Join(err, undo(root, plan, created))
+		if uerr := undo(root, plan, created); uerr != nil {
+			return fmt.Errorf("%w; undoing the bring-back failed as well, so the project may be left partly written: %w", err, uerr)
+		}
+		return fmt.Errorf("%w; the bring-back was undone, so the project is as it was", err)
 	}
 	for i := range plan {
 		w := &plan[i]
@@ -249,12 +269,12 @@ func commit(root *os.Root, plan []pending) error {
 		if w.hadOld {
 			dir, base := path.Dir(w.path), path.Base(w.path)
 			w.bak = path.Join(dir, "."+base+".fetch-old-"+nonce+"-"+strconv.Itoa(i))
-			if err := root.Rename(w.path, w.bak); err != nil {
+			if err := rename(root, w.path, w.bak); err != nil {
 				return fail(fmt.Errorf("bringing back %s: %w", w.path, err))
 			}
 			w.moved = true
 		}
-		if err := root.Rename(w.tmp, w.path); err != nil {
+		if err := rename(root, w.tmp, w.path); err != nil {
 			return fail(fmt.Errorf("bringing back %s: %w", w.path, err))
 		}
 		w.placed = true
@@ -270,7 +290,9 @@ func commit(root *os.Root, plan []pending) error {
 
 // undo reverses what commit made, last first: each placed file is removed and
 // each moved file restored, each staged file that was not placed is removed, and
-// the directories made are removed when they are empty.
+// the directories made are removed when they are empty. A step that fails is
+// named in the error; a file whose restore failed is kept at its backup, which
+// the error names.
 func undo(root *os.Root, plan []pending, created []string) error {
 	var errs []error
 	for i := len(plan) - 1; i >= 0; i-- {
@@ -281,8 +303,8 @@ func undo(root *os.Root, plan []pending, created []string) error {
 			}
 		}
 		if w.moved {
-			if err := root.Rename(w.bak, w.path); err != nil {
-				errs = append(errs, err)
+			if err := rename(root, w.bak, w.path); err != nil {
+				errs = append(errs, fmt.Errorf("the replaced %s could not be restored; it is kept at %s: %w", w.path, w.bak, err))
 			}
 		}
 		if w.staged && !w.placed {

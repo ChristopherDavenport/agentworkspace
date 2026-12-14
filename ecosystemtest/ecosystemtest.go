@@ -147,7 +147,17 @@ func Run(t *testing.T, eco ecosystem.Ecosystem, place Place, fetchRunner fetch.R
 		if err := os.Mkdir(work, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		prep, err := fetch.Prepare(c.Project, req, c.Head, work, fetch.Options{})
+		// Prepare takes an *os.Root, so the project is copied to a host directory first.
+		src := t.TempDir()
+		if err := copyFS(c.Project, src); err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.OpenRoot(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+		prep, err := fetch.Prepare(root, req, c.Head, work, fetch.Options{})
 		if err != nil {
 			t.Fatalf("Prepare: %v", err)
 		}

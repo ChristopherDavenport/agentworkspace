@@ -15,8 +15,8 @@ import (
 )
 
 // project writes files (slash-separated names) under a new directory and returns
-// it with its fs.FS.
-func project(t *testing.T, files map[string]string) (string, fs.FS) {
+// it with an os.Root on it, which is what Prepare takes.
+func project(t *testing.T, files map[string]string) (string, *os.Root) {
 	t.Helper()
 	dir := t.TempDir()
 	for name, content := range files {
@@ -28,7 +28,12 @@ func project(t *testing.T, files map[string]string) (string, fs.FS) {
 			t.Fatal(err)
 		}
 	}
-	return dir, os.DirFS(dir)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { root.Close() })
+	return dir, root
 }
 
 // head serves the given content as HEAD's, and nothing else.
@@ -237,7 +242,7 @@ func TestPrepareRefusals(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			dir, _ := project(t, tt.files)
+			dir, root := project(t, tt.files)
 			if tt.link {
 				// go.sum, a start pattern, is a link the walk must refuse.
 				if err := os.Symlink(filepath.Join(dir, "go.mod"), filepath.Join(dir, "go.sum")); err != nil {
@@ -248,7 +253,7 @@ func TestPrepareRefusals(t *testing.T) {
 			if tt.req != nil {
 				tt.req(&req)
 			}
-			if _, err := fetch.Prepare(os.DirFS(dir), req, nil, mkWork(t), tt.opt); err == nil {
+			if _, err := fetch.Prepare(root, req, nil, mkWork(t), tt.opt); err == nil {
 				t.Fatal("Prepare accepted it; want a refusal")
 			}
 		})
@@ -467,7 +472,7 @@ func TestExpandStaging(t *testing.T) {
 }
 
 func TestRunnerSeesTheRequestAndNoProject(t *testing.T) {
-	dir, fsys := project(t, map[string]string{"go.mod": "module x\n", "go.sum": "", "secret.env": "TOKEN=1\n"})
+	dir, fsys := project(t, map[string]string{"go.mod": "module x\n", "go.sum": "", "secret.env": "TOKEN=1\n", "sub/keep": ""})
 	req := goRequest()
 	req.Dir = "sub"
 	req.Start = []string{"go.mod", "go.sum"}

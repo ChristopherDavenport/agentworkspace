@@ -27,17 +27,24 @@ versions may break the API.
   files they start from (`Start`, `Stubs`), the directory they run in,
   the caches they fill and what comes back (`Back`, whole files and JSON
   members) and what refuses (`Refuse`). `Prepare` copies the start files
-  out of an `fs.FS` into a work directory, refusing links, files over
-  `Options.MaxFile`, too many files and refused content, and diffs each
-  copy against `Head`, a callback that gives the content at HEAD
-  (`Diff`, `Text`, `Changed`). A `Runner` (`RunnerFunc` adapts a
-  function) runs a `Job` in a confined place and returns a `Result`
-  (exit status, bounded output). `Fetch` runs once and brings back the
-  changed files into a project directory through `os.Root`, all or
-  nothing: staged beside their targets, renamed into place, undone on
-  any failure. `BringBack` is the bring-back alone. A failed command or
-  a cancelled context brings nothing back. `ExpandStaging` replaces
-  `{staging}` for a Runner.
+  out of an `*os.Root` into a work directory, walking the project as the
+  box's snapshot does: `Options.Never`, `OnlyTracked` and `Tracked` keep
+  it out of directories, and nested repositories, mount points and
+  directories past `MaxDepth` are left out too, each named in `Skipped`.
+  It refuses links, FIFOs and devices, files over `Options.MaxFile`, too
+  many files, refused content, and a file swapped after the walk; the
+  request's `Dir` must be a real directory and is made in the input. Each
+  copy is diffed against `Head`, a callback that gives the content at HEAD
+  (`Diff`: `Changed`, a bounded `Text`, and `Full`, the file holding a
+  long difference whole). `Show` escapes what reaches a person. A
+  `Runner` (`RunnerFunc` adapts a function) runs a `Job` in a confined
+  place and returns a `Result` (exit status, bounded output). `Fetch`
+  runs once and brings back the changed files into a project directory
+  through `os.Root`, all or nothing: staged beside their targets, renamed
+  into place, undone on any failure, and an undo that fails is named.
+  `BringBack` is the bring-back alone. A failed command or a cancelled
+  context brings nothing back. `ExpandStaging` replaces `{staging}` for
+  a Runner.
 - Added: `ecosystem`, what a language needs in an isolated place, in the
   root module and standard library only, importing `fetch` and never
   the reverse. `Ecosystem` is the contract: `Recognise`, `Toolchain`

@@ -216,11 +216,13 @@ identity and `safe.directory` come from there), and sets:
    the work fast-forwards it; any other `workspace/...` name is nested as
    usual, so an agent cannot move another session's branch. A `From` branch
    the person deleted meanwhile lands aside under `workspace/<id>/<branch>`,
-   with a note. A bundle that fails `list-heads` or `unbundle` is terminal
-   (the place's own pack made it); a fetch failure is terminal only when fsck
-   refuses the work, and retryable otherwise (disk, ref locks, context). A detached head lands as `workspace/<id>/HEAD-<short>`. A
-   collision takes a `-N` suffix. A branch checked out in one of the person's
-   worktrees is never updated.
+   with a note. A bundle that fails `list-heads` is terminal (the place's own
+   pack made it). An `unbundle` failure is terminal when git's message refuses
+   the bundle (a pack cut short, a bad header) and retryable otherwise (disk,
+   I/O). A fetch failure is terminal only when fsck refuses the work, and
+   retryable otherwise (disk, ref locks, context). A detached head lands as
+   `workspace/<id>/HEAD-<short>`. A collision takes a `-N` suffix. A branch
+   checked out in one of the person's worktrees is never updated.
 4. A refused repository is terminal. Committed bare-repo layouts and hook manager configs
    (`.husky/`, `lefthook.yml`, `.pre-commit-config.yaml`) go to `Review`.
 5. Pins and overlays are removed only after every repository has landed or

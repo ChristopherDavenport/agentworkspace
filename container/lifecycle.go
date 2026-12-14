@@ -146,7 +146,11 @@ func (c *Container) start(ctx context.Context, reuse bool) error {
 		c.id = have.id
 		return nil
 	}
-	out, err := dockerOutput(ctx, c.docker, c.cfg.RunArgs(), nil)
+	runArgs, err := c.cfg.RunArgs()
+	if err != nil {
+		return err
+	}
+	out, err := dockerOutput(ctx, c.docker, runArgs, nil)
 	if err != nil {
 		return err
 	}
@@ -195,8 +199,8 @@ func (c *Container) Name() string { return c.cfg.Name }
 // shared with the container's, so a caller does not change them.
 func (c *Container) Config() Config { return c.cfg }
 
-// ExecArgv is the command line Config.ExecArgv gives.
-func (c *Container) ExecArgv(argv, env []string, dir string) []string {
+// ExecArgv is the command line Config.ExecArgv gives, and its error.
+func (c *Container) ExecArgv(argv, env []string, dir string) ([]string, error) {
 	return c.cfg.ExecArgv(argv, env, dir)
 }
 
@@ -213,8 +217,11 @@ func (c *Container) Exec(ctx context.Context, argv, env []string, dir string, st
 		return nil, nil, -1, err
 	}
 	// ExecArgv starts with "docker", which the Docker seam does not take.
-	args := c.ExecArgv(argv, env, dir)[1:]
-	out, errOut, err := c.docker.Run(ctx, args, stdin)
+	full, err := c.ExecArgv(argv, env, dir)
+	if err != nil {
+		return nil, nil, -1, err
+	}
+	out, errOut, err := c.docker.Run(ctx, full[1:], stdin)
 	return exitOf(ctx, out, errOut, err)
 }
 
@@ -277,6 +284,10 @@ func Run(ctx context.Context, cfg Config, argv []string, stdin io.Reader, opts .
 		return nil, nil, -1, err
 	}
 	d := newOptions(opts).docker
+	oneShot, err := cfg.OneShotArgs(argv)
+	if err != nil {
+		return nil, nil, -1, err
+	}
 
 	done := make(chan struct{})
 	killed := make(chan error, 1)
@@ -300,7 +311,7 @@ func Run(ctx context.Context, cfg Config, argv []string, stdin io.Reader, opts .
 		}
 		killed <- nil
 	}()
-	out, errOut, err := d.Run(ctx, cfg.OneShotArgs(argv), stdin)
+	out, errOut, err := d.Run(ctx, oneShot, stdin)
 	close(done)
 	killErr := <-killed
 	stdout, stderr, exit, err = exitOf(ctx, out, errOut, err)

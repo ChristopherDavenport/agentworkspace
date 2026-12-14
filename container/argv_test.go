@@ -14,6 +14,18 @@ func argvEqual(t *testing.T, got, want []string) {
 	}
 }
 
+// built is the argv of a builder that must not fail, failing the test when
+// it does: built(t)(c.RunArgs()).
+func built(t *testing.T) func([]string, error) []string {
+	return func(args []string, err error) []string {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("builder: %v", err)
+		}
+		return args
+	}
+}
+
 // flagValue is the argument after the first flag in args, or "" if none.
 func flagValue(args []string, flag string) string {
 	if i := slices.Index(args, flag); i >= 0 && i+1 < len(args) {
@@ -42,7 +54,13 @@ func TestRunArgs(t *testing.T) {
 		"--label", configLabel + "=" + typical().configHash(),
 		"example.com/tools:1.2", "sleep", "infinity",
 	}
-	argvEqual(t, typical().RunArgs(), want)
+	argvEqual(t, built(t)(typical().RunArgs()), want)
+
+	bad := typical()
+	bad.Network.Hosts = []string{"example.com"}
+	if _, err := bad.RunArgs(); err == nil {
+		t.Fatal("RunArgs of an invalid configuration gave argv")
+	}
 }
 
 func TestOneShotArgs(t *testing.T) {
@@ -65,14 +83,22 @@ func TestOneShotArgs(t *testing.T) {
 		"--label", configLabel + "=" + typical().configHash(),
 		"example.com/tools:1.2", "go", "version",
 	}
-	argvEqual(t, typical().OneShotArgs([]string{"go", "version"}), want)
+	argvEqual(t, built(t)(typical().OneShotArgs([]string{"go", "version"})), want)
 
+	for name, argv := range map[string][]string{"no argv": nil, "empty first word": {""}} {
+		if _, err := typical().OneShotArgs(argv); err == nil {
+			t.Errorf("%s: OneShotArgs gave argv", name)
+		}
+	}
 	unnamed := typical()
 	unnamed.Name = ""
-	for _, a := range unnamed.OneShotArgs(nil) {
-		if a == "--name" {
-			t.Fatalf("a config with no name gave --name: %q", unnamed.OneShotArgs(nil))
-		}
+	if _, err := unnamed.OneShotArgs([]string{"true"}); err == nil {
+		t.Fatal("a one-shot with no name gave argv")
+	}
+	bad := typical()
+	bad.User = "0:0"
+	if _, err := bad.OneShotArgs([]string{"true"}); err == nil {
+		t.Fatal("OneShotArgs of a root configuration gave argv")
 	}
 }
 
@@ -94,7 +120,10 @@ func TestConfigLabel(t *testing.T) {
 	if changed.configHash() == base.configHash() {
 		t.Fatal("a changed memory limit kept the hash")
 	}
-	for name, args := range map[string][]string{"RunArgs": base.RunArgs(), "OneShotArgs": base.OneShotArgs(nil)} {
+	for name, args := range map[string][]string{
+		"RunArgs":     built(t)(base.RunArgs()),
+		"OneShotArgs": built(t)(base.OneShotArgs([]string{"true"})),
+	} {
 		n := 0
 		for i, a := range args {
 			if strings.HasPrefix(a, configLabel+"=") {
@@ -113,11 +142,12 @@ func TestConfigLabel(t *testing.T) {
 func TestExecArgv(t *testing.T) {
 	c := typical()
 	tests := []struct {
-		name string
-		argv []string
-		env  []string
-		dir  string
-		want []string
+		name    string
+		argv    []string
+		env     []string
+		dir     string
+		want    []string
+		wantErr bool
 	}{
 		{
 			name: "work directory and env",
@@ -131,14 +161,24 @@ func TestExecArgv(t *testing.T) {
 			dir:  "/work/sub",
 			want: []string{"docker", "exec", "-i", "--user", "1000:1000", "-w", "/work/sub", "aw-place", "ls"},
 		},
-		{
-			name: "no argv",
-			want: []string{"docker", "exec", "-i", "--user", "1000:1000", "-w", "/work", "aw-place"},
-		},
+		{name: "no argv", wantErr: true},
+		{name: "empty argv", argv: []string{}, wantErr: true},
+		{name: "env name only copies the host's variable", argv: []string{"ls"}, env: []string{"SECRET"}, wantErr: true},
+		{name: "env with a bad name", argv: []string{"ls"}, env: []string{"1BAD=x"}, wantErr: true},
+		{name: "env with no name", argv: []string{"ls"}, env: []string{"=x"}, wantErr: true},
+		{name: "env value with an equals sign", argv: []string{"ls"}, env: []string{"A=b=c"},
+			want: []string{"docker", "exec", "-i", "--user", "1000:1000", "-w", "/work", "-e", "A=b=c", "aw-place", "ls"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			argvEqual(t, c.ExecArgv(tt.argv, tt.env, tt.dir), tt.want)
+			got, err := c.ExecArgv(tt.argv, tt.env, tt.dir)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ExecArgv error = %v, want error %v", err, tt.wantErr)
+			}
+			if tt.wantErr {
+				return
+			}
+			argvEqual(t, got, tt.want)
 		})
 	}
 }
@@ -182,7 +222,7 @@ func TestRuntimeFlags(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			c := typical()
 			c.Runtime, c.RuntimeName = tt.runtime, tt.runtimeName
-			for _, args := range [][]string{c.RunArgs(), c.OneShotArgs([]string{"true"})} {
+			for _, args := range [][]string{built(t)(c.RunArgs()), built(t)(c.OneShotArgs([]string{"true"}))} {
 				if got := flagValue(args, "--runtime"); got != tt.wantRuntime {
 					t.Errorf("--runtime = %q, want %q", got, tt.wantRuntime)
 				}

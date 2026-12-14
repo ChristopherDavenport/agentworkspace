@@ -3,6 +3,7 @@ package container
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"maps"
 	"slices"
 	"strconv"
@@ -18,23 +19,36 @@ const label = "io.github.christopherdavenport.agentworkspace.container"
 // one made from another configuration.
 const configLabel = "io.github.christopherdavenport.agentworkspace.config"
 
-// RunArgs are docker's arguments that make the container and keep it up:
-// a detached run of the image with its process doing nothing but sleep,
-// under the hardening, limits, network and mounts of the configuration.
-// The tools run in the processes docker exec starts (ExecArgv).
-func (c Config) RunArgs() []string {
+// RunArgs are docker's arguments that make the container and keep it up: a
+// detached run of the image whose process is sleep, under the hardening,
+// limits, network and mounts of the configuration. The tools run in the
+// processes docker exec starts (ExecArgv). It refuses a configuration that
+// Validate refuses.
+func (c Config) RunArgs() ([]string, error) {
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
 	args := []string{"run", "-d", "--init", "--name", c.Name}
 	args = append(args, c.sharedArgs()...)
-	return append(args, c.Image, "sleep", "infinity")
+	return append(args, c.Image, "sleep", "infinity"), nil
 }
 
 // ExecArgv is the command line that runs argv in the container, as a process
 // of its own: docker exec with stdin open, as the container's user, in dir
-// (WorkDir when dir is empty), with env added to the container's
-// environment. It starts with "docker", so a caller runs it as it is. env
-// entries are NAME=value and go to docker as they are; Validate does not
-// check them.
-func (c Config) ExecArgv(argv []string, env []string, dir string) []string {
+// (WorkDir when dir is empty), with env added to the container's environment.
+// It starts with "docker", so a caller runs it as it is. argv is not empty.
+// Each env entry must be NAME=value with a valid name: an entry with no '='
+// would make docker copy the host's variable of that name into the command,
+// so it is refused.
+func (c Config) ExecArgv(argv []string, env []string, dir string) ([]string, error) {
+	if len(argv) == 0 {
+		return nil, errors.New("container: a command needs an argv, and this one is empty")
+	}
+	for _, e := range env {
+		if !envEntryValid(e) {
+			return nil, errors.New("container: environment entry " + strconv.Quote(e) + " is not NAME=value")
+		}
+	}
 	if dir == "" {
 		dir = c.WorkDir
 	}
@@ -43,24 +57,28 @@ func (c Config) ExecArgv(argv []string, env []string, dir string) []string {
 		args = append(args, "-e", e)
 	}
 	args = append(args, c.Name)
-	return append(args, argv...)
+	return append(args, argv...), nil
 }
 
-// OneShotArgs are docker's arguments that run argv once in a fresh
-// container of the configuration and remove it when argv ends. The
-// container takes Name as its name when Name is set, so a caller gives
-// one-shot runs names of their own (Run gives each a random one): a name
-// that is already in use, such as RunArgs' container's, makes docker refuse
-// the run. Its hardening, limits, network, mounts and labels are the same
-// as RunArgs'.
-func (c Config) OneShotArgs(argv []string) []string {
-	args := []string{"run", "--rm", "-i", "--init"}
-	if c.Name != "" {
-		args = append(args, "--name", c.Name)
+// OneShotArgs are docker's arguments that run argv once in a fresh container
+// of the configuration and remove it when argv ends. argv[0] is the command
+// and the image's entrypoint is replaced by it; argv[1:] are its arguments.
+// The container is named Name, so a caller gives one-shot runs names of
+// their own (Run gives each a random one): a name that is already in use,
+// such as RunArgs' container's, makes docker refuse the run. Its hardening,
+// limits, network, mounts and labels are the same as RunArgs'. It refuses an
+// empty argv, an empty argv[0], and a configuration that Validate refuses.
+func (c Config) OneShotArgs(argv []string) ([]string, error) {
+	if err := c.Validate(); err != nil {
+		return nil, err
 	}
+	if len(argv) == 0 || argv[0] == "" {
+		return nil, errors.New("container: a command needs an argv, and its first word is empty or missing")
+	}
+	args := []string{"run", "--rm", "-i", "--init", "--name", c.Name}
 	args = append(args, c.sharedArgs()...)
 	args = append(args, c.Image)
-	return append(args, argv...)
+	return append(args, argv...), nil
 }
 
 // configHash is the hash of the configuration's docker arguments, the
@@ -107,7 +125,7 @@ func (c Config) specArgs() []string {
 		"--memory", memory, "--memory-swap", memory,
 		"--cpus", strconv.FormatFloat(c.Limits.CPUs, 'f', -1, 64),
 		"--pids-limit", strconv.FormatInt(c.Limits.PIDs, 10),
-		"--network", string(c.Network),
+		"--network", string(c.Network.Mode),
 	)
 	for _, m := range c.Mounts {
 		args = append(args, m.flags()...)

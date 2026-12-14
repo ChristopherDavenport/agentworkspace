@@ -52,7 +52,7 @@ func dockerConfig(t *testing.T, rt Runtime) Config {
 		Name:    "aw-docker-" + string(rt) + "-" + hex.EncodeToString(b[:]),
 		WorkDir: "/tmp",
 		Tmpfs:   []string{"/tmp"},
-		Network: NetworkNone,
+		Network: Network{Mode: NetworkNone},
 		Limits:  Limits{CPUs: 1, MemoryBytes: 256 << 20, PIDs: 128},
 		Labels:  map[string]string{"test": "docker"},
 	}

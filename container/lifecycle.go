@@ -305,6 +305,12 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Container, error) {
 		return nil, fmt.Errorf("container: lock %q: %w", cfg.Name, err)
 	}
 	c := &Container{cfg: cfg.clone(), docker: o.docker, lock: f, host: dockerHostName(endpoint)}
+	// The name is checked under its lock and before any sidecar is made, so a
+	// refused name makes no egress call.
+	if err := checkName(ctx, o.docker, cfg.Name, owner); err != nil {
+		c.release()
+		return nil, err
+	}
 	if cfg.Network.Mode == NetworkAllow {
 		// The sidecar runs first: the container is given its address.
 		if c.egress, err = startEgress(ctx, o.docker, cfg, owner, dir); err != nil {
@@ -320,25 +326,30 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Container, error) {
 	return c, nil
 }
 
-// start makes the container, which the name must not already hold, and waits
-// until it runs. The container carries the owner label beside the
+// checkName refuses a name that docker already holds with a container: one
+// this package did not make, one another owner made, and one this owner made
+// (Remove ends that one). New calls it under the name's lock, before a sidecar
+// is made.
+func checkName(ctx context.Context, d Docker, name, owner string) error {
+	have, err := findNamed(ctx, d, name)
+	if err != nil || have == nil {
+		return err
+	}
+	switch {
+	case !have.labelled:
+		return fmt.Errorf("container: %q is a container this package did not make; choose another name", name)
+	case have.owner != owner:
+		return fmt.Errorf("container: %q is a container of another owner; choose another name", name)
+	default:
+		return fmt.Errorf("container: %q is a container this package made; remove it with Remove first", name)
+	}
+}
+
+// start makes the container, which checkName has found the name free for, and
+// waits until it runs. The container carries the owner label beside the
 // configuration's labels.
 func (c *Container) start(ctx context.Context, owner string) error {
 	name := c.cfg.Name
-	have, err := findNamed(ctx, c.docker, name)
-	if err != nil {
-		return err
-	}
-	if have != nil {
-		switch {
-		case !have.labelled:
-			return fmt.Errorf("container: %q is a container this package did not make; choose another name", name)
-		case have.owner != owner:
-			return fmt.Errorf("container: %q is a container of another owner; choose another name", name)
-		default:
-			return fmt.Errorf("container: %q is a container this package made; remove it with Remove first", name)
-		}
-	}
 	labels, err := withOwner(c.cfg.Labels, owner)
 	if err != nil {
 		return err
@@ -690,10 +701,11 @@ type Info struct {
 }
 
 // List is the containers carrying this package's label, running or not, each
-// with its owner. A container that is gone by the time docker inspects it (a
-// one-shot run that ended) is skipped, not an error. The lock probe takes a
-// lock for an instant, so a New or a Remove at the same moment may see
-// ErrLocked.
+// with its owner. It reports boxes only: an egress sidecar carries the label
+// too, and List skips it (see listSidecars). A container that is gone by the
+// time docker inspects it (a one-shot run that ended) is skipped, not an error.
+// The lock probe takes a lock for an instant, so a New or a Remove at the same
+// moment may see ErrLocked.
 func List(ctx context.Context, opts ...Option) ([]Info, error) {
 	o := newOptions(opts)
 	dir, owner, err := o.scope()
@@ -713,6 +725,9 @@ func List(ctx context.Context, opts ...Option) ([]Info, error) {
 			}
 			return nil, err
 		}
+		if _, ok := in.Labels[proxyLabel]; ok {
+			continue
+		}
 		in.Owner = in.Labels[OwnerLabel]
 		if in.Owner == owner {
 			if in.Locked, err = held(dir, in.Name); err != nil {
@@ -724,11 +739,13 @@ func List(ctx context.Context, opts ...Option) ([]Info, error) {
 	return infos, nil
 }
 
+// inspectFormat is the docker inspect format inspect reads a container with.
+const inspectFormat = `{{.Name}}` + "\t" + `{{.Id}}` + "\t" + `{{.State.Running}}` + "\t" + `{{json .Config.Labels}}`
+
 // inspect is the container of id as docker inspects it, without its owner or
 // its lock.
 func inspect(ctx context.Context, d Docker, id string) (Info, error) {
-	format := `{{.Name}}` + "\t" + `{{.Id}}` + "\t" + `{{.State.Running}}` + "\t" + `{{json .Config.Labels}}`
-	out, err := dockerOutput(ctx, d, []string{"inspect", "--type", "container", "-f", format, id}, nil)
+	out, err := dockerOutput(ctx, d, []string{"inspect", "--type", "container", "-f", inspectFormat, id}, nil)
 	if err != nil {
 		return Info{}, err
 	}
@@ -764,10 +781,12 @@ func held(dir, name string) (bool, error) {
 }
 
 // Remove ends and removes the container of name with docker rm -f -v, by its
-// id. It refuses a container of that name this package did not make, and one
-// another owner made, and does nothing when there is none. It takes the
-// container's lock without waiting: when another open file holds it, Remove
-// removes nothing and returns ErrLocked.
+// id, then the egress its box left (its sidecar and network, and their rules;
+// see stopEgressOf). It refuses a container of that name this package did not
+// make, and one another owner made. It takes the name's lock without waiting:
+// when another open file holds it, Remove removes nothing and returns
+// ErrLocked. A name whose container is gone still has its egress removed, if
+// a crashed New or Run left some.
 func Remove(ctx context.Context, name string, opts ...Option) error {
 	o := newOptions(opts)
 	dir, owner, err := o.scope()
@@ -775,14 +794,16 @@ func Remove(ctx context.Context, name string, opts ...Option) error {
 		return err
 	}
 	have, err := findNamed(ctx, o.docker, name)
-	if err != nil || have == nil {
+	if err != nil {
 		return err
 	}
-	switch {
-	case !have.labelled:
-		return fmt.Errorf("container: %q is a container this package did not make; not removed", name)
-	case have.owner != owner:
-		return fmt.Errorf("container: %q is a container of another owner; not removed", name)
+	if have != nil {
+		switch {
+		case !have.labelled:
+			return fmt.Errorf("container: %q is a container this package did not make; not removed", name)
+		case have.owner != owner:
+			return fmt.Errorf("container: %q is a container of another owner; not removed", name)
+		}
 	}
 	f, err := tryLock(lockPath(dir, name), true)
 	if err != nil {
@@ -792,11 +813,14 @@ func Remove(ctx context.Context, name string, opts ...Option) error {
 		return fmt.Errorf("container: lock %q: %w", name, err)
 	}
 	defer unlock(f)
-	_, err = dockerOutput(ctx, o.docker, []string{"rm", "-f", "-v", have.id}, nil)
-	if err != nil && !noSuchContainer(err) {
-		return err
+	if have != nil {
+		_, err = dockerOutput(ctx, o.docker, []string{"rm", "-f", "-v", have.id}, nil)
+		if err != nil && !noSuchContainer(err) {
+			return err
+		}
 	}
-	return nil
+	// The egress goes under the same lock, after the container.
+	return stopEgressOf(ctx, o.docker, name, owner, dir)
 }
 
 // Sweep ends and removes the containers this package made that carry every
@@ -813,6 +837,11 @@ func Remove(ctx context.Context, name string, opts ...Option) error {
 // to take back, and its lock file goes with it. labels must not be empty: an
 // empty set would sweep every container this package made. Sweep returns the
 // names it removed.
+//
+// Each removed box's egress goes with it, its sidecar and network and rules
+// (stopEgressOf), under the box's lock. Sweep also ends the egress a crashed
+// box left with no container here (sweepEgress): its sidecar or network, under
+// its free lock, which names no box Sweep returns.
 func Sweep(ctx context.Context, labels map[string]string, recover func(ctx context.Context, name string) error, opts ...Option) ([]string, error) {
 	if len(labels) == 0 {
 		return nil, errors.New("container: Sweep needs labels; an empty set would sweep every container this package made")
@@ -844,25 +873,30 @@ func Sweep(ctx context.Context, labels map[string]string, recover func(ctx conte
 			errs = append(errs, err)
 			continue
 		}
-		done, err := sweepOne(ctx, o.docker, dir, f, in, recover)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
+		done, err := sweepOne(ctx, o.docker, dir, owner, f, in, recover)
 		if done {
 			removed = append(removed, in.Name)
 		}
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if ctx.Err() == nil {
+		errs = append(errs, sweepEgress(ctx, o.docker, dir, owner, labels, removed)...)
 	}
 	return removed, errors.Join(errs...)
 }
 
 // sweepOne ends the container in, whose name f holds the lock of, and reports
-// whether it did. Under the lock it first checks that the name still holds
-// in's container: when the name holds none or another, the container is left
-// and nothing runs. Then recover runs first (not for a one-shot run's
-// container), then docker rm -f -v by its id, then the lock file of a one-shot
-// run's container. The lock is released before it returns.
-func sweepOne(ctx context.Context, d Docker, dir string, f *os.File, in Info, recover func(context.Context, string) error) (done bool, err error) {
+// whether it removed the container. Under the lock it first checks that the
+// name still holds in's container: when the name holds none or another, the
+// container is left and nothing runs. Then recover runs first (not for a
+// one-shot run's container), then docker rm -f -v by its id, then the egress
+// its box left (stopEgressOf), then the lock file of a one-shot run's
+// container, which stays when its egress could not be removed: the next sweep
+// finds the egress with no container and ends it. The lock is released before
+// it returns.
+func sweepOne(ctx context.Context, d Docker, dir, owner string, f *os.File, in Info, recover func(context.Context, string) error) (done bool, err error) {
 	defer func() { err = errors.Join(err, unlock(f)) }()
 	cur, err := findNamed(ctx, d, in.Name)
 	if err != nil || cur == nil || cur.id != in.ID {
@@ -877,9 +911,12 @@ func sweepOne(ctx context.Context, d Docker, dir string, f *os.File, in Info, re
 	if _, rerr := dockerOutput(ctx, d, []string{"rm", "-f", "-v", in.ID}, nil); rerr != nil && !noSuchContainer(rerr) {
 		return false, fmt.Errorf("container: removing %q: %w", in.Name, rerr)
 	}
+	if serr := stopEgressOf(ctx, d, in.Name, owner, dir); serr != nil {
+		return true, serr
+	}
 	if oneShot {
 		if rerr := os.Remove(lockPath(dir, in.Name)); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
-			return false, fmt.Errorf("container: removing the lock of %q: %w", in.Name, rerr)
+			return true, fmt.Errorf("container: removing the lock of %q: %w", in.Name, rerr)
 		}
 	}
 	return true, nil

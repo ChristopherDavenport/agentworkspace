@@ -6,18 +6,32 @@ package container
 // sidecar reads. startEgress makes them in order, and stop removes what it
 // made. New and Run start one egress per allow container and end it with the
 // container. The docker command lines are network.go's.
+//
+// A box's egress can outlive the box's own process: a crashed New or Run leaves
+// it. So the lifecycle also finds it by name and label. startEgress clears a
+// stale one of its own under the box's lock (clearLeftovers), Remove and Sweep
+// end what a box left (stopEgressOf), and Sweep ends an egress whose box has no
+// container left (sweepEgress). A sidecar is found by its label, the box's name
+// as its value, and never by its name.
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
+
+// proxyLabel is the label key a sidecar carries, with the name of the box it
+// serves as its value (ProxyArgs sets it).
+const proxyLabel = label + ".proxy"
 
 // minEngine is the oldest docker engine whose isolated gateway mode the
 // container's internal network needs (see NetworkCreateArgs).
@@ -52,12 +66,15 @@ type egress struct {
 
 // startEgress makes the egress of the allow container cfg describes, owned by
 // owner, its rules under lockDir, and reports whether the sidecar runs and
-// answers its check. In order: the docker engine must be Docker 28 or newer;
-// the shared egress network must exist (made once, never removed); the
-// internal network is made and must report an isolated gateway; the rules are
-// written; the sidecar runs and joins the internal network; its address is
-// read; and its proxy answers. Whatever it made is removed again when a step
-// fails, and a failed cleanup is joined into the error with errEgressKept.
+// answers its check. It runs under the container's lock. In order: the docker
+// engine must be Docker 28 or newer; a stale sidecar and network of the name
+// that this owner made are cleared, and another owner's or an unlabelled one
+// is refused (clearLeftovers); the shared egress network must exist (made
+// once, never removed); the internal network is made and must report an
+// isolated gateway; the rules are written; the sidecar runs and joins the
+// internal network; its address is read; and its proxy answers. Whatever it
+// made is removed again when a step fails, and a failed cleanup is joined into
+// the error with errEgressKept.
 func startEgress(ctx context.Context, d Docker, cfg Config, owner, lockDir string) (*egress, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -75,6 +92,9 @@ func startEgress(ctx context.Context, d Docker, cfg Config, owner, lockDir strin
 // start is startEgress' steps after the configuration is checked.
 func (e *egress) start(ctx context.Context) error {
 	if err := checkEngine(ctx, e.d); err != nil {
+		return err
+	}
+	if err := e.clearLeftovers(ctx); err != nil {
 		return err
 	}
 	if err := e.ensureEgressNetwork(ctx); err != nil {
@@ -266,4 +286,277 @@ func (e *egress) checkSidecar(ctx context.Context) error {
 // missingNetwork reports whether docker said the network is not there.
 func missingNetwork(err error) bool {
 	return err != nil && (strings.Contains(err.Error(), "No such network") || strings.Contains(err.Error(), "not found"))
+}
+
+// clearLeftovers clears what a crashed New or Run left under the container's
+// name: a container named <name>-proxy and a network named <name>-net, when
+// both carry this owner's label. The lock is held, so no live process is using
+// them, and they go by id. One that another owner made, or no one labelled, is
+// refused with an error naming it, and nothing is removed for the refusal: all
+// the checks run before the first removal. A container at <name>-proxy that is
+// this owner's but is not the sidecar of this box (its label names another box)
+// is refused too.
+func (e *egress) clearLeftovers(ctx context.Context) error {
+	proxyName, netName := e.cfg.ProxyName(), e.cfg.NetworkName()
+	proxy, err := findNamed(ctx, e.d, proxyName)
+	if err != nil {
+		return err
+	}
+	if proxy != nil {
+		owner := proxy.owner
+		if !proxy.labelled {
+			owner = ""
+		}
+		if err := checkLeftover("container", proxyName, owner, e.owner); err != nil {
+			return err
+		}
+		in, err := inspect(ctx, e.d, proxy.id)
+		if err != nil && !noSuchContainer(err) {
+			return err
+		}
+		if err == nil && in.Labels[proxyLabel] != e.cfg.Name {
+			return fmt.Errorf("container: %q is a container this package made that is not the egress sidecar of %q; choose another name", proxyName, e.cfg.Name)
+		}
+	}
+	netID, netOwner, netFound, err := findNetwork(ctx, e.d, netName)
+	if err != nil {
+		return err
+	}
+	if netFound {
+		if err := checkLeftover("network", netName, netOwner, e.owner); err != nil {
+			return err
+		}
+	}
+	if proxy != nil {
+		_, err := dockerOutput(ctx, e.d, []string{"rm", "-f", "-v", proxy.id}, nil)
+		if err != nil && !noSuchContainer(err) {
+			return fmt.Errorf("container: removing the stale egress sidecar %s: %w", proxyName, err)
+		}
+	}
+	if netFound {
+		_, err := dockerOutput(ctx, e.d, []string{"network", "rm", netID}, nil)
+		if err != nil && !missingNetwork(err) {
+			return fmt.Errorf("container: removing the stale network %s: %w", netName, err)
+		}
+	}
+	return nil
+}
+
+// checkLeftover refuses a leftover under a box's name that owner did not make:
+// one with no owner label ("") or another owner's. mine is this owner.
+func checkLeftover(kind, name, owner, mine string) error {
+	switch {
+	case owner == "":
+		return fmt.Errorf("container: the %s %q is one this package did not make; choose another name", kind, name)
+	case owner != mine:
+		return fmt.Errorf("container: the %s %q is one of another owner; choose another name", kind, name)
+	}
+	return nil
+}
+
+// findNetwork is the network docker lists under name: its id and its owner
+// label ("" when it has none), or found false when there is none. Docker's name
+// filter matches part of a name, so the names are matched exactly here.
+func findNetwork(ctx context.Context, d Docker, name string) (id, owner string, found bool, err error) {
+	format := `{{.ID}}` + "\t" + `{{.Name}}` + "\t" + `{{.Label "` + OwnerLabel + `"}}`
+	out, err := dockerOutput(ctx, d, []string{"network", "ls", "--filter", "name=" + name, "--format", format}, nil)
+	if err != nil {
+		return "", "", false, fmt.Errorf("container: listing the network %s: %w", name, err)
+	}
+	for _, row := range rows(out) {
+		f := strings.Split(row, "\t")
+		if len(f) == 3 && f[1] == name {
+			return f[0], f[2], true, nil
+		}
+	}
+	return "", "", false, nil
+}
+
+// sidecar is an egress sidecar docker lists: its id, the box it serves and its
+// owner label ("" when it has none).
+type sidecar struct{ id, box, owner string }
+
+// netRow is a network docker lists: its id and its name.
+type netRow struct{ id, name string }
+
+// listSidecars is the egress sidecars docker lists, found by their label: those
+// serving box, or every one when box is "". A sidecar is never found by its
+// name.
+func listSidecars(ctx context.Context, d Docker, box string) ([]sidecar, error) {
+	filter := "label=" + proxyLabel
+	if box != "" {
+		filter += "=" + box
+	}
+	format := `{{.ID}}` + "\t" + `{{.Label "` + proxyLabel + `"}}` + "\t" + `{{.Label "` + OwnerLabel + `"}}`
+	out, err := dockerOutput(ctx, d, []string{"ps", "-a", "--no-trunc", "--format", format, "--filter", filter}, nil)
+	if err != nil {
+		return nil, fmt.Errorf("container: listing the egress sidecars: %w", err)
+	}
+	var sc []sidecar
+	for _, row := range rows(out) {
+		f := strings.Split(row, "\t")
+		if len(f) != 3 {
+			return nil, fmt.Errorf("container: docker ps gave %q for the egress sidecars", row)
+		}
+		if f[1] == "" || (box != "" && f[1] != box) {
+			continue
+		}
+		sc = append(sc, sidecar{id: f[0], box: f[1], owner: f[2]})
+	}
+	return sc, nil
+}
+
+// listOwnNetworks is the networks docker lists under owner's label, each with
+// its id and name. name, when not "", narrows the list by docker's name filter,
+// which matches part of a name: the caller matches the exact name.
+func listOwnNetworks(ctx context.Context, d Docker, owner, name string) ([]netRow, error) {
+	args := []string{"network", "ls", "--filter", "label=" + OwnerLabel + "=" + owner}
+	if name != "" {
+		args = append(args, "--filter", "name="+name)
+	}
+	args = append(args, "--format", "{{.ID}} {{.Name}}")
+	out, err := dockerOutput(ctx, d, args, nil)
+	if err != nil {
+		return nil, fmt.Errorf("container: listing the networks: %w", err)
+	}
+	var nets []netRow
+	for _, row := range rows(out) {
+		f := strings.Fields(row)
+		if len(f) != 2 {
+			return nil, fmt.Errorf("container: docker network ls gave %q", row)
+		}
+		nets = append(nets, netRow{id: f[0], name: f[1]})
+	}
+	return nets, nil
+}
+
+// stopEgressOf removes the egress the box named box left under owner: its
+// sidecar, found by label and removed by id when owner made it; its internal
+// network, found by name under owner's label; and its rules directory under
+// lockDir. The caller holds the box's lock. It runs on a context of its own
+// (egressRemoveWait), so a cancelled caller still cleans up. A part docker says
+// is gone counts as removed, and a directory need not be there. Every part is
+// tried, and the errors are joined. It never removes the shared egress network,
+// nor a container or network of another owner.
+func stopEgressOf(ctx context.Context, d Docker, box, owner, lockDir string) error {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), egressRemoveWait)
+	defer cancel()
+	var errs []error
+	sidecars, err := listSidecars(rctx, d, box)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	for _, s := range sidecars {
+		if s.owner != owner {
+			continue
+		}
+		if _, err := dockerOutput(rctx, d, []string{"rm", "-f", "-v", s.id}, nil); err != nil && !noSuchContainer(err) {
+			errs = append(errs, fmt.Errorf("container: removing the egress sidecar of %q: %w", box, err))
+		}
+	}
+	nets, err := listOwnNetworks(rctx, d, owner, box+"-net")
+	if err != nil {
+		errs = append(errs, err)
+	}
+	for _, n := range nets {
+		if n.name != box+"-net" {
+			continue
+		}
+		if _, err := dockerOutput(rctx, d, []string{"network", "rm", n.id}, nil); err != nil && !missingNetwork(err) {
+			errs = append(errs, fmt.Errorf("container: removing the network %s: %w", n.name, err))
+		}
+	}
+	if err := os.RemoveAll(filepath.Join(lockDir, box+".proxy")); err != nil {
+		errs = append(errs, fmt.Errorf("container: removing the egress rules of %q: %w", box, err))
+	}
+	return errors.Join(errs...)
+}
+
+// sweepEgress ends the egress that owner's boxes left with no container here:
+// the sidecar (by label) or the internal network (by name and owner label) of
+// a box whose name has a lock file in dir. A box in skip is left: Sweep ended
+// its egress with the box. Each box is taken by sweepBoxEgress. The errors are
+// returned; no box name is, as the boxes were not removed by this call.
+func sweepEgress(ctx context.Context, d Docker, dir, owner string, labels map[string]string, skip []string) []error {
+	sidecars, err := listSidecars(ctx, d, "")
+	if err != nil {
+		return []error{err}
+	}
+	nets, err := listOwnNetworks(ctx, d, owner, "")
+	if err != nil {
+		return []error{err}
+	}
+	ours := map[string]sidecar{}
+	for _, s := range sidecars {
+		if s.owner == owner {
+			ours[s.box] = s
+		}
+	}
+	boxes := map[string]bool{}
+	for b := range ours {
+		boxes[b] = true
+	}
+	for _, n := range nets {
+		if b, ok := strings.CutSuffix(n.name, "-net"); ok && b != "" {
+			boxes[b] = true
+		}
+	}
+	for _, b := range skip {
+		delete(boxes, b)
+	}
+	var errs []error
+	for _, box := range slices.Sorted(maps.Keys(boxes)) {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
+		var sc *sidecar
+		if s, ok := ours[box]; ok {
+			sc = &s
+		}
+		if err := sweepBoxEgress(ctx, d, dir, owner, box, labels, sc); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errs
+}
+
+// sweepBoxEgress ends the egress of the box named box, when its lock in dir is
+// free and no container of its name is left. sc is the box's sidecar, or nil.
+// A sidecar that does not carry labels leaves the box alone (its network too);
+// a network carries no labels, so a box with only a network is swept. A one-
+// shot run's lock file goes with its egress, as a sweep of its container does.
+func sweepBoxEgress(ctx context.Context, d Docker, dir, owner, box string, labels map[string]string, sc *sidecar) (err error) {
+	f, err := tryLock(lockPath(dir, box), false)
+	if errors.Is(err, ErrLocked) || (err == nil && f == nil) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, unlock(f)) }()
+	cur, err := findNamed(ctx, d, box)
+	if err != nil || cur != nil {
+		return err
+	}
+	if sc != nil {
+		in, ierr := inspect(ctx, d, sc.id)
+		switch {
+		case noSuchContainer(ierr):
+			// The sidecar is gone; its network is still swept.
+		case ierr != nil:
+			return ierr
+		case !carries(in.Labels, labels):
+			return nil
+		}
+	}
+	if err := stopEgressOf(ctx, d, box, owner, dir); err != nil {
+		return err
+	}
+	if strings.HasPrefix(box, runPrefix) {
+		if rerr := os.Remove(lockPath(dir, box)); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+			return fmt.Errorf("container: removing the lock of %q: %w", box, rerr)
+		}
+	}
+	return nil
 }

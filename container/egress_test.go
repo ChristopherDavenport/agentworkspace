@@ -3,10 +3,12 @@ package container
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -45,8 +47,9 @@ func allowRules() []*rule {
 }
 
 // startNoise are the calls a start makes that are not the sidecar's: the
-// endpoint, the box's name check, its waits and its image.
-var startNoise = []string{"context inspect", "ps -a", "inspect -f", "inspect --format {{.Image}}"}
+// endpoint, the box's name check and the look for a stale sidecar of the
+// name, the stale network's look, its waits and its image.
+var startNoise = []string{"context inspect", "ps -a", "network ls --filter name=", "inspect -f", "inspect --format {{.Image}}"}
 
 // sidecarCalls are the docker calls f was given, without startNoise's.
 func sidecarCalls(f *fakeDocker) []string {
@@ -213,8 +216,9 @@ func TestEgressRefusesAnOldDocker(t *testing.T) {
 	if _, err := New(context.Background(), allowConfig(), opts...); err == nil || !strings.Contains(err.Error(), "27.5.1") || !strings.Contains(err.Error(), "Docker 28") {
 		t.Fatalf("New = %v, want the engine's version named and Docker 28 asked for", err)
 	}
-	// Nothing was made: the endpoint and the version were the only calls.
-	assertCalls(t, f.callsWith(""), []string{"context inspect", "version --format"})
+	// Nothing was made: the endpoint, the box's name check and the version were
+	// the only calls.
+	assertCalls(t, f.callsWith(""), []string{"context inspect", "ps -a", "version --format"})
 	if !lockFree(t, dir, "aw-test") {
 		t.Fatal("a refused New kept the lock")
 	}
@@ -377,4 +381,308 @@ func TestAllowRefusesARemoteDocker(t *testing.T) {
 		}
 		assertCalls(t, f.callsWith(""), []string{"context inspect"})
 	})
+}
+
+// inspectRule answers docker inspect of the container id, named name, with
+// labels.
+func inspectRule(t *testing.T, id, name string, labels map[string]string) *rule {
+	t.Helper()
+	return &rule{prefix: "inspect --type container -f " + inspectFormat + " " + id, outs: []string{"/" + name + "\t" + id + "\ttrue\t" + mustJSON(t, labels) + "\n"}}
+}
+
+// indexPrefix is the index of the first of calls that begins with prefix, or -1.
+func indexPrefix(calls []string, prefix string) int {
+	for i, c := range calls {
+		if strings.HasPrefix(c, prefix) {
+			return i
+		}
+	}
+	return -1
+}
+
+// egressCalls are the calls of f that remove or make a container or network.
+func egressCalls(f *fakeDocker) []string {
+	var got []string
+	for _, c := range f.callsWith("") {
+		if strings.HasPrefix(c, "rm -f") || strings.HasPrefix(c, "network rm") {
+			got = append(got, c)
+		}
+	}
+	return got
+}
+
+// TestNewRefusesANameBeforeItsSidecar: a name another owner holds is refused
+// before any sidecar or network is made, so the refusal leaves nothing behind.
+func TestNewRefusesANameBeforeItsSidecar(t *testing.T) {
+	fastPolls(t)
+	f := &fakeDocker{rules: append([]*rule{
+		endpointRule(unixEndpoint),
+		{prefix: "ps -a --no-trunc --filter name=^aw-test$", outs: []string{"aw-test\tid9\trunning\t1\tfeedfacefeedface\n"}},
+	}, allowRules()...)}
+	dir, opts := testOpts(t, f)
+	_, err := New(context.Background(), allowConfig(), opts...)
+	if err == nil || !strings.Contains(err.Error(), "another owner") {
+		t.Fatalf("New = %v, want the name refused as another owner's", err)
+	}
+	for _, c := range f.callsWith("") {
+		if !hasAnyPrefix(c, []string{"context inspect", "ps -a"}) {
+			t.Fatalf("a refused name made the call %q", c)
+		}
+	}
+	if !lockFree(t, dir, "aw-test") {
+		t.Fatal("a refused New kept the lock")
+	}
+}
+
+// TestStartEgressClearsOurLeftovers: a stale sidecar and network of the name,
+// labelled with this owner's label, are removed by id before the new egress is
+// made.
+func TestStartEgressClearsOurLeftovers(t *testing.T) {
+	fastPolls(t)
+	f := &fakeDocker{}
+	dir, opts := testOpts(t, f)
+	owner, err := ownerOf(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	labels := mustJSON(t, map[string]string{label: "1", proxyLabel: "aw-test", OwnerLabel: owner})
+	f.rules = append([]*rule{
+		{prefix: "ps -a --no-trunc --filter name=^aw-test-proxy$", outs: []string{"aw-test-proxy\toldproxy\texited\t1\t" + owner + "\n"}},
+		{prefix: "inspect --type container -f " + inspectFormat + " oldproxy", outs: []string{"/aw-test-proxy\toldproxy\tfalse\t" + labels + "\n"}},
+		{prefix: "network ls --filter name=aw-test-net --format", outs: []string{"oldnet\taw-test-net\t" + owner + "\n"}},
+	}, allowRules()...)
+	c, err := New(context.Background(), allowConfig(), opts...)
+	if err != nil {
+		t.Fatalf("New: %v; our own leftovers should be cleared", err)
+	}
+	all := f.callsWith("")
+	rm, netRm, create := indexPrefix(all, "rm -f -v oldproxy"), indexPrefix(all, "network rm oldnet"), indexPrefix(all, "network create --internal")
+	if rm < 0 || netRm < 0 || create < 0 || rm > create || netRm > create {
+		t.Fatalf("calls %q: want the stale sidecar and network removed before the network is made", all)
+	}
+	if err := c.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestStartEgressRefusesOthersLeftovers: a stale sidecar or network that
+// another owner made, or no one labelled, is refused with the name in the
+// error, and nothing is removed for it.
+func TestStartEgressRefusesOthersLeftovers(t *testing.T) {
+	fastPolls(t)
+	tests := []struct {
+		name      string
+		proxy     string // docker's row for <name>-proxy, "{ours}" for this owner, or ""
+		net       string // docker's row for <name>-net, "{ours}" for this owner, or ""
+		sidecarOf string // the box the sidecar's label names, when it is this owner's
+		want      string
+	}{
+		{name: "a sidecar of another owner", proxy: "aw-test-proxy\toldproxy\trunning\t1\tfeedfacefeedface\n", want: "another owner"},
+		{name: "a sidecar with no owner label", proxy: "aw-test-proxy\toldproxy\trunning\t1\t\n", want: "did not make"},
+		{name: "a container this package did not make", proxy: "aw-test-proxy\toldproxy\trunning\t\t\n", want: "did not make"},
+		{name: "a box of this owner at the sidecar's name", proxy: "aw-test-proxy\toldproxy\trunning\t1\t{ours}\n", sidecarOf: "aw-other", want: "not the egress sidecar"},
+		{name: "a network of another owner", net: "oldnet\taw-test-net\tfeedfacefeedface\n", want: "another owner"},
+		{name: "a network no one labelled", net: "oldnet\taw-test-net\t\n", want: "did not make"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &fakeDocker{}
+			dir, opts := testOpts(t, f)
+			owner, err := ownerOf(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var rules []*rule
+			if tt.proxy != "" {
+				row := strings.ReplaceAll(tt.proxy, "{ours}", owner)
+				rules = append(rules, &rule{prefix: "ps -a --no-trunc --filter name=^aw-test-proxy$", outs: []string{row}})
+				sidecarOf := "aw-test"
+				if tt.sidecarOf != "" {
+					sidecarOf = tt.sidecarOf
+				}
+				labels := map[string]string{label: "1", proxyLabel: sidecarOf, OwnerLabel: owner}
+				rules = append(rules, inspectRule(t, "oldproxy", "aw-test-proxy", labels))
+			}
+			if tt.net != "" {
+				rules = append(rules, &rule{prefix: "network ls --filter name=aw-test-net --format", outs: []string{strings.ReplaceAll(tt.net, "{ours}", owner)}})
+			}
+			f.rules = append(rules, allowRules()...)
+			_, err = New(context.Background(), allowConfig(), opts...)
+			if err == nil || !strings.Contains(err.Error(), tt.want) || !strings.Contains(err.Error(), "aw-test") {
+				t.Fatalf("New = %v, want a refusal naming the leftover, with %q", err, tt.want)
+			}
+			if got := egressCalls(f); len(got) != 0 {
+				t.Fatalf("a refused leftover removed %q", got)
+			}
+			if got := f.callsWith("network create --internal"); len(got) != 0 {
+				t.Fatalf("the network was made beside a refused leftover: %q", got)
+			}
+			if !lockFree(t, dir, "aw-test") {
+				t.Fatal("a refused New kept the lock")
+			}
+		})
+	}
+}
+
+// TestRemoveClearsTheEgress: Remove ends the box and then the egress it left,
+// by id and only the owner's; a name whose box is gone still has its egress
+// cleared, and its rules directory goes with it.
+func TestRemoveClearsTheEgress(t *testing.T) {
+	tests := []struct {
+		name    string
+		box     string // docker's row for the box, "" for none
+		sidecar string // the sidecar's owner label, "{ours}" or another's
+		want    []string
+	}{
+		{name: "the box and its egress", box: "aw-test\tid1\trunning\t1\t{ours}\n", sidecar: "{ours}", want: []string{"rm -f -v id1", "rm -f -v sid", "network rm netid"}},
+		{name: "the box is gone, its egress is left", sidecar: "{ours}", want: []string{"rm -f -v sid", "network rm netid"}},
+		{name: "another owner's sidecar is left", box: "aw-test\tid1\trunning\t1\t{ours}\n", sidecar: "feedfacefeedface", want: []string{"rm -f -v id1", "network rm netid"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &fakeDocker{}
+			dir, opts := testOpts(t, f)
+			owner, err := ownerOf(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			subst := strings.NewReplacer("{ours}", owner)
+			f.rules = []*rule{
+				{prefix: "ps -a --no-trunc --filter name=^aw-test$", outs: []string{subst.Replace(tt.box)}},
+				{prefix: "ps -a --no-trunc --format", outs: []string{"sid\taw-test\t" + subst.Replace(tt.sidecar) + "\n"}},
+				{prefix: "network ls --filter label=" + OwnerLabel + "=" + owner + " --filter name=", outs: []string{"netid aw-test-net\n"}},
+			}
+			rules := filepath.Join(dir, "aw-test.proxy")
+			if err := os.MkdirAll(rules, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := Remove(context.Background(), "aw-test", opts...); err != nil {
+				t.Fatalf("Remove: %v", err)
+			}
+			if got := egressCalls(f); !slices.Equal(got, tt.want) {
+				t.Fatalf("removals %q, want %q", got, tt.want)
+			}
+			if _, err := os.Stat(rules); !os.IsNotExist(err) {
+				t.Fatalf("the rules directory is left: %v", err)
+			}
+		})
+	}
+}
+
+// TestSweepClearsAnAllowBoxsEgress: a crashed allow box is swept after its
+// recover runs, and its sidecar, network and rules go with its container.
+func TestSweepClearsAnAllowBoxsEgress(t *testing.T) {
+	f := &fakeDocker{}
+	dir, opts := testOpts(t, f)
+	owner, err := ownerOf(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	both := map[string]string{"test": "docker"}
+	box := mustJSON(t, map[string]string{label: "1", "test": "docker", OwnerLabel: owner})
+	f.rules = []*rule{
+		{prefix: "ps -a --no-trunc --filter label=", outs: []string{"id-aw-allow\n"}},
+		{prefix: "inspect --type container", replies: []reply{{out: "/aw-allow\tid-aw-allow\ttrue\t" + box + "\n"}}},
+		{prefix: "ps -a --no-trunc --filter name=^aw-allow$", outs: []string{"aw-allow\tid-aw-allow\trunning\t1\t" + owner + "\n"}},
+		{prefix: "ps -a --no-trunc --format", outs: []string{"sid-aw-allow\taw-allow\t" + owner + "\n"}},
+		{prefix: "network ls --filter label=" + OwnerLabel + "=" + owner + " --filter name=", outs: []string{"net-aw-allow aw-allow-net\n"}},
+		{prefix: "rm -f -v", outs: []string{""}},
+	}
+	lf, err := tryLock(lockPath(dir, "aw-allow"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock(lf)
+	rules := filepath.Join(dir, "aw-allow.proxy")
+	if err := os.MkdirAll(rules, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var recovered []string
+	removed, err := Sweep(context.Background(), both, func(_ context.Context, name string) error {
+		recovered = append(recovered, name)
+		return nil
+	}, opts...)
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if !slices.Equal(removed, []string{"aw-allow"}) || !slices.Equal(recovered, []string{"aw-allow"}) {
+		t.Fatalf("removed %q, recovered %q; want aw-allow for both", removed, recovered)
+	}
+	if got := egressCalls(f); !slices.Equal(got, []string{"rm -f -v id-aw-allow", "rm -f -v sid-aw-allow", "network rm net-aw-allow"}) {
+		t.Fatalf("removals %q", got)
+	}
+	if _, err := os.Stat(rules); !os.IsNotExist(err) {
+		t.Fatalf("the rules directory is left: %v", err)
+	}
+}
+
+// TestSweepClearsOrphanEgress: the egress of a box with no container here is
+// ended when its lock is free, and left when it is held or the sidecar does
+// not carry the labels. A one-shot run's lock file goes with its egress. Sweep
+// reports no box name for these.
+func TestSweepClearsOrphanEgress(t *testing.T) {
+	f := &fakeDocker{}
+	dir, opts := testOpts(t, f)
+	owner, err := ownerOf(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	both := map[string]string{"test": "docker"}
+	sidecarLabels := func(box string, labels map[string]string) *rule {
+		all := map[string]string{label: "1", proxyLabel: box, OwnerLabel: owner}
+		for k, v := range labels {
+			all[k] = v
+		}
+		return inspectRule(t, "sid-"+box, "x", all)
+	}
+	f.rules = []*rule{
+		{prefix: "ps -a --no-trunc --format", outs: []string{
+			"sid-aw-orph\taw-orph\t" + owner + "\n" +
+				"sid-aw-busy\taw-busy\t" + owner + "\n" +
+				"sid-aw-other\taw-other\t" + owner + "\n" +
+				"sid-agentworkspace-run-ab\tagentworkspace-run-ab\t" + owner + "\n",
+		}},
+		{prefix: "network ls --filter label=" + OwnerLabel + "=" + owner + " --format", outs: []string{
+			"nid-orph aw-orph-net\nnid-busy aw-busy-net\nnid-other aw-other-net\n",
+		}},
+		{prefix: "network ls --filter label=" + OwnerLabel + "=" + owner + " --filter name=", outs: []string{
+			"nid-orph aw-orph-net\nnid-busy aw-busy-net\nnid-other aw-other-net\n",
+		}},
+		sidecarLabels("aw-orph", both),
+		sidecarLabels("aw-other", nil),
+		sidecarLabels("agentworkspace-run-ab", both),
+	}
+	for _, name := range []string{"aw-orph", "aw-other", "agentworkspace-run-ab"} {
+		lf, err := tryLock(lockPath(dir, name), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		unlock(lf)
+	}
+	busy, err := tryLock(lockPath(dir, "aw-busy"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock(busy)
+
+	removed, err := Sweep(context.Background(), both, nil, opts...)
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if len(removed) != 0 {
+		t.Fatalf("removed %q; an orphan egress names no box", removed)
+	}
+	want := []string{"rm -f -v sid-agentworkspace-run-ab", "rm -f -v sid-aw-orph", "network rm nid-orph"}
+	// The sidecars are sorted by their boxes, and the run's box comes first.
+	if got := egressCalls(f); !slices.Equal(got, want) {
+		t.Fatalf("removals %q, want %q", got, want)
+	}
+	if _, err := os.Stat(lockPath(dir, "agentworkspace-run-ab")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the one-shot run's lock file is left: %v", err)
+	}
+	for _, name := range []string{"aw-orph", "aw-busy", "aw-other"} {
+		if _, err := os.Stat(lockPath(dir, name)); err != nil {
+			t.Fatalf("the lock file of %s is gone: %v", name, err)
+		}
+	}
 }

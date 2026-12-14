@@ -910,7 +910,8 @@ func TestList(t *testing.T) {
 		t.Fatal(err)
 	}
 	// aw-a is ours and its lock is held; aw-b is another owner's with no lock
-	// file; id3 is gone before docker inspects it; aw-c is ours with a free lock.
+	// file; id3 is gone before docker inspects it; aw-c is ours with a free lock;
+	// id5 is a sidecar, which List skips.
 	held, err := tryLock(lockPath(dir, "aw-a"), true)
 	if err != nil {
 		t.Fatal(err)
@@ -922,12 +923,13 @@ func TestList(t *testing.T) {
 	}
 	unlock(free)
 	f.rules = []*rule{
-		{prefix: "ps -a --no-trunc --filter label=", outs: []string{"id1\nid2\nid3\nid4\n"}},
+		{prefix: "ps -a --no-trunc --filter label=", outs: []string{"id1\nid2\nid3\nid4\nid5\n"}},
 		{prefix: "inspect --type container", replies: []reply{
 			{out: "/aw-a\tid1\ttrue\t" + mustJSON(t, map[string]string{"k": "v", OwnerLabel: owner}) + "\n"},
 			{out: "/aw-b\tid2\tfalse\t" + mustJSON(t, map[string]string{"x": "y", OwnerLabel: "feedfacefeedface"}) + "\n"},
 			{err: exitStatus(1), stderr: "Error: No such object: id3\n"},
 			{out: "/aw-c\tid4\tfalse\t" + mustJSON(t, map[string]string{OwnerLabel: owner}) + "\n"},
+			{out: "/aw-c-proxy\tid5\ttrue\t" + mustJSON(t, map[string]string{label + ".proxy": "aw-c", OwnerLabel: owner}) + "\n"},
 		}},
 	}
 	infos, err := List(context.Background(), opts...)
@@ -935,7 +937,7 @@ func TestList(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(infos) != 3 {
-		t.Fatalf("infos %+v, want three (id3 skipped)", infos)
+		t.Fatalf("infos %+v, want three (id3 skipped, and the sidecar id5 too)", infos)
 	}
 	a, b, c := infos[0], infos[1], infos[2]
 	if a.Name != "aw-a" || a.ID != "id1" || !a.Running || a.Labels["k"] != "v" || a.Owner != owner || !a.Locked {

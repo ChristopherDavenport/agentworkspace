@@ -55,7 +55,7 @@ versions may break the API.
   `DefaultLockDir`; `ImageEnv` and `ImageDigest`. `Exec` and `Run`
   keep at most `MaxOutput` (1 MiB) of each stream, ending a cut stream with
   `[output cut at N bytes]`. The networks are `none` and `allow`; an `allow`
-  container runs behind an egress proxy sidecar (the entry after this one).
+  container runs behind an egress proxy sidecar (the entry after this one) (#56).
 - Added: `container.CheckSource`, the check a bind source gets, for any host path
   a caller mounts by other means (an overlay volume's lower directory), which
   also refuses the lock directory; and `container.Attach`, which takes back a
@@ -78,7 +78,7 @@ versions may break the API.
   deny this machine's own addresses; the shared egress network keeps its
   containers apart (`enable_icc=false`); a writable bind holding the lock
   directory or the sidecar's program is refused; label keys under the
-  package's prefix are reserved; `Remove` checks its name.
+  package's prefix are reserved; `Remove` checks its name (#56).
 - Added: the place statement, RFC 0001 draft 0.5 (section 13, "Place
   statement"): a JSON object describing the place where a workspace's
   tools act, carried as the MCP resource `workspace:///place`. Its
@@ -180,10 +180,10 @@ versions may break the API.
   left behind without `recover`. `ProxyRules` entries and `Network.Hosts` may
   name a port (`example.com:8443`, `*.example.org:443`; not `*`); an entry with
   none takes ports 80 and 443. A writable bind of `DefaultLockDir()`, or of
-  where it would be, is refused as the lock directory in use is.
+  where it would be, is refused as the lock directory in use is (#56).
 - Added: `TestDockerEcosystem` runs the ecosystem conformance table on real
   containers for go, npm, cargo and uv under `-tags docker`, with
-  `AGENTWORKSPACE_ECOSYSTEM_IMAGE` naming the image (it skips when unset).
+  `AGENTWORKSPACE_ECOSYSTEM_IMAGE` naming the image (it skips when unset) (#56).
 - Added: the `Maker` contract (`maker.go`): what turns a location on the
   computer into a workspace place and carries the work back as git objects,
   the types every backend and the MCP mapping share. A request names the

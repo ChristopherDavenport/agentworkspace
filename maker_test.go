@@ -140,7 +140,7 @@ func TestMakeRequestCheck(t *testing.T) {
 		{name: "trailing slash", edit: func(r *MakeRequest) { r.Location = "/home/u/repo/" }, wantErr: true},
 		{name: "dot dot in location", edit: func(r *MakeRequest) { r.Location = "/home/u/../u/repo" }, wantErr: true},
 		{name: "unknown mode", edit: func(r *MakeRequest) { r.Mode = "copy" }, wantErr: true},
-		{name: "rw mode is unsupported", edit: func(r *MakeRequest) { r.Mode = ModeRW }, wantErr: true, unsupported: true},
+		{name: "rw mode is a known mode", edit: func(r *MakeRequest) { r.Mode = ModeRW }},
 		{name: "resume path absolute", edit: func(r *MakeRequest) {
 			r.From = []ResumeFrom{{Path: "/etc", Branch: "main"}}
 		}, wantErr: true},

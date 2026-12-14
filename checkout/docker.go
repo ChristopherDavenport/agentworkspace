@@ -333,6 +333,10 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	if cerr := req.Check(); cerr != nil {
 		return agentworkspace.Made{}, fmt.Errorf("checkout: the request is refused: %w", cerr)
 	}
+	if req.Mode == agentworkspace.ModeRW {
+		// rw mode is built in a later part; until then this maker refuses it.
+		return agentworkspace.Made{}, fmt.Errorf("checkout: %w: %q is not built yet", agentworkspace.ErrModeUnsupported, string(req.Mode))
+	}
 	hosts, err := m.fetchHostsFor(req.Ecosystems)
 	if err != nil {
 		return agentworkspace.Made{}, err

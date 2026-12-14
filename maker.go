@@ -19,8 +19,9 @@ const (
 	// ModeClone is the default. The place holds clones of the person's
 	// repositories, and the work comes back as git objects only.
 	ModeClone MakeMode = "clone"
-	// ModeRW would give the agent the person's repositories to write.
-	// It is reserved: a Maker refuses it with ErrModeUnsupported for now.
+	// ModeRW gives the agent the person's own repositories to write, in
+	// place. The place is not isolated: the person's tree is live. A Maker
+	// that does not support it refuses it with ErrModeUnsupported.
 	ModeRW MakeMode = "rw"
 )
 
@@ -95,8 +96,8 @@ type ResumeFrom struct {
 
 // Check reports every way r breaks the request rules, joined. It returns
 // nil for a valid request. The location must be an absolute, clean path.
-// The mode must be a known one, and ModeRW is refused as unsupported: an
-// error for it wraps ErrModeUnsupported and names the mode. The runtime must
+// The mode must be a known one, clone or rw; whether a Maker supports the
+// mode is the Maker's to say, with ErrModeUnsupported. The runtime must
 // be empty, runc, runsc or kata. The limits must not be negative, and CPUs
 // must be a finite number. The workdir must be a local, clean path, and so
 // must a resume path, which may also be "."; a resume branch must be named.
@@ -106,11 +107,8 @@ func (r MakeRequest) Check() error {
 	if r.Location == "" || !filepath.IsAbs(r.Location) || filepath.Clean(r.Location) != r.Location {
 		errs = append(errs, fmt.Errorf("agentworkspace: location %q is not an absolute, clean path", r.Location))
 	}
-	switch {
-	case !r.Mode.Valid():
+	if !r.Mode.Valid() {
 		errs = append(errs, fmt.Errorf("agentworkspace: mode %q is not clone or rw", string(r.Mode)))
-	case r.Mode == ModeRW:
-		errs = append(errs, fmt.Errorf("%w: %q is reserved", ErrModeUnsupported, string(r.Mode)))
 	}
 	switch r.Runtime {
 	case "", RuntimeRunc, RuntimeRunsc, RuntimeKata:

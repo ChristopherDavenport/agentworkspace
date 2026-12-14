@@ -213,3 +213,53 @@ func TestAbandonGoesOnPastAFailedPack(t *testing.T) {
 		t.Errorf("manifest abandoned = %v, %v; want it marked", got.Abandoned, err)
 	}
 }
+
+// TestAbandonKeepsOverlaysAsReturnDoes has a's bundle pass MaxBundle, so a is
+// refused for good with no bundle, and its overlay holds the work. Abandon keeps
+// the overlays and notes why, removes no overlay volume, and keeps a's clone, as
+// Return does in the same case.
+func TestAbandonKeepsOverlaysAsReturnDoes(t *testing.T) {
+	f, pd, dir, _, mf := packFixture(t)
+	a, b := mf.Repos[0], mf.Repos[1]
+	id := filepath.Base(dir)
+	f.m.o.MaxBundle = 4
+	pd.answer = func(joined string, _ io.Reader) (int, string, bool) {
+		switch {
+		case isKill(joined):
+			return 0, "", true
+		case isCommit(joined):
+			return 0, "committed " + a.Path + "\nclean " + b.Path + "\n", true
+		case isRefs(a.Path)(joined):
+			return 0, strings.Repeat("1", 40) + " refs/heads/main\n", true
+		case isRefs(b.Path)(joined):
+			return 0, b.StartHead + " refs/heads/main\n", true
+		case isBeyond(joined):
+			return 0, "1 refs/heads/main\n", true
+		case isBundle(a.Path)(joined):
+			return 0, "0123456789", true
+		}
+		return 0, "", false
+	}
+	overlay := filepath.Join(dir, overlaysDir, "upper")
+	if err := os.MkdirAll(overlay, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.docker.volumesLeft()) == 0 {
+		t.Fatal("the fixture made no overlay volume, so the check on volume rm means nothing")
+	}
+
+	out, err := f.m.Abandon(context.Background(), id)
+	if err != nil {
+		t.Fatalf("Abandon: %v", err)
+	}
+	if !slices.ContainsFunc(out.Notes, func(n string) bool { return strings.Contains(n, "overlays") && strings.Contains(n, "kept") }) {
+		t.Errorf("notes = %q, want a line saying the overlays were kept", out.Notes)
+	}
+	if _, err := os.Stat(overlay); err != nil {
+		t.Errorf("the overlays are gone although a's work is in no bundle: %v", err)
+	}
+	requireCalls(t, f.docker, "volume rm", false)
+	if _, err := os.Stat(a.Clone); err != nil {
+		t.Errorf("a's clone is gone although its pack failed: %v", err)
+	}
+}

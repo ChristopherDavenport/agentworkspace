@@ -616,19 +616,12 @@ func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Ret
 	if err := lp.c.Close(cctx); err != nil {
 		return out, fmt.Errorf("checkout: return %s: end the container: %w", id, err)
 	}
-	// A kept repository with no saved bundle, or whose commit failed, has work
-	// that lives only in its overlay, so the overlays stay with the state
-	// directory and the note says why.
 	var errs []error
-	var unsaved []string
-	for _, mr := range mf.Repos {
-		if !isClean(mr) && (mr.Bundle == "" || strings.HasPrefix(mr.Committed, "failed")) {
-			unsaved = append(unsaved, relTo(mf.Location, mr.Path))
-		}
+	note, err := m.endOverlays(cctx, id, &mf, dir)
+	if note != "" {
+		out.Notes = append(out.Notes, note)
 	}
-	if len(unsaved) > 0 {
-		out.Notes = append(out.Notes, fmt.Sprintf("checkout: the overlays of %s are kept, since %s has work in no saved bundle (its commit failed or its work was not packed): a worktree under an ignored directory lives only in its overlay", id, strings.Join(unsaved, ", ")))
-	} else if err := RemoveOverlays(cctx, m.o.Docker, id, mf.ContainerName, mf.ImageID, filepath.Join(dir, overlaysDir)); err != nil {
+	if err != nil {
 		errs = append(errs, err)
 	}
 	kept := false
@@ -665,6 +658,24 @@ func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Ret
 		return out, fmt.Errorf("checkout: return %s: %w", id, err)
 	}
 	return out, nil
+}
+
+// endOverlays ends the overlays of place id, which a return or an abandon has
+// finished with. A kept repository with no saved bundle, or whose commit failed,
+// has work that lives only in its overlay, so the overlays stay with the state
+// directory, and the returned note says why. Otherwise they are removed, and the
+// note is "".
+func (m *DockerMaker) endOverlays(ctx context.Context, id string, mf *Manifest, dir string) (string, error) {
+	var unsaved []string
+	for _, mr := range mf.Repos {
+		if !isClean(mr) && (mr.Bundle == "" || strings.HasPrefix(mr.Committed, "failed")) {
+			unsaved = append(unsaved, relTo(mf.Location, mr.Path))
+		}
+	}
+	if len(unsaved) > 0 {
+		return fmt.Sprintf("checkout: the overlays of %s are kept, since %s has work in no saved bundle (its commit failed or its work was not packed): a worktree under an ignored directory lives only in its overlay", id, strings.Join(unsaved, ", ")), nil
+	}
+	return "", RemoveOverlays(ctx, m.o.Docker, id, mf.ContainerName, mf.ImageID, filepath.Join(dir, overlaysDir))
 }
 
 // land lands repository i's saved bundle in the person's repository, and records

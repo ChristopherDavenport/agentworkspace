@@ -169,7 +169,11 @@ func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Re
 		return out, fmt.Errorf("checkout: abandon %s: end the container: %w", id, err)
 	}
 	var errs []error
-	if err := RemoveOverlays(cctx, m.o.Docker, id, mf.ContainerName, mf.ImageID, filepath.Join(dir, overlaysDir)); err != nil {
+	note, err := m.endOverlays(cctx, id, &mf, dir)
+	if note != "" {
+		out.Notes = append(out.Notes, note)
+	}
+	if err != nil {
 		errs = append(errs, err)
 	}
 	for i, mr := range mf.Repos {

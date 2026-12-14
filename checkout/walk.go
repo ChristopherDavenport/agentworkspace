@@ -80,7 +80,7 @@ func Walk(ctx context.Context, g *Git, location string) (Tree, error) {
 		if top != resolved {
 			return Tree{}, fmt.Errorf("checkout: %s lies inside the repository %s: make the place over that repository", resolved, top)
 		}
-		walkErr = w.addRepo(resolved, false, false)
+		walkErr = w.addRepo(resolved, false)
 	} else {
 		walkErr = w.descend(resolved, false)
 	}
@@ -149,14 +149,12 @@ type found struct {
 }
 
 // addRepo records the repository at p, unless the walk has recorded it
-// already, and then walks inside it: its checked-out submodules, its
-// worktrees within the location, and the repositories below its untracked
-// and ignored directories. A repository inherits ignored from the one that
-// holds it, and one found below an ignored directory is ignored. A
-// repository that is itself a submodule (sub) is not asked for its own
-// submodules, because `git submodule status --recursive` in the top
-// repository already lists every nested one.
-func (w *walk) addRepo(p string, ignored, sub bool) error {
+// already, and then walks inside it: its submodules, its worktrees within
+// the location, and the repositories below its untracked and ignored
+// directories. A repository inherits ignored from the one that holds it, and
+// one found below an ignored directory is ignored. A submodule is walked as a
+// repository of its own, so its submodules are found from its own index.
+func (w *walk) addRepo(p string, ignored bool) error {
 	if err := w.ctx.Err(); err != nil {
 		return err
 	}
@@ -170,12 +168,14 @@ func (w *walk) addRepo(p string, ignored, sub bool) error {
 	}
 	repo.Unclonable = reason
 	w.repos = append(w.repos, found{path: p, depth: w.depth(p), ignored: ignored, repo: repo})
-	if !sub {
-		for _, s := range w.submodules(p) {
-			if full := filepath.Join(p, s); hasGit(full) {
-				if err := w.addRepo(full, ignored, true); err != nil {
-					return err
-				}
+	subs, err := w.submodules(p)
+	if err != nil {
+		return err
+	}
+	for _, s := range subs {
+		if full := filepath.Join(p, s); hasGit(full) {
+			if err := w.addRepo(full, ignored); err != nil {
+				return err
 			}
 		}
 	}
@@ -188,7 +188,7 @@ func (w *walk) addRepo(p string, ignored, sub bool) error {
 		if err != nil || resolved == p || !w.inRoot(resolved) || !hasGit(resolved) {
 			continue
 		}
-		if err := w.addRepo(resolved, ignored, false); err != nil {
+		if err := w.addRepo(resolved, ignored); err != nil {
 			return err
 		}
 	}
@@ -230,7 +230,7 @@ func (w *walk) visit(dir string, ignored bool) error {
 		return nil
 	}
 	if hasGit(dir) {
-		return w.addRepo(dir, ignored, false)
+		return w.addRepo(dir, ignored)
 	}
 	if isBare(dir) {
 		w.bare++
@@ -390,31 +390,28 @@ func withoutUserinfo(raw string) string {
 	return u.String()
 }
 
-// submodules are the paths, relative to the repository at p, of its
-// checked-out submodules. The status line's first character is the state: a
-// space, '+' and 'U' are checked out, '-' is not. A failing command (no
-// .gitmodules) gives none. The output is read raw, since the leading space of
-// a checked-out submodule's line is its state.
-func (w *walk) submodules(p string) []string {
-	out, err := w.g.Run(w.ctx, p, "submodule", "status", "--recursive")
+// submodules are the paths, relative to the repository at p, of the gitlinks
+// its index holds (mode 160000): its submodules, checked out or not. The index
+// names each one with its exact path, so a path with a space is kept, and a
+// gitlink with no .gitmodules entry is listed too. Each record is
+// "<mode> <oid> <stage>\t<path>", NUL-terminated (-z), so the path is cut at
+// the first tab and never quoted.
+func (w *walk) submodules(p string) ([]string, error) {
+	out, err := w.g.Run(w.ctx, p, "ls-files", "-s", "-z")
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var paths []string
-	for _, line := range strings.Split(string(out), "\n") {
-		if line == "" {
+	for _, rec := range strings.Split(string(out), "\x00") {
+		meta, path, ok := strings.Cut(rec, "\t")
+		if !ok {
 			continue
 		}
-		switch line[0] {
-		case ' ', '+', 'U':
-		default:
-			continue
-		}
-		if f := strings.Fields(line[1:]); len(f) >= 2 {
-			paths = append(paths, f[1])
+		if mode, _, _ := strings.Cut(meta, " "); mode == "160000" {
+			paths = append(paths, path)
 		}
 	}
-	return paths
+	return paths, nil
 }
 
 // worktrees are the paths of the worktrees git lists for the repository at

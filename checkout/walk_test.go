@@ -411,3 +411,50 @@ func TestWalkSkipsAnUnreadableDirectory(t *testing.T) {
 		t.Errorf("found %d repositories and %d unreadable directories, want 1 and 1", len(tr.Repos), tr.Unreadable)
 	}
 }
+
+// TestWalkFindsASubmoduleWhosePathHasASpace checks that a checked-out submodule
+// at a path with a space is found: the path comes from the index, not from the
+// fields of a status line.
+func TestWalkFindsASubmoduleWhosePathHasASpace(t *testing.T) {
+	g := testGit(t)
+	allow := []string{"-c", "protocol.file.allow=always"}
+	root := resolvedTemp(t)
+	inner := upstream(t, g)
+	newRepo(t, g, root)
+	gitRun(t, g, root, append(allow, "submodule", "add", "--quiet", inner, "my sub")...)
+	gitRun(t, g, root, "commit", "--quiet", "-m", "sub")
+	gitRun(t, g, root, append(allow, "submodule", "update", "--quiet", "--init")...)
+	tr, err := Walk(context.Background(), g, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []listing{{path: "."}, {path: "my sub"}}
+	if got := listed(tr); !slices.Equal(got, want) {
+		t.Errorf("repos = %+v, want %+v", got, want)
+	}
+}
+
+// TestWalkFindsEveryGitlinkTheIndexHolds checks that a checked-out gitlink with
+// no .gitmodules entry is found alongside a real submodule: the walk does not
+// return only the submodule that has an entry, or none.
+func TestWalkFindsEveryGitlinkTheIndexHolds(t *testing.T) {
+	g := testGit(t)
+	allow := []string{"-c", "protocol.file.allow=always"}
+	root := resolvedTemp(t)
+	inner := upstream(t, g)
+	newRepo(t, g, root)
+	gitRun(t, g, root, append(allow, "submodule", "add", "--quiet", inner, "real")...)
+	gitRun(t, g, root, "commit", "--quiet", "-m", "real")
+	loose := filepath.Join(root, "loose")
+	newRepo(t, g, loose)
+	head := gitRun(t, g, loose, "rev-parse", "HEAD")
+	gitRun(t, g, root, "update-index", "--add", "--cacheinfo", "160000,"+head+",loose")
+	tr, err := Walk(context.Background(), g, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []listing{{path: "."}, {path: "loose"}, {path: "real"}}
+	if got := listed(tr); !slices.Equal(got, want) {
+		t.Errorf("repos = %+v, want %+v", got, want)
+	}
+}

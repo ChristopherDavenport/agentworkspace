@@ -214,7 +214,11 @@ identity and `safe.directory` come from there), and sets:
    <name> <new> <expected old>`, fast-forward only (`branchback.go:414-486`),
    as `workspace/<id>/<branch>`. A branch named in `From` keeps its name, so
    the work fast-forwards it; any other `workspace/...` name is nested as
-   usual, so an agent cannot move another session's branch. A detached head lands as `workspace/<id>/HEAD-<short>`. A
+   usual, so an agent cannot move another session's branch. A `From` branch
+   the person deleted meanwhile lands aside under `workspace/<id>/<branch>`,
+   with a note. A bundle that fails `list-heads` or `unbundle` is terminal
+   (the place's own pack made it); a fetch failure is terminal only when fsck
+   refuses the work, and retryable otherwise (disk, ref locks, context). A detached head lands as `workspace/<id>/HEAD-<short>`. A
    collision takes a `-N` suffix. A branch checked out in one of the person's
    worktrees is never updated.
 4. A refused repository is terminal. Committed bare-repo layouts and hook manager configs

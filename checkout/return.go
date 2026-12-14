@@ -75,28 +75,64 @@ func (e *refsTooLarge) Error() string {
 // repository's DroppedRefs. Every call kills, whatever is already packed, so a
 // return that is tried again stops the place again first; the manifest's
 // Returning flag is set before the first kill.
-func (m *DockerMaker) pack(ctx context.Context, lp *livePlace, dir string, mf *Manifest) error {
-	if !mf.Returning {
-		if err := UpdateManifest(dir, func(d *Manifest) { d.Returning = true }); err != nil {
-			return err
-		}
-		mf.Returning = true
-	}
-	if err := m.kill(ctx, lp, mf.SleepPID); err != nil {
+func (m *DockerMaker) pack(ctx context.Context, ex placeExec, dir string, mf *Manifest) error {
+	if err := m.beginReturn(dir, mf); err != nil {
 		return err
 	}
-	if err := m.commit(ctx, lp, dir, mf); err != nil {
+	if err := m.kill(ctx, ex, mf.SleepPID); err != nil {
+		return err
+	}
+	return m.packRepos(ctx, ex, dir, mf)
+}
+
+// beginReturn sets the manifest's Returning flag, which is set before the first
+// kill of a return and stays set until the place ends.
+func (m *DockerMaker) beginReturn(dir string, mf *Manifest) error {
+	if mf.Returning {
+		return nil
+	}
+	if err := UpdateManifest(dir, func(d *Manifest) { d.Returning = true }); err != nil {
+		return err
+	}
+	mf.Returning = true
+	return nil
+}
+
+// packRepos is the pack after the kill: the commit of the place's work, then a
+// bundle for each repository not bundled yet, in manifest order.
+func (m *DockerMaker) packRepos(ctx context.Context, ex placeExec, dir string, mf *Manifest) error {
+	if err := m.commit(ctx, ex, dir, mf); err != nil {
 		return err
 	}
 	for i := range mf.Repos {
 		if bundled(mf.Repos[i]) {
 			continue
 		}
-		if err := m.packRepo(ctx, lp, dir, mf, i); err != nil {
+		if err := m.packRepo(ctx, ex, dir, mf, i); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// placeExec is the exec seam of a return's pack: the calls the pack makes on the
+// place's processes. A live place runs them in its container (livePlace); a
+// rerun runs each as a fresh container over the place's volumes.
+type placeExec interface {
+	Exec(ctx context.Context, argv, env []string, dir string, stdin io.Reader) (stdout, stderr []byte, exit int, err error)
+	ExecStream(ctx context.Context, argv, env []string, dir string, stdin io.Reader, stdout, stderr io.Writer) (int, error)
+}
+
+var _ placeExec = (*livePlace)(nil)
+
+// Exec runs argv in the place's container, as its Container does.
+func (lp *livePlace) Exec(ctx context.Context, argv, env []string, dir string, stdin io.Reader) (stdout, stderr []byte, exit int, err error) {
+	return lp.c.Exec(ctx, argv, env, dir, stdin)
+}
+
+// ExecStream runs argv in the place's container, as its Container does.
+func (lp *livePlace) ExecStream(ctx context.Context, argv, env []string, dir string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	return lp.c.ExecStream(ctx, argv, env, dir, stdin, stdout, stderr)
 }
 
 // bundled is whether a repository needs no pack: it is read-only, it has landed,
@@ -117,11 +153,11 @@ func bundled(mr ManifestRepo) bool {
 // KillScript. It returns an error wrapping ErrKillIncomplete when processes
 // remain after the script's passes, naming each survivor, and a retryable
 // error when the kill runs past killTimeout.
-func (m *DockerMaker) kill(ctx context.Context, lp *livePlace, sleepPID int) error {
+func (m *DockerMaker) kill(ctx context.Context, ex placeExec, sleepPID int) error {
 	kctx, cancel := context.WithTimeout(ctx, killTimeout)
 	defer cancel()
 	argv := append([]string{"/bin/sh", "-c", KillScript, "sh"}, KillArgs(sleepPID, productionProc, productionKill)...)
-	out, _, exit, err := lp.c.Exec(kctx, argv, nil, "", nil)
+	out, _, exit, err := ex.Exec(kctx, argv, nil, "", nil)
 	if terr := timedOut(ctx, kctx, "the kill of the place's processes", killTimeout); terr != nil {
 		return terr
 	}
@@ -150,7 +186,7 @@ func timedOut(ctx, step context.Context, what string, d time.Duration) error {
 // commit runs CommitScript over the repositories whose commit step has not run
 // yet, and records each one's Committed state. A repository is not committed
 // twice: a later return must not overwrite what an earlier one found.
-func (m *DockerMaker) commit(ctx context.Context, lp *livePlace, dir string, mf *Manifest) error {
+func (m *DockerMaker) commit(ctx context.Context, ex placeExec, dir string, mf *Manifest) error {
 	var repos []CommitRepo
 	var idx []int
 	for i, mr := range mf.Repos {
@@ -166,7 +202,7 @@ func (m *DockerMaker) commit(ctx context.Context, lp *livePlace, dir string, mf 
 	cctx, cancel := context.WithTimeout(ctx, commitTimeout)
 	defer cancel()
 	argv := append([]string{"/bin/sh", "-c", CommitScript, "sh"}, CommitArgs(repos)...)
-	out, _, exit, err := lp.c.Exec(cctx, argv, nil, "", nil)
+	out, _, exit, err := ex.Exec(cctx, argv, nil, "", nil)
 	if terr := timedOut(ctx, cctx, "the commit of the place's work", commitTimeout); terr != nil {
 		return terr
 	}
@@ -270,10 +306,10 @@ func longestDir(dirs []string, ok func(dir string) bool) int {
 // beyond the start. A ref it drops is recorded in the repository's entry, so the
 // repository stays unclean. A failure is recorded in the entry too: a bundle
 // over MaxBundle is terminal, and anything else retryable.
-func (m *DockerMaker) packRepo(ctx context.Context, lp *livePlace, dir string, mf *Manifest, i int) error {
+func (m *DockerMaker) packRepo(ctx context.Context, ex placeExec, dir string, mf *Manifest, i int) error {
 	mr := mf.Repos[i]
 	starts := startOIDs(mr.StartRefs, mr.StartHead)
-	current, err := m.listRefs(ctx, lp, mr.Path)
+	current, err := m.listRefs(ctx, ex, mr.Path)
 	if err != nil {
 		var big *refsTooLarge
 		return failRepo(dir, mf, i, err, !errors.As(err, &big))
@@ -284,7 +320,7 @@ func (m *DockerMaker) packRepo(ctx context.Context, lp *livePlace, dir string, m
 	if err := recordDropped(dir, mf, i, dropped); err != nil {
 		return err
 	}
-	kept, err := m.beyond(ctx, lp, mr.Path, starts, moved)
+	kept, err := m.beyond(ctx, ex, mr.Path, starts, moved)
 	if err != nil {
 		return failRepo(dir, mf, i, err, true)
 	}
@@ -293,7 +329,7 @@ func (m *DockerMaker) packRepo(ctx context.Context, lp *livePlace, dir string, m
 			r.Landed, r.Bundle, r.Err, r.Retryable = true, "", "", false
 		})
 	}
-	bundle, err := m.bundle(ctx, lp, dir, mr, kept, starts)
+	bundle, err := m.bundle(ctx, ex, dir, mr, kept, starts)
 	if err != nil {
 		return failRepo(dir, mf, i, err, !errors.Is(err, errTooLarge))
 	}
@@ -333,11 +369,11 @@ func dropNotes(mf *Manifest) []string {
 // listRefs lists the branches and detached-HEAD refs of the repository at repo
 // in the place, each with the object it names. A list the output cut at its
 // limit is a refsTooLarge error, since some refs are not in it.
-func (m *DockerMaker) listRefs(ctx context.Context, lp *livePlace, repo string) (map[string]string, error) {
+func (m *DockerMaker) listRefs(ctx context.Context, ex placeExec, repo string) (map[string]string, error) {
 	rctx, cancel := context.WithTimeout(ctx, refsTimeout)
 	defer cancel()
 	argv := append([]string{"/bin/sh", "-c", RefsScript, "sh"}, RefsArgs(repo)...)
-	out, _, exit, err := lp.c.Exec(rctx, argv, nil, "", nil)
+	out, _, exit, err := ex.Exec(rctx, argv, nil, "", nil)
 	if terr := timedOut(ctx, rctx, "listing the refs of "+repo, refsTimeout); terr != nil {
 		return nil, terr
 	}
@@ -414,14 +450,14 @@ func validRef(name string) bool {
 
 // beyond keeps the refs, in the order given, that have commits past the start
 // oids in the repository at repo, by BeyondScript.
-func (m *DockerMaker) beyond(ctx context.Context, lp *livePlace, repo string, starts, refs []string) ([]string, error) {
+func (m *DockerMaker) beyond(ctx context.Context, ex placeExec, repo string, starts, refs []string) ([]string, error) {
 	if len(refs) == 0 {
 		return nil, nil
 	}
 	bctx, cancel := context.WithTimeout(ctx, beyondTimeout)
 	defer cancel()
 	argv := append([]string{"/bin/sh", "-c", BeyondScript, "sh"}, BeyondArgs(repo, starts, refs)...)
-	out, _, exit, err := lp.c.Exec(bctx, argv, nil, "", nil)
+	out, _, exit, err := ex.Exec(bctx, argv, nil, "", nil)
 	if terr := timedOut(ctx, bctx, "counting the commits of "+repo, beyondTimeout); terr != nil {
 		return nil, terr
 	}
@@ -453,7 +489,7 @@ func (m *DockerMaker) beyond(ctx context.Context, lp *livePlace, repo string, st
 // the clone's base name. It streams to a temporary file that is renamed when
 // complete. A bundle larger than MaxBundle cancels the exec and returns
 // errTooLarge. Any other failure removes the temporary file.
-func (m *DockerMaker) bundle(ctx context.Context, lp *livePlace, dir string, mr ManifestRepo, moved, starts []string) (string, error) {
+func (m *DockerMaker) bundle(ctx context.Context, ex placeExec, dir string, mr ManifestRepo, moved, starts []string) (string, error) {
 	bdir := filepath.Join(dir, bundlesDir)
 	if err := os.MkdirAll(bdir, 0o700); err != nil {
 		return "", fmt.Errorf("checkout: bundles directory: %w", err)
@@ -470,7 +506,7 @@ func (m *DockerMaker) bundle(ctx context.Context, lp *livePlace, dir string, mr 
 	var stderr boundedBuf
 	stderr.max = maxBundleStderr
 	argv := append([]string{"/bin/sh", "-c", BundleScript, "sh"}, BundleArgs(mr.Path)...)
-	exit, err := lp.c.ExecStream(bctx, argv, nil, "", bytes.NewReader(BundleInput(moved, starts)), sink, &stderr)
+	exit, err := ex.ExecStream(bctx, argv, nil, "", bytes.NewReader(BundleInput(moved, starts)), sink, &stderr)
 	if terr := timedOut(ctx, bctx, "the bundle of "+mr.Path, bundleTimeout); terr != nil {
 		f.Close()
 		os.Remove(tmp)

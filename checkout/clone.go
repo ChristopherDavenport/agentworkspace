@@ -162,16 +162,12 @@ func Clone(ctx context.Context, g *Git, id, repo, cloneDir string, slots *Object
 		"+refs/heads/*:refs/heads/*", "+refs/remotes/*:refs/remotes/*", "+refs/tags/*:refs/tags/*"); err != nil {
 		return rc, err
 	}
-	remotes, err := gitText(ctx, g, top, "config", "--get-regexp", `^remote\..*\.(url|fetch)$`)
+	remotes, err := gitText(ctx, g, top, "config", "--get-regexp", `^remote\..*\.(url|pushurl|fetch)$`)
 	if err != nil && !gitMissing(err) {
 		return rc, err
 	}
-	for _, line := range strings.Split(remotes, "\n") {
-		key, value, ok := strings.Cut(line, " ")
-		if !ok {
-			continue
-		}
-		if _, err := gitText(ctx, g, cloneDir, "config", "--add", key, value); err != nil {
+	for _, kv := range remoteSettings(remotes) {
+		if _, err := gitText(ctx, g, cloneDir, "config", "--add", kv[0], kv[1]); err != nil {
 			return rc, err
 		}
 	}
@@ -364,6 +360,45 @@ func checkBranch(ctx context.Context, g *Git, repo, branch string) error {
 		return fmt.Errorf("checkout: %q is not a branch name: %w", branch, err)
 	}
 	return nil
+}
+
+// remoteSettings are the remote settings a clone takes from the repository, as
+// "key value" pairs, from the lines of git config --get-regexp output. Each
+// URL and push URL goes through redactRemote, so no credential reaches the
+// clone's config. A remote whose URL or push URL redacts to "" is left out
+// whole, with its fetch refspecs, so no half of it reaches the clone.
+func remoteSettings(lines string) [][2]string {
+	type setting struct{ key, name, value string }
+	var all []setting
+	dropped := map[string]bool{}
+	for _, line := range strings.Split(lines, "\n") {
+		key, value, ok := strings.Cut(line, " ")
+		if !ok {
+			continue
+		}
+		// The remote's name may hold dots; its variable is the last part.
+		rest := strings.TrimPrefix(key, "remote.")
+		i := strings.LastIndexByte(rest, '.')
+		if i < 0 {
+			continue
+		}
+		name, variable := rest[:i], rest[i+1:]
+		if variable == "url" || variable == "pushurl" {
+			value = redactRemote(value)
+			if value == "" {
+				dropped[name] = true
+			}
+		}
+		all = append(all, setting{key: key, name: name, value: value})
+	}
+	var out [][2]string
+	for _, s := range all {
+		if dropped[s.name] {
+			continue
+		}
+		out = append(out, [2]string{s.key, s.value})
+	}
+	return out
 }
 
 // checkID refuses an id that cannot name one place's pins: an empty one, or

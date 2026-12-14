@@ -413,13 +413,13 @@ func (w *walk) config(p, key string) (value string, ok bool, err error) {
 	return value, true, nil
 }
 
-// redactRemote is a remote's address with the user and password of a URL
-// taken out, so a token in it never reaches a Repo. A helper prefix such as
-// "hg::" is kept. The text is cut by hand rather than parsed: the userinfo ends
+// redactRemote is a remote's address with the user and password taken out, so
+// a token in it never reaches a Repo or a clone's config. A helper prefix such
+// as "hg::" is kept. A URL is cut by hand rather than parsed: the userinfo ends
 // at the authority's last '@', so a '#' or '?' in it is not a fragment. An
 // address with a control character or white space, or with a '#' or '?' in its
 // host once the userinfo is out, is odd, and "" is returned for it. An address
-// that is not a URL (a scp-like one, say) is returned as it is.
+// with no "://" is scp-like, and is cut by scpAddress.
 func redactRemote(raw string) string {
 	if strings.IndexFunc(raw, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) >= 0 {
 		return ""
@@ -432,7 +432,7 @@ func redactRemote(raw string) string {
 	}
 	scheme, after, ok := strings.Cut(rest, "://")
 	if !ok {
-		return raw
+		return prefix + scpAddress(rest)
 	}
 	authority, path := after, ""
 	if i := strings.IndexByte(after, '/'); i >= 0 {
@@ -445,6 +445,21 @@ func redactRemote(raw string) string {
 		return ""
 	}
 	return prefix + scheme + "://" + authority + path
+}
+
+// scpAddress is a scp-like address, [user[:secret]@]host:path, with its
+// userinfo taken out when a secret may be in it. The userinfo ends at the last
+// '@', since a host holds none. A userinfo with a ':' holds a password, so it
+// goes with the '@' and the address is host:path. A plain user, such as git in
+// git@github.com:o/r.git, is kept. A secret may hold a '/', so no '/' test
+// guards the cut: a local path with a ':' before an '@' loses its prefix, which
+// is the lesser harm.
+func scpAddress(s string) string {
+	at := strings.LastIndexByte(s, '@')
+	if at < 0 || !strings.Contains(s[:at], ":") {
+		return s
+	}
+	return s[at+1:]
 }
 
 // submodules are the paths, relative to the repository at p, of the gitlinks

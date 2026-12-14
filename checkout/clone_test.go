@@ -261,6 +261,40 @@ func TestAGloballyExcludedFileNeverReachesTheClone(t *testing.T) {
 	}
 }
 
+// TestCloneRedactsRemoteCredentials checks that a remote's URL and push URL
+// reach the clone's config without the credentials in them, and that a remote
+// whose URL cannot be redacted is left out of the clone whole.
+func TestCloneRedactsRemoteCredentials(t *testing.T) {
+	g := isolatedGit(t)
+	root := t.TempDir()
+	repo := filepath.Join(root, "app")
+	newRepo(t, g, repo)
+	gitRun(t, g, repo, "remote", "add", "origin", "https://u:tok@example.invalid/me/app.git")
+	gitRun(t, g, repo, "config", "remote.origin.pushurl", "https://u:tok@example.invalid/me/push.git")
+	gitRun(t, g, repo, "remote", "add", "odd", "https://example.invalid/a b")
+
+	cloneDir := filepath.Join(root, "clones", "p-cred", "app")
+	if _, err := Clone(context.Background(), g, "p-cred", repo, cloneDir, &ObjectSlots{}, ""); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := os.ReadFile(filepath.Join(cloneDir, ".git", "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(cfg)
+	if strings.Contains(text, "tok") {
+		t.Errorf("the clone's .git/config holds a credential:\n%s", text)
+	}
+	for _, want := range []string{"https://example.invalid/me/app.git", "https://example.invalid/me/push.git"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the clone's .git/config lacks %s:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, `[remote "odd"]`) {
+		t.Errorf("the remote whose URL cannot be redacted reached the clone:\n%s", text)
+	}
+}
+
 func TestCloneOfADetachedHead(t *testing.T) {
 	g := isolatedGit(t)
 	ctx := context.Background()

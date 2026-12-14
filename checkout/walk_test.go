@@ -274,6 +274,15 @@ func TestRedactRemote(t *testing.T) {
 		{"https://host?x/r", ""},
 		{"https://host/r\nx", ""},
 		{"https://host /r", ""},
+		{"u:tok@host:o/r.git", "host:o/r.git"},
+		{"user:secret@host:o/r.git", "host:o/r.git"},
+		{"u:p/q@host:o/r.git", "host:o/r.git"},
+		{"u:p@a@host:o/r.git", "host:o/r.git"},
+		{"hg::u:tok@host:o/r", "hg::host:o/r"},
+		{"u@host:o/r.git", "u@host:o/r.git"},
+		{"git@github.com:o/r.git", "git@github.com:o/r.git"},
+		{"host:o/r.git", "host:o/r.git"},
+		{"/srv/repo@v2", "/srv/repo@v2"},
 	} {
 		if got := redactRemote(tc.in); got != tc.want {
 			t.Errorf("redactRemote(%q) = %q, want %q", tc.in, got, tc.want)

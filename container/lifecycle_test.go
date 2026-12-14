@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -222,8 +223,8 @@ func TestNewMakesAndWaits(t *testing.T) {
 	if err := c.Close(context.Background()); err != nil {
 		t.Fatalf("second Close: %v", err)
 	}
-	if got := f.callsWith("rm -f -v aw-test"); len(got) != 1 {
-		t.Fatalf("rm calls %q, want one", got)
+	if got := f.callsWith("rm -f -v abc123"); len(got) != 1 {
+		t.Fatalf("rm calls %q, want one, by id", got)
 	}
 }
 
@@ -322,6 +323,36 @@ func TestNewRefusesTheOwnerLabelAsAConfigLabel(t *testing.T) {
 	}
 }
 
+func TestNewRemovesAFailedStart(t *testing.T) {
+	fastPolls(t)
+	tests := []struct {
+		name   string
+		stderr string
+		wantRm int
+	}{
+		{"docker fails to start the container", "docker: Error response from daemon: failed to start\n", 1},
+		{"the name is in use by another container", "docker: Error response from daemon: Conflict. The container name \"/aw-test\" is already in use by container \"x\".\n", 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &fakeDocker{rules: []*rule{
+				{prefix: "ps -a --no-trunc --filter name=", outs: []string{""}},
+				{prefix: "run -d", err: exitStatus(125), stderr: tt.stderr},
+			}}
+			dir, opts := testOpts(t, f)
+			if _, err := New(context.Background(), testConfig(), opts...); err == nil {
+				t.Fatal("New with a failed start: no error")
+			}
+			if got := f.callsWith("rm -f -v aw-test"); len(got) != tt.wantRm {
+				t.Fatalf("rm calls %q, want %d", got, tt.wantRm)
+			}
+			if !lockFree(t, dir, "aw-test") {
+				t.Fatal("a failed New kept the lock")
+			}
+		})
+	}
+}
+
 func TestNewRemovesAContainerThatStopsOnStart(t *testing.T) {
 	fastPolls(t)
 	f := &fakeDocker{rules: []*rule{
@@ -411,7 +442,7 @@ func TestExecExitCodes(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			f := &fakeDocker{rules: []*rule{{prefix: "exec -i", outs: []string{tt.out}, err: tt.err}}}
-			c := &Container{cfg: cfg, docker: f}
+			c := &Container{cfg: cfg, docker: f, id: "abc123"}
 			out, _, exit, err := c.Exec(context.Background(), []string{"sh", "-c", "exit"}, []string{"A=1"}, "", strings.NewReader("data"))
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("err = %v", err)
@@ -419,7 +450,8 @@ func TestExecExitCodes(t *testing.T) {
 			if exit != tt.wantExit || string(out) != tt.out {
 				t.Fatalf("exit %d out %q, want %d %q", exit, out, tt.wantExit, tt.out)
 			}
-			want := "exec -i --user 1000:1000 -w /work -e A=1 aw-test sh -c exit"
+			// Addressed by id: after a Remove the name may be another container's.
+			want := "exec -i --user 1000:1000 -w /work -e A=1 abc123 sh -c exit"
 			if got := f.callsWith("exec"); len(got) != 1 || got[0] != want {
 				t.Fatalf("calls %q, want %q", got, want)
 			}
@@ -444,7 +476,7 @@ func TestExecOnAClosedContainerFails(t *testing.T) {
 func TestCloseReleasesAndRetries(t *testing.T) {
 	fastPolls(t)
 	t.Run("docker fails: the lock is kept, a retry succeeds", func(t *testing.T) {
-		rm := &rule{prefix: "rm -f -v aw-test", err: errors.New("docker is down")}
+		rm := &rule{prefix: "rm -f -v abc123", err: errors.New("docker is down")}
 		f := &fakeDocker{rules: append(startRules(), rm)}
 		dir, opts := testOpts(t, f)
 		c, err := New(context.Background(), testConfig(), opts...)
@@ -466,7 +498,7 @@ func TestCloseReleasesAndRetries(t *testing.T) {
 		}
 	})
 	t.Run("a container already gone counts as ended", func(t *testing.T) {
-		rm := &rule{prefix: "rm -f -v aw-test", err: errors.New("Error response from daemon: No such container: aw-test")}
+		rm := &rule{prefix: "rm -f -v abc123", err: errors.New("Error response from daemon: No such container: abc123")}
 		f := &fakeDocker{rules: append(startRules(), rm)}
 		_, opts := testOpts(t, f)
 		c, err := New(context.Background(), testConfig(), opts...)
@@ -480,7 +512,7 @@ func TestCloseReleasesAndRetries(t *testing.T) {
 	t.Run("docker exits with its no-such-container message", func(t *testing.T) {
 		// The shape docker's CLI gives: a non-zero exit, the message on
 		// standard error.
-		rm := &rule{prefix: "rm -f -v aw-test", err: exitStatus(1), stderr: "Error response from daemon: No such container: aw-test\n"}
+		rm := &rule{prefix: "rm -f -v abc123", err: exitStatus(1), stderr: "Error response from daemon: No such container: abc123\n"}
 		f := &fakeDocker{rules: append(startRules(), rm)}
 		_, opts := testOpts(t, f)
 		c, err := New(context.Background(), testConfig(), opts...)
@@ -492,7 +524,7 @@ func TestCloseReleasesAndRetries(t *testing.T) {
 		}
 	})
 	t.Run("a non-zero exit that is not that message is an error", func(t *testing.T) {
-		rm := &rule{prefix: "rm -f -v aw-test", err: exitStatus(1), stderr: "Error: device busy\n"}
+		rm := &rule{prefix: "rm -f -v abc123", err: exitStatus(1), stderr: "Error: device busy\n"}
 		f := &fakeDocker{rules: append(startRules(), rm)}
 		_, opts := testOpts(t, f)
 		c, err := New(context.Background(), testConfig(), opts...)
@@ -816,6 +848,62 @@ func TestSweep(t *testing.T) {
 				if _, err := os.Stat(lockPath(dir, n)); !errors.Is(err, fs.ErrNotExist) {
 					t.Fatalf("the lock of %s is still there: %v", n, err)
 				}
+			}
+		})
+	}
+}
+
+func TestRunLockFile(t *testing.T) {
+	t.Run("a run that ends on its own leaves no lock file", func(t *testing.T) {
+		f := &fakeDocker{rules: []*rule{{prefix: "run --rm", outs: []string{"hi\n"}}}}
+		dir, opts := testOpts(t, f)
+		if _, _, _, err := Run(context.Background(), testConfig(), []string{"echo", "hi"}, nil, opts...); err != nil {
+			t.Fatal(err)
+		}
+		if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+			t.Fatalf("lock files left after a run: %v", entries)
+		}
+	})
+	t.Run("a cut-short run whose container cannot be removed keeps its lock file, free", func(t *testing.T) {
+		f := &fakeDocker{rules: []*rule{
+			{prefix: "run --rm", block: true},
+			{prefix: "rm -f -v agentworkspace-run-", err: errors.New("docker is down")},
+		}}
+		dir, opts := testOpts(t, f)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, _, exit, err := Run(ctx, testConfig(), []string{"sleep", "9"}, nil, opts...)
+		if err == nil || !strings.Contains(err.Error(), "removing") || exit != -1 {
+			t.Fatalf("Run = exit %d, err %v; want -1 and the removal named", exit, err)
+		}
+		entries, _ := os.ReadDir(dir)
+		if len(entries) != 1 || !strings.HasSuffix(entries[0].Name(), ".lock") {
+			t.Fatalf("lock files %v; want the run's one lock file", entries)
+		}
+		name := strings.TrimSuffix(entries[0].Name(), ".lock")
+		if !lockFree(t, dir, name) {
+			t.Fatal("the run's lock is still held after Run returned")
+		}
+	})
+}
+
+func TestConfigIsACopy(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(*Config)
+	}{
+		{"env", func(c *Config) { c.Env[0] = "X=changed" }},
+		{"mounts", func(c *Config) { c.Mounts[0].Target = "/changed" }},
+		{"tmpfs", func(c *Config) { c.Tmpfs[0].Path = "/changed" }},
+		{"labels", func(c *Config) { c.Labels["a"] = "changed" }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := &Container{cfg: testConfig()}
+			got := c.Config()
+			tt.change(&got)
+			if !reflect.DeepEqual(c.cfg, testConfig()) {
+				t.Fatal("changing the returned Config changed the container's")
 			}
 		})
 	}

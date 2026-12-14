@@ -218,12 +218,28 @@ func (c *Container) start(ctx context.Context, owner string) error {
 	}
 	out, err := dockerOutput(ctx, c.docker, runArgs, nil)
 	if err != nil {
+		// A name another container holds is not ours to remove.
+		if !strings.Contains(err.Error(), "already in use") {
+			_ = removeNamed(c.docker, name)
+		}
 		return err
 	}
 	c.id = strings.TrimSpace(string(out))
 	if err := waitRunning(ctx, c.docker, name); err != nil {
-		// Best effort: the container is ours, and the error is the start.
-		c.docker.Run(context.WithoutCancel(ctx), []string{"rm", "-f", "-v", name}, nil, nil, nil)
+		_ = removeNamed(c.docker, name)
+		return err
+	}
+	return nil
+}
+
+// removeNamed removes the container of name with docker rm -f -v, on a context
+// of its own (removeWait), so a cancelled context cannot stop it. A container
+// already gone is removed.
+func removeNamed(d Docker, name string) error {
+	rctx, cancel := context.WithTimeout(context.Background(), removeWait)
+	defer cancel()
+	_, err := dockerOutput(rctx, d, []string{"rm", "-f", "-v", name}, nil)
+	if err != nil && !noSuchContainer(err) {
 		return err
 	}
 	return nil
@@ -261,13 +277,17 @@ func (c *Container) ID() string { return c.id }
 // Name is the container's name.
 func (c *Container) Name() string { return c.cfg.Name }
 
-// Config is the configuration the container was made from. Its slices are
-// shared with the container's, so a caller does not change them.
-func (c *Container) Config() Config { return c.cfg }
+// Config is a copy of the configuration the container was made from; a caller
+// may change it.
+func (c *Container) Config() Config { return c.cfg.clone() }
 
-// ExecArgv is the command line Config.ExecArgv gives, and its error.
+// ExecArgv is the command line Config.ExecArgv gives for the container, and
+// its error. It names the container by its id: after a Remove, the name may
+// belong to another container.
 func (c *Container) ExecArgv(argv, env []string, dir string) ([]string, error) {
-	return c.cfg.ExecArgv(argv, env, dir)
+	cfg := c.cfg
+	cfg.Name = c.id
+	return cfg.ExecArgv(argv, env, dir)
 }
 
 // Exec runs argv in the container as one process, with env added to its
@@ -278,6 +298,8 @@ func (c *Container) ExecArgv(argv, env []string, dir string) ([]string, error) {
 // is not an error. The error is for a command that did not run to an exit
 // (docker failed, the context ended, or the container is closed). A command a
 // caller starts that keeps running after argv exits is ended at Close.
+// Cancelling ctx ends only the docker client: the command keeps running in the
+// container until Close removes it.
 func (c *Container) Exec(ctx context.Context, argv, env []string, dir string, stdin io.Reader) (stdout, stderr []byte, exit int, err error) {
 	var so, se capture
 	exit, err = c.ExecStream(ctx, argv, env, dir, stdin, &so, &se)
@@ -299,9 +321,9 @@ func (c *Container) ExecStream(ctx context.Context, argv, env []string, dir stri
 	return c.docker.Run(ctx, full[1:], stdin, stdout, stderr)
 }
 
-// Close ends the container with docker rm -f -v and releases the lock. A
-// container that is already gone counts as ended. When docker fails, Close
-// keeps the container's lock and returns the error, so a later Close can
+// Close ends the container with docker rm -f -v, by its id, and releases the
+// lock. A container that is already gone counts as ended. When docker fails,
+// Close keeps the container's lock and returns the error, so a later Close can
 // try again. Close after a successful Close does nothing.
 func (c *Container) Close(ctx context.Context) error {
 	c.mu.Lock()
@@ -309,7 +331,7 @@ func (c *Container) Close(ctx context.Context) error {
 	if c.closed {
 		return nil
 	}
-	if _, err := dockerOutput(ctx, c.docker, []string{"rm", "-f", "-v", c.cfg.Name}, nil); err != nil && !noSuchContainer(err) {
+	if _, err := dockerOutput(ctx, c.docker, []string{"rm", "-f", "-v", c.id}, nil); err != nil && !noSuchContainer(err) {
 		return err
 	}
 	c.closed = true
@@ -345,9 +367,8 @@ func (c *Container) releaseLocked() error {
 // Run runs argv once in a fresh container of cfg's image and configuration,
 // removed when argv ends, and returns what it wrote (bounded, as Exec's is)
 // and its exit code. The container gets a random name of its own (cfg.Name
-// is ignored), so runs do not collide, and it carries OwnerLabel. Its lock is
-// not taken; it is not a container New keeps. See RunStream for a run whose
-// output is streamed.
+// is ignored), so runs do not collide, and it carries OwnerLabel. Its name's
+// lock is held for the run; see RunStream for a run whose output is streamed.
 func Run(ctx context.Context, cfg Config, argv []string, stdin io.Reader, opts ...Option) (stdout, stderr []byte, exit int, err error) {
 	var so, se capture
 	exit, err = RunStream(ctx, cfg, argv, stdin, &so, &se, opts...)
@@ -355,17 +376,21 @@ func Run(ctx context.Context, cfg Config, argv []string, stdin io.Reader, opts .
 }
 
 // RunStream is Run with the command's standard output and standard error
-// written to stdout and stderr as it prints them, nothing kept. When ctx ends
-// first, the docker run ends with it, and the container it made is removed by
-// its name with docker rm -f -v, on a context of its own (removeWait): the
-// docker run alone would leave the container running.
+// written to stdout and stderr as it prints them, nothing kept. The run's name
+// is locked in the lock directory for the run's duration. A run that ends on
+// its own removes its lock file, since --rm has removed its container. When ctx
+// ends first, the docker run ends with it; once docker has returned, the
+// container it made is removed by its name with docker rm -f -v, on a context
+// of its own (removeWait), because the docker run alone would leave the
+// container running. A container that cannot be removed keeps its lock file,
+// free, so Sweep finds it.
 func RunStream(ctx context.Context, cfg Config, argv []string, stdin io.Reader, stdout, stderr io.Writer, opts ...Option) (int, error) {
 	name, err := randomName()
 	if err != nil {
 		return -1, err
 	}
 	o := newOptions(opts)
-	_, owner, err := o.scope()
+	dir, owner, err := o.scope()
 	if err != nil {
 		return -1, err
 	}
@@ -379,41 +404,43 @@ func RunStream(ctx context.Context, cfg Config, argv []string, stdin io.Reader, 
 	if err != nil {
 		return -1, err
 	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return -1, fmt.Errorf("container: lock directory: %w", err)
+	}
+	f, err := tryLock(lockPath(dir, name), true)
+	if err != nil {
+		return -1, fmt.Errorf("container: lock %q: %w", name, err)
+	}
 	d := o.docker
-
-	done := make(chan struct{})
-	removed := make(chan error, 1)
-	go func() {
-		// Either event ends the wait; when both are ready, the context's
-		// end still means the container must be removed.
-		select {
-		case <-ctx.Done():
-		case <-done:
-		}
-		if ctx.Err() == nil {
-			removed <- nil
-			return
-		}
-		rctx, cancel := context.WithTimeout(context.Background(), removeWait)
-		defer cancel()
-		_, err := dockerOutput(rctx, d, []string{"rm", "-f", "-v", name}, nil)
-		if err != nil && !noSuchContainer(err) {
-			removed <- err
-			return
-		}
-		removed <- nil
-	}()
 	exit, err := d.Run(ctx, oneShot, stdin, stdout, stderr)
-	close(done)
-	removeErr := <-removed
+	if err == nil && ctx.Err() == nil {
+		// The run ended on its own, and --rm removed its container.
+		return exit, endRun(dir, name, f, true)
+	}
+	// Cut short, or docker failed: the container may still run. docker has
+	// returned, so it is removed by name on a context of its own.
+	removeErr := removeNamed(d, name)
 	if err != nil && ctx.Err() != nil {
 		exit, err = -1, ctx.Err()
 	}
 	if removeErr != nil {
 		exit = -1
 		err = errors.Join(err, fmt.Errorf("container: removing %q: %w", name, removeErr))
+		return exit, errors.Join(err, endRun(dir, name, f, false))
 	}
-	return exit, err
+	return exit, errors.Join(err, endRun(dir, name, f, true))
+}
+
+// endRun gives back a run's lock. When its container is gone (gone), the lock
+// file goes first; otherwise the file stays, free, for Sweep.
+func endRun(dir, name string, f *os.File, gone bool) error {
+	var err error
+	if gone {
+		if err = os.Remove(lockPath(dir, name)); errors.Is(err, fs.ErrNotExist) {
+			err = nil
+		}
+	}
+	return errors.Join(err, unlock(f))
 }
 
 // Info is a container this package made, as List finds it.

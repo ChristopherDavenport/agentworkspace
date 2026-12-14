@@ -163,6 +163,31 @@ func offlineEnv(eco ecosystem.Ecosystem) ([]string, error) {
 	return env, nil
 }
 
+// imagePATH is the PATH the image sets for its processes, as Make recorded it in
+// the manifest, or fixedPATH when the image sets none (docker's default). An
+// image whose PATH is empty is the same case.
+func (mf Manifest) imagePATH() string {
+	if mf.ImagePath == "" {
+		return fixedPATH
+	}
+	return mf.ImagePath
+}
+
+// imagePATH reads the PATH the image sets from the image's environment, which
+// ImageEnv reads without pulling it, and returns fixedPATH when it sets none.
+func imagePATH(ctx context.Context, d container.Docker, image string) (string, error) {
+	env, err := container.ImageEnv(ctx, d, image)
+	if err != nil {
+		return "", err
+	}
+	for _, e := range env {
+		if v, ok := strings.CutPrefix(e, "PATH="); ok && v != "" {
+			return v, nil
+		}
+	}
+	return fixedPATH, nil
+}
+
 // tailBytes is the last fetch.MaxOutput bytes of s.
 func tailBytes(s string) string {
 	if len(s) > fetch.MaxOutput {
@@ -260,12 +285,15 @@ func (m *DockerMaker) fetchInto(ctx context.Context, id string, lp *livePlace, m
 		res.Failed = "after-fetch: " + err.Error()
 		return res, nil
 	}
+	// The steps run with the image's PATH, recorded at Make, which is where the
+	// image's tools are; the fixed PATH misses e.g. /usr/local/cargo/bin.
+	env = append([]string{"PATH=" + mf.imagePATH()}, env...)
 	for _, cmd := range steps {
 		if len(cmd) == 0 {
 			res.Failed = "after-fetch: an empty command"
 			return res, nil
 		}
-		argv := append([]string{"/bin/sh", "-c", placePath + `exec "$@"`, "sh"}, cmd...)
+		argv := append([]string{"/bin/sh", "-c", `exec "$@"`, "sh"}, cmd...)
 		so, se, exit, xerr := lp.c.Exec(ctx, argv, env, filepath.Join(repo.Path, rel), nil)
 		if xerr != nil || exit != 0 {
 			detail := fmt.Sprintf("exited %d", exit)

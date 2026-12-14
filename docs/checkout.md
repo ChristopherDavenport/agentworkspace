@@ -310,7 +310,8 @@ the top of the repository that holds it.
   location: the repository's path joined with the file's path in it.
 - **After the fetch.** When the fetch landed, the ecosystem's after-fetch steps
   run in the place, through the live container's `Exec`: `/bin/sh` with the
-  place's fixed `PATH`, running each command as `"$@"`, with the offline
+  `PATH` the image sets (read at `Make`, recorded as `image_path`; the fixed
+  system `PATH` when the image sets none), running each command as `"$@"`, with the offline
   variables (`{home}` expanded to the place's home), from the directory. A step
   that fails sets `Failed` to its command, and `Exit` and `Output` are that
   step's; `Ran` stays true, since the fetch's commands did run.

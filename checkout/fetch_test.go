@@ -155,6 +155,42 @@ func TestDockerFetchRunsAfterFetchInThePlace(t *testing.T) {
 	}
 }
 
+// TestDockerFetchRunsAfterFetchWithTheImagesPATH: an after-fetch step runs with the
+// PATH the image sets, as Make recorded it (a rust image keeps cargo in
+// /usr/local/cargo/bin, off the fixed PATH), and not the place's fixed PATH.
+func TestDockerFetchRunsAfterFetchWithTheImagesPATH(t *testing.T) {
+	const imagePath = "/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin"
+	var calls int
+	f := fetchFixture(t, noFetch(&calls), "npm")
+	f.docker.rules = append([]fakeRule{
+		{has: "npm install --offline", exit: 1, out: "ERR boom\n"},
+		{has: "{{json .Config.Env}}", out: `["PATH=` + imagePath + `","RUSTUP_HOME=/usr/local/rustup"]` + "\n"},
+	}, f.docker.rules...)
+	id := makeWithEcosystem(t, f, "npm")
+	mf, err := ReadManifest(onlyPlace(t, f.state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mf.ImagePath != imagePath {
+		t.Fatalf("manifest ImagePath = %q, want the image's %q", mf.ImagePath, imagePath)
+	}
+
+	res, err := f.m.Fetch(context.Background(), id, agentworkspace.FetchRequest{Ecosystem: "npm", Dir: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res.Failed, "after-fetch npm install --offline") {
+		t.Fatalf("Fetch = %+v, want the after-fetch step to have run", res)
+	}
+	step := requireCalls(t, f.docker, "npm install --offline", true)
+	if !strings.Contains(step[0], "PATH="+imagePath) {
+		t.Errorf("the step ran without the image's PATH: %s", step[0])
+	}
+	if strings.Contains(step[0], "PATH="+fixedPATH) {
+		t.Errorf("the step ran with the fixed PATH: %s", step[0])
+	}
+}
+
 // fetchFixture is a dockerFixture over the repositories a and b, whose maker
 // holds the shipped ecosystems named, and whose fetch runs through runner (nil
 // takes one that must never run). The fake docker answers the place's commands.

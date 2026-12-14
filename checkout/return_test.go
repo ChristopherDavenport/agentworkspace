@@ -3,6 +3,7 @@ package checkout
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -126,7 +127,7 @@ func TestPackRunsItsStepsInOrder(t *testing.T) {
 	answerScripts(t, pd, a, b, "BUNDLE OF A", &stdin, b.StartHead)
 
 	before := len(f.docker.find(""))
-	if _, err := f.m.pack(context.Background(), lp, dir, &mf); err != nil {
+	if err := f.m.pack(context.Background(), lp, dir, &mf); err != nil {
 		t.Fatal(err)
 	}
 	calls := f.docker.find("")[before:]
@@ -197,7 +198,7 @@ func TestPackRecordsAnOverflowAndGoesOn(t *testing.T) {
 	f.m.o.MaxBundle = 4
 	pd.answer = withBundleFor(pd.answer, b.Path, "tiny")
 
-	if _, err := f.m.pack(context.Background(), lp, dir, &mf); err != nil {
+	if err := f.m.pack(context.Background(), lp, dir, &mf); err != nil {
 		t.Fatalf("pack returned an error for one repository's overflow: %v", err)
 	}
 	got, err := ReadManifest(dir)
@@ -232,7 +233,7 @@ func TestPackSkipsWhatAnEarlierPackBundled(t *testing.T) {
 	f, pd, dir, lp, mf := packFixture(t)
 	a, b := mf.Repos[0], mf.Repos[1]
 	answerScripts(t, pd, a, b, "BUNDLE OF A", nil, b.StartHead)
-	if _, err := f.m.pack(context.Background(), lp, dir, &mf); err != nil {
+	if err := f.m.pack(context.Background(), lp, dir, &mf); err != nil {
 		t.Fatal(err)
 	}
 
@@ -241,7 +242,7 @@ func TestPackSkipsWhatAnEarlierPackBundled(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := len(f.docker.find(""))
-	if _, err := f.m.pack(context.Background(), lp, dir, &again); err != nil {
+	if err := f.m.pack(context.Background(), lp, dir, &again); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range f.docker.find("")[before:] {
@@ -259,7 +260,7 @@ func TestPackStopsWhenTheKillCannotFinish(t *testing.T) {
 		}
 		return 0, "", false
 	}
-	_, err := f.m.pack(context.Background(), lp, dir, &mf)
+	err := f.m.pack(context.Background(), lp, dir, &mf)
 	if !errors.Is(err, ErrKillIncomplete) {
 		t.Fatalf("pack error = %v, want ErrKillIncomplete", err)
 	}
@@ -379,18 +380,35 @@ func TestValidRefAcceptsOnlyTheNamesAReturnCarries(t *testing.T) {
 	}{
 		{"refs/heads/main", true},
 		{"refs/heads/feature/x-1.2_3", true},
+		{"refs/heads/issue#42", true},
+		{"refs/heads/feat+x", true},
+		{"refs/heads/a@b", true},
+		{"refs/heads/\u00fc", true},
+		{"refs/heads/-x", true},
+		{"refs/heads/a.locked", true},
+		{"refs/heads/@", true},
 		{"refs/workspace-detached/0", true},
 		{"refs/workspace-detached/12", true},
 		{"refs/heads/../../x", false},
-		{"refs/heads/-x", false},
 		{"refs/heads/a.lock/b", false},
 		{"refs/heads/a//b", false},
 		{"refs/heads/a/", false},
 		{"refs/heads/a/.hidden", false},
+		{"refs/heads/.a", false},
+		{"refs/heads/a.", false},
 		{"refs/heads/a.lock", false},
+		{"refs/heads/a@{b", false},
+		{"refs/heads/a~b", false},
+		{"refs/heads/a^b", false},
+		{"refs/heads/a:b", false},
+		{"refs/heads/a?b", false},
+		{"refs/heads/a*b", false},
+		{"refs/heads/a[b", false},
+		{"refs/heads/a\\b", false},
 		{"refs/heads/", false},
 		{"refs/heads/a b", false},
-		{"refs/heads/\u00e9", false},
+		{"refs/heads/a\x01b", false},
+		{"refs/heads/a\x7fb", false},
 		{"refs/heads/a\nb", false},
 		{"refs/tags/x", false},
 		{"refs/workspace-detached/x", false},
@@ -486,5 +504,113 @@ func TestReturnDropsABadRefAndKeepsTheCloneOfAMissingCommitLine(t *testing.T) {
 	}
 	if got.Repos[0].Committed != unparsedCommit {
 		t.Errorf("a's committed = %q, want %q", got.Repos[0].Committed, unparsedCommit)
+	}
+}
+
+// TestPackCarriesEveryBranchNameGitTakes moves a's branches under names git
+// takes but the landing charset does not. The bundle must name each of them, and
+// none is dropped.
+func TestPackCarriesEveryBranchNameGitTakes(t *testing.T) {
+	f, pd, dir, lp, mf := packFixture(t)
+	a, b := mf.Repos[0], mf.Repos[1]
+	names := []string{"refs/heads/issue#42", "refs/heads/feat+x", "refs/heads/a@b", "refs/heads/\u00fc"}
+	newOID := strings.Repeat("1", 40)
+	var stdin string
+	pd.answer = func(joined string, in io.Reader) (int, string, bool) {
+		switch {
+		case isKill(joined):
+			return 0, "", true
+		case isCommit(joined):
+			return 0, "committed " + a.Path + "\nclean " + b.Path + "\n", true
+		case isRefs(a.Path)(joined):
+			out := newOID + " refs/heads/main\n"
+			for _, n := range names {
+				out += newOID + " " + n + "\n"
+			}
+			return 0, out, true
+		case isRefs(b.Path)(joined):
+			return 0, b.StartHead + " refs/heads/main\n", true
+		case isBeyond(joined):
+			out := ""
+			for _, n := range append([]string{"refs/heads/main"}, names...) {
+				out += "1 " + n + "\n"
+			}
+			return 0, out, true
+		case isBundle(a.Path)(joined):
+			data, err := io.ReadAll(in)
+			if err != nil {
+				t.Errorf("read the bundle's input: %v", err)
+			}
+			stdin = string(data)
+			return 0, "BUNDLE OF A", true
+		}
+		return 0, "", false
+	}
+	if err := f.m.pack(context.Background(), lp, dir, &mf); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range names {
+		if !strings.Contains(stdin, n+"\n") {
+			t.Errorf("the bundle does not carry %s; its input is:\n%s", n, stdin)
+		}
+	}
+	got, err := ReadManifest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Repos[0].DroppedRefs) != 0 || got.Repos[0].Bundle == "" {
+		t.Errorf("a: dropped %q, bundle %q; want nothing dropped and a bundle", got.Repos[0].DroppedRefs, got.Repos[0].Bundle)
+	}
+}
+
+// TestReturnDropsARefTheNamesRefuseAndKeepsItsClone moves a ref whose name holds
+// a space or a control byte, which git's ref rules refuse. The ref is dropped,
+// its note is said on every return, and a keeps its clone: the dropped ref
+// lives only there.
+func TestReturnDropsARefTheNamesRefuseAndKeepsItsClone(t *testing.T) {
+	for _, bad := range []string{"refs/heads/a b", "refs/heads/a\x01b"} {
+		t.Run(fmt.Sprintf("%q", bad), func(t *testing.T) {
+			f, pd, dir, _, mf := packFixture(t)
+			a, b := mf.Repos[0], mf.Repos[1]
+			id := filepath.Base(dir)
+			pd.answer = func(joined string, _ io.Reader) (int, string, bool) {
+				switch {
+				case isKill(joined):
+					return 0, "", true
+				case isCommit(joined):
+					return 0, "clean " + a.Path + "\nclean " + b.Path + "\n", true
+				case isRefs(a.Path)(joined):
+					return 0, a.StartHead + " refs/heads/main\n" + strings.Repeat("3", 40) + " " + bad + "\n", true
+				case isRefs(b.Path)(joined):
+					return 0, b.StartHead + " refs/heads/main\n", true
+				case isBeyond(joined):
+					return 0, "0 refs/heads/main\n", true
+				}
+				return 0, "", false
+			}
+
+			out, err := f.m.Return(context.Background(), id)
+			if err != nil {
+				t.Fatalf("Return: %v", err)
+			}
+			quoted := fmt.Sprintf("%q", bad)
+			noted := false
+			for _, n := range out.Notes {
+				noted = noted || (strings.Contains(n, quoted) && strings.Contains(n, "dropped"))
+			}
+			if !noted {
+				t.Errorf("notes = %q, want a note that %s was dropped", out.Notes, quoted)
+			}
+			if _, err := os.Stat(a.Clone); err != nil {
+				t.Errorf("a's clone is gone although a ref was dropped: %v", err)
+			}
+			got, err := ReadManifest(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got.Repos[0].DroppedRefs) != 1 || got.Repos[0].DroppedRefs[0] != bad {
+				t.Errorf("a's dropped refs = %q, want [%q]", got.Repos[0].DroppedRefs, bad)
+			}
+		})
 	}
 }

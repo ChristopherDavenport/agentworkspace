@@ -137,6 +137,10 @@ type ManifestRepo struct {
 	// Bundle is the host path of the bundle a return saved of the clone's moved
 	// refs, or "" when none is saved.
 	Bundle string `json:"bundle,omitempty"`
+	// DroppedRefs are the refs of the clone a return dropped, by name, because
+	// their names are not ones a return carries. The clone keeps them, so the
+	// repository is not clean while any remains.
+	DroppedRefs []string `json:"dropped_refs,omitempty"`
 	// Landed is whether the clone's work is in the person's repository, or
 	// whether there was none to land.
 	Landed bool `json:"landed,omitempty"`

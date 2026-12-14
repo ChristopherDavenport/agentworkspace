@@ -60,27 +60,24 @@ var errTooLarge = errors.New("checkout: bundle larger than MaxBundle")
 // marks the repository landed when none did. A repository that cannot be packed
 // is recorded with its error, and the others go on. pack returns an error only
 // when step A cannot finish. Nothing is packed then, since the place may still
-// be writing, and a later return tries again. The notes are what pack dropped
-// from the script output it read, each with its reason.
-func (m *DockerMaker) pack(ctx context.Context, lp *livePlace, dir string, mf *Manifest) ([]string, error) {
+// be writing, and a later return tries again. A ref pack drops is recorded in its
+// repository's DroppedRefs.
+func (m *DockerMaker) pack(ctx context.Context, lp *livePlace, dir string, mf *Manifest) error {
 	if err := m.kill(ctx, lp, mf.SleepPID); err != nil {
-		return nil, err
+		return err
 	}
 	if err := m.commit(ctx, lp, dir, mf); err != nil {
-		return nil, err
+		return err
 	}
-	var notes []string
 	for i := range mf.Repos {
 		if bundled(mf.Repos[i]) {
 			continue
 		}
-		n, err := m.packRepo(ctx, lp, dir, mf, i)
-		notes = append(notes, n...)
-		if err != nil {
-			return notes, err
+		if err := m.packRepo(ctx, lp, dir, mf, i); err != nil {
+			return err
 		}
 	}
-	return notes, nil
+	return nil
 }
 
 // bundled is whether a repository needs no pack: it is read-only, it has landed,
@@ -247,37 +244,71 @@ func longestDir(dirs []string, ok func(dir string) bool) int {
 
 // packRepo is step B for repository i of mf. It saves a bundle of the refs that
 // moved since the start, or marks the repository landed when no commit lies
-// beyond the start. A failure is recorded in the repository's entry: a bundle
+// beyond the start. A ref it drops is recorded in the repository's entry, so the
+// repository stays unclean. A failure is recorded in the entry too: a bundle
 // over MaxBundle is terminal, and anything else retryable.
-func (m *DockerMaker) packRepo(ctx context.Context, lp *livePlace, dir string, mf *Manifest, i int) ([]string, error) {
+func (m *DockerMaker) packRepo(ctx context.Context, lp *livePlace, dir string, mf *Manifest, i int) error {
 	mr := mf.Repos[i]
 	starts := startOIDs(mr.StartRefs, mr.StartHead)
-	current, notes, err := m.listRefs(ctx, lp, mr.Path)
+	current, dropped, err := m.listRefs(ctx, lp, mr.Path)
 	if err != nil {
-		return notes, failRepo(dir, mf, i, err, true)
+		return failRepo(dir, mf, i, err, true)
 	}
-	moved, bnotes, err := m.beyond(ctx, lp, mr.Path, starts, MovedRefs(current, mr.StartRefs))
-	notes = append(notes, bnotes...)
+	if err := recordDropped(dir, mf, i, dropped); err != nil {
+		return err
+	}
+	moved, bdropped, err := m.beyond(ctx, lp, mr.Path, starts, MovedRefs(current, mr.StartRefs))
+	if err := recordDropped(dir, mf, i, bdropped); err != nil {
+		return err
+	}
 	if err != nil {
-		return notes, failRepo(dir, mf, i, err, true)
+		return failRepo(dir, mf, i, err, true)
 	}
 	if len(moved) == 0 {
-		return notes, recordRepo(dir, mf, i, func(r *ManifestRepo) {
+		return recordRepo(dir, mf, i, func(r *ManifestRepo) {
 			r.Landed, r.Bundle, r.Err, r.Retryable = true, "", "", false
 		})
 	}
 	bundle, err := m.bundle(ctx, lp, dir, mr, moved, starts)
 	if err != nil {
-		return notes, failRepo(dir, mf, i, err, !errors.Is(err, errTooLarge))
+		return failRepo(dir, mf, i, err, !errors.Is(err, errTooLarge))
 	}
-	return notes, recordRepo(dir, mf, i, func(r *ManifestRepo) {
+	return recordRepo(dir, mf, i, func(r *ManifestRepo) {
 		r.Bundle, r.Err, r.Retryable = bundle, "", false
 	})
 }
 
+// recordDropped adds the names of the refs a return dropped from repository i's
+// refs to its entry, in mf and in the manifest, each once. A repository with a
+// dropped ref is unclean, so its clone is kept.
+func recordDropped(dir string, mf *Manifest, i int, names []string) error {
+	if len(names) == 0 {
+		return nil
+	}
+	return recordRepo(dir, mf, i, func(r *ManifestRepo) {
+		for _, n := range names {
+			if !slices.Contains(r.DroppedRefs, n) {
+				r.DroppedRefs = append(r.DroppedRefs, n)
+			}
+		}
+	})
+}
+
+// dropNotes is a note for each ref a return dropped from a repository's refs,
+// in manifest order. The entry keeps the names, so a later return says the same.
+func dropNotes(mf *Manifest) []string {
+	var notes []string
+	for _, mr := range mf.Repos {
+		for _, name := range mr.DroppedRefs {
+			notes = append(notes, fmt.Sprintf("checkout: a ref %q of %s is not a name a return carries: dropped, and its clone is kept", name, mr.Path))
+		}
+	}
+	return notes
+}
+
 // listRefs lists the branches and detached-HEAD refs of the repository at repo
 // in the place, each with the object it names. A ref whose name validRef
-// refuses is dropped, and the note says so.
+// refuses is removed, and its name is returned with the refs.
 func (m *DockerMaker) listRefs(ctx context.Context, lp *livePlace, repo string) (map[string]string, []string, error) {
 	rctx, cancel := context.WithTimeout(ctx, refsTimeout)
 	defer cancel()
@@ -296,47 +327,58 @@ func (m *DockerMaker) listRefs(ctx context.Context, lp *livePlace, repo string) 
 	if err != nil {
 		return nil, nil, fmt.Errorf("checkout: list the refs of %s: %w", repo, err)
 	}
-	notes := dropInvalidRefs(refs, repo)
-	return refs, notes, nil
+	return refs, dropInvalidRefs(refs), nil
 }
 
-// dropInvalidRefs removes from refs each name validRef refuses, in name order,
-// and returns a note for each one removed.
-func dropInvalidRefs[V any](refs map[string]V, repo string) []string {
-	var notes []string
+// dropInvalidRefs removes from refs each name validRef refuses, and returns
+// those names in name order.
+func dropInvalidRefs[V any](refs map[string]V) []string {
+	var dropped []string
 	for _, name := range slices.Sorted(maps.Keys(refs)) {
 		if validRef(name) {
 			continue
 		}
 		delete(refs, name)
-		notes = append(notes, fmt.Sprintf("checkout: a ref %q of %s is not a name a return carries: dropped", name, repo))
+		dropped = append(dropped, name)
 	}
-	return notes
+	return dropped
 }
 
 // validRef is whether name is a ref a return carries: a branch under refs/heads/
-// or a pin under refs/workspace-detached/ named by its digits. The whole name
-// must use only the characters A-Z, a-z, 0-9, ".", "_", "/" and "-", and be at
-// most maxRefName bytes. It may not hold "..", "//", a segment that begins with
-// "-" or ".", a segment that ends in ".lock", or end in "/".
+// with a name after the prefix, or a pin under refs/workspace-detached/ named by
+// its digits. Any other ref name must hold to the rules git check-ref-format
+// (git-check-ref-format(1)) gives, which are checked here in Go and no git runs:
+// no component begins with "." or ends in ".lock"; no ".." and no "@{"
+// anywhere; no "//"; not ending in "/" or "."; none of "~ ^ : ? * [ \" and no
+// space; no byte below 0x20 and no 0x7f. Bytes at 0x80 and above are allowed, as
+// git allows them. A name holds a "/", does not begin with one and is not "@",
+// since it begins with one of the two prefixes. The name is at most maxRefName
+// bytes.
 func validRef(name string) bool {
-	if len(name) > maxRefName || strings.ContainsFunc(name, func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '/' || r == '-')
-	}) {
-		return false
-	}
-	if strings.Contains(name, "..") || strings.Contains(name, "//") || strings.HasSuffix(name, "/") || strings.HasSuffix(name, ".lock") {
+	if len(name) > maxRefName {
 		return false
 	}
 	if digits, ok := strings.CutPrefix(name, "refs/workspace-detached/"); ok {
-		return isDigits(digits)
-	}
-	rest, ok := strings.CutPrefix(name, "refs/heads/")
-	if !ok || rest == "" {
+		if !isDigits(digits) {
+			return false
+		}
+	} else if rest, ok := strings.CutPrefix(name, "refs/heads/"); !ok || rest == "" {
 		return false
 	}
-	for _, seg := range strings.Split(rest, "/") {
-		if seg == "" || seg[0] == '-' || seg[0] == '.' || strings.HasSuffix(seg, ".lock") {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c < 0x20 || c == 0x7f || strings.IndexByte("~^:?*[\\ ", c) >= 0 {
+			return false
+		}
+	}
+	if strings.Contains(name, "..") || strings.Contains(name, "//") || strings.Contains(name, "@{") {
+		return false
+	}
+	if strings.HasSuffix(name, "/") || strings.HasSuffix(name, ".") {
+		return false
+	}
+	for _, seg := range strings.Split(name, "/") {
+		if strings.HasPrefix(seg, ".") || strings.HasSuffix(seg, ".lock") {
 			return false
 		}
 	}
@@ -366,18 +408,18 @@ func (m *DockerMaker) beyond(ctx context.Context, lp *livePlace, repo string, st
 	if err != nil {
 		return nil, nil, fmt.Errorf("checkout: count the commits of %s: %w", repo, err)
 	}
-	notes := dropInvalidRefs(counts, repo)
+	dropped := dropInvalidRefs(counts)
 	var keep []string
 	for _, ref := range refs {
 		n, ok := counts[ref]
 		if !ok {
-			return nil, notes, fmt.Errorf("checkout: count the commits of %s: no count for %s", repo, ref)
+			return nil, dropped, fmt.Errorf("checkout: count the commits of %s: no count for %s", repo, ref)
 		}
 		if n > 0 {
 			keep = append(keep, ref)
 		}
 	}
-	return keep, notes, nil
+	return keep, dropped, nil
 }
 
 // bundle writes the bundle of the moved refs of mr's repository, with the start
@@ -500,19 +542,17 @@ func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Ret
 	if err != nil {
 		return agentworkspace.Returned{}, err
 	}
-	var packNotes []string
 	if slices.ContainsFunc(mf.Repos, func(mr ManifestRepo) bool { return !bundled(mr) }) {
-		notes, err := m.pack(ctx, lp, dir, &mf)
-		if err != nil {
+		if err := m.pack(ctx, lp, dir, &mf); err != nil {
 			return agentworkspace.Returned{}, fmt.Errorf("checkout: return %s: %w", id, err)
 		}
-		packNotes = notes
 	}
 
 	// Each saved bundle lands, in manifest order. A refusal from an earlier
-	// return stays a refusal, so it is not landed again.
+	// return stays a refusal, so it is not landed again. The notes of the refs
+	// dropped so far come from the entries, so each return says them again.
 	var out agentworkspace.Returned
-	out.Notes = append(out.Notes, packNotes...)
+	out.Notes = dropNotes(&mf)
 	lands := make([]Landed, len(mf.Repos))
 	for i, mr := range mf.Repos {
 		if mr.Landed || mr.Bundle == "" || (mr.Err != "" && !mr.Retryable) {
@@ -585,7 +625,7 @@ func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Ret
 			continue
 		}
 		kept = true
-		if mr.Bundle == "" || strings.HasPrefix(mr.Committed, "failed") {
+		if mr.Bundle == "" || strings.HasPrefix(mr.Committed, "failed") || len(mr.DroppedRefs) > 0 {
 			continue
 		}
 		errs = append(errs, removeTree(mr.Clone))
@@ -643,10 +683,11 @@ func (m *DockerMaker) land(ctx context.Context, dir, id string, mf *Manifest, i 
 	return landed, nil
 }
 
-// isClean is whether a repository is done: it landed without an error, and its
-// commit step did not fail. Any other repository keeps what it needs.
+// isClean is whether a repository is done: it landed without an error, its
+// commit step did not fail, and no ref of it was dropped. Any other repository
+// keeps what it needs.
 func isClean(mr ManifestRepo) bool {
-	return mr.Landed && mr.Err == "" && !strings.HasPrefix(mr.Committed, "failed")
+	return mr.Landed && mr.Err == "" && !strings.HasPrefix(mr.Committed, "failed") && len(mr.DroppedRefs) == 0
 }
 
 // removeTree removes the file or directory at p. A p that is already gone is not

@@ -124,12 +124,11 @@ func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Re
 	}
 	var out agentworkspace.Returned
 	if slices.ContainsFunc(mf.Repos, func(mr ManifestRepo) bool { return !bundled(mr) }) {
-		notes, perr := m.pack(ctx, lp, dir, &mf)
-		out.Notes = append(out.Notes, notes...)
-		if perr != nil {
+		if perr := m.pack(ctx, lp, dir, &mf); perr != nil {
 			out.Notes = append(out.Notes, fmt.Sprintf("checkout: abandon %s: the place's work could not be packed, so only what was already saved is kept: %v", id, perr))
 		}
 	}
+	out.Notes = append(out.Notes, dropNotes(&mf)...)
 	if mf.OutsideUpper != "" {
 		dl, derr := Discards(ctx, mf.OutsideUpper, mf.Location, discardsMax)
 		if derr != nil {
@@ -149,7 +148,7 @@ func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Re
 		clean[i] = isClean(mr)
 		rr := agentworkspace.ReturnedRepo{Path: relTo(mf.Location, mr.Path), Head: mr.StartHead, Err: "abandoned"}
 		if !clean[i] {
-			keepClone[i] = mr.Bundle == "" || strings.HasPrefix(mr.Committed, "failed")
+			keepClone[i] = mr.Bundle == "" || strings.HasPrefix(mr.Committed, "failed") || len(mr.DroppedRefs) > 0
 			if mr.Bundle != "" {
 				rr.Bundle = mr.Bundle
 				kept = true

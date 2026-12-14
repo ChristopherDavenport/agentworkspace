@@ -407,6 +407,30 @@ func TestLandNamesASanitisedBranch(t *testing.T) {
 	}
 }
 
+// TestLandNamesABranchWithAHash is a branch named issue#42, a name git takes
+// that the landing charset does not. It lands as issue-42, with a note.
+func TestLandNamesABranchWithAHash(t *testing.T) {
+	g := testGit(t)
+	person, work, start := landSetup(t, g)
+	gitRun(t, g, work, "checkout", "--quiet", "-b", "issue#42", start)
+	commit(t, g, work, "b.txt", "b")
+	bundle := landBundle(t, g, work, "issue#42", "^"+start)
+
+	got, err := Land(context.Background(), g, landRequest(t, person, bundle, start))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repo.Err != "" {
+		t.Fatalf("Err = %q, want the branch to land", got.Repo.Err)
+	}
+	if want := "workspace/" + landID + "/issue-42"; got.Repo.Branch != want {
+		t.Errorf("Branch = %q, want %q", got.Repo.Branch, want)
+	}
+	if !slices.ContainsFunc(got.Notes, func(n string) bool { return strings.Contains(n, "issue-42") }) {
+		t.Errorf("Notes = %q, want a line naming the change", got.Notes)
+	}
+}
+
 // TestLandKeepsTwoNamesThatSanitiseAlike is two branches, x-y and x@y, whose
 // names the landing charset makes the same. Neither refuses the repository: the
 // later one takes a -2 suffix with a note, and each lands at its own head.

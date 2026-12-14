@@ -67,6 +67,11 @@ type Manifest struct {
 	// An abandoned place keeps its state directory only when a repository's
 	// bundle or clone is kept in it.
 	Abandoned bool `json:"abandoned,omitempty"`
+	// Ended is whether the place is over: its container and overlays are
+	// ended, and nothing is left for a return to do. A return or an abandon
+	// sets it when it keeps the state directory for the work kept in it, so a
+	// later Sweep leaves that work alone. An abandoned place is ended too.
+	Ended bool `json:"ended,omitempty"`
 	// Version is the format version, which is 1.
 	Version int `json:"version"`
 }

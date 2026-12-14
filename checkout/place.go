@@ -123,8 +123,8 @@ func (m *DockerMaker) Sweep(ctx context.Context) ([]agentworkspace.Swept, error)
 // and loses its clone unless its commit failed. A repository with no bundle, or
 // whose commit failed, keeps its clone and its pins. The container is closed and
 // the overlays removed; the state directory is removed when nothing is kept,
-// and otherwise stays with its manifest, marked Abandoned. Every repository is
-// reported with the error "abandoned", since nothing landed.
+// and otherwise stays with its manifest, marked Abandoned and Ended. Every
+// repository is reported with the error "abandoned", since nothing landed.
 func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Returned, error) {
 	release, err := m.takeTurn(ctx, id)
 	if err != nil {
@@ -214,7 +214,7 @@ func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Re
 	// The bundles directory goes only when every bundle in it was removed.
 	os.Remove(filepath.Join(dir, bundlesDir))
 	if kept {
-		if err := UpdateManifest(dir, func(d *Manifest) { d.Abandoned = true }); err != nil {
+		if err := UpdateManifest(dir, func(d *Manifest) { d.Abandoned, d.Ended = true, true }); err != nil {
 			errs = append(errs, err)
 		}
 	} else {

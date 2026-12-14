@@ -682,6 +682,8 @@ func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Ret
 	os.Remove(filepath.Join(dir, bundlesDir))
 	if !kept {
 		errs = append(errs, removeTree(dir))
+	} else if err := UpdateManifest(dir, func(d *Manifest) { d.Ended = true }); err != nil {
+		errs = append(errs, err)
 	}
 	if err := errors.Join(errs...); err != nil {
 		return out, fmt.Errorf("checkout: return %s: %w", id, err)

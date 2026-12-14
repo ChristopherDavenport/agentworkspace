@@ -7,6 +7,16 @@ versions may break the API.
 
 ## Unreleased
 
+- Added: package `container`, in the root module and standard library
+  only: a container as a place over the docker CLI. It has a `Config`
+  (image, runtime and its docker name, user, name, work directory,
+  environment, mounts, tmpfs paths, network, limits, labels) with
+  `Validate`; `RunArgs`, `ExecArgv` and `OneShotArgs` are the docker
+  command lines that make the container, run a command in it and run a
+  command in a fresh one, hardened as dax's box is; `Place` is the made
+  part of its place statement; and `Docker` is the seam that runs the
+  CLI. This release has the configuration and the command lines; the
+  lifecycle follows, and only network `none` exists so far.
 - Added: the place statement, RFC 0001 draft 0.5 (section 13, "Place
   statement"): a JSON object describing the place where a workspace's
   tools act, carried as the MCP resource `workspace:///place`. Its

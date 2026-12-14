@@ -427,9 +427,25 @@ fetch and its after-fetch step build, and nothing writes a shared cache.
 It takes the place and the fetch runner as parameters; the fakes in it
 run offline.
 
+## Containers: container
+
+`github.com/ChristopherDavenport/agentworkspace/container` describes a
+container as a place over the docker CLI, in the root module and the
+standard library alone. A `container.Config` names the image, the
+runtime (`runsc`, `kata` or `runc`), the user, the mounts, the tmpfs
+paths, the environment, the limits and the labels, and `Validate`
+refuses what docker would take wrongly. `RunArgs`, `ExecArgv` and
+`OneShotArgs` return the docker command lines: a detached container kept
+up, a command run in it, and a command run in a fresh one that is removed
+after. Every container runs with no capabilities, a read-only root and
+no network; only network `none` exists so far. `Place` returns the made
+part of the place statement the container is. The `Docker` interface is
+the seam the lifecycle will run the CLI through, so tests need no docker.
+
 ## Planned
 
 - `Container`: a remote workspace whose server runs in a container.
+- The container lifecycle: a starter over `container`'s command lines.
 - The built-in tools over a `Workspace` (`tools/`), when a second
   product wants them, and a persistent shell built on `Start`.
 

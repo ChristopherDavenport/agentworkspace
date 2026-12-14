@@ -380,7 +380,7 @@ func TestRWStatusPassesThePersonsPaths(t *testing.T) {
 	p.release(t)
 	m := p.m
 	if _, err := m.Status(context.Background(), p.id); err != nil {
-		t.Logf("Status: %v (the fake docker prints no status rows)", err)
+		t.Fatalf("Status: %v", err)
 	}
 	var found bool
 	for _, c := range p.sd.packDocker.fakeDocker.find("exec -i ") {

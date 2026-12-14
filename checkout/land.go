@@ -440,11 +440,15 @@ func (l *lander) refOK(ref string) (bool, error) {
 	return false, retry(err)
 }
 
-// quarantine makes the bare repository q in the scratch directory. Its object
-// store borrows the person's through an alternates file, the bundle is
-// unbundled into it (which writes objects only), and each head is held there
+// quarantine makes the bare repository q in the scratch directory, first
+// removing any q left by an earlier attempt, so no stale ref or object is read.
+// Its object store borrows the person's through an alternates file, the bundle
+// is unbundled into it (which writes objects only), and each head is held there
 // as refs/land/<key>. The template is empty, so no hook is copied in.
 func (l *lander) quarantine(q string, heads []landHead) error {
+	if err := os.RemoveAll(q); err != nil {
+		return retry(err)
+	}
 	if _, err := l.g.Run(l.ctx, l.req.Scratch, "init", "--bare", "--quiet", "--template=", q); err != nil {
 		return retry(err)
 	}

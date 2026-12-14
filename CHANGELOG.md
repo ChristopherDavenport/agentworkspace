@@ -207,8 +207,17 @@ versions may break the API.
   `container.FetchRunner` over the docker seam, reaching the fetch's hosts
   through `DockerOptions.FetchProxy`), then runs the ecosystem's after-fetch
   steps in the place. `DockerOptions.Ecosystems` names the maker's ecosystems,
-  and `Made.FetchHosts` gives each one's hosts. Staged caches are kept for a
-  later step; no cache is brought into the place yet.
+  and `Made.FetchHosts` gives each one's hosts. The manifest records those
+  hosts (`fetch_hosts`), and a fetch reaches only the hosts recorded for its
+  ecosystem, so a config change after Make cannot widen it. The result's
+  `Diffs` give the diff of each file the fetch brought against its content at
+  the start head, each cut at 16 KiB and all at 64 KiB. Staged caches are kept
+  for a later step; no cache is brought into the place yet.
+- Fixed: `checkout`'s round 9: a rerun pins the commits of lost detached
+  worktrees and removes an earlier one-shot container first; `LostWorktrees`
+  are remembered across returns; a read-only directory is removed with the
+  tree; a place being abandoned is not returned; after-fetch steps run with the
+  image's PATH; and `Tracked` asks the start head, not the clone.
 
 ## v0.0.15 - 2026-12-11
 

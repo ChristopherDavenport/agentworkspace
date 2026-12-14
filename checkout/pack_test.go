@@ -432,8 +432,8 @@ func TestParseCommitOutput(t *testing.T) {
 
 // fakeProcs makes a process table under a new temporary directory, with one
 // entry per pid. Each value is the pid's stat line; an empty value is a
-// directory with no stat file, a process gone between two reads. A pid has one
-// task entry unless threads gives it more.
+// directory with no stat file, a live pid whose stat cannot be read. A pid has
+// one task entry unless threads gives it more.
 func fakeProcs(t *testing.T, procs map[string]string, threads map[string]int) string {
 	t.Helper()
 	proc := filepath.Join(t.TempDir(), "proc")
@@ -468,7 +468,29 @@ fi
 // log of the signals sent.
 func killRun(t *testing.T, procs map[string]string, threads map[string]int, stuck string) (out []byte, status int, proc, logFile string) {
 	t.Helper()
-	proc = fakeProcs(t, procs, threads)
+	return runKill(t, killSetup{procs: procs, threads: threads, stuck: stuck, path: os.Getenv("PATH")})
+}
+
+// killSetup is one fake process table and the KillScript run over it: the
+// procs and threads fakeProcs makes, the pid the fake kill never removes, the
+// PATH the script runs with, and the pids whose stat file is made unreadable.
+type killSetup struct {
+	procs      map[string]string
+	threads    map[string]int
+	stuck      string
+	path       string
+	unreadable []string
+}
+
+// runKill is killRun over the table s describes.
+func runKill(t *testing.T, s killSetup) (out []byte, status int, proc, logFile string) {
+	t.Helper()
+	proc = fakeProcs(t, s.procs, s.threads)
+	for _, pid := range s.unreadable {
+		if err := os.Chmod(filepath.Join(proc, pid, "stat"), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
 	dir := t.TempDir()
 	kill := filepath.Join(dir, "kill")
 	if err := os.WriteFile(kill, fmt.Appendf(nil, fakeKill, proc), 0o755); err != nil {
@@ -476,12 +498,81 @@ func killRun(t *testing.T, procs map[string]string, threads map[string]int, stuc
 	}
 	logFile = filepath.Join(dir, "log")
 	env := []string{
-		"PATH=" + os.Getenv("PATH"),
+		"PATH=" + s.path,
 		"LOG=" + logFile,
-		"STUCK=" + stuck,
+		"STUCK=" + s.stuck,
 	}
 	out, status = runSh(t, env, nil, KillScript, KillArgs(50, proc, kill)...)
 	return out, status, proc, logFile
+}
+
+// TestKillNeedsNoCommandButKill runs KillScript where it can read no stat file
+// and where PATH names an empty directory. It must name the unreadable live pid
+// as a survivor in state U, and classify a live pid and a gone zombie as it
+// does with a full PATH: the script runs on builtins and the kill command alone.
+func TestKillNeedsNoCommandButKill(t *testing.T) {
+	const init1 = "1 (init) S 0 1 1"
+	const sleep50 = "50 (sleep) S 1 1 1"
+	cases := []struct {
+		name       string
+		procs      map[string]string
+		unreadable []string
+		emptyPath  bool
+		stuck      string
+		survivors  []string
+		gone       []string
+	}{
+		{
+			name:       "an unreadable live pid is a survivor in state U",
+			procs:      map[string]string{"1": init1, "50": sleep50, "60": "60 (lock) S 1 1 1"},
+			unreadable: []string{"60"},
+			stuck:      "60",
+			survivors:  []string{"survivor 60 U 0 ?"},
+		},
+		{
+			name:      "an empty PATH classifies a live pid and a gone zombie",
+			procs:     map[string]string{"1": init1, "50": sleep50, "60": "60 (live) S 1 1 1", "61": "61 (gone) Z 60 1 1"},
+			emptyPath: true,
+			stuck:     "60",
+			survivors: []string{"survivor 60 S 1 live"},
+			gone:      []string{"61"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if len(tc.unreadable) > 0 && os.Geteuid() == 0 {
+				t.Skip("root reads a file whose mode is 000")
+			}
+			path := os.Getenv("PATH")
+			if tc.emptyPath {
+				path = t.TempDir()
+			}
+			out, status, _, logFile := runKill(t, killSetup{
+				procs:      tc.procs,
+				stuck:      tc.stuck,
+				path:       path,
+				unreadable: tc.unreadable,
+			})
+			if status != killIncomplete {
+				t.Fatalf("exit %d, want %d; output %q", status, killIncomplete, out)
+			}
+			err := killFailure(out)
+			if !errors.Is(err, ErrKillIncomplete) {
+				t.Fatalf("killFailure = %v, want ErrKillIncomplete", err)
+			}
+			for _, want := range tc.survivors {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not name %q", err, want)
+				}
+			}
+			signalled := signalsOf(t, logFile)
+			for _, pid := range tc.gone {
+				if strings.Contains(err.Error(), "survivor "+pid+" ") || len(signalled[pid]) != 0 {
+					t.Errorf("pid %s was classified live or signalled: %q; signals %v", pid, err, signalled[pid])
+				}
+			}
+		})
+	}
 }
 
 func TestKillSparesThePinnedAndTheZombies(t *testing.T) {
@@ -496,7 +587,8 @@ func TestKillSparesThePinnedAndTheZombies(t *testing.T) {
 	if status != 0 {
 		t.Fatalf("exit %d, output %q", status, out)
 	}
-	for pid, alive := range map[string]bool{"1": true, "50": true, "61": true, "60": false, "62": false} {
+	// 63 has a directory and no readable stat: live, so it is killed.
+	for pid, alive := range map[string]bool{"1": true, "50": true, "61": true, "60": false, "62": false, "63": false} {
 		_, err := os.Stat(filepath.Join(proc, pid))
 		if got := err == nil; got != alive {
 			t.Errorf("pid %s exists = %v, want %v", pid, got, alive)
@@ -510,10 +602,10 @@ func TestKillSparesThePinnedAndTheZombies(t *testing.T) {
 		}
 		signalled[pid][sig] = true
 	}
-	if want := []string{"60", "62"}; !slices.Equal(slices.Sorted(maps.Keys(signalled)), want) {
+	if want := []string{"60", "62", "63"}; !slices.Equal(slices.Sorted(maps.Keys(signalled)), want) {
 		t.Fatalf("signalled pids = %v, want %v", slices.Sorted(maps.Keys(signalled)), want)
 	}
-	for _, pid := range []string{"60", "62"} {
+	for _, pid := range []string{"60", "62", "63"} {
 		if !signalled[pid]["-STOP"] || !signalled[pid]["-KILL"] {
 			t.Errorf("pid %s got %v, want SIGSTOP then SIGKILL", pid, signalled[pid])
 		}

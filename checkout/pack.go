@@ -33,14 +33,19 @@ const hostGit = `g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -
 `
 
 // KillScript ends every process in the place except PID 1, the sleep process
-// and the script itself, whatever state each one reports. Each pass reads a
-// process's whole stat file and takes its state as the first field after the
-// last ") ". A process counts as gone only when that state is Z and its task
-// directory has exactly one entry, so a zombie leader with other threads is
-// still live. Each live process gets SIGSTOP, then SIGKILL, and the scan repeats
-// until no live process remains, at most 20 passes. It exits 0 when the place is
-// clean. It exits 3 when processes remain after 20 passes, and first prints a
-// survivor line for each one: survivor <pid> <state> <ppid> <comm>. Its
+// and the script itself, whatever state each one reports. It runs on shell
+// builtins alone and forks nothing but the kill command, so a place without
+// cat, a PATH someone planted, or a pid limit that fails a fork cannot make a
+// read fail into a skip. Each pass reads a process's whole stat file, line by
+// line into one value, and takes its state as the first field after the last
+// ") ". A process whose directory is gone is skipped. A process whose directory
+// is still there but whose stat cannot be read is live: it is a survivor with
+// state U, ppid 0 and comm ?. A process counts as gone only when its state is Z
+// and its task directory has exactly one entry, so a zombie leader with other
+// threads is still live. Each live process gets SIGSTOP, then SIGKILL, and the
+// scan repeats until no live process remains, at most 20 passes. It exits 0 when
+// the place is clean. It exits 3 when processes remain after 20 passes, and first
+// prints a survivor line for each one: survivor <pid> <state> <ppid> <comm>. Its
 // arguments are KillArgs: the sleep pid, the proc root and the kill command.
 const KillScript = hostGit + `spare=$1 proc=$2 killcmd=$3
 self=$$
@@ -55,10 +60,30 @@ while :; do
 		case $pid in
 		1 | "$spare" | "$self") continue ;;
 		esac
-		stat=$(cat "$d/stat" 2>/dev/null) || continue
-		set -- ${stat##*) }
-		state=${1-}
-		ppid=${2-}
+		stat=
+		lines=0
+		while IFS= read -r line || [ -n "$line" ]; do
+			if [ "$lines" -eq 0 ]; then
+				stat=$line
+			else
+				stat="$stat$nl$line"
+			fi
+			lines=$((lines + 1))
+		done 2>/dev/null < "$d/stat"
+		if [ "$lines" -eq 0 ]; then
+			if [ ! -d "$d" ]; then
+				continue
+			fi
+			state=U
+			ppid=0
+			comm='?'
+		else
+			set -- ${stat##*) }
+			state=${1-}
+			ppid=${2-}
+			head=${stat%) *}
+			comm=${head#*\(}
+		fi
 		tasks=0
 		for t in "$d"/task/*; do
 			if [ -e "$t" ]; then
@@ -68,8 +93,6 @@ while :; do
 		if [ "$state" = Z ] && [ "$tasks" -eq 1 ]; then
 			continue
 		fi
-		head=${stat%) *}
-		comm=${head#*\(}
 		found="$found $pid"
 		report="$report${nl}survivor $pid $state $ppid $comm"
 	done

@@ -556,6 +556,51 @@ func TestFetchBundleLandsABranch(t *testing.T) {
 	}
 }
 
+// TestFetchBundleRefusesABranchCheckedOutInAWorktree is a pull into a branch that
+// a linked worktree has checked out. Without force the branch does not move;
+// with force it does.
+func TestFetchBundleRefusesABranchCheckedOutInAWorktree(t *testing.T) {
+	g := testGit(t)
+	person, work, start := landSetup(t, g)
+	gitRun(t, g, person, "branch", "feature", start)
+	gitRun(t, g, person, "worktree", "add", "--quiet", filepath.Join(t.TempDir(), "wt"), "feature")
+	commit(t, g, work, "b.txt", "b")
+	head := gitRun(t, g, work, "rev-parse", "HEAD")
+	bundle := landBundle(t, g, work, "main", "^"+start)
+
+	if _, err := FetchBundle(context.Background(), g, person, bundle, "feature", false); err == nil {
+		t.Fatal("FetchBundle moved a branch checked out in a worktree without force")
+	}
+	if at := gitRun(t, g, person, "rev-parse", "refs/heads/feature"); at != start {
+		t.Errorf("feature holds %s, want the start %s", at, start)
+	}
+	if _, err := FetchBundle(context.Background(), g, person, bundle, "feature", true); err != nil {
+		t.Fatal(err)
+	}
+	if at := gitRun(t, g, person, "rev-parse", "refs/heads/feature"); at != head {
+		t.Errorf("feature holds %s after force, want %s", at, head)
+	}
+}
+
+// TestFetchBundleKeepsAnotherPullsTemporaryRefs is a pull that starts while
+// another pull's temporary ref sits under refs/workspace-pull/. The pull leaves
+// that ref alone, and leaves none of its own behind.
+func TestFetchBundleKeepsAnotherPullsTemporaryRefs(t *testing.T) {
+	g := testGit(t)
+	person, work, start := landSetup(t, g)
+	commit(t, g, work, "b.txt", "b")
+	bundle := landBundle(t, g, work, "main", "^"+start)
+	other := "refs/workspace-pull/0123456789abcdef/keep"
+	gitRun(t, g, person, "update-ref", other, start)
+
+	if _, err := FetchBundle(context.Background(), g, person, bundle, "pulled", false); err != nil {
+		t.Fatal(err)
+	}
+	if refs := gitRun(t, g, person, "for-each-ref", "--format=%(refname)", "refs/workspace-pull/"); refs != other {
+		t.Errorf("refs under refs/workspace-pull/ = %q, want only %s", refs, other)
+	}
+}
+
 // TestFetchBundleRefusesATreeThatNamesGitsDirectory is a pull of a bundle whose
 // tree holds a .git/config. The pull is refused and no branch is made.
 func TestFetchBundleRefusesATreeThatNamesGitsDirectory(t *testing.T) {

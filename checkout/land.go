@@ -9,6 +9,8 @@ package checkout
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -931,6 +933,16 @@ func (l *lander) summarize(res *Landed, heads []landHead, starts []string) error
 	return nil
 }
 
+// pullPrefix is a temporary ref prefix that no other pull shares:
+// refs/workspace-pull/ and 16 random hex digits, then a slash.
+func pullPrefix() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return "refs/workspace-pull/" + hex.EncodeToString(b[:]) + "/", nil
+}
+
 // dropRefs deletes every ref in repo under prefix.
 func dropRefs(ctx context.Context, g *Git, repo, prefix string) error {
 	listed, err := g.Run(ctx, repo, "for-each-ref", "--format=%(refname)", prefix)
@@ -947,16 +959,20 @@ func dropRefs(ctx context.Context, g *Git, repo, prefix string) error {
 
 // FetchBundle fetches the single head of the bundle at bundle into
 // refs/heads/branch of the repository at repo, through the same quarantine as
-// Land. A branch already there moves only forward unless force, and the branch
-// checked out in repo is refused, since moving it would leave its worktree
-// behind. It returns the commit the branch had before ("" for a new branch).
-// A bundle that names more than one commit is refused.
+// Land. A branch already there moves only forward unless force. A branch
+// checked out in any worktree of repo is refused unless force, since moving it
+// would leave that worktree behind. It returns the commit the branch had before
+// ("" for a new branch). A bundle that names more than one commit is refused.
 func FetchBundle(ctx context.Context, g *Git, repo, bundle, branch string, force bool) (before string, err error) {
 	if _, err := g.Run(ctx, repo, "check-ref-format", "--branch", branch); err != nil {
 		return "", fmt.Errorf("checkout: pull: branch %q: %w", branch, err)
 	}
-	if cur, _ := g.Run(ctx, repo, "symbolic-ref", "-q", "HEAD"); strings.TrimSpace(string(cur)) == "refs/heads/"+branch {
-		return "", fmt.Errorf("checkout: pull: %s is checked out here; pull into another branch or check out another first", branch)
+	checked, err := checkedOutBranches(ctx, g, repo)
+	if err != nil {
+		return "", fmt.Errorf("checkout: pull: %w", err)
+	}
+	if checked["refs/heads/"+branch] && !force {
+		return "", fmt.Errorf("checkout: pull: %s is checked out in a worktree of this repository; pull into another branch, check it out elsewhere, or give --force", branch)
 	}
 	repoAbs, err := filepath.Abs(repo)
 	if err != nil {
@@ -990,8 +1006,8 @@ func FetchBundle(ctx context.Context, g *Git, repo, bundle, branch string, force
 	if err := l.quarantine(q, heads); err != nil {
 		return "", err
 	}
-	const prefix = "refs/workspace-pull/"
-	if err := dropRefs(ctx, g, repoAbs, prefix); err != nil {
+	prefix, err := pullPrefix()
+	if err != nil {
 		return "", fmt.Errorf("checkout: pull: %w", err)
 	}
 	defer func() {

@@ -27,7 +27,7 @@ const killIncomplete = 3
 
 // hostGit is the shell function every git call in the scripts goes through,
 // with the same options the host's git runner carries.
-const hostGit = `g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c commit.gpgsign=false -c core.sshCommand= -c protocol.ext.allow=never "$@"; }
+const hostGit = `g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c commit.gpgsign=false -c core.sshCommand= -c protocol.ext.allow=never -c core.quotePath=false -c gc.auto=0 -c maintenance.auto=false "$@"; }
 `
 
 // KillScript ends every process in the place except PID 1, the sleep process
@@ -159,11 +159,12 @@ type CommitRepo struct {
 // CommitScript commits what the agent left uncommitted in each repository's
 // worktrees, and gives each detached worktree HEAD a ref. For each repository
 // it lists the worktrees, the main one first, skipping a linked worktree that
-// is missing or marked prunable. A worktree whose status is clean is left as it
-// is. Otherwise its tree, as a commit would record it, is compared with the
-// start tree (the main worktree's StartTree, or a linked worktree's own HEAD
-// tree) through a temporary index under the git directory, with the gitlinks
-// set for the main worktree. A differing tree is staged, a gitlink that is new
+// is missing or marked prunable. Each worktree's stale locks are cleared first.
+// Its tree, as a commit would record it, is compared with the start tree (the
+// main worktree's StartTree, or a linked worktree's own HEAD tree) through a
+// temporary index under the git directory, with the gitlinks set for the main
+// worktree, so no flag such as assume-unchanged hides an edit from the
+// comparison. A differing tree is staged, a gitlink that is new
 // in the index is unstaged (a nested repository the agent made), and the rest
 // is committed with the repository's identity or agentworkspace's. An untracked
 // nested repository with no commit yet is left out of every add, since git
@@ -294,14 +295,6 @@ unstage_new_nested() {
 commit_wt() {
 	w_repo=$1 w_wt=$2 w_start=$3 w_n=$4
 	shift 4
-	if ! w_st=$(g -C "$w_wt" status --porcelain --untracked-files=all); then
-		failed_at "$w_repo" "git could not read the status of $w_wt"
-		return 1
-	fi
-	if [ -z "$w_st" ]; then
-		printf 'clean %s\n' "$w_wt"
-		return 0
-	fi
 	if ! tree_of "$w_wt" "$w_n" "$@"; then
 		failed_at "$w_repo" "git could not write the tree of $w_wt"
 		return 1
@@ -310,7 +303,10 @@ commit_wt() {
 		printf 'clean %s\n' "$w_wt"
 		return 0
 	fi
-	if ! add_all "$w_wt"; then
+	# The index is loaded from the tree the temporary index wrote, which is what
+	# a commit records. add -A on the real index would skip a file flagged
+	# assume-unchanged, so the edit would read as clean.
+	if ! g -C "$w_wt" read-tree "$t_tree"; then
 		failed_at "$w_repo" "git could not stage $w_wt"
 		return 1
 	fi
@@ -439,24 +435,37 @@ clear_locks() {
 	return 0
 }
 
+# commit_one REPO WT START N PATH OID...: clears the stale locks of worktree WT,
+# commits its work and pins its detached HEAD. The locks go first, since the
+# kill that ran before this script left no process that holds them. A failure
+# is recorded for REPO and returns 1, so the caller goes on with the next
+# worktree.
+commit_one() {
+	o_repo=$1 o_wt=$2 o_start=$3 o_n=$4
+	shift 4
+	if ! clear_locks "$o_wt"; then
+		failed_at "$o_repo" "git could not read the git directory of $o_wt"
+		return 1
+	fi
+	commit_wt "$o_repo" "$o_wt" "$o_start" "$o_n" "$@" || return 1
+	pin_detached "$o_wt" "$o_repo"
+}
+
 # commit_repo DIR START N PATH OID...: commits the work of the main worktree
-# and of each linked worktree of DIR, then pins their detached heads. Each
-# worktree's stale locks go first, since the kill that ran before this script
-# left no process that holds them.
+# and of each linked worktree of DIR, then pins their detached heads. A failed
+# worktree is recorded and the others still go on, so one broken worktree does
+# not keep the rest of the work from being committed. It returns 1 when any
+# worktree failed.
 commit_repo() {
 	r_dir=$1 r_start=$2 r_n=$3
 	shift 3
 	pin_n=0
-	if ! clear_locks "$r_dir"; then
-		failed_at "$r_dir" "git could not read the git directory of $r_dir"
-		return 1
-	fi
+	r_bad=0
 	if ! r_wts=$(linked_worktrees "$r_dir"); then
 		failed_at "$r_dir" "git could not list the worktrees"
 		return 1
 	fi
-	commit_wt "$r_dir" "$r_dir" "$r_start" "$r_n" "$@" || return 1
-	pin_detached "$r_dir" "$r_dir" || return 1
+	commit_one "$r_dir" "$r_dir" "$r_start" "$r_n" "$@" || r_bad=1
 	r_rest=$r_wts
 	while [ -n "$r_rest" ]; do
 		r_wt=${r_rest%%"$nl"*}
@@ -467,16 +476,12 @@ commit_repo() {
 		fi
 		if ! r_wt_start=$(g -C "$r_wt" rev-parse 'HEAD^{tree}'); then
 			failed_at "$r_dir" "git could not read the HEAD tree of $r_wt"
-			return 1
+			r_bad=1
+			continue
 		fi
-		if ! clear_locks "$r_wt"; then
-			failed_at "$r_dir" "git could not read the git directory of $r_wt"
-			return 1
-		fi
-		commit_wt "$r_dir" "$r_wt" "$r_wt_start" 0 || return 1
-		pin_detached "$r_wt" "$r_dir" || return 1
+		commit_one "$r_dir" "$r_wt" "$r_wt_start" 0 || r_bad=1
 	done
-	return 0
+	return "$r_bad"
 }
 
 m_count=$1

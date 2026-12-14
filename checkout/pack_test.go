@@ -313,6 +313,92 @@ func TestCommitGoesOnPastAFailedRepo(t *testing.T) {
 	}
 }
 
+func TestCommitGoesOnPastAFailedWorktree(t *testing.T) {
+	g := testGit(t)
+	repo := filepath.Join(t.TempDir(), "repo")
+	newRepo(t, g, repo)
+	start, err := TreeOf(context.Background(), g, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken := filepath.Join(t.TempDir(), "broken")
+	good := filepath.Join(t.TempDir(), "good")
+	gitRun(t, g, repo, "worktree", "add", "--quiet", "--detach", broken, "HEAD")
+	gitRun(t, g, repo, "worktree", "add", "--quiet", "--detach", good, "HEAD")
+	// The broken worktree's git file names no git directory, so git cannot read it.
+	writeFile(t, filepath.Join(broken, ".git"), "gitdir: /nonexistent\n")
+	writeFile(t, filepath.Join(good, "README"), "good change")
+	before := headSHA(t, g, good)
+
+	lines, status := commitRepos(t, CommitRepo{Dir: repo, StartTree: start})
+	if status != 4 {
+		t.Fatalf("exit %d, want 4", status)
+	}
+	failed := false
+	for _, l := range lines {
+		failed = failed || (l.State == "failed" && l.Dir == repo)
+	}
+	if !failed {
+		t.Fatalf("lines = %v, want a failure of %s", lines, repo)
+	}
+	if headSHA(t, g, good) == before {
+		t.Fatal("the worktree after the broken one did not commit")
+	}
+}
+
+func TestCommitHandlesANonASCIINestedRepo(t *testing.T) {
+	g := testGit(t)
+	repo := filepath.Join(t.TempDir(), "repo")
+	newRepo(t, g, repo)
+	start, err := TreeOf(context.Background(), g, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An unborn nested repository whose name is not ASCII: git would quote its
+	// name in ls-files, which the script must not read as a plain name.
+	gitRun(t, g, repo, "init", "--quiet", "né")
+	writeFile(t, filepath.Join(repo, "né", "x"), "in the nested repo")
+	writeFile(t, filepath.Join(repo, "README"), "changed")
+
+	lines, status := commitRepos(t, CommitRepo{Dir: repo, StartTree: start})
+	if status != 0 {
+		t.Fatalf("exit %d", status)
+	}
+	if want := []CommitLine{{State: "committed", Dir: repo}}; !slices.Equal(lines, want) {
+		t.Fatalf("lines = %v, want %v", lines, want)
+	}
+	for _, line := range strings.Split(gitRun(t, g, repo, "ls-tree", "HEAD"), "\n") {
+		if strings.HasPrefix(line, "160000 ") {
+			t.Fatalf("the commit has a gitlink: %q", line)
+		}
+	}
+}
+
+func TestCommitCommitsAnEditOfAnAssumeUnchangedFile(t *testing.T) {
+	g := testGit(t)
+	repo := filepath.Join(t.TempDir(), "repo")
+	newRepo(t, g, repo)
+	start, err := TreeOf(context.Background(), g, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The flag hides the edit from git status, so only a comparison of trees
+	// finds it.
+	gitRun(t, g, repo, "update-index", "--assume-unchanged", "README")
+	writeFile(t, filepath.Join(repo, "README"), "changed")
+
+	lines, status := commitRepos(t, CommitRepo{Dir: repo, StartTree: start})
+	if status != 0 {
+		t.Fatalf("exit %d", status)
+	}
+	if want := []CommitLine{{State: "committed", Dir: repo}}; !slices.Equal(lines, want) {
+		t.Fatalf("lines = %v, want %v", lines, want)
+	}
+	if got := gitRun(t, g, repo, "show", "HEAD:README"); got != "changed" {
+		t.Fatalf("README in the commit = %q, want the edit", got)
+	}
+}
+
 func TestCommitArgsGroupsEachRepo(t *testing.T) {
 	args := CommitArgs([]CommitRepo{
 		{Dir: "/w/a", StartTree: "t1", Gitlinks: map[string]string{"z": "oz", "m": "om"}},

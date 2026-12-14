@@ -626,6 +626,44 @@ func TestAFailedRefCheckIsNotABadName(t *testing.T) {
 	}
 }
 
+// TestRefOKTakesOnlyGitsExitStatusOneAsABadName is git's check-ref-format
+// answering no: exit status 1 is a bad name, and the real git says so for
+// a..b. Another exit status, or a signal that kills git, is a failure the
+// repository may retry, never a bad name.
+func TestRefOKTakesOnlyGitsExitStatusOneAsABadName(t *testing.T) {
+	g := testGit(t)
+	for _, tc := range []struct {
+		name string
+		body string // the fake check-ref-format's shell; "" runs the real git
+		ok   bool
+		fail bool // the call is a retryable failure
+	}{
+		{name: "the real git says a..b is a bad name", ok: false},
+		{name: "a passing check", body: "exit 0", ok: true},
+		{name: "a bad name is exit status 1", body: "exit 1", ok: false},
+		{name: "another exit status is a failure", body: "exit 128", fail: true},
+		{name: "a signal that kills git is a failure", body: "kill -KILL $$", fail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := g
+			if tc.body != "" {
+				base = fakeGit(t, g, "check-ref-format", tc.body)
+			}
+			l := &lander{ctx: context.Background(), g: base, req: LandRequest{Scratch: t.TempDir()}}
+			ok, err := l.refOK("refs/heads/a..b")
+			if tc.fail {
+				if err == nil || isTerminal(err) {
+					t.Fatalf("refOK: ok = %t, err = %v; want a retryable failure", ok, err)
+				}
+				return
+			}
+			if err != nil || ok != tc.ok {
+				t.Fatalf("refOK: ok = %t, err = %v; want ok = %t with no error", ok, err, tc.ok)
+			}
+		})
+	}
+}
+
 // TestLandLandsAGoneFromBranchAside is a From branch the person deleted after
 // the place started. The work lands under workspace/<id>/ as a new branch, a
 // note says the resume branch was gone, the deleted branch is not made again,
@@ -715,6 +753,52 @@ func TestLandRefusesATruncatedBundle(t *testing.T) {
 	}
 }
 
+// fakeGit is a Git whose executable is a shell script under t.TempDir(). When
+// one of the call's arguments is subcommand, the script runs body (shell); any
+// other call runs the real git, base. The Git keeps base's environment.
+func fakeGit(t *testing.T, base *Git, subcommand, body string) *Git {
+	t.Helper()
+	script := "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = '" + subcommand + "' ]; then\n" + body + "\n  fi\ndone\nexec '" + base.Path + "' \"$@\"\n"
+	path := filepath.Join(t.TempDir(), "git")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return &Git{Path: path, Env: base.Env}
+}
+
+// TestLandRetriesAFullDiskInUnbundle is a sound bundle whose unbundle fails for
+// want of disk space. The failure is retryable, not a refusal, so the bundle is
+// not kept, and a Return with the disk freed lands it.
+func TestLandRetriesAFullDiskInUnbundle(t *testing.T) {
+	g := testGit(t)
+	person, work, start := landSetup(t, g)
+	commit(t, g, work, "b.txt", "b")
+	bundle := landBundle(t, g, work, "main")
+
+	full := fakeGit(t, g, "unbundle", "printf '%s\\n' 'fatal: write error: No space left on device' >&2\nexit 1")
+	got, err := Land(context.Background(), full, landRequest(t, person, bundle, start))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repo.Err == "" || !got.Repo.Retryable {
+		t.Fatalf("Err = %q, Retryable = %t; want a retryable failure", got.Repo.Err, got.Repo.Retryable)
+	}
+	if got.Repo.Bundle != "" {
+		t.Errorf("Bundle = %q, want no bundle kept for a retryable failure", got.Repo.Bundle)
+	}
+	if branches := branchesOf(t, g, person); !slices.Equal(branches, []string{"refs/heads/main"}) {
+		t.Errorf("branches = %q, want only main", branches)
+	}
+
+	got, err = Land(context.Background(), g, landRequest(t, person, bundle, start))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repo.Err != "" {
+		t.Fatalf("the retry with a free disk: Err = %q; want it to land", got.Repo.Err)
+	}
+}
+
 // TestRefusesWorkClassifiesGitsStderr is the classification of a failed git
 // call. The stderr that refuses the work (an object check's failure, a bundle
 // git cannot read) refuses it; a full disk, a ref lock or an I/O error does not.
@@ -728,9 +812,17 @@ func TestRefusesWorkClassifiesGitsStderr(t *testing.T) {
 		{"error: object 4b825dc642cb6eb9a060e54bf8d69288fbee4904: error in object: zeroPaddedFilemode", true},
 		{"error: refs/heads/x: bad object 1234", true},
 		{"fatal: missing blob 0123abcd", true},
+		{"fatal: missing tree 0123abcd", true},
+		{"fatal: missing commit 0123abcd", true},
+		{"fatal: missing tag 0123abcd", true},
+		{"fatal: unable to create '/tmp/missing/x.lock': No such file or directory", false},
+		{"error: cannot lock ref 'refs/heads/missing-branch': File exists", false},
 		{"error: '/tmp/x.bundle' does not look like a v2 or v3 bundle file", true},
 		{"error: unrecognized header: xyz", true},
 		{"error: Repository lacks these prerequisite commits:", true},
+		{"fatal: early EOF\nerror: index-pack died", true},
+		{"fatal: write error: No space left on device", false},
+		{"fatal: write error: No space left on device\nerror: index-pack died", false},
 		{"error: unable to write file: No space left on device", false},
 		{"error: cannot lock ref 'refs/land/heads/main': Unable to create '/r/refs/land/heads/main.lock': File exists.", false},
 		{"fatal: read error: Input/output error", false},

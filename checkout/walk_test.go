@@ -259,9 +259,19 @@ func TestWalkRecordsTheStartOfEachRepository(t *testing.T) {
 }
 
 // TestRedactRemote checks the address a Repo keeps: a URL's user and password
-// are gone, a helper prefix stays, and an odd address is dropped.
+// are gone, a helper prefix stays, and an odd address is dropped. A local path
+// or host:path with no "://" and no "@" keeps its white space, since it holds no
+// userinfo; a control character drops any address.
 func TestRedactRemote(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
+		{"/home/u/my repos/r.git", "/home/u/my repos/r.git"},
+		{"../my repo", "../my repo"},
+		{"host:my repo/r.git", "host:my repo/r.git"},
+		{"hg::/home/u/my repos/r", "hg::/home/u/my repos/r"},
+		{"/home/u/my repos/r\x07", ""},
+		{"../my\trepo", ""},
+		{"/home/u/my repos@v2/r", ""},
+		{"https://host/my repo", ""},
 		{"https://u:tok#en@host/r", "https://host/r"},
 		{"hg::https://u:token@host/r", "hg::https://host/r"},
 		{"git@github.com:o/r.git", "git@github.com:o/r.git"},

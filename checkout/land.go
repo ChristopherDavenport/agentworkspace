@@ -92,12 +92,16 @@ func retry(err error) error {
 }
 
 // refusalWords are the words in a failed git call's standard error that refuse
-// the work itself: an object check that failed (fsck and its messages), or a
-// bundle git could not read.
+// the work itself: an object check that failed (fsck's messages, and the
+// "missing" lines git gives for an object its objects do not hold), or a bundle
+// git could not read, including one whose pack is cut short ("early EOF").
+// "missing" alone is not here, since a path or a branch name can hold it.
+// "index-pack died" is not here either: git also says it when the disk is full.
 var refusalWords = []string{
-	"fsck", "hasDotgit", "bad object", "missing", "error in object",
+	"fsck error", "hasDotgit", "bad object", "error: object ", "error in object",
+	"missing blob", "missing tree", "missing commit", "missing tag",
 	"does not look like a v2 or v3 bundle", "unrecognized header",
-	"lacks these prerequisite commits",
+	"lacks these prerequisite commits", "early EOF",
 }
 
 // refusesWork reports whether the failed git call err refused the work, by the
@@ -108,10 +112,10 @@ func refusesWork(err error) bool {
 	return slices.ContainsFunc(refusalWords, func(w string) bool { return strings.Contains(msg, w) })
 }
 
-// fault is the stop for a git call of the fetch, the one step whose standard
-// error can tell a refused object from an I/O failure: a cancelled context is
-// retryable, a failure that refuses the work is terminal, and any other failure
-// is retryable.
+// fault is the stop for a git call whose standard error can tell a refused
+// object or bundle from an I/O failure: the unbundle and the fetch. A cancelled
+// context is retryable, a failure that refuses the work is terminal, and any
+// other failure is retryable.
 func fault(ctx context.Context, err error, what string) error {
 	switch {
 	case ctx.Err() != nil:
@@ -122,8 +126,8 @@ func fault(ctx context.Context, err error, what string) error {
 	return retry(fmt.Errorf("%s: %w", what, err))
 }
 
-// bundleFault is the stop for a git call that reads the bundle's header,
-// unbundles it or writes the bundle's heads. Our own pack step made the bundle,
+// bundleFault is the stop for a git call that reads the bundle's header or
+// names a head's object in the quarantine. Our own pack step made the bundle,
 // so a retry cannot help: whatever git says, the bundle is refused, unless the
 // context has ended.
 func bundleFault(ctx context.Context, err error, what string) error {
@@ -431,16 +435,15 @@ func sanitizeName(name string) string {
 }
 
 // refOK reports whether git takes ref as a full ref name. Only git's exit status
-// from check-ref-format says a name is bad. Any other failure, such as a
-// cancelled context or git that cannot run, is an error, so the repository
-// stays retryable.
+// 1 from check-ref-format says a name is bad. Any other failure, such as a
+// signal that killed git, another exit status, a cancelled context or git that
+// cannot run, is an error, so the repository stays retryable.
 func (l *lander) refOK(ref string) (bool, error) {
 	_, err := l.g.Run(l.ctx, l.req.Scratch, "check-ref-format", ref)
-	if err == nil {
+	switch {
+	case err == nil:
 		return true, nil
-	}
-	var exit *exec.ExitError
-	if l.ctx.Err() == nil && errors.As(err, &exit) {
+	case gitMissing(err):
 		return false, nil
 	}
 	return false, retry(err)
@@ -471,7 +474,7 @@ func (l *lander) quarantine(q string, heads []landHead) error {
 		return retry(err)
 	}
 	if _, err := l.g.Run(l.ctx, q, "bundle", "unbundle", l.req.Bundle); err != nil {
-		return bundleFault(l.ctx, err, "the bundle does not unbundle")
+		return fault(l.ctx, err, "the bundle does not unbundle")
 	}
 	for _, h := range heads {
 		if _, err := l.g.Run(l.ctx, q, "update-ref", "refs/land/"+h.key, h.oid); err != nil {

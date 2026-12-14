@@ -437,9 +437,18 @@ func (w *walk) config(p, key string) (value string, ok bool, err error) {
 // at the authority's last '@', so a '#' or '?' in it is not a fragment. An
 // address with a control character or white space, or with a '#' or '?' in its
 // host once the userinfo is out, is odd, and "" is returned for it. An address
-// with no "://" is scp-like, and is cut by scpAddress.
+// with no "://" is scp-like, and is cut by scpAddress. An address with neither
+// "://" nor "@" holds no userinfo to take out, so it is a local path or a plain
+// host:path and is kept as it is, white space included; only a control
+// character drops it.
 func redactRemote(raw string) string {
-	if strings.IndexFunc(raw, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) >= 0 {
+	if strings.IndexFunc(raw, unicode.IsControl) >= 0 {
+		return ""
+	}
+	if !strings.Contains(raw, "://") && !strings.Contains(raw, "@") {
+		return raw
+	}
+	if strings.IndexFunc(raw, unicode.IsSpace) >= 0 {
 		return ""
 	}
 	prefix, rest := "", raw

@@ -509,6 +509,82 @@ func TestMakeStoresTheStartTreeWithANestedClonesHead(t *testing.T) {
 	}
 }
 
+// makerIn is a DockerMaker over the fake docker d, its state and lock
+// directories under root, running as this process's user.
+func makerIn(t *testing.T, g *Git, root string, d *fakeDocker) *DockerMaker {
+	t.Helper()
+	m, err := NewDocker(DockerOptions{
+		StateDir: filepath.Join(root, "state"), LockDir: filepath.Join(root, "lock"),
+		User: currentUser(), Docker: d, Git: g,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// TestMakeNeverMakesADirectoryThroughALink makes a place over a repository a
+// whose resume branch commits vendor as a link to a directory outside the
+// location, while the person's tree holds a nested repository at vendor/x. Make
+// must not make anything through the link: the directory outside stays empty,
+// the nested repository is left out of the place with a note, and no mount is
+// made at its path.
+func TestMakeNeverMakesADirectoryThroughALink(t *testing.T) {
+	ctx := context.Background()
+	g := testGit(t)
+	root := t.TempDir()
+	a := filepath.Join(root, "a")
+	newRepo(t, g, a)
+	newRepo(t, g, filepath.Join(a, "vendor", "x"))
+	outside := filepath.Join(root, "outside")
+	mkdir(t, outside)
+
+	// A commit on feature that adds vendor as a link to outside, built in a
+	// temporary index so a's own worktree is left as it is.
+	target := filepath.Join(root, "target.txt")
+	writeFile(t, target, outside)
+	env := []string{"GIT_INDEX_FILE=" + filepath.Join(root, "index")}
+	git := func(args ...string) string {
+		t.Helper()
+		out, err := gitTextWith(ctx, g, a, env, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	blob := git("hash-object", "-w", target)
+	git("read-tree", "HEAD")
+	git("update-index", "--add", "--cacheinfo", "120000,"+blob+",vendor")
+	tree := git("write-tree")
+	commit := gitRun(t, g, a, "commit-tree", tree, "-p", "HEAD", "-m", "vendor as a link")
+	gitRun(t, g, a, "update-ref", "refs/heads/feature", commit)
+
+	f := newFakeDocker()
+	req := makeRequest(a)
+	req.From = []agentworkspace.ResumeFrom{{Path: ".", Branch: "feature"}}
+	made, err := makerIn(t, g, root, f).Make(ctx, req)
+	if err != nil {
+		t.Fatalf("Make over a start with a link in the way: %v", err)
+	}
+	if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+		t.Errorf("the directory outside the place after Make: %v (%v), want empty", entries, err)
+	}
+	if !slices.ContainsFunc(made.Notes, func(n string) bool {
+		return strings.Contains(n, "vendor/x") && strings.Contains(n, "not in the place")
+	}) {
+		t.Errorf("notes = %v, want a note that vendor/x is not in the place", made.Notes)
+	}
+	for _, r := range made.Repos {
+		if r.Path == "vendor/x" && r.Unclonable == "" {
+			t.Errorf("repo vendor/x is not reported as left out: %+v", r)
+		}
+	}
+	run := requireCalls(t, f, "run -d --init", true)[0]
+	if slices.ContainsFunc(mountTargets(run), func(d string) bool { return strings.HasSuffix(d, "/vendor/x") }) {
+		t.Errorf("a mount was made at vendor/x: %s", run)
+	}
+}
+
 // TestMakeGivesThePlaceAWritableTmpAndHome checks that the docker command runs
 // the place with a 1 GiB /tmp and a 512 MiB home, both 1777 and exec, and with
 // HOME set to the home; that the manifest records both mounts; and that a HOME

@@ -377,6 +377,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		repoPaths[filepath.Join(location, r.Path)] = true
 	}
 	var notes []string
+	left := map[int]bool{} // repositories a start holds a file or a link in the way of, by index
 	for i, r := range tree.Repos {
 		if r.Unclonable != "" {
 			continue
@@ -411,8 +412,11 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		}
 
 		// The repositories inside this one are excluded from its git status,
-		// and their mount points made in it, so docker makes none as root.
-		for _, o := range tree.Repos {
+		// and their mount points made in it, so docker makes none as root. The
+		// mount point is made without following a link: where the place's start
+		// holds a file or a link in the way, that repository is left out of the
+		// place, with a note.
+		for j, o := range tree.Repos {
 			inner := filepath.Join(location, o.Path)
 			if inner == abs || !contains(abs, inner) {
 				continue
@@ -421,10 +425,18 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 			if rerr != nil {
 				return agentworkspace.Made{}, rerr
 			}
-			if err = appendLine(filepath.Join(clone, ".git", "info", "exclude"), "/"+filepath.ToSlash(rel)+"/"); err != nil {
-				return agentworkspace.Made{}, err
+			blocker, merr := makeRealDirs(clone, rel)
+			if merr != nil {
+				return agentworkspace.Made{}, merr
 			}
-			if err = os.MkdirAll(filepath.Join(clone, rel), 0o755); err != nil {
+			if blocker != "" {
+				at := filepath.Join(abs, blocker)
+				notes = append(notes, blockedNote(location, inner, at, "in the place"))
+				tree.Repos[j].Unclonable = blockedWhy(location, at)
+				left[j] = true
+				continue
+			}
+			if err = appendLine(filepath.Join(clone, ".git", "info", "exclude"), excludePattern(filepath.ToSlash(rel))+"/"); err != nil {
 				return agentworkspace.Made{}, err
 			}
 		}
@@ -504,8 +516,13 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 					notes = append(notes, fmt.Sprintf("%s is not in the place: a place has at most %d overlays", relTo(location, src), maxOverlays))
 					continue
 				}
-				if err = realDirsAt(w.clone, rel, true); err != nil {
-					return agentworkspace.Made{}, err
+				blocker, merr := makeRealDirs(w.clone, rel)
+				if merr != nil {
+					return agentworkspace.Made{}, merr
+				}
+				if blocker != "" {
+					notes = append(notes, blockedNote(location, src, filepath.Join(w.abs, blocker), "overlaid"))
+					continue
 				}
 				o, oerr := MakeOverlay(ctx, m.o.Docker, lockDir, id, name, src, st.overlays, overlayNo)
 				if oerr != nil {
@@ -526,10 +543,21 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 				if err = realDirsAt(w.abs, filepath.Dir(rel), false); err != nil {
 					return agentworkspace.Made{}, err
 				}
-				if err = realDirsAt(w.clone, filepath.Dir(rel), true); err != nil {
-					return agentworkspace.Made{}, err
+				blocker, merr := makeRealDirs(w.clone, filepath.Dir(rel))
+				if merr != nil {
+					return agentworkspace.Made{}, merr
+				}
+				if blocker != "" {
+					notes = append(notes, blockedNote(location, src, filepath.Join(w.abs, blocker), "copied"))
+					continue
 				}
 				if err = copyFile(src, filepath.Join(w.clone, rel), fi.Mode().Perm()); err != nil {
+					// The start holds the path already, tracked: the person's copy
+					// is left out, and the start's is kept.
+					if errors.Is(err, fs.ErrExist) {
+						notes = append(notes, fmt.Sprintf("%s: tracked on the resume branch, not copied", relTo(location, src)))
+						continue
+					}
 					return agentworkspace.Made{}, err
 				}
 				copied += size
@@ -542,6 +570,9 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	// cannot be cloned is bound read-only from the host.
 	for i, r := range tree.Repos {
 		abs := filepath.Join(location, r.Path)
+		if left[i] {
+			continue
+		}
 		if r.Unclonable != "" {
 			binds = append(binds, container.Mount{Source: abs, Target: abs, ReadOnly: true})
 			notes = append(notes, fmt.Sprintf("%s: %s; read-only from your machine, its .git included", relTo(location, abs), r.Unclonable))
@@ -889,6 +920,67 @@ func realDirsAt(dir, rel string, create bool) error {
 	}
 	defer root.Close()
 	return realDirs(root, rel, create)
+}
+
+// makeRealDirs makes each directory of rel under the host directory dir, as
+// realDirsAt does, but never through a link: each part is looked at alone,
+// under an os.Root, and a missing one is made. It returns the first part of
+// rel that is a file or a link, which is in the way and is not followed, and
+// makes nothing beneath it; "" when no part is in the way.
+func makeRealDirs(dir, rel string) (string, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	cur := ""
+	for _, part := range strings.Split(filepath.ToSlash(rel), "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		fi, err := root.Lstat(cur)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			if err := root.Mkdir(cur, 0o755); err != nil {
+				return "", err
+			}
+		case err != nil:
+			return "", err
+		case !fi.IsDir():
+			return cur, nil
+		}
+	}
+	return "", nil
+}
+
+// blockedNote is the note for the path src, which is left out of the place
+// (verb says how: "copied", "overlaid" or "in the place"), because the place's
+// start holds a file or a link at at, in its way.
+func blockedNote(location, src, at, verb string) string {
+	return fmt.Sprintf("%s: %s is a file or link in the place's start, so it is not %s", relTo(location, src), relTo(location, at), verb)
+}
+
+// blockedWhy is the reason a repository is given as unclonable when the place's
+// start holds a file or a link at at, in its way: the repository is then left
+// out of the place.
+func blockedWhy(location, at string) string {
+	return fmt.Sprintf("%s is a file or link in the place's start, so the repository is not in the place", relTo(location, at))
+}
+
+// excludePattern is the git exclude pattern that matches only the path rel,
+// relative to the top of its repository: anchored with "/", and with the glob
+// characters, a backslash and a space escaped, so the name is taken as it is.
+func excludePattern(rel string) string {
+	var b strings.Builder
+	b.WriteByte('/')
+	for _, r := range rel {
+		if strings.ContainsRune(`[*?\ `, r) {
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // newPlaceID is a random place id: 12 lowercase hex digits.

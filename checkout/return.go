@@ -1,0 +1,382 @@
+package checkout
+
+// A return carries a place's work back to the person's repositories. The pack
+// runs steps A and B inside the place, and each saved bundle is then landed on
+// the host. The design is docs/checkout.md, Return.
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const (
+	// bundlesDir and scratchDir are the directories under a place's state
+	// directory that hold the bundles a return saves and the scratch
+	// directories its landings quarantine in.
+	bundlesDir = "bundles"
+	scratchDir = "scratch"
+	// killTimeout ends the kill of the place's processes, and commitTimeout the
+	// commit of every repository's work in the place.
+	killTimeout   = 60 * time.Second
+	commitTimeout = 10 * time.Minute
+	// commitFailed is the exit status CommitScript gives when a repository failed.
+	commitFailed = 4
+	// maxBundleStderr caps the standard error a bundle keeps for its message.
+	maxBundleStderr = 64 << 10
+)
+
+// errTooLarge is a bundle that passed DockerOptions.MaxBundle. It is terminal
+// for its repository, since a retry would write the same bundle.
+var errTooLarge = errors.New("checkout: bundle larger than MaxBundle")
+
+// pack runs steps A and B of a return over the place lp holds, and records what
+// each step did in mf and in the manifest in dir. Step A kills the place's
+// processes but its sleep, then commits the work the agent left in each
+// repository that has no commit recorded yet. Step B, per repository in
+// manifest order, saves a bundle of the refs that moved since the start, or
+// marks the repository landed when none did. A repository that cannot be packed
+// is recorded with its error, and the others go on. pack returns an error only
+// when step A cannot finish. Nothing is packed then, since the place may still
+// be writing, and a later return tries again.
+func (m *DockerMaker) pack(ctx context.Context, lp *livePlace, dir string, mf *Manifest) error {
+	if err := m.kill(ctx, lp, mf.SleepPID); err != nil {
+		return err
+	}
+	if err := m.commit(ctx, lp, dir, mf); err != nil {
+		return err
+	}
+	for i := range mf.Repos {
+		if bundled(mf.Repos[i]) {
+			continue
+		}
+		if err := m.packRepo(ctx, lp, dir, mf, i); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// bundled is whether a repository needs no pack: it is read-only, it has landed,
+// or an earlier return saved its bundle and the file is still there.
+func bundled(mr ManifestRepo) bool {
+	if mr.ReadOnly || mr.Landed {
+		return true
+	}
+	if mr.Bundle == "" {
+		return false
+	}
+	_, err := os.Stat(mr.Bundle)
+	return err == nil
+}
+
+// kill ends every process in the place but its sleep, sleepPID, with
+// KillScript. It returns an error wrapping ErrKillIncomplete when processes
+// remain after the script's passes.
+func (m *DockerMaker) kill(ctx context.Context, lp *livePlace, sleepPID int) error {
+	kctx, cancel := context.WithTimeout(ctx, killTimeout)
+	defer cancel()
+	argv := append([]string{"sh", "-c", KillScript, "sh"}, KillArgs(sleepPID)...)
+	out, _, exit, err := lp.c.Exec(kctx, argv, nil, "", nil)
+	if err != nil {
+		return fmt.Errorf("checkout: kill the place's processes: %w", err)
+	}
+	if kerr := KillResult(exit); kerr != nil {
+		return fmt.Errorf("checkout: kill the place's processes: %w: %s", kerr, lastLine(string(out)))
+	}
+	return nil
+}
+
+// commit runs CommitScript over the repositories whose commit step has not run
+// yet, and records each one's Committed state. A repository is not committed
+// twice: a later return must not overwrite what an earlier one found.
+func (m *DockerMaker) commit(ctx context.Context, lp *livePlace, dir string, mf *Manifest) error {
+	var repos []CommitRepo
+	var idx []int
+	for i, mr := range mf.Repos {
+		if mr.ReadOnly || mr.Committed != "" {
+			continue
+		}
+		repos = append(repos, CommitRepo{Dir: mr.Path, StartTree: mr.StartTree, Gitlinks: mr.Gitlinks})
+		idx = append(idx, i)
+	}
+	if len(repos) == 0 {
+		return nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, commitTimeout)
+	defer cancel()
+	argv := append([]string{"sh", "-c", CommitScript, "sh"}, CommitArgs(repos)...)
+	out, _, exit, err := lp.c.Exec(cctx, argv, nil, "", nil)
+	if err != nil {
+		return fmt.Errorf("checkout: commit the place's work: %w", err)
+	}
+	if exit != 0 && exit != commitFailed {
+		return fmt.Errorf("checkout: commit the place's work: the script exited %d: %s", exit, lastLine(string(out)))
+	}
+	dirs := make([]string, len(repos))
+	for k, r := range repos {
+		dirs[k] = r.Dir
+	}
+	states, err := commitStates(out, dirs)
+	if err != nil {
+		return err
+	}
+	for k, i := range idx {
+		state := states[k]
+		if err := recordRepo(dir, mf, i, func(r *ManifestRepo) { r.Committed = state }); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// commitStates reads what CommitScript printed for the repositories dirs, and
+// returns each one's state, in order: "failed: <reason>" when its failure line
+// came, else "committed" when one of its worktrees committed, else "clean". A
+// failure line names its repository, followed by ": " and a reason that may
+// hold ": " too, so the repository is the longest of dirs the line's text starts
+// with that way. A worktree's line belongs to the longest repository its path
+// lies in.
+func commitStates(out []byte, dirs []string) ([]string, error) {
+	committed := make([]bool, len(dirs))
+	failed := make([]bool, len(dirs))
+	reasons := make([]string, len(dirs))
+	for _, line := range strings.Split(string(out), "\n") {
+		state, rest, _ := strings.Cut(line, " ")
+		switch state {
+		case "":
+			continue
+		case "committed", "clean":
+			k := longestDir(dirs, func(d string) bool { return rest == d || strings.HasPrefix(rest, d+"/") })
+			if k < 0 {
+				return nil, fmt.Errorf("checkout: commit output names %q, which is no repository of the return", rest)
+			}
+			committed[k] = committed[k] || state == "committed"
+		case "failed":
+			k := longestDir(dirs, func(d string) bool { return strings.HasPrefix(rest, d+": ") })
+			if k < 0 {
+				return nil, fmt.Errorf("checkout: commit output names a failure of %q, which is no repository of the return", rest)
+			}
+			failed[k] = true
+			reasons[k] = strings.TrimPrefix(rest, dirs[k]+": ")
+		default:
+			return nil, fmt.Errorf("checkout: commit output line %q is not a commit line", line)
+		}
+	}
+	states := make([]string, len(dirs))
+	for k := range dirs {
+		switch {
+		case failed[k]:
+			states[k] = "failed: " + reasons[k]
+		case committed[k]:
+			states[k] = "committed"
+		default:
+			states[k] = "clean"
+		}
+	}
+	return states, nil
+}
+
+// longestDir is the index of the longest of dirs that ok accepts, or -1 when
+// none is.
+func longestDir(dirs []string, ok func(dir string) bool) int {
+	best := -1
+	for k, d := range dirs {
+		if ok(d) && (best < 0 || len(d) > len(dirs[best])) {
+			best = k
+		}
+	}
+	return best
+}
+
+// packRepo is step B for repository i of mf. It saves a bundle of the refs that
+// moved since the start, or marks the repository landed when no commit lies
+// beyond the start. A failure is recorded in the repository's entry: a bundle
+// over MaxBundle is terminal, and anything else retryable.
+func (m *DockerMaker) packRepo(ctx context.Context, lp *livePlace, dir string, mf *Manifest, i int) error {
+	mr := mf.Repos[i]
+	starts := startOIDs(mr.StartRefs, mr.StartHead)
+	current, err := m.listRefs(ctx, lp, mr.Path)
+	if err != nil {
+		return failRepo(dir, mf, i, err, true)
+	}
+	moved, err := m.beyond(ctx, lp, mr.Path, starts, MovedRefs(current, mr.StartRefs))
+	if err != nil {
+		return failRepo(dir, mf, i, err, true)
+	}
+	if len(moved) == 0 {
+		return recordRepo(dir, mf, i, func(r *ManifestRepo) {
+			r.Landed, r.Bundle, r.Err, r.Retryable = true, "", "", false
+		})
+	}
+	bundle, err := m.bundle(ctx, lp, dir, mr, moved, starts)
+	if err != nil {
+		return failRepo(dir, mf, i, err, !errors.Is(err, errTooLarge))
+	}
+	return recordRepo(dir, mf, i, func(r *ManifestRepo) {
+		r.Bundle, r.Err, r.Retryable = bundle, "", false
+	})
+}
+
+// listRefs lists the branches and detached-HEAD refs of the repository at repo
+// in the place, each with the object it names.
+func (m *DockerMaker) listRefs(ctx context.Context, lp *livePlace, repo string) (map[string]string, error) {
+	argv := append([]string{"sh", "-c", RefsScript, "sh"}, RefsArgs(repo)...)
+	out, _, exit, err := lp.c.Exec(ctx, argv, nil, "", nil)
+	if err != nil {
+		return nil, fmt.Errorf("checkout: list the refs of %s: %w", repo, err)
+	}
+	if exit != 0 {
+		return nil, fmt.Errorf("checkout: list the refs of %s: the script exited %d: %s", repo, exit, lastLine(string(out)))
+	}
+	refs, err := ParseRefs(out)
+	if err != nil {
+		return nil, fmt.Errorf("checkout: list the refs of %s: %w", repo, err)
+	}
+	return refs, nil
+}
+
+// beyond keeps the refs, in the order given, that have commits past the start
+// oids in the repository at repo, by BeyondScript.
+func (m *DockerMaker) beyond(ctx context.Context, lp *livePlace, repo string, starts, refs []string) ([]string, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	argv := append([]string{"sh", "-c", BeyondScript, "sh"}, BeyondArgs(repo, starts, refs)...)
+	out, _, exit, err := lp.c.Exec(ctx, argv, nil, "", nil)
+	if err != nil {
+		return nil, fmt.Errorf("checkout: count the commits of %s: %w", repo, err)
+	}
+	if exit != 0 {
+		return nil, fmt.Errorf("checkout: count the commits of %s: the script exited %d: %s", repo, exit, lastLine(string(out)))
+	}
+	counts, err := ParseBeyond(out)
+	if err != nil {
+		return nil, fmt.Errorf("checkout: count the commits of %s: %w", repo, err)
+	}
+	var keep []string
+	for _, ref := range refs {
+		n, ok := counts[ref]
+		if !ok {
+			return nil, fmt.Errorf("checkout: count the commits of %s: no count for %s", repo, ref)
+		}
+		if n > 0 {
+			keep = append(keep, ref)
+		}
+	}
+	return keep, nil
+}
+
+// bundle writes the bundle of the moved refs of mr's repository, with the start
+// oids as its prerequisites, by BundleScript, into dir's bundles directory under
+// the clone's base name. It streams to a temporary file that is renamed when
+// complete. A bundle larger than MaxBundle cancels the exec and returns
+// errTooLarge. Any other failure removes the temporary file.
+func (m *DockerMaker) bundle(ctx context.Context, lp *livePlace, dir string, mr ManifestRepo, moved, starts []string) (string, error) {
+	bdir := filepath.Join(dir, bundlesDir)
+	if err := os.MkdirAll(bdir, 0o700); err != nil {
+		return "", fmt.Errorf("checkout: bundles directory: %w", err)
+	}
+	final := filepath.Join(bdir, filepath.Base(mr.Clone)+".bundle")
+	tmp := final + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", fmt.Errorf("checkout: bundle %s: %w", mr.Path, err)
+	}
+	bctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	sink := &bundleSink{w: f, max: m.o.MaxBundle, cancel: cancel}
+	var stderr boundedBuf
+	stderr.max = maxBundleStderr
+	argv := append([]string{"sh", "-c", BundleScript, "sh"}, BundleArgs(mr.Path)...)
+	exit, err := lp.c.ExecStream(bctx, argv, nil, "", bytes.NewReader(BundleInput(moved, starts)), sink, &stderr)
+	if err == nil && exit != 0 {
+		err = fmt.Errorf("checkout: bundle %s: the script exited %d: %s", mr.Path, exit, lastLine(string(stderr.buf)))
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	cerr := f.Close()
+	if sink.over {
+		os.Remove(tmp)
+		return "", errTooLarge
+	}
+	if err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(tmp)
+		return "", fmt.Errorf("checkout: bundle %s: %w", mr.Path, err)
+	}
+	if err := os.Rename(tmp, final); err != nil {
+		os.Remove(tmp)
+		return "", fmt.Errorf("checkout: bundle %s: %w", mr.Path, err)
+	}
+	return final, nil
+}
+
+// bundleSink writes a bundle's bytes to w. Past max bytes it cancels the exec
+// through cancel, and refuses the write, and over is then set.
+type bundleSink struct {
+	w      io.Writer
+	max    int64
+	n      int64
+	cancel context.CancelFunc
+	over   bool
+}
+
+// Write writes p to the bundle file, or refuses it once the bundle would pass
+// max.
+func (s *bundleSink) Write(p []byte) (int, error) {
+	if s.over || s.n+int64(len(p)) > s.max {
+		s.over = true
+		s.cancel()
+		return 0, errTooLarge
+	}
+	n, err := s.w.Write(p)
+	s.n += int64(n)
+	return n, err
+}
+
+// boundedBuf keeps the first max bytes written to it and drops the rest, so a
+// command's standard error can be quoted in a message without growing.
+type boundedBuf struct {
+	buf []byte
+	max int
+}
+
+// Write keeps what fits under max and reports all of p as written.
+func (b *boundedBuf) Write(p []byte) (int, error) {
+	if room := b.max - len(b.buf); room > 0 {
+		b.buf = append(b.buf, p[:min(room, len(p))]...)
+	}
+	return len(p), nil
+}
+
+// failRepo records err as repository i's error for the return. The repository
+// has no bundle from this pack, so any bundle the entry names is forgotten.
+func failRepo(dir string, mf *Manifest, i int, err error, retryable bool) error {
+	return recordRepo(dir, mf, i, func(r *ManifestRepo) {
+		r.Bundle, r.Err, r.Retryable = "", err.Error(), retryable
+	})
+}
+
+// recordRepo applies update to repository i of mf, in memory and in the
+// manifest in dir. The manifest's entry is found by its clone.
+func recordRepo(dir string, mf *Manifest, i int, update func(*ManifestRepo)) error {
+	clone := mf.Repos[i].Clone
+	update(&mf.Repos[i])
+	return UpdateManifest(dir, func(d *Manifest) {
+		for j := range d.Repos {
+			if d.Repos[j].Clone == clone {
+				update(&d.Repos[j])
+			}
+		}
+	})
+}

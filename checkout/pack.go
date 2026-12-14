@@ -492,3 +492,65 @@ func BundleInput(moved []string, startOids []string) []byte {
 	}
 	return []byte(b.String())
 }
+
+// BeyondScript prints, for each ref its arguments name after the start oids,
+// how many commits the ref has past them: a line of <count> <ref>. A ref whose
+// count is 0 has nothing to land. Its arguments are BeyondArgs.
+const BeyondScript = hostGit + `dir=$1
+n=$2
+shift 2
+starts=
+i=0
+while [ "$i" -lt "$n" ]; do
+	starts="$starts $1"
+	shift
+	i=$((i + 1))
+done
+for ref do
+	count=$(g -C "$dir" rev-list --count "$ref" --not $starts) || exit 1
+	printf '%s %s\n' "$count" "$ref"
+done
+`
+
+// BeyondArgs are the arguments of BeyondScript: the repository's directory, the
+// number of start oids, the start oids, then the refs to count.
+func BeyondArgs(dir string, startOids, refs []string) []string {
+	args := []string{dir, strconv.Itoa(len(startOids))}
+	args = append(args, startOids...)
+	return append(args, refs...)
+}
+
+// ParseBeyond reads the lines BeyondScript printed: each ref's name with its
+// count of commits past the start. A line that is not that form is an error.
+func ParseBeyond(out []byte) (map[string]int, error) {
+	counts := map[string]int{}
+	for _, line := range strings.Split(string(out), "\n") {
+		if line == "" {
+			continue
+		}
+		num, ref, ok := strings.Cut(line, " ")
+		n, err := strconv.Atoi(num)
+		if !ok || err != nil || n < 0 || ref == "" {
+			return nil, fmt.Errorf("checkout: beyond output line %q is not a count and a ref", line)
+		}
+		counts[ref] = n
+	}
+	return counts, nil
+}
+
+// ParseRefs reads the lines RefsScript printed: each ref's name with the object
+// it names. A line that is not that form is an error.
+func ParseRefs(out []byte) (map[string]string, error) {
+	refs := map[string]string{}
+	for _, line := range strings.Split(string(out), "\n") {
+		if line == "" {
+			continue
+		}
+		oid, ref, ok := strings.Cut(line, " ")
+		if !ok || oid == "" || ref == "" {
+			return nil, fmt.Errorf("checkout: refs output line %q is not an oid and a ref", line)
+		}
+		refs[ref] = oid
+	}
+	return refs, nil
+}

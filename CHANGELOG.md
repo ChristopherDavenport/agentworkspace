@@ -85,8 +85,14 @@ versions may break the API.
   fails fast, a fetch and its after-fetch step build, and that no run
   reaches the network or writes a shared cache. `Place` and `Command`
   are the place's contract, and `FakePlace` and `FakeFetch` are the
-  offline fakes the table ships with. The shipped languages have been
-  run against the fakes only so far, not against a real place.
+  offline fakes the table ships with. `Case.Home` is the place's home
+  (`/home/user` when empty), and `Case.Caches` names a warm host copy of
+  each cache. `Command.Home` and `Command.ProjectDir` give the home and
+  the project's host directory, and `Mounted.Dir` and `Mounted.Place` give
+  a cache's host directory and where the place sees it. A real runner
+  bind-mounts `ProjectDir` and each cache's `Dir` at its `Place`, read-only
+  when the cache is shared, with no network. The shipped languages have
+  been run against the fakes only so far, not against a real place.
 
 ## v0.0.15 - 2026-12-11
 

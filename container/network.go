@@ -58,11 +58,16 @@ var proxyEnvName = map[string]bool{
 // program of the caller's, whose hidden subcommand runs the egress proxy
 // (ProxyMain), started as a container of its own on EgressNetwork. Its
 // rules are the configuration's allow list (Config.ProxyRules), and it
-// reaches only public addresses on ports 80 and 443 whatever Deny names.
+// reaches only public addresses, on the ports its rules take (80 and 443 for a
+// host that names no port), whatever Deny names.
 type ProxySidecar struct {
 	// Binary is the host path of the program. It must be an absolute path
 	// to a regular file; its links are followed, and the resolved path is
-	// what is mounted, read-only. It must not have ':', ',' or '"' in it.
+	// what is mounted, read-only. It must not have ':', ',' or '"' in it. It
+	// must lie outside anything any box can write: a box on network none that
+	// could overwrite it would have the next sidecar run its code. checkBinds
+	// sees only this configuration's Proxy, so the caller keeps the program
+	// out of the boxes' reach.
 	Binary string
 	// Args are the program's arguments before the proxy's own flags, such
 	// as ["box", "proxy"] for a program whose subcommand is "box proxy".

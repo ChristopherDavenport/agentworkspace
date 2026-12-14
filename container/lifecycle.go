@@ -42,6 +42,17 @@ var ownerIDPattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
 // runPrefix starts the name of every one-shot run's container.
 const runPrefix = "agentworkspace-run-"
 
+// fetchPrefix starts the name of every fetch's container (FetchRunner). A fetch's
+// container is one-shot too: its lock file goes with it, and no recover runs
+// before Sweep removes it.
+const fetchPrefix = "agentworkspace-fetch-"
+
+// oneShotName reports whether name is a one-shot run's or a fetch's container
+// name, the names whose containers keep no work to take back.
+func oneShotName(name string) bool {
+	return strings.HasPrefix(name, runPrefix) || strings.HasPrefix(name, fetchPrefix)
+}
+
 // Timings of the start and of Run's removal, vars so a test can shorten them.
 var (
 	// startWait is how long New waits for a started container to run.
@@ -204,12 +215,13 @@ func (c Config) clone() Config {
 // Close. It holds the container's lock until Close, so no other process can
 // use the name meanwhile.
 type Container struct {
-	cfg    Config
-	docker Docker
-	id     string
-	image  string  // the content id of the image the container runs
-	host   string  // the remote docker endpoint's host name, or ""
-	egress *egress // a network allow's sidecar, or nil
+	cfg      Config
+	docker   Docker
+	id       string
+	image    string  // the content id of the image the container runs
+	host     string  // the remote docker endpoint's host name, or ""
+	egress   *egress // a network allow's sidecar, or nil
+	lockFile string  // the path of the container's lock file
 
 	mu     sync.Mutex
 	lock   *os.File // nil once released
@@ -271,15 +283,27 @@ func checkEndpoint(cfg Config, endpoint string) error {
 // own files. The lock directory holds a network allow's sidecar rules, which the
 // proxy reads again whenever they change, and the owner ID; a writable bind of
 // it, of a directory that holds it, or of one inside it, could rewrite the
-// rules, so it is refused. When the configuration has a proxy, a writable bind
-// of a directory that holds the proxy's program could replace the program the
-// sidecar runs, so that is refused too. A read-only bind and a volume cannot
-// hold either. The lock directory is resolved, as the bind sources are; it
-// exists, since the lock directory is made before the check.
+// rules, so it is refused. The same goes for DefaultLockDir, when it resolves,
+// beside the lock directory in use: a lock directory a later caller takes by
+// default holds the same files. When the configuration has a proxy, a writable
+// bind of a directory that holds the proxy's program could replace the program
+// the sidecar runs, so that is refused too. A read-only bind and a volume cannot
+// hold either. The lock directories are resolved, as the bind sources are; the
+// lock directory in use exists, since it is made before the check.
+//
+// The proxy's program must lie outside anything any box can write, which this
+// check cannot see: it knows only this configuration's Proxy. A box with network
+// none that could overwrite the program would have it run by the next sidecar.
 func checkBinds(cfg Config, lockDir string) error {
 	lock, err := filepath.EvalSymlinks(lockDir)
 	if err != nil {
 		return fmt.Errorf("container: the lock directory %s: %w", lockDir, err)
+	}
+	locks := []string{lock}
+	if def, err := DefaultLockDir(); err == nil {
+		if r := resolvedAncestor(def); r != "" && r != lock {
+			locks = append(locks, r)
+		}
 	}
 	var program string
 	if cfg.Proxy != nil {
@@ -295,8 +319,10 @@ func checkBinds(cfg Config, lockDir string) error {
 		if err != nil {
 			return err
 		}
-		if within(lock, src) || within(src, lock) {
-			return fmt.Errorf("container: writable bind of %s overlaps the lock directory %s, where the egress proxy's rules and owner ID are kept: the box could rewrite the proxy's rules; mount %s read-only or choose another source", src, lock, src)
+		for _, l := range locks {
+			if within(l, src) || within(src, l) {
+				return fmt.Errorf("container: writable bind of %s overlaps the lock directory %s, where the egress proxy's rules and owner ID are kept: the box could rewrite the proxy's rules; mount %s read-only or choose another source", src, l, src)
+			}
 		}
 		if program != "" && within(program, src) {
 			return fmt.Errorf("container: writable bind of %s holds the egress proxy's program %s: the box could replace the program the proxy runs; mount %s read-only or choose another source", src, program, src)
@@ -305,23 +331,52 @@ func checkBinds(cfg Config, lockDir string) error {
 	return nil
 }
 
+// resolvedAncestor is p with its longest existing ancestor resolved through
+// its links and the rest joined back on, so a directory not made yet is
+// still compared by where it would be: a writable bind of its future parent
+// would hold it once it is made. It is "" when p is not absolute.
+func resolvedAncestor(p string) string {
+	if !filepath.IsAbs(p) {
+		return ""
+	}
+	p = filepath.Clean(p)
+	rest := ""
+	for dir := p; ; dir = filepath.Dir(dir) {
+		if r, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.Join(r, rest)
+		}
+		if dir == filepath.Dir(dir) {
+			return p
+		}
+		rest = filepath.Join(filepath.Base(dir), rest)
+	}
+}
+
 // New makes the container cfg describes and waits until it runs. It takes the
 // container's lock first, and refuses with ErrLocked when another open file
 // holds it. It refuses a container of the name that this package did not make,
 // one another owner made, and one this owner made (remove that with Remove
 // first). It refuses a name that starts with the prefix one-shot runs are
-// given, which is reserved for them. It reads the docker endpoint once, and
-// refuses a bind mount when the endpoint is remote (see checkEndpoint). Every
-// container New makes carries OwnerLabel. A container New makes is removed
-// again when it does not start, and only when this owner made it. The lock is
-// released by Close, or when New fails. A network allow's egress sidecar and
-// network are started before the container and ended with it (startEgress).
+// given, or the prefix fetches are given, which both are reserved for them. It
+// reads the docker endpoint once, and refuses a bind mount when the endpoint is
+// remote (see checkEndpoint). Every container New makes carries OwnerLabel. A
+// container New makes is removed again when it does not start, and only when
+// this owner made it. The lock is released by Close, or when New fails. A
+// network allow's egress sidecar and network are started before the container
+// and ended with it (startEgress).
 func New(ctx context.Context, cfg Config, opts ...Option) (*Container, error) {
+	return newContainer(ctx, cfg, opts, false)
+}
+
+// newContainer is New, with allowFetch: a name with the fetch prefix is then
+// let through, for FetchRunner, whose containers are named with it. A name with
+// the one-shot run prefix is refused either way.
+func newContainer(ctx context.Context, cfg Config, opts []Option, allowFetch bool) (*Container, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	if strings.HasPrefix(cfg.Name, runPrefix) {
-		return nil, fmt.Errorf("container: the name prefix %q is reserved for one-shot runs; choose another name", runPrefix)
+	if strings.HasPrefix(cfg.Name, runPrefix) || (strings.HasPrefix(cfg.Name, fetchPrefix) && !allowFetch) {
+		return nil, fmt.Errorf("container: the name prefixes %q and %q are reserved for one-shot runs and fetches; choose another name", runPrefix, fetchPrefix)
 	}
 	o := newOptions(opts)
 	dir, owner, err := o.scope()
@@ -345,14 +400,15 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Container, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("container: lock directory: %w", err)
 	}
-	f, err := tryLock(lockPath(dir, cfg.Name), true)
+	lf := lockPath(dir, cfg.Name)
+	f, err := tryLock(lf, true)
 	if err != nil {
 		if errors.Is(err, ErrLocked) {
-			return nil, fmt.Errorf("container: %q is held by another process (its lock is %s): %w", cfg.Name, lockPath(dir, cfg.Name), ErrLocked)
+			return nil, fmt.Errorf("container: %q is held by another process (its lock is %s): %w", cfg.Name, lf, ErrLocked)
 		}
 		return nil, fmt.Errorf("container: lock %q: %w", cfg.Name, err)
 	}
-	c := &Container{cfg: cfg.clone(), docker: o.docker, lock: f, host: dockerHostName(endpoint)}
+	c := &Container{cfg: cfg.clone(), docker: o.docker, lock: f, host: dockerHostName(endpoint), lockFile: lf}
 	// The name is checked under its lock and before any sidecar is made, so a
 	// refused name makes no egress call.
 	if err := checkName(ctx, o.docker, cfg.Name, owner); err != nil {
@@ -575,6 +631,14 @@ func (c *Container) ExecStream(ctx context.Context, argv, env []string, dir stri
 // container's lock and returns the error, so a later Close can try again.
 // Close after a successful Close does nothing.
 func (c *Container) Close(ctx context.Context) error {
+	return c.closeWith(ctx, false)
+}
+
+// closeWith is Close. With forget, a clean end also removes the container's
+// lock file, under the lock (as a one-shot run's end does), so the name leaves
+// nothing behind. The file goes only once the container and its egress are
+// gone; a failed end keeps the lock as Close does.
+func (c *Container) closeWith(ctx context.Context, forget bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
@@ -587,7 +651,24 @@ func (c *Container) Close(ctx context.Context) error {
 		return err
 	}
 	c.closed = true
-	return c.releaseLocked()
+	if !forget {
+		return c.releaseLocked()
+	}
+	err := os.Remove(c.lockFile)
+	if errors.Is(err, fs.ErrNotExist) {
+		err = nil
+	}
+	return errors.Join(err, c.releaseLocked())
+}
+
+// abandon gives up c for a caller with no later Close, after a failed end: it
+// releases the lock and removes nothing, so the container, its egress and the
+// lock file stay for Sweep to find. c is closed for every later call.
+func (c *Container) abandon() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed = true
+	c.releaseLocked()
 }
 
 // checkOpen is an error once Close has ended the container.
@@ -889,8 +970,8 @@ func Remove(ctx context.Context, name string, opts ...Option) error {
 // Before a container is removed, recover runs with its name, holding its lock
 // (nil recovers nothing), and the container is removed only when recover
 // returns nil; a recover error is joined into the result and the container is
-// left. recover is not run for a one-shot run's container, which keeps no work
-// to take back, and its lock file goes with it. labels must not be empty: an
+// left. recover is not run for a one-shot run's or a fetch's container, which
+// keeps no work to take back, and its lock file goes with it. labels must not be empty: an
 // empty set would sweep every container this package made. Sweep returns the
 // names it removed.
 //
@@ -947,9 +1028,9 @@ func Sweep(ctx context.Context, labels map[string]string, recover func(ctx conte
 // whether it removed the container. Under the lock it first checks that the
 // name still holds in's container: when the name holds none or another, the
 // container is left and nothing runs. Then recover runs first (not for a
-// one-shot run's container), then docker rm -f -v by its id, then the egress
-// its box left (stopEgressOf), then the lock file of a one-shot run's
-// container, which stays when its egress could not be removed: the next sweep
+// one-shot run's or fetch's container), then docker rm -f -v by its id, then the
+// egress its box left (stopEgressOf), then the lock file of a one-shot run's
+// or fetch's container, which stays when its egress could not be removed: the next sweep
 // finds the egress with no container and ends it. The lock is released before
 // it returns.
 func sweepOne(ctx context.Context, d Docker, dir, owner string, f *os.File, in Info, recover func(context.Context, string) error) (done bool, err error) {
@@ -958,7 +1039,7 @@ func sweepOne(ctx context.Context, d Docker, dir, owner string, f *os.File, in I
 	if err != nil || cur == nil || cur.id != in.ID {
 		return false, err
 	}
-	oneShot := strings.HasPrefix(in.Name, runPrefix)
+	oneShot := oneShotName(in.Name)
 	if recover != nil && !oneShot {
 		if rerr := recover(ctx, in.Name); rerr != nil {
 			return false, fmt.Errorf("container: recovering %q: %w", in.Name, rerr)

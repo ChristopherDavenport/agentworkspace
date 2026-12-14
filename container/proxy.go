@@ -18,6 +18,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -28,43 +29,76 @@ import (
 const ProxyPort = "3128"
 
 // ProxyRules are what an egress proxy takes requests by. Allow lists the
-// host names it takes: an exact name, *.domain for every name below domain
-// (not domain itself), or the single entry * for any name. An empty Allow
-// refuses every request. Deny lists address prefixes the proxy never dials,
-// on top of the addresses it always refuses (not public unicast ones). The
-// sidecar's rules also deny this machine's own addresses (HostAddresses),
-// which startEgress adds, since a name that resolves to one of them would
-// otherwise reach the docker host.
+// entries it takes requests for: a host name, *.domain for every name below
+// domain (not domain itself), or the single entry * for any name, each with an
+// optional :port (1 to 65535). An entry with no port takes ports 80 and 443
+// only; one with a port takes that port alone, so host:8443 takes port 8443 of
+// host and no other port. *:port is refused, and *.domain:port is the names
+// below domain on that port. An empty Allow refuses every request. Deny lists
+// address prefixes the proxy never dials, on top of the addresses it always
+// refuses (not public unicast ones). The sidecar's rules also deny this
+// machine's own addresses (HostAddresses), which startEgress adds, since a name
+// that resolves to one of them would otherwise reach the docker host.
 type ProxyRules struct {
 	Allow []string       `json:"allow"`
 	Deny  []netip.Prefix `json:"deny,omitempty"`
 }
 
-// allows reports whether r takes host, a name in lower case as the request
-// spelled it: an entry of Allow names it, or * does. An entry other than * names
-// a host only when the host is made of host-name bytes, so a host with a zone
-// (its '%') is taken by no such entry. * takes a host name, or an address with
-// no zone: a zone names an interface of this machine, which no rule opens.
-func (r ProxyRules) allows(host string) bool {
+// allows reports whether r takes a request for host on port: some entry of
+// Allow names host and takes port (see portTaken). host is a name in lower case
+// as the request spelled it. An entry other than * names a host only when the
+// host is made of host-name bytes, so a host with a zone (its '%') is taken by
+// no such entry. * takes a host name, or an address with no zone: a zone names
+// an interface of this machine, which no rule opens.
+func (r ProxyRules) allows(host, port string) bool {
+	return r.match(host, port, true)
+}
+
+// takesHost is allows with any port: whether some entry of Allow names host at
+// all, so a refusal can say the port alone is the trouble.
+func (r ProxyRules) takesHost(host string) bool {
+	return r.match(host, "", false)
+}
+
+// match is the test allows and takesHost share. With checkPort, an entry must
+// take port too.
+func (r ProxyRules) match(host, port string, checkPort bool) bool {
+	named := hostName(host)
 	for _, a := range r.Allow {
-		if strings.ToLower(a) == "*" {
-			return anyHost(host)
+		name, entryPort, hasPort := splitEntry(strings.ToLower(a))
+		if checkPort && !portTaken(entryPort, hasPort, port) {
+			continue
 		}
-	}
-	if !hostName(host) {
-		return false
-	}
-	for _, a := range r.Allow {
-		a = strings.ToLower(a)
-		if d, ok := strings.CutPrefix(a, "*."); ok {
+		switch d, wild := strings.CutPrefix(name, "*."); {
+		case name == "*":
+			if anyHost(host) {
+				return true
+			}
+		case !named:
+		case wild:
 			if strings.HasSuffix(host, "."+d) {
 				return true
 			}
-		} else if host == a {
+		case host == name:
 			return true
 		}
 	}
 	return false
+}
+
+// splitEntry splits an Allow entry into its host pattern and its port: the text
+// before its colon and after it. hasPort says there is a colon at all.
+func splitEntry(s string) (name, port string, hasPort bool) {
+	return strings.Cut(s, ":")
+}
+
+// portTaken reports whether an entry takes port: the entry's own port when it
+// names one, and 80 or 443 when it names none.
+func portTaken(entryPort string, hasPort bool, port string) bool {
+	if hasPort {
+		return port == entryPort
+	}
+	return port == "80" || port == "443"
 }
 
 // anyHost reports whether * takes host, as SplitHostPort gave it: an address,
@@ -123,22 +157,33 @@ func isHostByte(c byte) bool {
 }
 
 // validHostPattern reports whether s is a valid Allow entry: a host name,
-// *.name for every name below name, or * alone. It refuses an empty entry,
-// a character that is not part of a host name (so a space, a scheme's
-// colon, a port, a path, and a * anywhere but a leading *.), an address
-// literal, a name with an empty label, and a name with no dot in it, such
-// as a bare label or a top-level domain on its own.
+// *.name for every name below name, or * alone, each with an optional :port
+// (see ProxyRules). * takes every name, so it names no port. It refuses an
+// empty entry, a character that is not part of a host name (so a space, a
+// scheme's colon, a path, and a * anywhere but a leading *.), a port that is
+// not 1 to 65535 in decimal, an address literal, a name with an empty label,
+// and a name with no dot in it, such as a bare label or a top-level domain on
+// its own.
 func validHostPattern(s string) error {
-	if s == "*" {
+	name, port, hasPort := splitEntry(s)
+	if hasPort {
+		if name == "*" {
+			return errors.New("* takes every name, so it names no port; list the names with their port")
+		}
+		if err := validPort(port); err != nil {
+			return err
+		}
+	}
+	if name == "*" {
 		return nil
 	}
-	name, _ := strings.CutPrefix(s, "*.")
+	name, _ = strings.CutPrefix(name, "*.")
 	if name == "" {
 		return errors.New("an empty host name")
 	}
 	for i := 0; i < len(name); i++ {
 		if !isHostByte(name[i]) {
-			return fmt.Errorf("byte %q is not a letter, digit, '-', '_' or '.' (a scheme, a port, a path, a space or a * out of place)", name[i])
+			return fmt.Errorf("byte %q is not a letter, digit, '-', '_' or '.' (a scheme, a path, a space or a * out of place)", name[i])
 		}
 	}
 	if _, err := netip.ParseAddr(name); err == nil {
@@ -151,6 +196,16 @@ func validHostPattern(s string) error {
 		if label == "" {
 			return errors.New("an empty label")
 		}
+	}
+	return nil
+}
+
+// validPort reports whether p is a port a rule may name: 1 to 65535, in decimal
+// with no leading zero, so each port has one spelling.
+func validPort(p string) error {
+	v, err := strconv.ParseUint(p, 10, 16)
+	if err != nil || v == 0 || strconv.FormatUint(v, 10) != p {
+		return fmt.Errorf("port %q is not 1 to 65535 in decimal", p)
 	}
 	return nil
 }
@@ -291,23 +346,22 @@ func checkDial(address string, deny []netip.Prefix) error {
 }
 
 // Proxy is a container's egress proxy: HTTPS through CONNECT and HTTP
-// through absolute-URI requests, to the names ProxyRules.Allow takes, on
-// ports 80 and 443 only, and never to an address that is blocked or that
-// ProxyRules.Deny names. It reads the rules file again whenever it changes,
-// so the allow list changes without the proxy being made again. It answers
-// GET /healthz for CheckProxy. The sidecar runs it on runc, on an egress
-// network beside the container's internal network, so the container's only
-// route out is this proxy, which egress.go's sidecar runs for each allow
-// container.
+// through absolute-URI requests, to the names and ports ProxyRules.Allow
+// takes (80 and 443 for an entry that names no port), and never to an address
+// that is blocked or that ProxyRules.Deny names. It reads the rules file again
+// whenever it changes, so the allow list changes without the proxy being made
+// again. It answers GET /healthz for CheckProxy. The sidecar runs it on runc,
+// on an egress network beside the container's internal network, so the
+// container's only route out is this proxy, which egress.go's sidecar runs for
+// each allow container.
 type Proxy struct {
 	rulesPath string
 	logf      func(format string, args ...any)
 
-	// dial and ports are fixed by NewProxy; the package's tests set
-	// dial, to reach servers on loopback.
-	dial  func(ctx context.Context, network, address string) (net.Conn, error)
-	ports map[string]bool
-	tr    *http.Transport
+	// dial is fixed by NewProxy; the package's tests set it, to reach
+	// servers on loopback.
+	dial func(ctx context.Context, network, address string) (net.Conn, error)
+	tr   *http.Transport
 
 	mu    sync.Mutex
 	stamp string // the rules file's size and time when read
@@ -320,7 +374,7 @@ func NewProxy(rulesPath string, logf func(format string, args ...any)) *Proxy {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	p := &Proxy{rulesPath: rulesPath, logf: logf, ports: map[string]bool{"80": true, "443": true}}
+	p := &Proxy{rulesPath: rulesPath, logf: logf}
 	d := &net.Dialer{Timeout: 10 * time.Second, Control: p.control}
 	p.dial = d.DialContext
 	p.tr = &http.Transport{
@@ -403,11 +457,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
 	rules := p.current()
 	switch {
-	case !rules.allows(host):
+	case !rules.takesHost(host):
 		p.refuse(w, hostport, fmt.Sprintf("egress proxy: %s is not allowed (the allow list takes no entry for it)", host))
 		return
-	case !p.ports[port]:
-		p.refuse(w, hostport, fmt.Sprintf("egress proxy: port %s is not allowed: only 80 and 443", port))
+	case !rules.allows(host, port):
+		p.refuse(w, hostport, fmt.Sprintf("egress proxy: port %s is not allowed for %s: the allow list takes %s on other ports (80 and 443 unless an entry names one)", port, host, host))
 		return
 	}
 	// The destination is the host as checked, lower case, whatever

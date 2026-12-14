@@ -50,8 +50,45 @@ func TestRulesAllows(t *testing.T) {
 		{"a host with an empty label is refused under *", ProxyRules{Allow: []string{"*"}}, "a..test", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := tc.rules.allows(tc.host); got != tc.want {
+			// Entries with no port take 443, so the host alone is what these test.
+			if got := tc.rules.allows(tc.host, "443"); got != tc.want {
 				t.Errorf("%v allows %q = %v, want %v", tc.rules.Allow, tc.host, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestRulesAllowsPorts: an entry with no port takes 80 and 443 only, and one with
+// a port takes that port alone, for its host or its names below.
+func TestRulesAllowsPorts(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		rules ProxyRules
+		host  string
+		port  string
+		want  bool
+	}{
+		{"a name with no port takes 443", ProxyRules{Allow: []string{"proxy.golang.org"}}, "proxy.golang.org", "443", true},
+		{"a name with no port takes 80", ProxyRules{Allow: []string{"proxy.golang.org"}}, "proxy.golang.org", "80", true},
+		{"a name with no port refuses 8080", ProxyRules{Allow: []string{"proxy.golang.org"}}, "proxy.golang.org", "8080", false},
+		{"a name with a port takes that port", ProxyRules{Allow: []string{"proxy.golang.org:8443"}}, "proxy.golang.org", "8443", true},
+		{"a name with a port refuses 443", ProxyRules{Allow: []string{"proxy.golang.org:8443"}}, "proxy.golang.org", "443", false},
+		{"a name with a port refuses 80", ProxyRules{Allow: []string{"proxy.golang.org:8443"}}, "proxy.golang.org", "80", false},
+		{"a named port is for its host alone", ProxyRules{Allow: []string{"proxy.golang.org:8443"}}, "sum.golang.org", "8443", false},
+		{"an entry in capitals keeps its port", ProxyRules{Allow: []string{"Proxy.Golang.org:8443"}}, "proxy.golang.org", "8443", true},
+		{"*.domain with a port takes names below on it", ProxyRules{Allow: []string{"*.githubusercontent.com:8080"}}, "raw.githubusercontent.com", "8080", true},
+		{"*.domain with a port refuses 443", ProxyRules{Allow: []string{"*.githubusercontent.com:8080"}}, "raw.githubusercontent.com", "443", false},
+		{"*.domain with a port refuses its apex", ProxyRules{Allow: []string{"*.githubusercontent.com:8080"}}, "githubusercontent.com", "8080", false},
+		{"* takes 80 and 443", ProxyRules{Allow: []string{"*"}}, "anything.example", "80", true},
+		{"* refuses 8080", ProxyRules{Allow: []string{"*"}}, "anything.example", "8080", false},
+		{"an entry with a port beside one without: each its own", ProxyRules{Allow: []string{"a.test:9000", "a.test"}}, "a.test", "9000", true},
+		{"the one without still takes 443 beside it", ProxyRules{Allow: []string{"a.test:9000", "a.test"}}, "a.test", "443", true},
+		{"a port that is no entry's is refused beside both", ProxyRules{Allow: []string{"a.test:9000", "a.test"}}, "a.test", "8080", false},
+		{"an address under * on a port", ProxyRules{Allow: []string{"*"}}, "2606:4700:4700::1111", "443", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.rules.allows(tc.host, tc.port); got != tc.want {
+				t.Errorf("%v allows %q on %s = %v, want %v", tc.rules.Allow, tc.host, tc.port, got, tc.want)
 			}
 		})
 	}
@@ -80,7 +117,22 @@ func TestValidHostPattern(t *testing.T) {
 		{"*.*.example.com", false},
 		{"example.*", false},
 		{"https://example.com", false},
-		{"example.com:443", false},
+		{"example.com:443", true},
+		{"example.com:8443", true},
+		{"*.example.com:8443", true},
+		{"example.com:1", true},
+		{"example.com:65535", true},
+		{"*:443", false},
+		{"*:", false},
+		{"example.com:", false},
+		{"example.com:0", false},
+		{"example.com:65536", false},
+		{"example.com:04", false},
+		{"example.com:+443", false},
+		{"example.com:x", false},
+		{"example.com:443:1", false},
+		{"localhost:443", false},
+		{"*.example.com:0", false},
 		{"example.com/path", false},
 		{"example .com", false},
 		{"ex\tample.com", false},
@@ -267,6 +319,11 @@ func TestProxyAllowLists(t *testing.T) {
 		{"*.domain takes a name below", ProxyRules{Allow: []string{"*.example.com"}}, "http://a.example.com/", 200, "plain a.example.com"},
 		{"*.domain refuses the apex", ProxyRules{Allow: []string{"*.example.com"}}, "http://example.com/", 403, "example.com is not allowed"},
 		{"a port other than 80 and 443 is refused", ProxyRules{Allow: []string{"*"}}, "http://example.com:8080/", 403, "port 8080 is not allowed"},
+		{"a host on the port its entry names is taken", ProxyRules{Allow: []string{"example.com:8080"}}, "http://example.com:8080/x", 200, "plain example.com:8080 /x"},
+		{"a host on the port its entry names is refused on 80", ProxyRules{Allow: []string{"example.com:8080"}}, "http://example.com/", 403, "port 80 is not allowed for example.com"},
+		{"a host on another port than its entry names is refused", ProxyRules{Allow: []string{"example.com:8080"}}, "http://example.com:8081/", 403, "port 8081 is not allowed"},
+		{"a host with a named port is refused over https on 443", ProxyRules{Allow: []string{"example.com:8080"}}, "https://example.com/", 0, "Forbidden"},
+		{"a name with no port refuses 8080", ProxyRules{Allow: []string{"example.com"}}, "http://example.com:8080/", 403, "port 8080 is not allowed"},
 		{"redirects are not followed", ProxyRules{Allow: []string{"*"}}, "http://example.com/redirect", 302, ""},
 		{"an upper case host is taken", ProxyRules{Allow: []string{"proxy.golang.org"}}, "http://PROXY.Golang.ORG/", 200, "plain"},
 	} {

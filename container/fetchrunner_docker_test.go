@@ -35,8 +35,8 @@ func fetchDockerRunc(t *testing.T) {
 
 // fetchDockerTemplate is the runner's template for the real-docker tests:
 // busybox as the current user, a memory /tmp, HOME there, and the image's own
-// environment passed in, as the runner's doc asks. The image must be on the
-// docker host already.
+// environment passed in as well, which Env adds to and which docker applies
+// whether or not it is passed. The image must be on the docker host already.
 func fetchDockerTemplate(t *testing.T, ctx context.Context) Config {
 	t.Helper()
 	env, err := ImageEnv(ctx, nil, "busybox:latest")

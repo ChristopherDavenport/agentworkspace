@@ -588,7 +588,8 @@ func sweepEgress(ctx context.Context, d Docker, dir, owner string, labels map[st
 // free and no container of its name is left. sc is the box's sidecar, or nil.
 // A sidecar that does not carry labels leaves the box alone (its network too);
 // a network carries no labels, so a box with only a network is swept. A one-
-// shot run's lock file goes with its egress, as a sweep of its container does.
+// shot run's or fetch's lock file goes with its egress, as a sweep of its
+// container does.
 func sweepBoxEgress(ctx context.Context, d Docker, dir, owner, box string, labels map[string]string, sc *sidecar) (err error) {
 	f, err := tryLock(lockPath(dir, box), false)
 	if errors.Is(err, ErrLocked) || (err == nil && f == nil) {
@@ -616,7 +617,7 @@ func sweepBoxEgress(ctx context.Context, d Docker, dir, owner, box string, label
 	if err := stopEgressOf(ctx, d, box, owner, dir); err != nil {
 		return err
 	}
-	if strings.HasPrefix(box, runPrefix) {
+	if oneShotName(box) {
 		if rerr := os.Remove(lockPath(dir, box)); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
 			return fmt.Errorf("container: removing the lock of %q: %w", box, rerr)
 		}

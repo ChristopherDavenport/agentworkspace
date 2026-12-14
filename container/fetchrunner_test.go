@@ -21,8 +21,15 @@ var _ fetch.Runner = FetchRunner{}
 // test, so the fake's answers can name it.
 func fetchNamed(t *testing.T) {
 	t.Helper()
+	fetchNamedAs(t, "aw-fetch-test")
+}
+
+// fetchNamedAs names the runner's container name for the rest of the test. A
+// name with fetchPrefix is one Sweep takes, as a one-shot run's.
+func fetchNamedAs(t *testing.T, name string) {
+	t.Helper()
 	old := fetchName
-	fetchName = func() (string, error) { return "aw-fetch-test", nil }
+	fetchName = func() (string, error) { return name, nil }
 	t.Cleanup(func() { fetchName = old })
 }
 
@@ -87,6 +94,9 @@ func TestFetchRunnerRunsWithoutHosts(t *testing.T) {
 			f := &fakeDocker{rules: startRules()}
 			_, opts := testOpts(t, f)
 			input, staging := t.TempDir(), t.TempDir()
+			if err := os.MkdirAll(filepath.Join(input, tt.dir), 0o700); err != nil {
+				t.Fatal(err)
+			}
 			r := FetchRunner{Config: fetchTemplate(), Options: opts}
 			res, err := r.Run(context.Background(), fetch.Job{
 				Commands: [][]string{{"true"}},
@@ -209,6 +219,9 @@ func TestFetchRunnerRefusesBeforeDocker(t *testing.T) {
 		{name: "an absolute directory", job: func(j *fetch.Job) { j.Dir = "/etc" }, wantErr: "absolute"},
 		{name: "a directory leaving the input", job: func(j *fetch.Job) { j.Dir = "../x" }, wantErr: "leaves the input"},
 		{name: "a directory that leaves after cleaning", job: func(j *fetch.Job) { j.Dir = "src/../../x" }, wantErr: "leaves the input"},
+		{name: "a directory the input does not hold", job: func(j *fetch.Job) { j.Dir = "src/missing" }, wantErr: `"src/missing" is not under the input`},
+		{name: "an input that is missing", job: func(j *fetch.Job) { j.Input = filepath.Join(j.Input, "missing") }, wantErr: "missing"},
+		{name: "an empty input", job: func(j *fetch.Job) { j.Input = "" }, wantErr: "input is empty"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -413,5 +426,173 @@ func TestFetchNameIsFreshAndShaped(t *testing.T) {
 	}
 	if !shape.MatchString(a) || !shape.MatchString(b) || a == b {
 		t.Fatalf("fetch names %q and %q: want fresh names of the form agentworkspace-fetch-<12 hex digits>", a, b)
+	}
+}
+
+// TestFetchRunnerFollowsItsLinks: an input and a staging that are links are bound
+// at the directories they name, since a bind takes a resolved path.
+func TestFetchRunnerFollowsItsLinks(t *testing.T) {
+	fastPolls(t)
+	fetchNamed(t)
+	f := &fakeDocker{rules: startRules()}
+	_, opts := testOpts(t, f)
+	realInput, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	realStaging, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := t.TempDir()
+	input, staging := filepath.Join(base, "input"), filepath.Join(base, "staging")
+	if err := os.Symlink(realInput, input); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realStaging, staging); err != nil {
+		t.Fatal(err)
+	}
+	res, err := FetchRunner{Config: fetchTemplate(), Options: opts}.Run(context.Background(), fetch.Job{
+		Commands: [][]string{{"true"}},
+		Input:    input,
+		Staging:  staging,
+	})
+	if err != nil || res.Failed != "" || res.Ran != 1 {
+		t.Fatalf("Run = %+v, %v; want one command run and no failure", res, err)
+	}
+	run := strings.Join(runArgv(f, "run -d --init --name aw-fetch-test "), " ")
+	for _, want := range []string{
+		"--mount type=bind,src=" + realInput + ",dst=/fetch/input",
+		"--mount type=bind,src=" + realStaging + ",dst=/fetch/staging",
+	} {
+		if !strings.Contains(run, want) {
+			t.Errorf("box run %q lacks %q", run, want)
+		}
+	}
+	if strings.Contains(run, base) {
+		t.Errorf("box run %q names the link's directory %s", run, base)
+	}
+}
+
+// TestFetchRunnerKeepsTheLastOutput: a command that writes more than a MiB, then
+// fails with an error line, leaves that line as the end of the result. The
+// command's capture would have kept the start of the output and lost the line.
+func TestFetchRunnerKeepsTheLastOutput(t *testing.T) {
+	fastPolls(t)
+	fetchNamed(t)
+	f := &fakeDocker{rules: append([]*rule{{prefix: "exec -i ", replies: []reply{{
+		out:    strings.Repeat("x", 2<<20),
+		stderr: "error: boom\n",
+		err:    exitStatus(1),
+	}}}}, startRules()...)}
+	_, opts := testOpts(t, f)
+	res, err := FetchRunner{Config: fetchTemplate(), Options: opts}.Run(context.Background(), fetch.Job{
+		Commands: [][]string{{"step"}},
+		Input:    t.TempDir(),
+		Staging:  t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Failed != "step" || res.Exit != 1 {
+		t.Fatalf("Run = %+v; want the step failed with exit 1", res)
+	}
+	if len(res.Output) != fetch.MaxOutput || !strings.HasSuffix(res.Output, "error: boom\n") {
+		t.Fatalf("output is %d bytes and ends %q; want the last %d bytes, ending with the error line", len(res.Output), res.Output[max(0, len(res.Output)-20):], fetch.MaxOutput)
+	}
+}
+
+func TestTail(t *testing.T) {
+	tests := []struct {
+		name   string
+		limit  int
+		writes []string
+		want   string
+	}{
+		{"nothing written", 3, nil, ""},
+		{"a short output is kept whole", 10, []string{"ab", "cd"}, "abcd"},
+		{"the last bytes of a long output", 4, []string{"abcdef", "gh", "ij"}, "ghij"},
+		{"a write longer than the limit keeps its end", 3, []string{"0123456789"}, "789"},
+		{"a write past the buffer's double drops the older bytes", 2, []string{"ab", "cd", "e"}, "de"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tl := newTail(tt.limit)
+			for _, w := range tt.writes {
+				if n, err := tl.Write([]byte(w)); n != len(w) || err != nil {
+					t.Fatalf("Write(%q) = %d, %v", w, n, err)
+				}
+			}
+			if got := tl.text(); got != tt.want {
+				t.Fatalf("text = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestFetchRunnerRemovesItsLockFile: a fetch whose container is removed leaves no
+// lock file behind, as a one-shot run does not.
+func TestFetchRunnerRemovesItsLockFile(t *testing.T) {
+	fastPolls(t)
+	fetchNamedAs(t, fetchPrefix+"clean")
+	f := &fakeDocker{rules: startRules()}
+	dir, opts := testOpts(t, f)
+	res, err := FetchRunner{Config: fetchTemplate(), Options: opts}.Run(context.Background(), fetch.Job{
+		Commands: [][]string{{"true"}},
+		Input:    t.TempDir(),
+		Staging:  t.TempDir(),
+	})
+	if err != nil || res.Ran != 1 {
+		t.Fatalf("Run = %+v, %v; want one command run", res, err)
+	}
+	if names := lockFiles(t, dir); len(names) != 0 {
+		t.Fatalf("lock files left after a clean fetch: %v", names)
+	}
+}
+
+// TestFetchRunnerKeepsALockAfterAFailedClose: when the container's removal fails,
+// the fetch returns its error, releases the lock and keeps the lock file, so a
+// Sweep in the same process takes the container and its file, as a one-shot run's.
+func TestFetchRunnerKeepsALockAfterAFailedClose(t *testing.T) {
+	fastPolls(t)
+	name := fetchPrefix + "stuck"
+	fetchNamedAs(t, name)
+	f := &fakeDocker{}
+	dir, opts := testOpts(t, f)
+	owner, err := ownerOf(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.rules = append([]*rule{
+		// New's look finds no container; the sweep's look finds the one left.
+		{prefix: "ps -a --no-trunc --filter name=", replies: []reply{{}, {out: name + "\tabc123\trunning\t1\t" + owner + "\n"}}},
+		// The fetch's removal fails once; the sweep's succeeds.
+		{prefix: "rm -f -v abc123", replies: []reply{{err: errors.New("device busy")}, {}}},
+		{prefix: "ps -a --no-trunc --filter label=", outs: []string{"abc123\n"}},
+		{prefix: "inspect --type container", outs: []string{"/" + name + "\tabc123\tfalse\t" + mustJSON(t, map[string]string{"test": "fetch", OwnerLabel: owner}) + "\n"}},
+	}, startRules()...)
+	_, err = FetchRunner{Config: fetchTemplate(), Options: opts}.Run(context.Background(), fetch.Job{
+		Commands: [][]string{{"true"}},
+		Input:    t.TempDir(),
+		Staging:  t.TempDir(),
+	})
+	if err == nil || !strings.Contains(err.Error(), "device busy") {
+		t.Fatalf("Run = %v, want the removal's error", err)
+	}
+	if !lockFree(t, dir, name) {
+		t.Fatal("the failed fetch kept its lock")
+	}
+	if _, err := os.Stat(lockPath(dir, name)); err != nil {
+		t.Fatalf("the failed fetch removed its lock file: %v", err)
+	}
+	removed, err := Sweep(context.Background(), map[string]string{"test": "fetch"}, nil, opts...)
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if !slices.Equal(removed, []string{name}) {
+		t.Fatalf("Sweep removed %q, want the fetch's container", removed)
+	}
+	if names := lockFiles(t, dir); len(names) != 0 {
+		t.Fatalf("lock files left after the sweep: %v", names)
 	}
 }

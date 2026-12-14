@@ -45,7 +45,8 @@ type Network struct {
 	// Mode is the network mode.
 	Mode NetworkMode
 	// Hosts are the hosts an allow mode may reach, each an exact name, a
-	// *.domain, or * alone. None is allowed beside NetworkNone.
+	// *.domain, or * alone, with an optional :port (see ProxyRules: a name with
+	// no port takes 80 and 443). None is allowed beside NetworkNone.
 	Hosts []string
 }
 
@@ -111,8 +112,10 @@ type Config struct {
 	Name string
 	// WorkDir is the absolute directory the container's commands start in.
 	WorkDir string
-	// Env is the environment the container is started with, as NAME=value
-	// entries.
+	// Env are NAME=value entries added to the container's environment. Docker
+	// applies the image's own ENV to every container made from the image
+	// first, so Env adds to it, and an entry whose name the image also sets
+	// takes Env's value. ImageEnv reads the image's variables.
 	Env []string
 	// Mounts are the host paths and volumes mounted in the container.
 	Mounts []Mount

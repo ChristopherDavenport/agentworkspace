@@ -14,12 +14,12 @@ var imageID = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 // ImageEnv is the environment the image sets for its processes: its own ENV,
 // as docker image inspect reports it, each entry NAME=value. It is nil when
-// the image sets none. It is read, not added anywhere: Config.Env is exactly
-// the environment the container's processes are started with, and an image's
-// ENV is never put in behind the caller's back. A caller that wants the
-// image's variables reads them here and passes them in, as Config.Env or as
-// ExecArgv's env. The image must already be on the docker host: ImageEnv does
-// not pull it. d is the docker CLI when it is nil.
+// the image sets none. Docker applies that ENV to every container made from
+// the image, whether or not the caller asks; Config.Env adds to it, and a
+// name Config.Env sets takes Config.Env's value. ImageEnv is for a caller that
+// wants to see the variables, to record them or to know PATH, say. It does
+// not change any container. The image must already be on the docker host:
+// ImageEnv does not pull it. d is the docker CLI when it is nil.
 func ImageEnv(ctx context.Context, d Docker, image string) ([]string, error) {
 	if err := checkImage(image); err != nil {
 		return nil, err

@@ -435,7 +435,7 @@ standard library alone. A `container.Config` names the image, the runtime
 (`runsc`, `kata` or `runc`, or docker's name for it when that name is of the
 same runtime), the user (uid:gid in decimal), the bind mounts and named
 volumes, the tmpfs paths with their size and mode, the environment
-(`NAME=value` entries), the limits, the labels and the network (mode `none`,
+(`NAME=value` entries, added to the image's own ENV), the limits, the labels and the network (mode `none`,
 or `allow` with a proxy sidecar, below). `RunArgs`, `OneShotArgs` and `ExecArgv` return the
 docker command lines, and an error: `RunArgs` makes a detached container kept
 up, `ExecArgv` a command run in it, and `OneShotArgs` a command run in a fresh
@@ -479,7 +479,9 @@ What the arguments set, for every container:
   rather than being created as root; a read-only mount adds `readonly`. A
   volume is `type=volume` with `volume-nocopy`, so the image's files are not
   copied into it.
-- The environment is what the configuration gives, and nothing from the host.
+- The environment is the image's own ENV, which docker applies, with the
+  configuration's entries added to it or overriding its names, and nothing
+  else from the host.
 - Memory with no swap beyond it, CPUs (both under runc and runsc) and a
   pid limit. A runtime that gives
   the container processes its own kernel (runsc and kata) also gets a
@@ -508,7 +510,8 @@ takes the container's lock (a file in `DefaultLockDir()`, which is
 the container; a container of its name already there, made by this package
 or not, is refused, and so is a second `New` of a held name, with
 `ErrLocked`. The name prefix `agentworkspace-run-` is reserved for one-shot
-runs, which `New` refuses. A container that does not start is removed again.
+runs, which `New` refuses, and so is `agentworkspace-fetch-`, which
+`FetchRunner` names its containers with. A container that does not start is removed again.
 A run that failed to start removes only a container this owner made under the
 name, by its id, so another owner's container of the name is never removed.
 `New` and `Run` read the docker endpoint once, with `docker context inspect`;
@@ -544,11 +547,12 @@ those labels, of this owner, with a lock file here whose lock it can take, and
 whose name still holds the listed container once the lock is taken. It removes
 each only after `recover` returned nil for it under the lock, so the work in a
 crashed session's container is taken back before it goes; `recover` is not run
-for a one-shot run's container, which is removed with its lock file.
+for a one-shot run's or a fetch's container, which is removed with its lock file.
 
-`ImageEnv` reads an image's own environment, which `Config.Env` never adds
-behind the caller's back, and `ImageDigest` an image's content id. Both need
-the image to be on the docker host already; neither pulls it.
+`ImageEnv` reads an image's own environment, which docker applies to every
+container made from the image and `Config.Env` adds to, and `ImageDigest` an
+image's content id. Both need the image to be on the docker host already;
+neither pulls it.
 
 Output: `Exec` and `Run` return each of a command's standard output and
 standard error bounded at `MaxOutput` (1 MiB). A stream longer than that keeps
@@ -567,13 +571,14 @@ leave no container, network or lock file behind.
 The package also holds the egress proxy a container's network `allow` goes
 through, ported from dax's box proxy. A `ProxyRules` has `Allow`, host
 names taken exactly, as `*.domain` (every name below `domain`, not `domain`
-itself) or as `*` (any name), and `Deny`, address prefixes the proxy never
+itself) or as `*` (any name), each but `*` optionally with `:port` (that host
+on that port only; an entry with no port takes ports 80 and 443), and `Deny`, address prefixes the proxy never
 dials on top of the addresses it always refuses (this machine, private and
 link-local ones, CGNAT, NAT64, and any address with an IPv6 zone). A request's
 host must be a host name or an address with no zone before the allow list is
 asked, so a zone cannot end in an allowed suffix. `HostAddresses` lists this
 machine's own addresses. `NewProxy` and `ServeProxy` serve the
-proxy (CONNECT and absolute-URI plain HTTP, ports 80 and 443 only), and
+proxy (CONNECT and absolute-URI plain HTTP, on the ports the entries take), and
 `ReadProxyRules` and `WriteProxyRules` hold its rules file. A bad or missing
 file refuses every request. `ProxyMain` is what a program's hidden subcommand
 runs for the sidecar.
@@ -587,7 +592,10 @@ whose subcommand is that); `Image`, the sidecar's image, which is the
 container's when empty; and `Deny`, address prefixes the proxy never dials.
 The rules always deny `HostAddresses()` as well, so a name that resolves to
 the docker host's own address does not reach it. The proxy listens on port 3128
-and serves only the allow list, on ports 80 and 443.
+and serves only the allow list. The program must lie outside anything any
+container can write: a check sees only the configuration it is given, and a
+box with network `none` that could overwrite the program would change what a
+later sidecar runs.
 
 `New` makes an allow container's parts in this order, under the container's
 lock, and `Run` makes the same parts for its run. `New` first checks the name,
@@ -608,7 +616,8 @@ container runs. The container runs on `<name>-net` with `HTTP_PROXY`,
 `NO_PROXY` and `no_proxy` set to `localhost,127.0.0.1` and `NODE_USE_ENV_PROXY`
 set to `1`. The docker engine must be Docker 28 or newer, and a remote docker
 is refused, since the sidecar's program and rules are bind mounts on this
-machine. A writable bind that holds or lies inside the lock directory, or that
+machine. A writable bind that holds or lies inside the lock directory in use
+or `DefaultLockDir()` (where it would be, when it is not made yet), or that
 holds the sidecar's program, is refused, since a container could then rewrite
 the proxy's rules or the program the next sidecar runs. The docker test checks
 that a box reaches none of this machine's IPv4 addresses or its network's
@@ -633,9 +642,18 @@ runs with no network and no proxy; one with hosts runs on an allow network
 through the template's `Proxy`, which is then required. The commands run with
 no shell, as the template's user, in a container whose root is read-only; HOME
 comes from the template's environment and should be a tmpfs path, and the
-image's own environment (`ImageEnv`) is passed in there, not added. The first
-command that exits non-zero ends the job and is named in its result. A
-template that sets mounts, a name, a work directory or a network is refused.
+image's own environment applies as docker applies it, with the template's
+over it. The input and staging directories are resolved through their links
+before they are mounted, and the job's directory must exist under the input,
+checked before docker runs, so docker never makes it as root. The first
+command that exits non-zero ends the job and is named in its result; the
+result keeps the last `fetch.MaxOutput` bytes of both streams, so the error a
+noisy tool prints last is kept. A clean job removes its lock file; a job whose
+container could not be removed releases its lock and keeps the file, and
+`Sweep` removes such a fetch as it does a one-shot run, without `recover`
+(`New` refuses the `agentworkspace-run-` and `agentworkspace-fetch-`
+prefixes). A template that sets mounts, a name, a work directory or a network
+is refused.
 `TestDockerFetchNoHosts` and `TestDockerFetchHosts` run it on runc.
 
 ## Planned

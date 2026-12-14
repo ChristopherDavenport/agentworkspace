@@ -673,6 +673,8 @@ func TestNewRefusesARunName(t *testing.T) {
 	}{
 		{runPrefix + "x", "reserved for one-shot runs"},
 		{runPrefix, "reserved for one-shot runs"},
+		{fetchPrefix + "x", "reserved for one-shot runs"},
+		{fetchPrefix, "reserved for one-shot runs"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -689,6 +691,88 @@ func TestNewRefusesARunName(t *testing.T) {
 			}
 			if names := lockFiles(t, dir); len(names) != 0 {
 				t.Fatalf("a refused name left lock files: %v", names)
+			}
+		})
+	}
+}
+
+// TestNewReservesTheFetchPrefix: a name with the fetch prefix is refused by New,
+// and let through only by newContainer's allowFetch, which FetchRunner passes; a
+// name with the one-shot run prefix is refused either way. A refused name makes
+// no docker call.
+func TestNewReservesTheFetchPrefix(t *testing.T) {
+	fastPolls(t)
+	tests := []struct {
+		name       string
+		allowFetch bool
+		wantErr    bool
+	}{
+		{runPrefix + "x", false, true},
+		{runPrefix + "x", true, true},
+		{fetchPrefix + "x", false, true},
+		{fetchPrefix + "x", true, false},
+	}
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("%s allowFetch=%v", tt.name, tt.allowFetch), func(t *testing.T) {
+			f := &fakeDocker{rules: startRules()}
+			_, opts := testOpts(t, f)
+			cfg := testConfig()
+			cfg.Name = tt.name
+			c, err := newContainer(context.Background(), cfg, opts, tt.allowFetch)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("newContainer = %v, want an error: %v", err, tt.wantErr)
+			}
+			if err != nil {
+				if got := f.callsWith(""); len(got) != 0 {
+					t.Fatalf("docker was asked %q for a refused name", got)
+				}
+				return
+			}
+			if err := c.Close(context.Background()); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		})
+	}
+}
+
+// TestCheckBindsRefusesTheDefaultLockDir: a writable bind that holds the default
+// lock directory, is it, or lies in it is refused beside a lock directory in use
+// elsewhere; a writable bind beside the default one is allowed.
+func TestCheckBindsRefusesTheDefaultLockDir(t *testing.T) {
+	base := resolvedTempDir(t)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(base, "cache"))
+	def := filepath.Join(base, "cache", "agentworkspace", "containers")
+	inside := filepath.Join(def, "box")
+	beside := filepath.Join(base, "cache", "other")
+	lock := filepath.Join(base, "locks")
+	for _, d := range []string{inside, beside, lock} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tests := []struct {
+		name string
+		src  string
+		want string // a fragment of the error; empty means the bind is allowed
+	}{
+		{"a writable bind holding the default lock directory", filepath.Join(base, "cache", "agentworkspace"), def},
+		{"a writable bind of the default lock directory", def, def},
+		{"a writable bind inside the default lock directory", inside, def},
+		{"a writable bind beside the default lock directory", beside, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := allowed()
+			cfg.Mounts = append(cfg.Mounts, Mount{Source: tt.src, Target: "/x"})
+			err := checkBinds(cfg, lock)
+			if tt.want == "" {
+				if err != nil {
+					t.Fatalf("checkBinds = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("checkBinds = %v, want an error naming %q", err, tt.want)
 			}
 		})
 	}
@@ -1186,6 +1270,13 @@ func TestSweep(t *testing.T) {
 			goneLocks:   []string{"agentworkspace-run-ab"},
 		},
 		{
+			// A fetch's container is one-shot too: no recover, and its lock goes.
+			name:        "a fetch's lock goes with its container, without recover",
+			boxes:       []sweepBox{{name: fetchPrefix + "ab", ours: true, extra: both, lock: "free"}},
+			wantRemoved: []string{fetchPrefix + "ab"},
+			goneLocks:   []string{fetchPrefix + "ab"},
+		},
+		{
 			name:  "a name that holds nothing now is left, without recover",
 			boxes: []sweepBox{{name: "aw-gone", ours: true, extra: both, lock: "free"}},
 			// the listed container is gone when the lock is taken
@@ -1468,6 +1559,43 @@ func TestOwnerOfConcurrently(t *testing.T) {
 		left, _ := filepath.Glob(filepath.Join(dir, ownerFile+".*"))
 		if len(left) != 0 {
 			t.Fatalf("temporary owner files left: %v", left)
+		}
+	}
+}
+
+// TestCheckBindsRefusesADefaultLockDirNotMadeYet: a writable bind of the
+// default lock directory's future parent is refused before the directory
+// exists, since it would hold it once made.
+func TestCheckBindsRefusesADefaultLockDirNotMadeYet(t *testing.T) {
+	base := resolvedTempDir(t)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(base, "cache"))
+	lock := filepath.Join(base, "locks")
+	if err := os.MkdirAll(filepath.Join(base, "cache"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(lock, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := allowed()
+	cfg.Mounts = append(cfg.Mounts, Mount{Source: filepath.Join(base, "cache"), Target: "/x"})
+	if err := checkBinds(cfg, lock); err == nil || !strings.Contains(err.Error(), "agentworkspace") {
+		t.Fatalf("checkBinds = %v, want the future default lock directory refused", err)
+	}
+}
+
+func TestResolvedAncestor(t *testing.T) {
+	base := resolvedTempDir(t)
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(base, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ in, want string }{
+		{filepath.Join(link, "a", "b"), filepath.Join(base, "a", "b")},
+		{base, base},
+		{"relative", ""},
+	} {
+		if got := resolvedAncestor(tc.in); got != tc.want {
+			t.Errorf("resolvedAncestor(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }

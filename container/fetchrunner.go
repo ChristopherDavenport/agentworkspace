@@ -6,10 +6,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	workspace "github.com/ChristopherDavenport/agentworkspace"
@@ -22,22 +24,18 @@ const (
 	fetchStaging = "/fetch/staging"
 )
 
-// fetchNamePrefix starts the name of every fetch's container. It is not the
-// prefix one-shot runs are given, so New accepts it.
-const fetchNamePrefix = "agentworkspace-fetch-"
-
 // fetchCloseWait bounds the Close that ends a fetch's container when the
 // fetch's context is already done. It runs on a context of its own.
 const fetchCloseWait = 30 * time.Second
 
-// fetchName is the name of a fetch's container: fetchNamePrefix and 12 random
-// hex digits. A variable, so a test can name the container its fake answers.
+// fetchName is the name of a fetch's container: fetchPrefix and 12 random hex
+// digits. A variable, so a test can name the container its fake answers.
 var fetchName = func() (string, error) {
 	var b [6]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", fmt.Errorf("container: a fetch's name: %w", err)
 	}
-	return fetchNamePrefix + hex.EncodeToString(b[:]), nil
+	return fetchPrefix + hex.EncodeToString(b[:]), nil
 }
 
 // FetchRunner runs a fetch's commands in a fresh container: a fetch.Runner.
@@ -53,27 +51,31 @@ type FetchRunner struct {
 
 // Run runs job's commands in a fresh container made from the template, and
 // ends the container when the job ends. The job's input and staging
-// directories are bound read-write at /fetch/input and /fetch/staging; the
-// commands start in /fetch/input joined with job.Dir, which must be a
-// directory under the input (an absolute one, or one that leaves it, is
-// refused). A job with no hosts runs with no network and no proxy; a job with
-// hosts runs on an allow network through the template's Proxy, which is then
-// required. Its environment is the template's Env, then the job's variables
-// with {staging} expanded to /fetch/staging; a name given twice keeps the
-// later value.
+// directories are bound read-write at /fetch/input and /fetch/staging; a link
+// among them is followed first, since the bind takes the directory it names.
+// The commands start in /fetch/input joined with job.Dir, which must be a
+// directory under the input (an absolute one, one that leaves it, or one the
+// input does not hold, is refused before docker is asked anything). A job with
+// no hosts runs with no network and no proxy; a job with hosts runs on an
+// allow network through the template's Proxy, which is then required. Its
+// environment is the template's Env, then the job's variables with {staging}
+// expanded to /fetch/staging; a name given twice keeps the later value.
 //
-// The commands run in order, each with no shell, as the template's user, in
-// a container whose root is read-only. HOME comes from the template's Env and
-// should be a Tmpfs path. The image's own ENV (its PATH, say) is not added:
-// pass ImageEnv's result in the template's Env.
+// The commands run in order, each with no shell, as the template's user, in a
+// container whose root is read-only. HOME comes from the template's Env and
+// should be a Tmpfs path. Docker applies the image's own ENV (its PATH, say) to
+// the container; the template's Env adds to it, and a name Env sets takes Env's
+// value. ImageEnv reads the image's variables for a caller that wants to see
+// them.
 //
 // The first command that exits non-zero ends the job: Result names it, its
-// exit status and the output so far, and the commands after it do not run. A
-// Run that cannot run the job at all (the template or the job refused, docker
-// failed, or the context ended) is an error. The container is removed when
-// the job ends; when that removal fails, the job's error is the Close error
-// only if every command ran, and a container left by a failed command or an
-// error is for Sweep to find.
+// exit status and the last bytes of output so far, and the commands after it
+// do not run. A Run that cannot run the job at all (the template or the job
+// refused, docker failed, or the context ended) is an error. The container and
+// its lock file are removed when the job ends. When that removal fails, the
+// job's error is the removal's only if every command ran; the container and
+// its lock file are then left for Sweep to find, which takes them as a one-shot
+// run's.
 func (r FetchRunner) Run(ctx context.Context, job fetch.Job) (fetch.Result, error) {
 	cfg, err := r.jobConfig(job)
 	if err != nil {
@@ -82,7 +84,7 @@ func (r FetchRunner) Run(ctx context.Context, job fetch.Job) (fetch.Result, erro
 	if len(job.Commands) == 0 {
 		return fetch.Result{}, nil
 	}
-	c, err := New(ctx, cfg, r.Options...)
+	c, err := newContainer(ctx, cfg, r.Options, true)
 	if err != nil {
 		return fetch.Result{}, fmt.Errorf("fetch runner: %w", err)
 	}
@@ -102,8 +104,8 @@ func (r FetchRunner) Run(ctx context.Context, job fetch.Job) (fetch.Result, erro
 
 // jobConfig is the configuration of job's container: the template with the
 // runner's own parts set for the job. It refuses, before any docker call, a
-// template that sets a part the runner owns, a Dir that is not under the
-// input, and hosts with no proxy in the template.
+// template that sets a part the runner owns, a Dir that is not a directory under
+// the input, and hosts with no proxy in the template.
 func (r FetchRunner) jobConfig(job fetch.Job) (Config, error) {
 	t := r.Config
 	switch {
@@ -122,6 +124,17 @@ func (r FetchRunner) jobConfig(job fetch.Job) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	input, err := resolvedDir("input", job.Input)
+	if err != nil {
+		return Config{}, err
+	}
+	staging, err := resolvedDir("staging", job.Staging)
+	if err != nil {
+		return Config{}, err
+	}
+	if err := checkFetchDir(input, dir); err != nil {
+		return Config{}, err
+	}
 	name, err := fetchName()
 	if err != nil {
 		return Config{}, err
@@ -130,8 +143,8 @@ func (r FetchRunner) jobConfig(job fetch.Job) (Config, error) {
 	cfg.Name = name
 	cfg.WorkDir = path.Join(fetchInput, dir)
 	cfg.Mounts = []Mount{
-		{Source: job.Input, Target: fetchInput, Role: workspace.RoleProject},
-		{Source: job.Staging, Target: fetchStaging, Role: workspace.RoleCache},
+		{Source: input, Target: fetchInput, Role: workspace.RoleProject},
+		{Source: staging, Target: fetchStaging, Role: workspace.RoleCache},
 	}
 	cfg.Env = fetchEnv(t.Env, fetch.ExpandStaging(job.Env, fetchStaging))
 	if len(job.Hosts) == 0 {
@@ -144,6 +157,42 @@ func (r FetchRunner) jobConfig(job fetch.Job) (Config, error) {
 	}
 	cfg.Network = Network{Mode: NetworkAllow, Hosts: slices.Clone(job.Hosts)}
 	return cfg, nil
+}
+
+// resolvedDir is the host directory p names, with its links followed. A bind
+// mount takes a resolved path (Mount.source refuses a link), so a job whose
+// input or staging is a link is bound at the directory it names. field names
+// the part in the error.
+func resolvedDir(field, p string) (string, error) {
+	if p == "" {
+		return "", fmt.Errorf("container: a fetch's %s is empty", field)
+	}
+	r, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return "", fmt.Errorf("container: a fetch's %s %q: %w", field, p, err)
+	}
+	return r, nil
+}
+
+// checkFetchDir refuses dir, a directory under input (see fetchDir), unless it
+// is a directory the input holds. The check goes through an os.Root on input,
+// so a link that leaves the input is refused as a missing directory is. A
+// missing one is refused here, since docker would create it, as root, when it
+// starts the commands in it.
+func checkFetchDir(input, dir string) error {
+	root, err := os.OpenRoot(input)
+	if err != nil {
+		return fmt.Errorf("container: a fetch's input %q: %w", input, err)
+	}
+	defer root.Close()
+	fi, err := root.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("container: a fetch's directory %q is not under the input: %w", dir, err)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("container: a fetch's directory %q under the input is not a directory", dir)
+	}
+	return nil
 }
 
 // fetchDir is a job's Dir as a directory under the input, slash-separated:
@@ -182,30 +231,60 @@ func fetchEnv(template, job []string) []string {
 
 // runFetchCommands runs commands in c, in order, and stops at the first that
 // exits non-zero. Its output is the last fetch.MaxOutput bytes the commands
-// wrote, each one's standard output then its standard error. An error is a
-// command that did not run to an exit (docker failed or the context ended).
+// wrote, each command's standard output and standard error in the order they
+// were written. An error is a command that did not run to an exit (docker
+// failed or the context ended).
 func runFetchCommands(ctx context.Context, c *Container, commands [][]string) (fetch.Result, error) {
-	var tail []byte
+	out := newTail(fetch.MaxOutput)
 	for i, argv := range commands {
-		stdout, stderr, exit, err := c.Exec(ctx, argv, nil, "", nil)
+		exit, err := c.ExecStream(ctx, argv, nil, "", nil, out, out)
 		if err != nil {
 			return fetch.Result{}, fmt.Errorf("fetch runner: command %q: %w", strings.Join(argv, " "), err)
 		}
-		tail = append(tail, stdout...)
-		tail = append(tail, stderr...)
-		if len(tail) > fetch.MaxOutput {
-			tail = slices.Clone(tail[len(tail)-fetch.MaxOutput:])
-		}
 		if exit != 0 {
-			return fetch.Result{Ran: i, Failed: strings.Join(argv, " "), Exit: exit, Output: string(tail)}, nil
+			return fetch.Result{Ran: i, Failed: strings.Join(argv, " "), Exit: exit, Output: out.text()}, nil
 		}
 	}
-	return fetch.Result{Ran: len(commands), Output: string(tail)}, nil
+	return fetch.Result{Ran: len(commands), Output: out.text()}, nil
+}
+
+// tail keeps the last limit bytes written to it. A command's standard output
+// and standard error are written to it from two goroutines, so it is guarded
+// by a mutex. It holds at most twice limit before it drops the older bytes,
+// so a long output costs little memory.
+type tail struct {
+	mu    sync.Mutex
+	limit int
+	buf   []byte
+}
+
+// newTail is a tail that keeps the last limit bytes.
+func newTail(limit int) *tail {
+	return &tail{limit: limit}
+}
+
+// Write keeps p, then the last limit bytes of all it was given.
+func (t *tail) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > 2*t.limit {
+		t.buf = slices.Clone(t.buf[len(t.buf)-t.limit:])
+	}
+	return len(p), nil
+}
+
+// text is the last limit bytes written, as a string.
+func (t *tail) text() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return string(t.buf[max(0, len(t.buf)-t.limit):])
 }
 
 // closeFetch ends c. It runs on ctx when ctx is live, and on a context of its
 // own, fetchCloseWait long, when ctx is done, so a cancelled fetch still
-// removes its container.
+// removes its container. A clean end removes the lock file too. A failed end
+// releases the lock and keeps the container and its file for Sweep.
 func closeFetch(ctx context.Context, c *Container) error {
 	cctx := ctx
 	if ctx.Err() != nil {
@@ -213,5 +292,9 @@ func closeFetch(ctx context.Context, c *Container) error {
 		cctx, cancel = context.WithTimeout(context.Background(), fetchCloseWait)
 		defer cancel()
 	}
-	return c.Close(cctx)
+	err := c.closeWith(cctx, true)
+	if err != nil {
+		c.abandon()
+	}
+	return err
 }

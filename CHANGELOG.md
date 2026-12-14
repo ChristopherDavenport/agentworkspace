@@ -49,7 +49,8 @@ versions may break the API.
   the lock is held, `Remove(ctx, name, opts...)` takes the lock first, and
   `Sweep(ctx, labels, recover, opts...)` removes only containers carrying
   the labels, of this owner, with a free lock here, after `recover` returns
-  nil (not for a one-shot run's container, which goes with its lock file),
+  nil (not for a one-shot run's or a fetch's container, which goes with its
+  lock file),
   and with the egress its box left (its sidecar, network and rules);
   `DefaultLockDir`; `ImageEnv` and `ImageDigest`. `Exec` and `Run`
   keep at most `MaxOutput` (1 MiB) of each stream, ending a cut stream with
@@ -166,8 +167,15 @@ versions may break the API.
 - Added: `container.FetchRunner`, `fetch`'s first real runner: a `fetch.Runner`
   that runs a job's commands in a fresh container made from its template
   `Config`, with the job's input and staging mounted read-write at
-  `/fetch/input` and `/fetch/staging`, no network for a job with no hosts, and
-  an allow network through the template's `Proxy` for one with hosts.
+  `/fetch/input` and `/fetch/staging` (resolved through their links), no
+  network for a job with no hosts, and an allow network through the
+  template's `Proxy` for one with hosts. The job's directory must exist under
+  the input. The result keeps the last `fetch.MaxOutput` bytes of both
+  streams. A clean job removes its lock file, and `Sweep` removes a fetch
+  left behind without `recover`. `ProxyRules` entries and `Network.Hosts` may
+  name a port (`example.com:8443`, `*.example.org:443`; not `*`); an entry with
+  none takes ports 80 and 443. A writable bind of `DefaultLockDir()`, or of
+  where it would be, is refused as the lock directory in use is.
 
 ## v0.0.15 - 2026-12-11
 

@@ -1,0 +1,49 @@
+{
+  "isolation": {
+    "source": "made",
+    "runtime": "runsc",
+    "user": "1000:1000",
+    "reach": "descendants"
+  },
+  "network": {
+    "source": "made",
+    "mode": "allow",
+    "hosts": ["proxy.golang.org", "registry.npmjs.org"]
+  },
+  "files": {
+    "source": "made",
+    "mounts": [
+      {"path": "/work", "access": "rw", "role": "project"},
+      {"path": "/home/dev/.cache/go-build", "access": "rw", "role": "cache"},
+      {"path": "/tmp", "access": "rw", "role": "tmp"}
+    ]
+  },
+  "secrets": {
+    "source": "made",
+    "names": ["NPM_TOKEN"]
+  },
+  "limits": {
+    "source": "made",
+    "cpus": 2,
+    "memory_bytes": 4294967296,
+    "pids": 512
+  },
+  "ecosystems": [
+    {
+      "name": "go",
+      "source": "declared",
+      "detected": "go.mod",
+      "caches": [
+        {"path": "/home/dev/go/pkg/mod", "access": "ro", "warm": true}
+      ],
+      "env": ["GOFLAGS", "GOMODCACHE"],
+      "after_fetch": "go mod download"
+    }
+  ],
+  "toolchains": [
+    {"source": "observed", "name": "go", "version": "1.26.12"}
+  ],
+  "notes": [
+    {"source": "made", "text": "Module downloads go through the proxy."}
+  ]
+}

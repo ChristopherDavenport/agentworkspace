@@ -5,6 +5,22 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added: the place statement, RFC 0001 draft 0.5 (section 13, "Place
+  statement"): a JSON object describing the place where a workspace's
+  tools act, carried as the MCP resource `workspace:///place`. Its
+  members (isolation, network, files, secrets, limits, ecosystems,
+  toolchains and notes) each carry a source (made, observed or
+  declared); only a made statement from the party that built the place
+  may relax policy; a reader ignores a member it does not know. It
+  answers section 13's open #9. The Go types are `Place` with one
+  member type each (`Isolation`, `Network`, `Files` with `Mount`,
+  `Secrets`, `Limits`, `Ecosystem` with `Cache`, `Toolchain`, `Note`),
+  `Source` with `SourceMade`, `SourceObserved` and `SourceDeclared`, and
+  the enumeration constants; `PlaceURI`; `Place.Validate`, `Place.Made`
+  and `MergePlace`. Standard library only.
+
 ## v0.0.15 - 2026-12-11
 
 - Added: read roots, directories outside the workspace a caller may

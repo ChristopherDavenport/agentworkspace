@@ -19,8 +19,9 @@ versions may break the API.
   `/proc`, `/sys`, `/dev` or under them, or is or holds a docker socket, a
   path with `:`, `,` or a quote, two
   mounts or tmpfs paths at one target, a runtime name of another runtime's
-  family, a name or volume name of one character, and any network but
-  `none`. `RunArgs`, `OneShotArgs` and `ExecArgv` are the docker command
+  family, a name or volume name of one character, a network that is neither
+  `none` nor `allow`, and an `allow` with no hosts or no proxy.
+  `RunArgs`, `OneShotArgs` and `ExecArgv` are the docker command
   lines that make the container, run a command in a fresh one and run a
   command in it; they return an error, `RunArgs` and `OneShotArgs` validate
   the configuration first, and `OneShotArgs` and `ExecArgv` refuse an empty
@@ -48,17 +49,24 @@ versions may break the API.
   the lock is held, `Remove(ctx, name, opts...)` takes the lock first, and
   `Sweep(ctx, labels, recover, opts...)` removes only containers carrying
   the labels, of this owner, with a free lock here, after `recover` returns
-  nil (not for a one-shot run's container, which goes with its lock file);
+  nil (not for a one-shot run's container, which goes with its lock file),
+  and with the egress its box left (its sidecar, network and rules);
   `DefaultLockDir`; `ImageEnv` and `ImageDigest`. `Exec` and `Run`
   keep at most `MaxOutput` (1 MiB) of each stream, ending a cut stream with
-  `[output cut at N bytes]`. Only network `none` exists so far.
+  `[output cut at N bytes]`. The networks are `none` and `allow`; an `allow`
+  container runs behind an egress proxy sidecar (the entry after this one).
 - Added: the egress proxy in `container`, ported from dax's box proxy: `ProxyRules`
   is an allow list of host names (exact, `*.domain` for names below it, or `*` for any)
   plus `Deny` address prefixes the proxy never dials, with `HostAddresses` returning this
   machine's own addresses for the docker host to deny; `NewProxy` and `ServeProxy` serve
   it, `CheckProxy` asks whether it answers, `ReadProxyRules` and `WriteProxyRules` hold its
   rules file, and `ProxyMain` is the body of a hidden subcommand a sidecar runs. The
-  sidecar wiring that makes network `allow` work end to end comes next.
+  sidecar is started by `New` and `Run` for a network `allow` container, with
+  its shared egress network, its internal network `<name>-net` (an isolated
+  gateway, Docker 28 or newer), and its rules; `Close`, `Remove` and `Sweep`
+  clear what a box left, and `New` clears a crashed box's own leftovers under
+  its name. The sidecar runs on runc, and a remote docker is refused for
+  `allow`.
 - Added: the place statement, RFC 0001 draft 0.5 (section 13, "Place
   statement"): a JSON object describing the place where a workspace's
   tools act, carried as the MCP resource `workspace:///place`. Its

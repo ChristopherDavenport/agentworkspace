@@ -4,9 +4,9 @@ package container
 // the egress sidecar a Config.Proxy describes, the names its containers and
 // networks carry, the arguments that make the sidecar and its networks, and
 // the proxy variables an allow container is started with. The sidecar runs
-// proxy.go's egress proxy (ProxyMain) on the shared EgressNetwork; the wiring
-// that starts it, joins it to the container and tears it down is the
-// lifecycle's, and until it lands New and Run refuse an allow network.
+// proxy.go's egress proxy (ProxyMain) on the shared EgressNetwork. egress.go
+// starts it, joins it to the container and ends it with the container, and
+// the lifecycle (New and Run) calls that.
 
 import (
 	"errors"

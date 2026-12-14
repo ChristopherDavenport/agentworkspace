@@ -436,7 +436,7 @@ standard library alone. A `container.Config` names the image, the runtime
 same runtime), the user (uid:gid in decimal), the bind mounts and named
 volumes, the tmpfs paths with their size and mode, the environment
 (`NAME=value` entries), the limits, the labels and the network (mode `none`,
-the only one so far). `RunArgs`, `OneShotArgs` and `ExecArgv` return the
+or `allow` with a proxy sidecar, below). `RunArgs`, `OneShotArgs` and `ExecArgv` return the
 docker command lines, and an error: `RunArgs` makes a detached container kept
 up, `ExecArgv` a command run in it, and `OneShotArgs` a command run in a fresh
 one that is removed after. `RunArgs` and `OneShotArgs` validate the
@@ -445,11 +445,14 @@ configuration first, and `OneShotArgs` and `ExecArgv` refuse an empty argv.
 
 `Validate` refuses a configuration this package will not make. It refuses a
 name or volume name of one character, a runtime name of another runtime's
-family, a user whose uid or gid is 0, and a network mode other than `none` or
-any network host. It refuses an environment entry that is not `NAME=value` with a
-valid name: an entry with no `=` would make docker copy the host's variable of
-that name into the container. It refuses a path with a `:`, a `,` or a double
-quote in it, where docker reads those as separators. It refuses two mounts or
+family, a user whose uid or gid is 0, a network mode other than `none` or
+`allow`, and an `allow` with no hosts or no proxy, or a host that is not a
+valid entry (see `ProxyRules`). It refuses an environment entry that is not
+`NAME=value` with a valid name: an entry with no `=` would make docker copy
+the host's variable of that name into the container. Under `allow` it also
+refuses an entry that sets a proxy variable, which the package sets itself. It
+refuses a path with a `:`, a `,` or a double quote in it, where docker reads
+those as separators. It refuses two mounts or
 tmpfs paths at one target. A bind source must be an absolute path that
 exists, given as its resolved path: one that is a link, or goes through one,
 is refused, since a box could swap a directory in its project for a link to
@@ -487,7 +490,9 @@ What the arguments set, for every container:
   in place of `--cpus` and `--memory`: with those, Kata resizes the VM by
   hotplug, which fails under nested virtualization such as WSL2.
 - `--log-driver none`: docker keeps no log of the container's output.
-- `--network none`: the container has no route out.
+- `--network none`: the container has no route out. Under `allow`, it is
+  `--network <name>-net`, an internal network with an isolated gateway, and
+  the proxy variables below are set.
 
 These are the docker arguments this package passes, and the docker tests check
 that they run under runc, runsc and kata. The package makes no claim beyond them.
@@ -553,10 +558,14 @@ writers they are given as it comes, keeping none of it.
 
 The docker tests run real containers under `go test -tags docker
 ./container/ -run Docker`, on each of runc, runsc and kata that docker
-lists.
+lists. `TestDockerAllow` builds the proxy program in `testdata/proxy` and
+runs an allow box with its sidecar: from the box, `example.com` is reached
+through the proxy when this machine reaches it, `example.org` is refused, and
+a direct connection past the proxy fails; then `Close` and a one-shot `Run`
+leave no container, network or lock file behind.
 
-The package also holds the egress proxy a container's network `allow` will
-go through, ported from dax's box proxy. A `ProxyRules` has `Allow`, host
+The package also holds the egress proxy a container's network `allow` goes
+through, ported from dax's box proxy. A `ProxyRules` has `Allow`, host
 names taken exactly, as `*.domain` (every name below `domain`, not `domain`
 itself) or as `*` (any name), and `Deny`, address prefixes the proxy never
 dials on top of the addresses it always refuses (this machine, private and
@@ -565,8 +574,45 @@ for the docker host to put in `Deny`. `NewProxy` and `ServeProxy` serve the
 proxy (CONNECT and absolute-URI plain HTTP, ports 80 and 443 only), and
 `ReadProxyRules` and `WriteProxyRules` hold its rules file. A bad or missing
 file refuses every request. `ProxyMain` is what a program's hidden subcommand
-runs for the sidecar. The sidecar wiring is not built yet, so network `allow`
-does not work end to end.
+runs for the sidecar.
+
+A network `allow` container reaches the hosts its `Network.Hosts` name, through
+an egress proxy the package runs as a sidecar. `Config.Proxy` is a
+`ProxySidecar`: `Binary`, an absolute path to a regular file of the caller's
+program, which is mounted read-only into the sidecar; `Args`, the program's
+arguments before the proxy's own flags (such as `box proxy` for a program
+whose subcommand is that); `Image`, the sidecar's image, which is the
+container's when empty; and `Deny`, address prefixes the proxy never dials. A
+maker passes `HostAddresses()` in `Deny`, so a name that resolves to the
+docker host's own address does not reach it. The proxy listens on port 3128
+and serves only the allow list, on ports 80 and 443.
+
+`New` makes an allow container's parts in this order, under the container's
+lock, and `Run` makes the same parts for its run. `New` first checks the name,
+so a refused name makes no sidecar; then both clear the sidecar and network a
+crashed `New` or `Run` left under the name, when this owner made them (one
+another owner made, or no one labelled, is refused, naming it). Then they make
+the shared network
+`agentworkspace-egress`, if it is missing (an ordinary bridge, never removed),
+the internal network `<name>-net`, which must report an isolated gateway, and
+the rules file `egress.json` in `<lock dir>/<name>.proxy`. The sidecar
+`<name>-proxy` runs on runc with the program and the rules mounted read-only;
+it is joined to the shared network and then connected to `<name>-net`, and its
+address there is read, and its proxy must answer its health check before the
+container runs. The container runs on `<name>-net` with `HTTP_PROXY`,
+`HTTPS_PROXY` and their lower-case forms set to the proxy's address, with
+`NO_PROXY` and `no_proxy` set to `localhost,127.0.0.1` and `NODE_USE_ENV_PROXY`
+set to `1`. The docker engine must be Docker 28 or newer, and a remote docker
+is refused, since the sidecar's program and rules are bind mounts on this
+machine.
+
+`Close` removes the container, its sidecar, its network and its rules
+directory; the shared egress network stays. `Remove` ends a name's container,
+then the sidecar, network and rules its box left, under the same lock, and
+clears them even when the container is already gone. `Sweep` clears them for
+each box it removes, and also for a box with no container and a free lock whose
+sidecar or network is left. A sidecar is found by its label, the box's name as
+its value, never by its name, and `List` reports boxes only.
 
 ## Planned
 

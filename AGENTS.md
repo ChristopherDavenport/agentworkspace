@@ -25,8 +25,9 @@ interface.
   `Place`, and its docker command lines are `RunArgs`, `ExecArgv` and
   `OneShotArgs`; `Docker` is the seam that runs the CLI, so its tests
   need no docker. Its lifecycle (`New`, `Container.Exec` and `Close`,
-  `Run`, `List`, `Remove`, `Sweep`) is in, and a starter over it follows;
-  only network `none` exists so far.
+  `Run`, `List`, `Remove`, `Sweep`) is in, and a starter over it follows.
+  Its networks are `none` and `allow` (an egress proxy sidecar on runc, an
+  internal network with an isolated gateway, Docker 28 or newer).
 - `fetch` (`github.com/ChristopherDavenport/agentworkspace/fetch`):
   brings files from outside into a place with no network. A request's
   commands run in a runner that reaches only its hosts, and the changed
@@ -128,8 +129,7 @@ interface.
   counted until it has ended), not a client's. Offered MCP servers
   cross as remote carries them (`WithScopes` with
   `remote.ScopeServers`).
-- Planned, beside them: a starter over `container`'s lifecycle, and
-  network `allow` with a proxy sidecar.
+- Planned, beside them: a starter over `container`'s lifecycle.
 - Releases are lockstep, as agenttool's: the root and every nested
   module at one version from one commit, a nested module requiring the
   root at exactly that version, with `replace ... => ..` in its go.mod

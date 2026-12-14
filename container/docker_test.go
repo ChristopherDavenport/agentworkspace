@@ -8,8 +8,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -187,5 +190,142 @@ func TestDockerSweepRemovesAFreeLock(t *testing.T) {
 	}
 	if left := strings.TrimSpace(string(out)); left != "" {
 		t.Errorf("%s still there after the sweep: %s", cfg.Name, left)
+	}
+}
+
+// proxyBinary builds the egress proxy program (testdata/proxy) into a file of
+// the test's own: a static Linux program, which the sidecar's image runs. The
+// go command is the one running the tests.
+func proxyBinary(t *testing.T) string {
+	t.Helper()
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "agentworkspace-proxy")
+	cmd := exec.Command(filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-o", out, "./testdata/proxy")
+	cmd.Dir = wd
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux")
+	if b, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("building the egress proxy: %v\n%s", err, b)
+	}
+	return out
+}
+
+// dockerOut is what docker prints for args, trimmed. A docker command that
+// fails fails the test.
+func dockerOut(t *testing.T, args ...string) string {
+	t.Helper()
+	out, err := exec.Command("docker", args...).Output()
+	if err != nil {
+		t.Fatalf("docker %s: %v", strings.Join(args, " "), err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// TestDockerAllow: a network allow box, with its egress proxy sidecar on the
+// box's own network, on each runtime docker lists. From the box, example.com
+// is reached through the proxy when this machine reaches it, example.org is
+// refused by the proxy, and a direct connection past the proxy fails. Close
+// removes the box, its sidecar, its network and its rules. A one-shot run
+// whose request is refused exits non-zero and leaves nothing behind.
+func TestDockerAllow(t *testing.T) {
+	have := dockerRuntimes(t)
+	bin := proxyBinary(t)
+	deny, err := HostAddresses()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reach := false
+	if conn, err := net.DialTimeout("tcp", "example.com:80", 3*time.Second); err == nil {
+		conn.Close()
+		reach = true
+	} else {
+		t.Logf("this machine does not reach example.com:80 (%v): the check through the proxy is skipped", err)
+	}
+	for _, rt := range []Runtime{RuntimeRunc, RuntimeRunsc, RuntimeKata} {
+		t.Run(string(rt), func(t *testing.T) {
+			if !have[string(rt)] {
+				t.Skipf("docker does not list the %s runtime", rt)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
+			defer cancel()
+			cfg := dockerConfig(t, rt)
+			cfg.Network = Network{Mode: NetworkAllow, Hosts: []string{"example.com"}}
+			cfg.Proxy = &ProxySidecar{Binary: bin, Deny: deny}
+			if err := cfg.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			lockDir := t.TempDir()
+			c, err := New(ctx, cfg, WithLockDir(lockDir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			closed := false
+			defer func() {
+				if !closed {
+					c.Close(context.Background())
+				}
+			}()
+
+			run := func(argv ...string) (string, int) {
+				t.Helper()
+				out, _, exit, err := c.Exec(ctx, argv, nil, "", nil)
+				if err != nil {
+					t.Fatalf("exec %q: %v", argv, err)
+				}
+				return string(out), exit
+			}
+			if reach {
+				out, exit := run("wget", "-q", "-O", "-", "-T", "10", "http://example.com/")
+				if exit != 0 || !strings.Contains(out, "Example Domain") {
+					t.Errorf("through the proxy, example.com: exit %d, output %q; want exit 0 and Example Domain", exit, out)
+				}
+			}
+			if out, exit := run("wget", "-q", "-O", "-", "-T", "10", "http://example.org/"); exit == 0 {
+				t.Errorf("the proxy gave example.org, which the rules do not allow: %q", out)
+			}
+			if _, exit := run("sh", "-c", "unset http_proxy HTTP_PROXY https_proxy HTTPS_PROXY; wget -q -O - -T 3 http://1.1.1.1/"); exit == 0 {
+				t.Error("a direct connection past the proxy reached 1.1.1.1")
+			}
+			if err := c.Close(ctx); err != nil {
+				t.Fatal(err)
+			}
+			closed = true
+			if got := dockerOut(t, "ps", "-a", "-q", "--filter", "name="+cfg.Name); got != "" {
+				t.Errorf("containers left after Close: %s", got)
+			}
+			if got := dockerOut(t, "network", "ls", "-q", "--filter", "name="+cfg.Name+"-net"); got != "" {
+				t.Errorf("networks left after Close: %s", got)
+			}
+			if _, err := os.Stat(filepath.Join(lockDir, cfg.Name+".proxy")); !os.IsNotExist(err) {
+				t.Errorf("the rules directory is left after Close: %v", err)
+			}
+			if !lockFree(t, lockDir, cfg.Name) {
+				t.Error("Close kept the lock")
+			}
+
+			runDir := t.TempDir()
+			_, _, exit, err := Run(ctx, cfg, []string{"wget", "-q", "-O", "/dev/null", "-T", "3", "http://example.org/"}, nil, WithLockDir(runDir))
+			if err != nil {
+				t.Errorf("a one-shot run: %v", err)
+			}
+			if exit == 0 {
+				t.Error("a one-shot run reached example.org through the proxy")
+			}
+			owner, err := ownerOf(runDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := dockerOut(t, "ps", "-a", "-q", "--filter", "label="+OwnerLabel+"="+owner); got != "" {
+				t.Errorf("containers left after the run: %s", got)
+			}
+			if got := dockerOut(t, "network", "ls", "-q", "--filter", "label="+OwnerLabel+"="+owner); got != "" {
+				t.Errorf("networks left after the run: %s", got)
+			}
+			if names := lockFiles(t, runDir); len(names) != 0 {
+				t.Errorf("lock files left after the run: %v", names)
+			}
+		})
 	}
 }

@@ -250,8 +250,8 @@ func checkDial(address string, deny []netip.Prefix) error {
 // so the allow list changes without the proxy being made again. It answers
 // GET /healthz for CheckProxy. The sidecar runs it on runc, on an egress
 // network beside the container's internal network, so the container's only
-// route out is this proxy. That wiring comes in a later part, and this
-// package does not start a sidecar yet.
+// route out is this proxy, which egress.go's sidecar runs for each allow
+// container.
 type Proxy struct {
 	rulesPath string
 	logf      func(format string, args ...any)

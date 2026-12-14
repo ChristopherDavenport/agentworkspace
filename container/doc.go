@@ -13,6 +13,7 @@
 // needs Unix. A container's network is none, which has no route out, or
 // allow, which reaches the hosts its configuration names through an egress
 // proxy sidecar. New and Run start an allow container's sidecar and its
-// network before the container, and end them with it; Sweep does not yet
-// clear a sidecar or its network.
+// network before the container, and end them with it. Remove and Sweep clear
+// what a box left (its sidecar, its network and its rules), and Sweep also
+// clears the egress of a box with no container left.
 package container

@@ -991,6 +991,57 @@ func TestCommitRetriesAFailedRepoOnce(t *testing.T) {
 	}
 }
 
+// TestCommitRetryThatCannotFinishLeavesItsReposUncommitted has the commit script
+// exit 4 on its first run, with a failed and b clean, and then the retry of a
+// exit 2, which is a run that did not finish. The return is an error that says
+// the script exited 2 and can be tried again. a is recorded neither failed nor
+// committed and records no pin of its own (the start pin Make set stays), so the
+// next return runs it again. b keeps the clean its first run gave it.
+func TestCommitRetryThatCannotFinishLeavesItsReposUncommitted(t *testing.T) {
+	f, pd, dir, _, mf := packFixture(t)
+	a, b := mf.Repos[0], mf.Repos[1]
+	id := filepath.Base(dir)
+	pinsBefore := slices.Clone(a.Pins)
+	runs := 0
+	pd.answer = func(joined string, _ io.Reader) (int, string, bool) {
+		switch {
+		case isKill(joined):
+			return 0, "", true
+		case isCommit(joined):
+			runs++
+			if runs == 1 {
+				return 4, "failed " + a.Path + ": git could not start a thread\nclean " + b.Path + "\n", true
+			}
+			return 2, "", true
+		case isRefs(a.Path)(joined):
+			return 0, a.StartHead + " refs/heads/main\n", true
+		case isRefs(b.Path)(joined):
+			return 0, b.StartHead + " refs/heads/main\n", true
+		case isBeyond(joined):
+			return 0, "0 refs/heads/main\n", true
+		}
+		return 0, "", false
+	}
+
+	_, err := f.m.Return(context.Background(), id)
+	if err == nil || !strings.Contains(err.Error(), "the commit script exited 2") || !strings.Contains(err.Error(), "the return can be tried again") {
+		t.Fatalf("Return error = %v, want the error for a commit run that did not finish", err)
+	}
+	if runs != 2 {
+		t.Fatalf("commit runs = %d, want 2: the first run and the retry of a", runs)
+	}
+	got, err := ReadManifest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ra := got.Repos[0]; ra.Committed != "" || ra.Err != "" || ra.Retryable || !slices.Equal(ra.Pins, pinsBefore) {
+		t.Errorf("a: committed %q, err %q, retryable %v, pins %v; want none recorded and pins as they were (%v)", ra.Committed, ra.Err, ra.Retryable, ra.Pins, pinsBefore)
+	}
+	if got.Repos[1].Committed != "clean" {
+		t.Errorf("b committed = %q, want clean, the first run's result", got.Repos[1].Committed)
+	}
+}
+
 // TestReturnKeepsOverlaysWhenAPackIsRefusedForGood has a's bundle pass MaxBundle,
 // so a is refused for good with no bundle, and its overlay holds the work. The
 // clone and the overlays stay, and the return is not retryable.

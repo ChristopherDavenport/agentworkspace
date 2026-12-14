@@ -15,6 +15,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/ChristopherDavenport/agentworkspace"
 )
 
 // ErrKillIncomplete is the error for a kill that left processes running after
@@ -678,4 +680,180 @@ func ParseRefs(out []byte) (map[string]string, error) {
 // isOID is whether s is a full object name: exactly 40 lowercase hex digits.
 func isOID(s string) bool {
 	return len(s) == 40 && strings.Trim(s, "0123456789abcdef") == ""
+}
+
+// StatusScript prints a status line for each repository its arguments name, in
+// the order given:
+//
+//	status <head oid or -> <branch or -> <dirty count> <ahead count> <dir>
+//
+// The head is "-" when HEAD does not name a commit, and the branch is "-" when
+// HEAD is detached. The dirty count is the number of lines git status prints,
+// each a changed or untracked path, counted in sh. The ahead count is the
+// commits HEAD has past the repository's start commits. A repository git cannot
+// read prints failed <dir> instead, and the script goes on to the next. The
+// status runs without optional locks, so it never takes the index lock from
+// the agent's own git. Its arguments are StatusArgs. It exits 0 once every
+// repository has a line.
+const StatusScript = hostGit + `set -f
+nl='
+'
+
+# status_repo DIR STARTS: prints the status line of the repository DIR, or
+# returns 1 when git cannot read its status or its ahead count. STARTS is its
+# start commits, space separated.
+status_repo() {
+	r_dir=$1 r_starts=$2
+	r_head=$(g -C "$r_dir" rev-parse -q --verify HEAD 2>/dev/null) || r_head=-
+	r_branch=$(g -C "$r_dir" symbolic-ref -q --short HEAD 2>/dev/null) || r_branch=-
+	r_st=$(g -C "$r_dir" --no-optional-locks status --porcelain=v1) || return 1
+	r_dirty=0
+	r_rest=$r_st
+	while [ -n "$r_rest" ]; do
+		r_dirty=$((r_dirty + 1))
+		case $r_rest in
+		*"$nl"*) r_rest=${r_rest#*"$nl"} ;;
+		*) r_rest= ;;
+		esac
+	done
+	r_ahead=$(g -C "$r_dir" rev-list --count HEAD --not $r_starts) || return 1
+	printf 'status %s %s %s %s %s\n' "$r_head" "$r_branch" "$r_dirty" "$r_ahead" "$r_dir"
+}
+
+count=$1
+shift
+while [ "$count" -gt 0 ]; do
+	s_dir=$1 s_n=$2
+	shift 2
+	s_starts=
+	s_i=0
+	while [ "$s_i" -lt "$s_n" ]; do
+		s_starts="$s_starts $1"
+		shift
+		s_i=$((s_i + 1))
+	done
+	if ! status_repo "$s_dir" "$s_starts"; then
+		printf 'failed %s\n' "$s_dir"
+	fi
+	count=$((count - 1))
+done
+exit 0
+`
+
+// StatusRepo is one repository of a place for StatusScript. Dir is the
+// repository's path in the place. Starts are the commits its ahead count is
+// measured from: its start head and the values of its start refs.
+type StatusRepo struct {
+	Dir    string
+	Starts []string
+}
+
+// StatusArgs are the arguments of StatusScript for repos: the count, then for
+// each repository its directory, the number of its starts and the starts.
+func StatusArgs(repos []StatusRepo) []string {
+	args := []string{strconv.Itoa(len(repos))}
+	for _, r := range repos {
+		args = append(args, r.Dir, strconv.Itoa(len(r.Starts)))
+		args = append(args, r.Starts...)
+	}
+	return args
+}
+
+// ParseStatusOutput reads the lines StatusScript printed. It returns one
+// RepoStatus for each of dirs, in order, with Path set to that dir. A repository
+// with no status line, or with a failed line, keeps zero values and an empty
+// Head. A line that names no dir of dirs is ignored. A line that is neither a
+// status nor a failed line, whose head is not an object name or "-", whose
+// branch is not a name, or whose counts are not non-negative integers, is an
+// error, and so is a repository named twice. The dir of a status line is what
+// follows its fifth space, so a dir may hold spaces.
+func ParseStatusOutput(out []byte, dirs []string) ([]agentworkspace.RepoStatus, error) {
+	rows := make([]agentworkspace.RepoStatus, len(dirs))
+	for i, d := range dirs {
+		rows[i].Path = d
+	}
+	seen := make([]bool, len(dirs))
+	for _, line := range strings.Split(string(out), "\n") {
+		if line == "" {
+			continue
+		}
+		kind, rest, _ := strings.Cut(line, " ")
+		switch kind {
+		case "failed":
+			if rest == "" {
+				return nil, fmt.Errorf("checkout: status output line %q names no directory", line)
+			}
+			if k := slices.Index(dirs, rest); k >= 0 {
+				if seen[k] {
+					return nil, fmt.Errorf("checkout: status output names %s twice", rest)
+				}
+				seen[k] = true
+			}
+		case "status":
+			f := strings.SplitN(rest, " ", 5)
+			if len(f) != 5 || f[4] == "" {
+				return nil, fmt.Errorf("checkout: status output line %q is not a status line", line)
+			}
+			head, branch, dir := f[0], f[1], f[4]
+			if head != "-" && !isOID(head) {
+				return nil, fmt.Errorf("checkout: status output line %q has no object name for its head", line)
+			}
+			if branch != "-" && !validBranch(branch) {
+				return nil, fmt.Errorf("checkout: status output line %q has no branch name", line)
+			}
+			dirty, err := statusCount(f[2])
+			if err != nil {
+				return nil, fmt.Errorf("checkout: status output line %q: %w", line, err)
+			}
+			ahead, err := statusCount(f[3])
+			if err != nil {
+				return nil, fmt.Errorf("checkout: status output line %q: %w", line, err)
+			}
+			k := slices.Index(dirs, dir)
+			if k < 0 {
+				continue
+			}
+			if seen[k] {
+				return nil, fmt.Errorf("checkout: status output names %s twice", dir)
+			}
+			seen[k] = true
+			if head != "-" {
+				rows[k].Head = head
+			}
+			if branch != "-" {
+				rows[k].Branch = branch
+			}
+			rows[k].Dirty, rows[k].Ahead = dirty, ahead
+		default:
+			return nil, fmt.Errorf("checkout: status output line %q is not a status or failed line", line)
+		}
+	}
+	return rows, nil
+}
+
+// statusCount parses a count StatusScript printed: digits only, and a number
+// an int holds.
+func statusCount(s string) (int, error) {
+	if !isDigits(s) {
+		return 0, fmt.Errorf("count %q is not a non-negative integer", s)
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, fmt.Errorf("count %q: %w", s, err)
+	}
+	return n, nil
+}
+
+// validBranch is whether s is a branch name StatusScript may print: non-empty,
+// without a space, a control character or DEL, and not starting with "-".
+func validBranch(s string) bool {
+	if s == "" || s[0] == '-' {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] <= ' ' || s[i] == 0x7f {
+			return false
+		}
+	}
+	return true
 }

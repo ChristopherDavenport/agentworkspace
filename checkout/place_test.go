@@ -2,8 +2,13 @@ package checkout
 
 import (
 	"context"
+	"io"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
+
+	"github.com/ChristopherDavenport/agentworkspace"
 )
 
 // TestDockerDiscardsListsTheOutsideUpper makes a place over a folder of two
@@ -58,5 +63,39 @@ func TestDockerDiscardsOfAPlaceWithNoOutsideOverlay(t *testing.T) {
 	}
 	if dl.Total != 0 || len(dl.Items) != 0 || dl.Bytes != 0 {
 		t.Errorf("Discards = %+v, want nothing", dl)
+	}
+}
+
+// TestDockerStatusReadsEachRepository has the place's status script answer for
+// a and b: a's line gives its head, branch, dirty count and ahead count, and b
+// has failed. Status names each repository relative to the Location, asks the
+// script for a's start head, and gives b zero values.
+func TestDockerStatusReadsEachRepository(t *testing.T) {
+	f, pd, dir, _, mf := packFixture(t)
+	a, b := mf.Repos[0], mf.Repos[1]
+	id := filepath.Base(dir)
+	oid := strings.Repeat("2", 40)
+	var call string
+	pd.answer = func(joined string, _ io.Reader) (int, string, bool) {
+		if strings.Contains(joined, StatusScript) {
+			call = joined
+			return 0, "status " + oid + " main 2 1 " + a.Path + "\nfailed " + b.Path + "\n", true
+		}
+		return 0, "", false
+	}
+
+	st, err := f.m.Status(context.Background(), id)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	want := []agentworkspace.RepoStatus{
+		{Path: "a", Head: oid, Branch: "main", Dirty: 2, Ahead: 1},
+		{Path: "b"},
+	}
+	if !slices.Equal(st.Repos, want) {
+		t.Errorf("Status repos = %+v, want %+v", st.Repos, want)
+	}
+	if !strings.Contains(call, " "+a.Path+" 1 "+a.StartHead) || !strings.Contains(call, " "+b.Path+" 1 "+b.StartHead) {
+		t.Errorf("the status script's arguments do not carry each repository's start: %s", call)
 	}
 }

@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/ChristopherDavenport/agentworkspace"
 )
 
 // scriptEnv is the environment a script runs in under test: PATH, and a HOME
@@ -714,5 +716,87 @@ func TestBundleInput(t *testing.T) {
 	got := string(BundleInput([]string{"refs/heads/a", "refs/heads/b"}, []string{"x", "x", "y"}))
 	if want := "refs/heads/a\nrefs/heads/b\n^x\n^y\n"; got != want {
 		t.Fatalf("BundleInput = %q, want %q", got, want)
+	}
+}
+
+// TestStatusScriptCountsAheadAndDirty runs StatusScript with sh over a repository
+// that has one commit past its start and one untracked file, and over a
+// directory that is not a repository. The first reads its head, branch, one
+// dirty path and one ahead commit; the second prints failed and nothing else.
+func TestStatusScriptCountsAheadAndDirty(t *testing.T) {
+	g := testGit(t)
+	repo := filepath.Join(t.TempDir(), "repo")
+	newRepo(t, g, repo)
+	start := headSHA(t, g, repo)
+	commit(t, g, repo, "more", "y")
+	writeFile(t, filepath.Join(repo, "untracked.txt"), "z\n")
+	missing := filepath.Join(t.TempDir(), "missing")
+
+	args := StatusArgs([]StatusRepo{{Dir: repo, Starts: []string{start}}, {Dir: missing}})
+	out, status := runSh(t, scriptEnv(t), nil, StatusScript, args...)
+	if status != 0 {
+		t.Fatalf("StatusScript exit %d, output %q", status, out)
+	}
+	got, err := ParseStatusOutput(out, []string{repo, missing})
+	if err != nil {
+		t.Fatalf("%v (output %q)", err, out)
+	}
+	want := []agentworkspace.RepoStatus{
+		{Path: repo, Head: headSHA(t, g, repo), Branch: "main", Dirty: 1, Ahead: 1},
+		{Path: missing},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("status = %+v, want %+v (output %q)", got, want, out)
+	}
+}
+
+func TestStatusArgsCarriesEachRepoAndItsStarts(t *testing.T) {
+	args := StatusArgs([]StatusRepo{{Dir: "/w/a b", Starts: []string{"x", "y"}}, {Dir: "/w/c"}})
+	want := []string{"2", "/w/a b", "2", "x", "y", "/w/c", "0"}
+	if !slices.Equal(args, want) {
+		t.Fatalf("args = %q, want %q", args, want)
+	}
+}
+
+func TestParseStatusOutput(t *testing.T) {
+	oid := strings.Repeat("a", 40)
+	dirs := []string{"/w/a b", "/w/c", "/w/d"}
+	out := "status " + oid + " main 2 1 /w/a b\nstatus - - 0 0 /w/c\nfailed /w/d\nstatus " + oid + " main 0 0 /elsewhere\n"
+	got, err := ParseStatusOutput([]byte(out), dirs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []agentworkspace.RepoStatus{
+		{Path: "/w/a b", Head: oid, Branch: "main", Dirty: 2, Ahead: 1},
+		{Path: "/w/c"},
+		{Path: "/w/d"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("status = %+v, want %+v; a line for a dir not asked for is ignored", got, want)
+	}
+	if got, err := ParseStatusOutput(nil, []string{"/w/x"}); err != nil || got[0] != (agentworkspace.RepoStatus{Path: "/w/x"}) {
+		t.Fatalf("no output = %+v, %v; want the repository with zero values", got, err)
+	}
+
+	bad := []struct{ name, out string }{
+		{"a head that is not an object name", "status " + strings.Repeat("A", 40) + " main 0 0 /w/a\n"},
+		{"a short head", "status abc main 0 0 /w/a\n"},
+		{"a branch that starts with a dash", "status " + oid + " -x 0 0 /w/a\n"},
+		{"a negative dirty count", "status " + oid + " main -1 0 /w/a\n"},
+		{"a signed ahead count", "status " + oid + " main 0 +1 /w/a\n"},
+		{"a count that is not a number", "status " + oid + " main 1 x /w/a\n"},
+		{"a count too large for an int", "status " + oid + " main 99999999999999999999999 0 /w/a\n"},
+		{"no dir", "status " + oid + " main 0 0 \n"},
+		{"too few fields", "status " + oid + " main 0 0\n"},
+		{"a failed line with no dir", "failed\n"},
+		{"a dir named twice", "failed /w/a\nfailed /w/a\n"},
+		{"an unknown line", "moved /w/a\n"},
+	}
+	for _, tt := range bad {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := ParseStatusOutput([]byte(tt.out), []string{"/w/a"}); err == nil {
+				t.Fatalf("output %q was accepted", tt.out)
+			}
+		})
 	}
 }

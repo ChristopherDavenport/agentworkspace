@@ -212,8 +212,11 @@ is noted, and the abandon goes on.
 
 1. **Step A** (one `ExecStream` script, timed out, output capped): SIGSTOP
    every process except PID 1, the recorded sleep and itself, then SIGKILL,
-   waiting 0.1 s for the kill to land, rescanning until clean (zombies
-   ignored), at most 100 passes. Then, per
+   waiting 0.1 s for the kill to land, rescanning until two clean passes in a
+   row, each begun by its own freeze. A pass that finds only zombies is clean
+   too, but the script exits on one only after 20 such passes have gone (a
+   zombie cannot write), so a zombie holds it for at most 20 passes unless it
+   is reaped first; at most 100 passes. Then, per
    repository, with `-c core.hooksPath=/dev/null -c core.fsmonitor=false
    -c commit.gpgsign=false`: compare the main worktree with HEAD's tree, and
    with its start tree while HEAD is still the start head; compare each added
@@ -222,7 +225,12 @@ is noted, and the abandon goes on.
    index and commit what is left with the repository's identity or
    `agentworkspace`, so an agent's commit undone in the files is committed as
    the undo. A detached worktree's HEAD gets a temporary ref
-   (`refs/workspace-detached/<n>`) so step B bundles it.
+   (`refs/workspace-detached/<n>`) so step B bundles it. A repository whose
+   line says it failed is tried once more, alone, in a second run of the script;
+   only that second failure is recorded, and its error is the one the return
+   reports. If that run does not finish (another exit status, or cut output),
+   its repositories stay uncommitted and the next return commits them; the first
+   run's results for the other repositories are kept.
    If the kill cannot finish (pids limit full, 100 passes), cannot start, or
    does not exit 0, `Rerun` is recorded in the manifest, the container is closed
    (removed, with its egress sidecar), and the pack reruns in one-shot containers

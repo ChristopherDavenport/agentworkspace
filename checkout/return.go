@@ -201,39 +201,93 @@ func (m *DockerMaker) commit(ctx context.Context, ex placeExec, dir string, mf *
 	if len(repos) == 0 {
 		return nil
 	}
+	out, exit, err := m.runCommit(ctx, ex, repos)
+	if err != nil {
+		return err
+	}
+	// Each repository's state comes from its own line. A repository whose line
+	// is missing or does not parse keeps its clone, since the exit status alone
+	// does not say what was committed.
+	states := commitStates(out, commitDirs(repos))
+	// The script exits 4 when a repository failed, and a failure can be a
+	// transient one (git could not start a thread under a full pids limit), so
+	// each repository whose own line said failed gets one more run. Only its
+	// second failure is recorded. A repository with no line is not retried.
+	var again []int
+	if exit == 4 {
+		for k, s := range states {
+			if strings.HasPrefix(s, "failed") && s != unparsedCommit {
+				again = append(again, k)
+			}
+		}
+	}
+	// The repositories this run settled are recorded now. The retried ones wait
+	// for their second run, so a run that cannot finish leaves them uncommitted,
+	// and the next return runs them again.
+	if err := recordCommits(dir, mf, idx, states, lostPaths(out), again); err != nil {
+		return err
+	}
+	if len(again) == 0 {
+		return nil
+	}
+	retry := make([]CommitRepo, len(again))
+	retryIdx := make([]int, len(again))
+	for j, k := range again {
+		retry[j] = repos[k]
+		retryIdx[j] = idx[k]
+	}
+	out2, _, err := m.runCommit(ctx, ex, retry)
+	if err != nil {
+		return err
+	}
+	return recordCommits(dir, mf, retryIdx, commitStates(out2, commitDirs(retry)), lostPaths(out2), nil)
+}
+
+// runCommit runs CommitScript over repos under commitTimeout, and returns its
+// output and exit status. The script exits 0 when every repository was handled
+// and 4 when one failed. Any other status means it did not run to its end, and a
+// cut output lists some repositories' lines past the cut, so either is an error
+// and nothing it printed is recorded: the next return runs the commit again.
+func (m *DockerMaker) runCommit(ctx context.Context, ex placeExec, repos []CommitRepo) ([]byte, int, error) {
 	cctx, cancel := context.WithTimeout(ctx, commitTimeout)
 	defer cancel()
 	argv := append([]string{"/bin/sh", "-c", CommitScript, "sh"}, CommitArgs(repos)...)
 	out, _, exit, err := ex.Exec(cctx, argv, nil, "", nil)
 	if terr := timedOut(ctx, cctx, "the commit of the place's work", commitTimeout); terr != nil {
-		return terr
+		return nil, 0, terr
 	}
 	if err != nil {
-		return fmt.Errorf("checkout: commit the place's work: %w", err)
+		return nil, 0, fmt.Errorf("checkout: commit the place's work: %w", err)
 	}
-	// Each repository's state comes from its own line. A repository whose line
-	// is missing or does not parse keeps its clone, since the exit status alone
-	// does not say what was committed.
+	if exit != 0 && exit != 4 {
+		return nil, 0, fmt.Errorf("checkout: the commit script exited %d: the return can be tried again", exit)
+	}
+	if outputCut(out) {
+		return nil, 0, fmt.Errorf("checkout: the commit script's output: %w; the return can be tried again", errOutputCut)
+	}
+	return out, exit, nil
+}
+
+// commitDirs is the directory of each repository, in order.
+func commitDirs(repos []CommitRepo) []string {
 	dirs := make([]string, len(repos))
 	for k, r := range repos {
 		dirs[k] = r.Dir
 	}
-	// The script exits 0 when every repository was handled and 4 when one
-	// failed. Any other status means it did not run to its end, so nothing it
-	// printed is recorded, and the next return runs the commit again.
-	if exit != 0 && exit != 4 {
-		return fmt.Errorf("checkout: the commit script exited %d: the return can be tried again", exit)
-	}
-	// A cut output lists some repositories' lines past the cut, so nothing it
-	// printed is recorded, as for a script that did not finish.
-	if outputCut(out) {
-		return fmt.Errorf("checkout: the commit script's output: %w; the return can be tried again", errOutputCut)
-	}
-	if err := recordLost(dir, mf, lostPaths(out)); err != nil {
+	return dirs
+}
+
+// recordCommits records the lost worktrees of a commit run's output and the
+// Committed state of each repository idx names, from states in idx's order. The
+// positions in skip are left out: their state is not recorded yet.
+func recordCommits(dir string, mf *Manifest, idx []int, states []string, lost []string, skip []int) error {
+	if err := recordLost(dir, mf, lost); err != nil {
 		return err
 	}
-	states := commitStates(out, dirs)
 	for k, i := range idx {
+		if slices.Contains(skip, k) {
+			continue
+		}
 		state := states[k]
 		if err := recordRepo(dir, mf, i, func(r *ManifestRepo) { r.Committed = state }); err != nil {
 			return err

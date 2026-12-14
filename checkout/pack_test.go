@@ -612,9 +612,18 @@ func fakeProcs(t *testing.T, procs map[string]string, threads map[string]int) st
 // fakeKill is a kill command for a fake process table: it logs each call's
 // signal and pid to $LOG, and under -KILL removes the pid's entry from the
 // table, whose path is formatted in, except for the pid $STUCK names, which it
-// never removes.
+// never removes. Under -CONT it counts the calls in $LOG.conts and runs $HOOK,
+// when one is set, with the count as its first argument: each pass's continue of
+// the sleep process is one call, so a hook sees the pass it runs in.
 const fakeKill = `#!/bin/sh
 echo "$1 $2" >> "$LOG"
+if [ "$1" = -CONT ] && [ -n "$HOOK" ]; then
+	n=0
+	if [ -f "$LOG.conts" ]; then read n < "$LOG.conts"; fi
+	n=$((n + 1))
+	echo "$n" > "$LOG.conts"
+	sh -c "$HOOK" hook "$n"
+fi
 if [ "$1" = -KILL ] && [ "$2" != "$STUCK" ]; then
 	rm -rf "%s/$2"
 fi
@@ -638,6 +647,9 @@ type killSetup struct {
 	stuck      string
 	path       string
 	unreadable []string
+	// hook is shell run on each continue of the sleep process, with the count
+	// of those continues as $1 and the proc root as $PROC (see fakeKill).
+	hook string
 }
 
 // runKill is killRun over the table s describes.
@@ -659,6 +671,8 @@ func runKill(t *testing.T, s killSetup) (out []byte, status int, proc, logFile s
 		"PATH=" + s.path,
 		"LOG=" + logFile,
 		"STUCK=" + s.stuck,
+		"PROC=" + proc,
+		"HOOK=" + s.hook,
 	}
 	// The delay is 0: no pass waits for a kill to land. KillArgs' own delay is
 	// checked by TestKillArgsCarriesTheProcRootAndTheKillCommand.
@@ -863,6 +877,161 @@ func TestKillDoesNotCountAZombieLeaderWithTwoTasksAsGone(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(proc, "80")); err == nil {
 		t.Error("the zombie leader with two tasks was counted gone and left running")
+	}
+}
+
+// continues is how many passes KillScript made: each pass sends the sleep process
+// one SIGCONT, and the fake kill logged them.
+func continues(t *testing.T, logFile string) int {
+	t.Helper()
+	return strings.Count(string(mustRead(t, logFile)), "-CONT 50\n")
+}
+
+// TestKillWaitsForAZombieToBeReaped: a zombie is still in the table for the
+// first two passes, so the script makes those passes with the delay between
+// them, and exits 0 on the pass where the entry is gone. The hook reaps it on
+// the third pass's continue, before that pass scans. A zombie is never signalled.
+// The two zombie passes are clean too, so the reaped pass is the third clean one
+// in a row, and the script exits on it.
+func TestKillWaitsForAZombieToBeReaped(t *testing.T) {
+	out, status, proc, logFile := runKill(t, killSetup{
+		procs: map[string]string{
+			"1":  "1 (init) S 0 1 1",
+			"50": "50 (sleep) S 1 1 1",
+			"61": "61 (gone) Z 1 1 1",
+		},
+		hook: `if [ "$1" -eq 3 ]; then rm -rf "$PROC/61"; fi`,
+	})
+	if status != 0 {
+		t.Fatalf("exit %d, want 0; output %q", status, out)
+	}
+	if n := continues(t, logFile); n != 3 {
+		t.Fatalf("passes = %d, want 3: two while the zombie was there, then the reaped pass, the third clean one", n)
+	}
+	if _, err := os.Stat(filepath.Join(proc, "61")); err == nil {
+		t.Error("the reaped zombie is still in the table")
+	}
+	if signalled := signalsOf(t, logFile); len(signalled["61"]) != 0 {
+		t.Errorf("zombie 61 was signalled: %v", signalled["61"])
+	}
+}
+
+// TestKillGivesUpOnAZombieAfterTwentyPasses: a zombie that is never reaped holds
+// the script for 20 passes past its first scan, then the script exits 0 anyway,
+// since a zombie cannot write. The 21st pass is the one that exits.
+func TestKillGivesUpOnAZombieAfterTwentyPasses(t *testing.T) {
+	out, status, proc, logFile := runKill(t, killSetup{
+		procs: map[string]string{
+			"1":  "1 (init) S 0 1 1",
+			"50": "50 (sleep) S 1 1 1",
+			"61": "61 (gone) Z 1 1 1",
+		},
+	})
+	if status != 0 {
+		t.Fatalf("exit %d, want 0; output %q", status, out)
+	}
+	if n := continues(t, logFile); n != 21 {
+		t.Fatalf("passes = %d, want 21: the first scan and 20 more", n)
+	}
+	if _, err := os.Stat(filepath.Join(proc, "61")); err != nil {
+		t.Errorf("the zombie was removed by the script: %v", err)
+	}
+	if signalled := signalsOf(t, logFile); len(signalled["61"]) != 0 {
+		t.Errorf("zombie 61 was signalled: %v", signalled["61"])
+	}
+}
+
+// TestKillTakesTwoCleanPassesAfterTheZombieCap: once 20 zombie passes have gone,
+// a zombie no longer holds the script, but two clean passes in a row still come
+// first. A live process that appears on a pass restarts the count. The row where
+// it appears on the pass right after the cap is the one that matters: the zombie
+// pass after that has zpasses at 20 but only one clean pass, so the script must
+// not exit there. It exits on the next pass, the second clean one.
+func TestKillTakesTwoCleanPassesAfterTheZombieCap(t *testing.T) {
+	cases := []struct {
+		name   string
+		appear int // the pass whose continue makes the live process appear
+		passes int // the passes the script makes
+	}{
+		{name: "a live process on the pass after the zombie cap", appear: 21, passes: 23},
+		{name: "a live process on the pass that reaches the cap", appear: 20, passes: 22},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hook := fmt.Sprintf(`if [ "$1" -eq %d ]; then mkdir -p "$PROC/70/task/1" && printf '%%s\n' '70 (late) S 1 1 1' > "$PROC/70/stat"; fi`, tc.appear)
+			out, status, proc, logFile := runKill(t, killSetup{
+				procs: map[string]string{
+					"1":  "1 (init) S 0 1 1",
+					"50": "50 (sleep) S 1 1 1",
+					"61": "61 (gone) Z 1 1 1",
+				},
+				hook: hook,
+			})
+			if status != 0 {
+				t.Fatalf("exit %d, want 0; output %q", status, out)
+			}
+			if n := continues(t, logFile); n != tc.passes {
+				t.Fatalf("passes = %d, want %d", n, tc.passes)
+			}
+			signalled := signalsOf(t, logFile)
+			if !signalled["70"]["-STOP"] || !signalled["70"]["-KILL"] {
+				t.Errorf("pid 70 got %v, want SIGSTOP then SIGKILL", signalled["70"])
+			}
+			if _, err := os.Stat(filepath.Join(proc, "70")); err == nil {
+				t.Error("pid 70 survived the kill")
+			}
+			if len(signalled["61"]) != 0 {
+				t.Errorf("zombie 61 was signalled: %v", signalled["61"])
+			}
+		})
+	}
+}
+
+// TestKillNeedsTwoCleanPasses: an empty table is clean, but the script takes two
+// clean passes, each begun by its own freeze of the place, before it exits 0.
+func TestKillNeedsTwoCleanPasses(t *testing.T) {
+	out, status, _, logFile := runKill(t, killSetup{
+		procs: map[string]string{
+			"1":  "1 (init) S 0 1 1",
+			"50": "50 (sleep) S 1 1 1",
+		},
+	})
+	if status != 0 {
+		t.Fatalf("exit %d, want 0; output %q", status, out)
+	}
+	want := []string{"-STOP -1", "-CONT 50", "-STOP -1", "-CONT 50"}
+	got := strings.Split(strings.TrimSpace(string(mustRead(t, logFile))), "\n")
+	if !slices.Equal(got, want) {
+		t.Fatalf("signals = %q, want %q", got, want)
+	}
+}
+
+// TestKillFindsAProcessThatAppearsOnTheSecondScan: a process that is not in the
+// table when the first scan runs, but is when the second one does (it appears
+// after the second pass's freeze, as a fork can), is found by the second pass and
+// killed. The script then takes two more clean passes, so it exits 0 with the
+// process gone.
+func TestKillFindsAProcessThatAppearsOnTheSecondScan(t *testing.T) {
+	out, status, proc, logFile := runKill(t, killSetup{
+		procs: map[string]string{
+			"1":  "1 (init) S 0 1 1",
+			"50": "50 (sleep) S 1 1 1",
+		},
+		hook: `if [ "$1" -eq 2 ]; then mkdir -p "$PROC/90/task/1" && printf '%s\n' '90 (late) S 1 1 1' > "$PROC/90/stat"; fi`,
+	})
+	if status != 0 {
+		t.Fatalf("exit %d, want 0; output %q", status, out)
+	}
+	signalled := signalsOf(t, logFile)
+	if !signalled["90"]["-STOP"] || !signalled["90"]["-KILL"] {
+		t.Errorf("pid 90 got %v, want SIGSTOP then SIGKILL", signalled["90"])
+	}
+	if _, err := os.Stat(filepath.Join(proc, "90")); err == nil {
+		t.Error("pid 90 survived the kill")
+	}
+	// Pass 1 clean, pass 2 finds and kills 90, passes 3 and 4 clean.
+	if n := continues(t, logFile); n != 4 {
+		t.Fatalf("passes = %d, want 4", n)
 	}
 }
 

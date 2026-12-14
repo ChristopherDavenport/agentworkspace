@@ -3,7 +3,6 @@ package checkout
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -65,12 +64,6 @@ func TestCapDiffCutsAtTheCapWithAMarker(t *testing.T) {
 // fit the total, and the other six are counted.
 func TestFetchDiffsCapEachDiffAndTheTotal(t *testing.T) {
 	const files = 10
-	dir := t.TempDir()
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer root.Close()
 	head := map[string][]byte{}
 	var brought []fetch.Brought
 	for i := range files {
@@ -81,15 +74,14 @@ func TestFetchDiffsCapEachDiffAndTheTotal(t *testing.T) {
 			fmt.Fprintf(&cur, "new %d %04d\n", i, j)
 		}
 		head[name] = []byte(old.String())
-		writeFile(t, filepath.Join(dir, name), cur.String())
-		brought = append(brought, fetch.Brought{Path: name, How: "whole"})
+		brought = append(brought, fetch.Brought{Path: name, How: "whole", Data: []byte(cur.String())})
 	}
 	headOf := func(rel string) ([]byte, bool, error) {
 		b, ok := head[rel]
 		return b, ok, nil
 	}
 
-	got := fetchDiffs(root, headOf, "a", brought)
+	got := fetchDiffs(headOf, "a", brought)
 	const shown = 4
 	if len(got) != shown+1 {
 		t.Fatalf("got %d entries, want %d shown and the count line", len(got), shown)

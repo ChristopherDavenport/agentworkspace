@@ -5,7 +5,9 @@ package checkout
 // its parts. The design is docs/checkout.md, Fetch.
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
@@ -23,6 +25,11 @@ import (
 // fetchPrepared is called with each fetch once it is prepared, before its
 // commands run. A test sets it to see what the preparation found.
 var fetchPrepared = func(*fetch.Prepared) {}
+
+// broughtHook is called with a repository's clone once a fetch has brought its
+// files back, before their diffs are made. A test sets it to change the clone in
+// that window, such as replacing a brought file with a FIFO.
+var broughtHook = func(clone string) {}
 
 // ecosystemNamed is the ecosystem of the maker's config with the name, or nil.
 func (m *DockerMaker) ecosystemNamed(name string) ecosystem.Ecosystem {
@@ -205,12 +212,19 @@ func (mf Manifest) imagePATH() string {
 	return mf.ImagePath
 }
 
-// imagePATH reads the PATH the image sets from the image's environment, which
-// ImageEnv reads without pulling it, and returns fixedPATH when it sets none.
-func imagePATH(ctx context.Context, d container.Docker, image string) (string, error) {
-	env, err := container.ImageEnv(ctx, d, image)
+// imagePATH reads the PATH the image sets from the image's environment, named by
+// its content id, and returns fixedPATH when it sets none. Only PATH is read: every
+// other entry is ignored, so an image is never refused for another name (and
+// container.ImageEnv, which refuses an entry that is not NAME=value, is not used).
+// Docker's image inspect does not pull the image.
+func imagePATH(ctx context.Context, d container.Docker, imageID string) (string, error) {
+	out, err := runDocker(ctx, d, nil, "image", "inspect", "--format", "{{json .Config.Env}}", imageID)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("the environment: %w", err)
+	}
+	var env []string
+	if err := json.Unmarshal(bytes.TrimSpace(out), &env); err != nil {
+		return "", fmt.Errorf("the environment is not a list of strings: %w", err)
 	}
 	for _, e := range env {
 		if v, ok := strings.CutPrefix(e, "PATH="); ok && v != "" {
@@ -218,6 +232,16 @@ func imagePATH(ctx context.Context, d container.Docker, image string) (string, e
 		}
 	}
 	return fixedPATH, nil
+}
+
+// envNamesPATH is whether env, a list of NAME=value entries, sets PATH.
+func envNamesPATH(env []string) bool {
+	for _, kv := range env {
+		if name, _, _ := strings.Cut(kv, "="); name == "PATH" {
+			return true
+		}
+	}
+	return false
 }
 
 // The caps on a fetch's diffs: each at most diffCap bytes, and those of a fetch
@@ -229,15 +253,17 @@ const (
 )
 
 // fetchDiffs returns the diffs of the files a fetch brought, in the order it
-// brought them. Each is the file's content in root, the clone, after the
-// bring-back, against its content at the start head, and its path is relative to
-// the location: rp is the repository's path relative to the location. A file
-// whose content is unchanged from the start head has none. Past diffTotal, the
-// diffs not shown are counted by a last entry with an empty path.
-func fetchDiffs(root *os.Root, head fetch.Head, rp string, brought []fetch.Brought) []agentworkspace.FileDiff {
+// brought them. Each is the content the bring-back wrote (Brought.Data) against
+// the file's content at the start head, and its path is relative to the location:
+// rp is the repository's path relative to the location. The clone is not read
+// again: a place may be writing it while this runs, so a file it replaced with a
+// FIFO or a link would block or show another file. A file whose content is
+// unchanged from the start head has none. Past diffTotal, the diffs not shown
+// are counted by a last entry with an empty path.
+func fetchDiffs(head fetch.Head, rp string, brought []fetch.Brought) []agentworkspace.FileDiff {
 	var diffs []agentworkspace.FileDiff
 	for _, b := range brought {
-		text := headDiff(root, head, b.Path)
+		text := headDiff(head, b.Path, b.Data)
 		if text == "" {
 			continue
 		}
@@ -258,15 +284,11 @@ func fetchDiffs(root *os.Root, head fetch.Head, rp string, brought []fetch.Broug
 	return out
 }
 
-// headDiff is the unified diff of the file rel of root against its content at
-// head, "" when the two are the same. A file it cannot read, or whose start
-// content it cannot read, gives a diff that says so, so a fetch's result is never
-// missing a file it brought without a word.
-func headDiff(root *os.Root, head fetch.Head, rel string) string {
-	cur, err := root.ReadFile(rel)
-	if err != nil {
-		return "[diff not shown: " + err.Error() + "]"
-	}
+// headDiff is the unified diff of cur, the content a bring-back wrote at rel,
+// against rel's content at head, "" when the two are the same. A start content
+// it cannot read gives a diff that says so, so a fetch's result is never missing
+// a file it brought without a word.
+func headDiff(head fetch.Head, rel string, cur []byte) string {
 	old, ok, err := head(rel)
 	if err != nil {
 		return "[diff not shown: " + err.Error() + "]"
@@ -388,7 +410,8 @@ func (m *DockerMaker) fetchInto(ctx context.Context, id string, lp *livePlace, m
 	for _, b := range out.Brought {
 		res.Files = append(res.Files, filepath.Join(rp, filepath.FromSlash(b.Path)))
 	}
-	res.Diffs = fetchDiffs(root, fetchHead(ctx, m.o.Git, repo), rp, out.Brought)
+	broughtHook(repo.Clone)
+	res.Diffs = fetchDiffs(fetchHead(ctx, m.o.Git, repo), rp, out.Brought)
 
 	steps := eco.AfterFetch()
 	if len(steps) == 0 {
@@ -399,9 +422,12 @@ func (m *DockerMaker) fetchInto(ctx context.Context, id string, lp *livePlace, m
 		res.Failed = "after-fetch: " + err.Error()
 		return res, nil
 	}
-	// The steps run with the image's PATH, recorded at Make, which is where the
-	// image's tools are; the fixed PATH misses e.g. /usr/local/cargo/bin.
-	env = append([]string{"PATH=" + mf.imagePATH()}, env...)
+	// The steps run with the PATH DockerOptions.Env sets, which the place's
+	// container already runs with, else with the image's PATH recorded at Make,
+	// where the image's tools are; the fixed PATH misses e.g. /usr/local/cargo/bin.
+	if !envNamesPATH(m.o.Env) {
+		env = append([]string{"PATH=" + mf.imagePATH()}, env...)
+	}
 	for _, cmd := range steps {
 		if len(cmd) == 0 {
 			res.Failed = "after-fetch: an empty command"

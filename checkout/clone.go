@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -764,8 +765,25 @@ func copyFile(src, dst string, perm fs.FileMode) error {
 // whose stat data lets add -A skip the files that did not change; one read from
 // HEAD has none, and add -A would hash every file in the tree. Where the copy
 // cannot serve (no index yet, or a split index whose shared part lives beside
-// the original), it starts from HEAD.
+// the original), it starts from HEAD. TreeOf is TreeOfWith with no gitlinks.
 func TreeOf(ctx context.Context, g *Git, dir string) (string, error) {
+	return TreeOfWith(ctx, g, dir, nil)
+}
+
+// TreeOfWith is TreeOf with gitlinks: each path of gitlinks, relative to dir,
+// is set in the temporary index to a gitlink (mode 160000) at the commit it
+// names, after add -A and before write-tree. A place mounts a nested
+// repository's own clone at its path, so the superproject's add -A in the place
+// sees a gitlink at that clone's HEAD, not at the commit the superproject
+// records. Passing the nested clone's start head gives the tree the place's
+// idle state has. A path that is not a local, clean path other than "." is
+// refused. With nil gitlinks, TreeOfWith is TreeOf.
+func TreeOfWith(ctx context.Context, g *Git, dir string, gitlinks map[string]string) (string, error) {
+	for _, path := range slices.Sorted(maps.Keys(gitlinks)) {
+		if path == "." || !filepath.IsLocal(path) || filepath.Clean(path) != path {
+			return "", fmt.Errorf("checkout: gitlink %q is not a local, clean path in the tree", path)
+		}
+	}
 	tmp, err := os.MkdirTemp("", "checkout-index-")
 	if err != nil {
 		return "", err
@@ -777,7 +795,7 @@ func TreeOf(ctx context.Context, g *Git, dir string) (string, error) {
 		if copyFile(own, index, 0o600) == nil {
 			if !flagged(ctx, g, dir, env) {
 				if _, err := gitTextWith(ctx, g, dir, env, "add", "-A"); err == nil {
-					return gitTextWith(ctx, g, dir, env, "write-tree")
+					return writeTreeWith(ctx, g, dir, env, gitlinks)
 				}
 			}
 			os.Remove(index)
@@ -788,6 +806,18 @@ func TreeOf(ctx context.Context, g *Git, dir string) (string, error) {
 	}
 	if _, err := gitTextWith(ctx, g, dir, env, "add", "-A"); err != nil {
 		return "", err
+	}
+	return writeTreeWith(ctx, g, dir, env, gitlinks)
+}
+
+// writeTreeWith sets each gitlink in the index env names, in path order, and
+// writes the index as a tree. A gitlink is set with update-index --cacheinfo
+// at mode 160000, which needs no object for the commit it names.
+func writeTreeWith(ctx context.Context, g *Git, dir string, env []string, gitlinks map[string]string) (string, error) {
+	for _, path := range slices.Sorted(maps.Keys(gitlinks)) {
+		if _, err := gitTextWith(ctx, g, dir, env, "update-index", "--add", "--cacheinfo", "160000", gitlinks[path], path); err != nil {
+			return "", err
+		}
 	}
 	return gitTextWith(ctx, g, dir, env, "write-tree")
 }

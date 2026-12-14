@@ -362,6 +362,13 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		works[i].entries, works[i].infos = entries, infos
 	}
 
+	// Step 5a: the start trees, now that every clone exists. A nested clone is
+	// mounted at its path in its superproject's clone, so the superproject's
+	// add -A in the place sees the nested clone's HEAD.
+	if err = m.refreshStartTrees(ctx, dir, location, tree.Repos, works, rcs); err != nil {
+		return agentworkspace.Made{}, err
+	}
+
 	// Step 6: the overlays and the mounts. The Location's overlay comes first,
 	// when the Location is not itself a repository; then each clonable
 	// repository's ignored directories and small files, in walk order.
@@ -623,6 +630,61 @@ type repoWork struct {
 	clone   string        // the clone's directory
 	entries []string      // its ignored entries in path order; a directory ends in "/"
 	infos   []fs.FileInfo // each entry's Lstat, parallel to entries
+}
+
+// refreshStartTrees recomputes the start tree of each clone that holds nested
+// clones, with TreeOfWith and each nested clone's start head at its path, and
+// stores it in rcs and in the manifest. The gitlink a place shows at a nested
+// clone is that clone's HEAD, which may be ahead of the commit the superproject
+// records. Only a path the clone's index holds as a gitlink is passed: add -A
+// leaves an ignored nested repository out, and so must the tree. A nested
+// clone inside another clonable repository is found by its own superproject,
+// the nearest one, since the outer index holds no gitlink for it.
+func (m *DockerMaker) refreshStartTrees(ctx context.Context, dir, location string, repos []agentworkspace.Repo, works []repoWork, rcs []ManifestRepo) error {
+	for i, r := range repos {
+		if r.Unclonable != "" {
+			continue
+		}
+		abs := filepath.Join(location, r.Path)
+		links := map[string]string{}
+		for j, o := range repos {
+			inner := filepath.Join(location, o.Path)
+			if o.Unclonable != "" || inner == abs || !contains(abs, inner) {
+				continue
+			}
+			rel, err := filepath.Rel(abs, inner)
+			if err != nil {
+				return err
+			}
+			rel = filepath.ToSlash(rel)
+			listed, err := m.o.Git.Run(ctx, works[i].clone, "ls-files", "-s", "--", rel)
+			if err != nil {
+				return err
+			}
+			if !strings.HasPrefix(string(listed), "160000 ") {
+				continue
+			}
+			links[rel] = rcs[j].StartHead
+		}
+		if len(links) == 0 {
+			continue
+		}
+		tree, err := TreeOfWith(ctx, m.o.Git, works[i].clone, links)
+		if err != nil {
+			return err
+		}
+		rcs[i].StartTree = tree
+		if err := UpdateManifest(dir, func(mf *Manifest) {
+			for k := range mf.Repos {
+				if mf.Repos[k].Clone == works[i].clone {
+					mf.Repos[k].StartTree = tree
+				}
+			}
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // recordVolume records in dir's manifest the overlay volume, mounted at target.

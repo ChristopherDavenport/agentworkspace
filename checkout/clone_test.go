@@ -645,6 +645,86 @@ func TestAnAheadSubmoduleCloneHasTheStartTree(t *testing.T) {
 	}
 }
 
+// TestTreeOfWithSeesANestedClonesHead checks the start tree of a superproject
+// whose submodule's checkout is one commit ahead of the commit the superproject
+// records. A place mounts the submodule's own clone at its path, so the
+// superproject's add -A there sees the gitlink at that clone's HEAD. Before the
+// mount, plain TreeOf gives the recorded commit and so differs from the place;
+// TreeOfWith with the clone's start head gives the place's tree, which is what
+// add -A and write-tree give once the clone is mounted.
+func TestTreeOfWithSeesANestedClonesHead(t *testing.T) {
+	g := isolatedGit(t)
+	ctx := context.Background()
+	root := t.TempDir()
+	sub := filepath.Join(root, "lib")
+	newRepo(t, g, sub)
+	repo := filepath.Join(root, "app")
+	newRepo(t, g, repo)
+	gitRun(t, g, repo, "-c", "protocol.file.allow=always", "submodule", "add", sub, "lib")
+	gitRun(t, g, repo, "commit", "--quiet", "-m", "add lib")
+	// The checkout moves on; the superproject still records the old commit.
+	checkout := filepath.Join(repo, "lib")
+	gitRun(t, g, checkout, "config", "user.name", "Test")
+	gitRun(t, g, checkout, "config", "user.email", "test@example.com")
+	commitHead(t, g, checkout, "more.txt", "y")
+
+	const id = "p-nested"
+	cloneDir := filepath.Join(root, "clone")
+	rc, err := Clone(ctx, g, id, repo, cloneDir, &ObjectSlots{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostAlternates(t, rc)
+	libClone := filepath.Join(root, "libclone")
+	subRC, err := Clone(ctx, g, id, checkout, libClone, &ObjectSlots{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostAlternates(t, subRC)
+	defer func() {
+		if err := Unpin(ctx, g, repo, id); err != nil {
+			t.Error(err)
+		}
+		if err := Unpin(ctx, g, checkout, id); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	// Before the mount, the clone's lib is an empty directory, as Make leaves it.
+	libInClone := filepath.Join(cloneDir, "lib")
+	mkdir(t, libInClone)
+	plain, err := TreeOf(ctx, g, cloneDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mine, err := TreeOfWith(ctx, g, cloneDir, map[string]string{"lib": subRC.StartHead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mine == plain {
+		t.Fatalf("TreeOfWith = plain TreeOf = %q: the submodule's head is not in the tree, so the test shows nothing", plain)
+	}
+
+	// The mount: the nested clone's content at lib, then add -A and write-tree
+	// in a temporary index, as the agent's idle place would record them.
+	gitRun(t, g, cloneDir, "clone", "--quiet", libClone, libInClone)
+	tmp := filepath.Join(t.TempDir(), "index")
+	env := []string{"GIT_INDEX_FILE=" + tmp}
+	if _, err := gitTextWith(ctx, g, cloneDir, env, "read-tree", "HEAD"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gitTextWith(ctx, g, cloneDir, env, "add", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	want, err := gitTextWith(ctx, g, cloneDir, env, "write-tree")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mine != want {
+		t.Errorf("TreeOfWith before the mount = %q, want the mounted clone's tree %q (plain TreeOf %q)", mine, want, plain)
+	}
+}
+
 // TestAnLFSRepositoryCloneHasTheStartTree asks whether an unchanged clone of a
 // repository with an LFS-tracked file has the tree its start state names. The
 // filter is set in the repository alone, as git lfs install --local sets it, so

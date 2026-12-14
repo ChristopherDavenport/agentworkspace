@@ -322,6 +322,58 @@ func TestMakeResumesFromABranch(t *testing.T) {
 	}
 }
 
+// TestMakeStoresTheStartTreeWithANestedClonesHead makes a place over a folder
+// whose repository a holds a submodule checked out one commit ahead of the
+// commit a records. The start tree in the manifest must be the tree the place
+// shows, with the submodule's head at its path, not the recorded commit.
+func TestMakeStoresTheStartTreeWithANestedClonesHead(t *testing.T) {
+	f := newDockerFixture(t)
+	ctx := context.Background()
+	a := filepath.Join(f.ws, "a")
+	sub := filepath.Join(t.TempDir(), "lib")
+	newRepo(t, f.g, sub)
+	gitRun(t, f.g, a, "-c", "protocol.file.allow=always", "submodule", "add", sub, "lib")
+	gitRun(t, f.g, a, "commit", "--quiet", "-m", "add lib")
+	lib := filepath.Join(a, "lib")
+	gitRun(t, f.g, lib, "config", "user.name", "Test")
+	gitRun(t, f.g, lib, "config", "user.email", "test@example.com")
+	commitHead(t, f.g, lib, "more.txt", "y")
+	libHead := gitRun(t, f.g, lib, "rev-parse", "HEAD")
+
+	if _, err := f.m.Make(ctx, makeRequest(f.ws)); err != nil {
+		t.Fatal(err)
+	}
+	mf, err := ReadManifest(onlyPlace(t, f.state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var clone, stored, libStart string
+	for _, r := range mf.Repos {
+		switch filepath.Base(r.Path) {
+		case "a":
+			clone, stored = r.Clone, r.StartTree
+		case "lib":
+			libStart = r.StartHead
+		}
+	}
+	if clone == "" || libStart == "" {
+		t.Fatalf("manifest repos %+v: want a and lib", mf.Repos)
+	}
+	if libStart != libHead {
+		t.Errorf("lib starts at %s, want its checkout's head %s", libStart, libHead)
+	}
+	want, err := TreeOfWith(ctx, f.g, clone, map[string]string{"lib": libHead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored != want {
+		t.Errorf("start tree of a = %s, want %s: the nested clone's head at lib", stored, want)
+	}
+	if plain, err := TreeOf(ctx, f.g, clone); err != nil || plain == stored {
+		t.Errorf("plain TreeOf = %s, %v: the test needs it to differ from the stored start tree", plain, err)
+	}
+}
+
 func TestNewDockerRefusesARelativeDirectory(t *testing.T) {
 	g := testGit(t)
 	if _, err := NewDocker(DockerOptions{StateDir: "state", LockDir: t.TempDir(), Docker: newFakeDocker(), Git: g}); err == nil {

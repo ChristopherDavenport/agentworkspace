@@ -108,9 +108,10 @@ func refusesWork(err error) bool {
 	return slices.ContainsFunc(refusalWords, func(w string) bool { return strings.Contains(msg, w) })
 }
 
-// fault is the stop for a git call that failed while the work was checked: a
-// cancelled context is retryable, a failure that refuses the work is terminal,
-// and any other failure is retryable.
+// fault is the stop for a git call of the fetch, the one step whose standard
+// error can tell a refused object from an I/O failure: a cancelled context is
+// retryable, a failure that refuses the work is terminal, and any other failure
+// is retryable.
 func fault(ctx context.Context, err error, what string) error {
 	switch {
 	case ctx.Err() != nil:
@@ -121,9 +122,10 @@ func fault(ctx context.Context, err error, what string) error {
 	return retry(fmt.Errorf("%s: %w", what, err))
 }
 
-// bundleFault is the stop for a git call that read the bundle's header or
-// wrote the bundle's heads: whatever git says, the bundle is refused, unless
-// the context has ended.
+// bundleFault is the stop for a git call that reads the bundle's header,
+// unbundles it or writes the bundle's heads. Our own pack step made the bundle,
+// so a retry cannot help: whatever git says, the bundle is refused, unless the
+// context has ended.
 func bundleFault(ctx context.Context, err error, what string) error {
 	if ctx.Err() != nil {
 		return retry(ctx.Err())
@@ -469,7 +471,7 @@ func (l *lander) quarantine(q string, heads []landHead) error {
 		return retry(err)
 	}
 	if _, err := l.g.Run(l.ctx, q, "bundle", "unbundle", l.req.Bundle); err != nil {
-		return fault(l.ctx, err, "the bundle does not unbundle")
+		return bundleFault(l.ctx, err, "the bundle does not unbundle")
 	}
 	for _, h := range heads {
 		if _, err := l.g.Run(l.ctx, q, "update-ref", "refs/land/"+h.key, h.oid); err != nil {
@@ -773,10 +775,10 @@ func checkedOutBranches(ctx context.Context, g *Git, repo string) (map[string]bo
 	return checked, nil
 }
 
-// preflightFrom checks each From branch before any branch moves: the branch must
-// still exist and the work must fast-forward it. It returns the branch's current
-// oid for each From head, by the head's key. A From branch that is checked out
-// is not checked here: it lands under the place's name instead.
+// preflightFrom checks each From branch before any branch moves: the work must
+// fast-forward it. It returns the branch's current oid for each From head, by
+// the head's key. A From branch that is checked out, or gone from the
+// repository, is not checked here: it lands under the place's name instead.
 func (l *lander) preflightFrom(heads []landHead, checked map[string]bool) (map[string]string, error) {
 	fromOld := map[string]string{}
 	for _, h := range heads {
@@ -788,7 +790,7 @@ func (l *lander) preflightFrom(heads []landHead, checked map[string]bool) (map[s
 			return nil, err
 		}
 		if !ok {
-			return nil, retry(fmt.Errorf("branch %s is gone from the repository, so the work cannot fast-forward it", h.name))
+			continue
 		}
 		ff, err := l.isAncestor(old, h.oid)
 		if err != nil {
@@ -814,7 +816,11 @@ func (l *lander) landHead(h landHead, checked map[string]bool, fromOld map[strin
 	}
 	base := "workspace/" + l.req.ID + "/" + h.short
 	if !h.detached && slices.Contains(l.req.From, h.name) {
-		l.notes = append(l.notes, fmt.Sprintf("checkout: branch %s is checked out in a worktree of the repository, so the work lands as %s", h.name, base))
+		if checked["refs/heads/"+h.name] {
+			l.notes = append(l.notes, fmt.Sprintf("checkout: branch %s is checked out in a worktree of the repository, so the work lands as %s", h.name, base))
+		} else {
+			l.notes = append(l.notes, fmt.Sprintf("checkout: the resume branch %s was gone from the repository, so the work lands as %s and the branch is not made again", h.name, base))
+		}
 	}
 	branch, old, err := l.place(base, h.oid, checked)
 	if err != nil {
@@ -973,10 +979,11 @@ func dropRefs(ctx context.Context, g *Git, repo, prefix string) error {
 
 // FetchBundle fetches the single head of the bundle at bundle into
 // refs/heads/branch of the repository at repo, through the same quarantine as
-// Land. A branch already there moves only forward unless force. A branch
-// checked out in any worktree of repo is refused unless force, since moving it
-// would leave that worktree behind. It returns the commit the branch had before
-// ("" for a new branch). A bundle that names more than one commit is refused.
+// Land. A branch already there moves only forward unless force, which allows a
+// non-fast-forward. A branch checked out in any worktree of repo never moves,
+// force or not, since moving it would leave that worktree behind, so the pull is
+// refused. It returns the commit the branch had before ("" for a new branch). A
+// bundle that names more than one commit is refused.
 func FetchBundle(ctx context.Context, g *Git, repo, bundle, branch string, force bool) (before string, err error) {
 	if _, err := g.Run(ctx, repo, "check-ref-format", "--branch", branch); err != nil {
 		return "", fmt.Errorf("checkout: pull: branch %q: %w", branch, err)
@@ -985,8 +992,8 @@ func FetchBundle(ctx context.Context, g *Git, repo, bundle, branch string, force
 	if err != nil {
 		return "", fmt.Errorf("checkout: pull: %w", err)
 	}
-	if checked["refs/heads/"+branch] && !force {
-		return "", fmt.Errorf("checkout: pull: %s is checked out in a worktree of this repository; pull into another branch, check it out elsewhere, or give --force", branch)
+	if checked["refs/heads/"+branch] {
+		return "", fmt.Errorf("checkout: pull: %s is checked out in a worktree of this repository, and a pull never moves it, even with --force; pull into another branch or check it out elsewhere", branch)
 	}
 	repoAbs, err := filepath.Abs(repo)
 	if err != nil {

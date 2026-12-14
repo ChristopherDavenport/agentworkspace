@@ -557,28 +557,24 @@ func TestFetchBundleLandsABranch(t *testing.T) {
 }
 
 // TestFetchBundleRefusesABranchCheckedOutInAWorktree is a pull into a branch that
-// a linked worktree has checked out. Without force the branch does not move;
-// with force it does.
+// a linked worktree has checked out. The pull is refused and the branch does not
+// move, with or without force: force allows a non-fast-forward, not a branch a
+// worktree is left behind on.
 func TestFetchBundleRefusesABranchCheckedOutInAWorktree(t *testing.T) {
 	g := testGit(t)
 	person, work, start := landSetup(t, g)
 	gitRun(t, g, person, "branch", "feature", start)
 	gitRun(t, g, person, "worktree", "add", "--quiet", filepath.Join(t.TempDir(), "wt"), "feature")
 	commit(t, g, work, "b.txt", "b")
-	head := gitRun(t, g, work, "rev-parse", "HEAD")
 	bundle := landBundle(t, g, work, "main", "^"+start)
 
-	if _, err := FetchBundle(context.Background(), g, person, bundle, "feature", false); err == nil {
-		t.Fatal("FetchBundle moved a branch checked out in a worktree without force")
-	}
-	if at := gitRun(t, g, person, "rev-parse", "refs/heads/feature"); at != start {
-		t.Errorf("feature holds %s, want the start %s", at, start)
-	}
-	if _, err := FetchBundle(context.Background(), g, person, bundle, "feature", true); err != nil {
-		t.Fatal(err)
-	}
-	if at := gitRun(t, g, person, "rev-parse", "refs/heads/feature"); at != head {
-		t.Errorf("feature holds %s after force, want %s", at, head)
+	for _, force := range []bool{false, true} {
+		if _, err := FetchBundle(context.Background(), g, person, bundle, "feature", force); err == nil {
+			t.Fatalf("FetchBundle (force %t) moved a branch checked out in a worktree", force)
+		}
+		if at := gitRun(t, g, person, "rev-parse", "refs/heads/feature"); at != start {
+			t.Errorf("feature holds %s after force %t, want the start %s", at, force, start)
+		}
 	}
 }
 
@@ -630,15 +626,17 @@ func TestAFailedRefCheckIsNotABadName(t *testing.T) {
 	}
 }
 
-// TestLandRetriesWhenAFromBranchIsGone is a From branch the person deleted after
-// the place started. That is the repository's state, not the work's, so the
-// repository is retryable and the bundle is not kept.
-func TestLandRetriesWhenAFromBranchIsGone(t *testing.T) {
+// TestLandLandsAGoneFromBranchAside is a From branch the person deleted after
+// the place started. The work lands under workspace/<id>/ as a new branch, a
+// note says the resume branch was gone, the deleted branch is not made again,
+// and nothing is refused or kept.
+func TestLandLandsAGoneFromBranchAside(t *testing.T) {
 	g := testGit(t)
 	person, work, start := landSetup(t, g)
 	gitRun(t, g, person, "branch", "feature", start)
 	gitRun(t, g, work, "checkout", "--quiet", "-b", "feature", start)
 	commit(t, g, work, "b.txt", "b")
+	head := gitRun(t, g, work, "rev-parse", "HEAD")
 	bundle := landBundle(t, g, work, "feature", "^"+start)
 	gitRun(t, g, person, "branch", "-D", "feature")
 
@@ -646,8 +644,74 @@ func TestLandRetriesWhenAFromBranchIsGone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Repo.Err == "" || !got.Repo.Retryable || got.Repo.Bundle != "" {
-		t.Fatalf("Err = %q, Retryable = %t, Bundle = %q; want a retryable failure with no bundle kept", got.Repo.Err, got.Repo.Retryable, got.Repo.Bundle)
+	if got.Repo.Err != "" || got.Repo.Bundle != "" {
+		t.Fatalf("Err = %q, Bundle = %q; want the work to land aside with no bundle kept", got.Repo.Err, got.Repo.Bundle)
+	}
+	if want := "workspace/" + landID + "/feature"; got.Repo.Branch != want {
+		t.Errorf("Branch = %q, want %q", got.Repo.Branch, want)
+	}
+	if at := gitRun(t, g, person, "rev-parse", "refs/heads/"+got.Repo.Branch); at != head {
+		t.Errorf("the landed branch holds %s, want %s", at, head)
+	}
+	if got.Repo.Commits != 1 {
+		t.Errorf("Commits = %d, want 1", got.Repo.Commits)
+	}
+	if branches := branchesOf(t, g, person); slices.Contains(branches, "refs/heads/feature") {
+		t.Errorf("branches = %q, want the deleted feature not made again", branches)
+	}
+	if !slices.ContainsFunc(got.Notes, func(n string) bool { return strings.Contains(n, "gone") }) {
+		t.Errorf("Notes = %q, want a line saying the resume branch was gone", got.Notes)
+	}
+}
+
+// TestLandRefusesATruncatedBundle is the first 100 bytes of a real bundle. In
+// one cut the header is whole and only the pack is short, so unbundle fails; in
+// the other the header itself is cut, so list-heads fails. Our own pack step made
+// the file, so Land refuses the repository terminally and keeps the bundle, and
+// the person's repository holds no new branch, whatever git's standard error says.
+func TestLandRefusesATruncatedBundle(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		prereq bool // the bundle names the start as a prerequisite, so its header is longer than 100 bytes
+	}{
+		{name: "header whole, pack cut"},
+		{name: "header cut", prereq: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := testGit(t)
+			person, work, start := landSetup(t, g)
+			commit(t, g, work, "b.txt", "b")
+			revs := []string{"main"}
+			if tc.prereq {
+				revs = append(revs, "^"+start)
+			}
+			whole := landBundle(t, g, work, revs...)
+			data, err := os.ReadFile(whole)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(data) <= 100 {
+				t.Fatalf("the bundle is %d bytes, want more than 100 to cut", len(data))
+			}
+			truncated := filepath.Join(t.TempDir(), "truncated.bundle")
+			if err := os.WriteFile(truncated, data[:100], 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := Land(context.Background(), g, landRequest(t, person, truncated, start))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Repo.Err == "" || got.Repo.Retryable {
+				t.Fatalf("Err = %q, Retryable = %t; want a terminal refusal", got.Repo.Err, got.Repo.Retryable)
+			}
+			if got.Repo.Bundle != truncated {
+				t.Errorf("Bundle = %q, want the kept bundle %q", got.Repo.Bundle, truncated)
+			}
+			if branches := branchesOf(t, g, person); !slices.Equal(branches, []string{"refs/heads/main"}) {
+				t.Errorf("branches = %q, want only main", branches)
+			}
+		})
 	}
 }
 

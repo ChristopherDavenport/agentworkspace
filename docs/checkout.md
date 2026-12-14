@@ -262,9 +262,28 @@ never with host git in the clone.
 - An unfinished `Make` is unmade (pins, clones, volumes, container removed),
   never packed. A container that exists but is stopped is removed and
   treated as gone.
-- `checkout.Sweep` drives recovery: take the manifest lock, `container.Attach`
-  the recorded id (takes the container lock), recover, `Close` (which also
-  stops an egress sidecar). `container.Sweep` never handles checkout places.
+- The manifest's `ended` field is set when a return or an abandon ends a place
+  but keeps its state directory for the work kept in it; `abandoned` is set by
+  an abandon, which also sets `ended`. A later sweep leaves an ended place alone.
+- `checkout.Sweep` drives recovery. It walks the state directory's place
+  directories in id order and skips a place the maker holds. For each other
+  place it takes the state directory's lock without waiting, reads the manifest,
+  and reports one action:
+  - `busy`: another holder has the lock. Nothing is touched.
+  - `failed`: the manifest cannot be read (nothing is touched), or the place
+    could not be finished; the error says whether a later sweep can try again.
+    Sweep goes on past a failed place and returns every result beside the
+    errors joined.
+  - `unmade`: the Make did not finish. The container is removed by name, whether
+    it runs or is stopped, then the overlays, each clone's pins and clones, and
+    the state directory.
+  - `kept`: the place is ended or abandoned. Nothing is done, so its bundles and
+    clones stay for the person.
+  - `returned`: the container runs. The place's return runs as `Return` does:
+    take its turn, attach the container, pack, land, end.
+  - `failed`, for a container that is gone or stopped (a stopped one is removed
+    first): the pack is rerun, which is not built yet (`errRerunNotBuilt`).
+  `container.Sweep` never handles checkout places.
 - Container running: resume at step A. Container gone: use the saved bundles,
   per repository, and rerun the pack under `container.Run` for the rest.
   Ignored-directory overlays are remounted when their volumes survive;

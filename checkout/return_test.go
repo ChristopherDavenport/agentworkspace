@@ -971,6 +971,62 @@ func TestReturnKeepsOverlaysWhenAPackIsRefusedForGood(t *testing.T) {
 	}
 }
 
+// packAnswers answers a pack's scripts for a place whose a's main is moved and
+// whose b did not move, with a's bundle as bundle. Each count is 1.
+func packAnswers(a, b ManifestRepo, moved, bundle string) func(string, io.Reader) (int, string, bool) {
+	return func(joined string, _ io.Reader) (int, string, bool) {
+		switch {
+		case isKill(joined):
+			return 0, "", true
+		case isCommit(joined):
+			return 0, "committed " + a.Path + "\nclean " + b.Path + "\n", true
+		case isRefs(a.Path)(joined):
+			return 0, moved + " refs/heads/main\n", true
+		case isRefs(b.Path)(joined):
+			return 0, b.StartHead + " refs/heads/main\n", true
+		case isBeyond(joined):
+			return 0, "1 refs/heads/main\n", true
+		case isBundle(a.Path)(joined):
+			return 0, bundle, true
+		}
+		return 0, "", false
+	}
+}
+
+// TestAKeptPlaceIsMarkedEnded has a return refuse a's bundle for good, which
+// keeps a's clone and the state directory, and marks the manifest ended. An
+// abandon that keeps a saved bundle marks its place ended and abandoned.
+func TestAKeptPlaceIsMarkedEnded(t *testing.T) {
+	ctx := context.Background()
+	f, pd, dir, _, mf := packFixture(t)
+	a, b := mf.Repos[0], mf.Repos[1]
+	f.m.o.MaxBundle = 4
+	pd.answer = packAnswers(a, b, strings.Repeat("1", 40), "0123456789")
+	if _, err := f.m.Return(ctx, filepath.Base(dir)); err != nil {
+		t.Fatalf("Return: %v", err)
+	}
+	got, err := ReadManifest(dir)
+	if err != nil {
+		t.Fatalf("the kept state directory has no readable manifest: %v", err)
+	}
+	if !got.Ended || got.Abandoned {
+		t.Errorf("after a kept return: ended %v, abandoned %v; want ended and not abandoned", got.Ended, got.Abandoned)
+	}
+
+	f2, pd2, dir2, _, mf2 := packFixture(t)
+	pd2.answer = packAnswers(mf2.Repos[0], mf2.Repos[1], strings.Repeat("1", 40), "0123456789")
+	if _, err := f2.m.Abandon(ctx, filepath.Base(dir2)); err != nil {
+		t.Fatalf("Abandon: %v", err)
+	}
+	got2, err := ReadManifest(dir2)
+	if err != nil {
+		t.Fatalf("the kept state directory has no readable manifest: %v", err)
+	}
+	if !got2.Ended || !got2.Abandoned {
+		t.Errorf("after a kept abandon: ended %v, abandoned %v; want both", got2.Ended, got2.Abandoned)
+	}
+}
+
 // TestReturnKeepsTheCloneOfARefListThatDoesNotFit has a's ref script print its
 // list cut at the output limit, so the branches past the cut are not in it. The
 // list is not retryable: a is refused for good with no bundle, its clone and its

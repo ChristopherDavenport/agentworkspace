@@ -71,11 +71,11 @@ func TestDockerDiscardsOfAPlaceWithNoOutsideOverlay(t *testing.T) {
 	}
 }
 
-// TestDockerFetchAndSweepAreNotBuiltYet checks that a Fetch request which does
-// not Check is refused as such, and a valid one to a place is refused as not
-// built yet, unless the place's manifest says a return has begun on it, which
-// refuses it as being returned. Sweep is refused as not built yet.
-func TestDockerFetchAndSweepAreNotBuiltYet(t *testing.T) {
+// TestDockerFetchIsNotBuiltYet checks that a Fetch request which does not Check
+// is refused as such, and a valid one to a place is refused as not built yet,
+// unless the place's manifest says a return has begun on it, which refuses it
+// as being returned.
+func TestDockerFetchIsNotBuiltYet(t *testing.T) {
 	f := newDockerFixture(t)
 	ctx := context.Background()
 	made, err := f.m.Make(ctx, makeRequest(f.ws))
@@ -94,9 +94,6 @@ func TestDockerFetchAndSweepAreNotBuiltYet(t *testing.T) {
 	}
 	if _, err := f.m.Fetch(ctx, made.ID, agentworkspace.FetchRequest{Ecosystem: "go", Dir: "a"}); err == nil || !strings.Contains(err.Error(), "place "+made.ID+" is being returned") {
 		t.Errorf("Fetch of a place being returned = %v, want it refused as being returned", err)
-	}
-	if _, err := f.m.Sweep(ctx); err == nil || !strings.Contains(err.Error(), "sweep is not built yet") {
-		t.Errorf("Sweep = %v, want sweep is not built yet", err)
 	}
 }
 

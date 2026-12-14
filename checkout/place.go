@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ChristopherDavenport/agentworkspace"
+	"github.com/ChristopherDavenport/agentworkspace/container"
 )
 
 // statusTimeout ends the status script that reads each repository of a place.
@@ -117,10 +118,204 @@ func (m *DockerMaker) Fetch(ctx context.Context, id string, req agentworkspace.F
 	return agentworkspace.FetchResult{}, errors.New("checkout: fetch is not built yet")
 }
 
-// Sweep finds the places left behind and recovers or removes them. It is not
-// built yet, so it refuses with that error.
+// The actions Sweep reports for a place.
+const (
+	sweepUnmade   = "unmade"
+	sweepReturned = "returned"
+	sweepKept     = "kept"
+	sweepBusy     = "busy"
+	sweepFailed   = "failed"
+)
+
+// errRerunNotBuilt is what rerun returns until it is built: the pack of a place
+// whose container is gone is not rerun yet.
+var errRerunNotBuilt = errors.New("checkout: rerunning the pack of a place whose container is gone is not built yet")
+
+// Sweep finds the places in the state directory and finishes each one by its
+// state, in id order. A place this maker holds is skipped and not listed. Any
+// other place is listed with one of these actions:
+//
+//   - busy: its state directory's lock is held by another holder. Nothing is
+//     touched.
+//   - failed: its manifest cannot be read, so nothing is touched; or it could
+//     not be finished, and its error says whether a later sweep can try again.
+//   - unmade: its Make did not finish. Its container, overlays and pins are
+//     removed, then its clones and its state directory.
+//   - kept: it ended, or was abandoned, with work kept in its state directory.
+//     Nothing is done, so the bundles and clones stay for the person.
+//   - returned: its container runs. Its return runs as the place's own call
+//     would; a return that fails leaves the place held by this maker.
+//   - failed, for a place whose container is gone (a stopped container is
+//     removed first): its pack is rerun, which is not built yet.
+//
+// Sweep goes on past a failed place. It returns every listed place beside the
+// errors.Join of the failures.
 func (m *DockerMaker) Sweep(ctx context.Context) ([]agentworkspace.Swept, error) {
-	return nil, errors.New("checkout: sweep is not built yet")
+	stateDir, err := resolvedDir(m.o.StateDir)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(stateDir)
+	if err != nil {
+		return nil, fmt.Errorf("checkout: sweep: read the state directory: %w", err)
+	}
+	var out []agentworkspace.Swept
+	var errs []error
+	for _, e := range entries {
+		id := e.Name()
+		if !e.IsDir() || !placeIDPattern.MatchString(id) || m.holds(id) {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
+		action, err := m.sweepPlace(ctx, id)
+		s := agentworkspace.Swept{ID: id, Action: action}
+		if err != nil {
+			s.Err = err.Error()
+			errs = append(errs, err)
+		}
+		out = append(out, s)
+	}
+	return out, errors.Join(errs...)
+}
+
+// holds is whether this maker holds the place id.
+func (m *DockerMaker) holds(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.live[id] != nil
+}
+
+// sweepPlace finishes the place id, which this maker does not hold, and returns
+// its action and the error of a failure. It takes the place's state directory's
+// lock without waiting, and holds it while it reads the manifest and decides.
+func (m *DockerMaker) sweepPlace(ctx context.Context, id string) (string, error) {
+	dir, err := m.placeDir(id)
+	if err != nil {
+		return sweepFailed, fmt.Errorf("checkout: sweep %s: %w", id, err)
+	}
+	lock, err := LockDir(dir)
+	if errors.Is(err, ErrLocked) {
+		return sweepBusy, nil
+	}
+	if err != nil {
+		return sweepFailed, fmt.Errorf("checkout: sweep %s: %w", id, err)
+	}
+	mf, err := ReadManifest(dir)
+	if err != nil {
+		return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: the manifest cannot be read, so nothing is touched: %w", id, err))
+	}
+	switch {
+	case !mf.Made:
+		if err := m.unmakeRecorded(ctx, id, dir, mf); err != nil {
+			return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: unmake it, so a later sweep can try again: %w", id, err))
+		}
+		return sweepDone(lock, sweepUnmade, nil)
+	case mf.Ended || mf.Abandoned:
+		return sweepDone(lock, sweepKept, nil)
+	}
+	// The place's container is recorded. Its lock is given back, since place
+	// takes it again, and the place is then returned or, when its container is
+	// gone, rerun.
+	if err := lock.Unlock(); err != nil {
+		return sweepFailed, fmt.Errorf("checkout: sweep %s: %w", id, err)
+	}
+	return m.sweepContainer(ctx, id, dir)
+}
+
+// sweepDone gives back a place's lock and returns action with err. A failed
+// unlock is a failure, with the error of the unlock joined in.
+func sweepDone(lock *Lock, action string, err error) (string, error) {
+	if uerr := lock.Unlock(); uerr != nil {
+		return sweepFailed, errors.Join(err, uerr)
+	}
+	return action, err
+}
+
+// sweepContainer returns the made place id whose container is recorded: it takes
+// the place's turn and attaches the container, as Return does, and returns it when
+// the container runs. A container that is gone, or stopped, is removed and the place
+// is rerun instead.
+func (m *DockerMaker) sweepContainer(ctx context.Context, id, dir string) (string, error) {
+	release, err := m.takeTurn(ctx, id)
+	if err != nil {
+		return sweepFailed, fmt.Errorf("checkout: sweep %s: %w", id, err)
+	}
+	defer release()
+	lp, mf, err := m.place(ctx, id)
+	switch {
+	case errors.Is(err, ErrLocked), errors.Is(err, container.ErrLocked):
+		return sweepBusy, nil
+	case errors.Is(err, container.ErrNotRunning):
+		return m.rerunGone(ctx, id, dir, mf)
+	case err != nil:
+		return sweepFailed, fmt.Errorf("checkout: sweep %s: %w; a later sweep can try again", id, err)
+	}
+	if _, err := m.returnPlace(ctx, id, lp, mf); err != nil {
+		return sweepFailed, fmt.Errorf("checkout: sweep %s: return failed: %w; the place stays held by this maker, so Return can try it again", id, err)
+	}
+	return sweepReturned, nil
+}
+
+// rerunGone reruns the place id whose container is gone or stopped. A stopped
+// container is removed first, as container.Remove ends it, and then the place's
+// lock is taken again, its manifest read, and rerun called under it.
+func (m *DockerMaker) rerunGone(ctx context.Context, id, dir string, mf Manifest) (string, error) {
+	lockDir, err := resolvedDir(m.o.LockDir)
+	if err != nil {
+		return sweepFailed, fmt.Errorf("checkout: sweep %s: %w", id, err)
+	}
+	if err := container.Remove(ctx, mf.ContainerName, container.WithDocker(m.o.Docker), container.WithLockDir(lockDir)); err != nil {
+		return sweepFailed, fmt.Errorf("checkout: sweep %s: remove the stopped container, so a later sweep can try again: %w", id, err)
+	}
+	lock, err := LockDir(dir)
+	if errors.Is(err, ErrLocked) {
+		return sweepBusy, nil
+	}
+	if err != nil {
+		return sweepFailed, fmt.Errorf("checkout: sweep %s: %w", id, err)
+	}
+	mf, err = ReadManifest(dir)
+	if err != nil {
+		return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: %w", id, err))
+	}
+	if err := m.rerun(ctx, id, dir, &mf); err != nil {
+		return sweepDone(lock, sweepFailed, err)
+	}
+	return sweepDone(lock, sweepReturned, nil)
+}
+
+// rerun packs again the place id whose container is gone, from the bundles it
+// saved and the clones it kept. The caller holds the place's state directory's
+// lock. Not built yet: it returns errRerunNotBuilt.
+func (m *DockerMaker) rerun(ctx context.Context, id, dir string, mf *Manifest) error {
+	return errRerunNotBuilt
+}
+
+// unmakeRecorded removes what a place whose Make did not finish left behind: its
+// container by name, running or stopped, then what a failed Make removes (its
+// overlays, the pins of each clone and its state directory; see unmake). The
+// caller holds the place's state directory's lock.
+func (m *DockerMaker) unmakeRecorded(ctx context.Context, id, dir string, mf Manifest) error {
+	if mf.ContainerName == "" {
+		return errors.New("the manifest names no container")
+	}
+	lockDir, err := resolvedDir(m.o.LockDir)
+	if err != nil {
+		return err
+	}
+	if err := container.Remove(ctx, mf.ContainerName, container.WithDocker(m.o.Docker), container.WithLockDir(lockDir)); err != nil {
+		return err
+	}
+	st := &makeState{id: id, name: mf.ContainerName, image: mf.ImageID, dir: dir, overlays: filepath.Join(dir, overlaysDir)}
+	for _, mr := range mf.Repos {
+		if mr.Clone != "" {
+			st.cloned = append(st.cloned, mr.Path)
+		}
+	}
+	return m.unmake(ctx, st)
 }
 
 // Abandon ends the place id without landing anything, and keeps the work. It
@@ -131,8 +326,8 @@ func (m *DockerMaker) Sweep(ctx context.Context) ([]agentworkspace.Swept, error)
 // and loses its clone unless its commit failed. A repository with no bundle, or
 // whose commit failed, keeps its clone and its pins. The container is closed and
 // the overlays removed; the state directory is removed when nothing is kept,
-// and otherwise stays with its manifest, marked Abandoned. Every repository is
-// reported with the error "abandoned", since nothing landed.
+// and otherwise stays with its manifest, marked Abandoned and Ended. Every
+// repository is reported with the error "abandoned", since nothing landed.
 func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Returned, error) {
 	release, err := m.takeTurn(ctx, id)
 	if err != nil {
@@ -220,7 +415,7 @@ func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Re
 	// The bundles directory goes only when every bundle in it was removed.
 	os.Remove(filepath.Join(dir, bundlesDir))
 	if kept {
-		if err := UpdateManifest(dir, func(d *Manifest) { d.Abandoned = true }); err != nil {
+		if err := UpdateManifest(dir, func(d *Manifest) { d.Abandoned, d.Ended = true, true }); err != nil {
 			errs = append(errs, err)
 		}
 	} else {

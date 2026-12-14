@@ -367,7 +367,11 @@ type RepoStatus struct {
 type Swept struct {
 	// ID is the place's ID.
 	ID string `json:"id"`
-	// Action is what the sweep did, such as removed or kept.
+	// Action is what the sweep did: "unmade" (the place's Make did not finish,
+	// so it was removed), "returned" (its container ran, so its work was
+	// returned), "kept" (it ended or was abandoned with work kept, so nothing was
+	// done), "busy" (another holder has its lock, so nothing was done) or
+	// "failed" (Err says why). A place the maker holds is not listed.
 	Action string `json:"action"`
 	// Err is why the action failed, and "" when it did not.
 	Err string `json:"err,omitempty"`

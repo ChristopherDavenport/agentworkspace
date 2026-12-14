@@ -432,16 +432,15 @@ func sanitizeName(name string) string {
 }
 
 // refOK reports whether git takes ref as a full ref name. Only git's exit status
-// from check-ref-format says a name is bad. Any other failure, such as a
-// cancelled context or git that cannot run, is an error, so the repository
-// stays retryable.
+// 1 from check-ref-format says a name is bad. Any other failure, such as a
+// signal that killed git, another exit status, a cancelled context or git that
+// cannot run, is an error, so the repository stays retryable.
 func (l *lander) refOK(ref string) (bool, error) {
 	_, err := l.g.Run(l.ctx, l.req.Scratch, "check-ref-format", ref)
-	if err == nil {
+	switch {
+	case err == nil:
 		return true, nil
-	}
-	var exit *exec.ExitError
-	if l.ctx.Err() == nil && errors.As(err, &exit) {
+	case gitMissing(err):
 		return false, nil
 	}
 	return false, retry(err)

@@ -626,6 +626,44 @@ func TestAFailedRefCheckIsNotABadName(t *testing.T) {
 	}
 }
 
+// TestRefOKTakesOnlyGitsExitStatusOneAsABadName is git's check-ref-format
+// answering no: exit status 1 is a bad name, and the real git says so for
+// a..b. Another exit status, or a signal that kills git, is a failure the
+// repository may retry, never a bad name.
+func TestRefOKTakesOnlyGitsExitStatusOneAsABadName(t *testing.T) {
+	g := testGit(t)
+	for _, tc := range []struct {
+		name string
+		body string // the fake check-ref-format's shell; "" runs the real git
+		ok   bool
+		fail bool // the call is a retryable failure
+	}{
+		{name: "the real git says a..b is a bad name", ok: false},
+		{name: "a passing check", body: "exit 0", ok: true},
+		{name: "a bad name is exit status 1", body: "exit 1", ok: false},
+		{name: "another exit status is a failure", body: "exit 128", fail: true},
+		{name: "a signal that kills git is a failure", body: "kill -KILL $$", fail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := g
+			if tc.body != "" {
+				base = fakeGit(t, g, "check-ref-format", tc.body)
+			}
+			l := &lander{ctx: context.Background(), g: base, req: LandRequest{Scratch: t.TempDir()}}
+			ok, err := l.refOK("refs/heads/a..b")
+			if tc.fail {
+				if err == nil || isTerminal(err) {
+					t.Fatalf("refOK: ok = %t, err = %v; want a retryable failure", ok, err)
+				}
+				return
+			}
+			if err != nil || ok != tc.ok {
+				t.Fatalf("refOK: ok = %t, err = %v; want ok = %t with no error", ok, err, tc.ok)
+			}
+		})
+	}
+}
+
 // TestLandLandsAGoneFromBranchAside is a From branch the person deleted after
 // the place started. The work lands under workspace/<id>/ as a new branch, a
 // note says the resume branch was gone, the deleted branch is not made again,

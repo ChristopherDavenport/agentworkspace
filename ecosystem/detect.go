@@ -3,7 +3,7 @@ package ecosystem
 import (
 	_ "embed"
 	"fmt"
-	"io/fs"
+	"os"
 	"slices"
 	"sync"
 )
@@ -46,18 +46,18 @@ func Defaults() ([]Ecosystem, error) {
 	return slices.Clone(ds), nil
 }
 
-// Detect returns the shipped languages that the project in fsys is, in name
-// order: each whose detect file is at the project's root. It panics if a
-// shipped entry is invalid; Defaults returns that error, and a test keeps the
-// shipped entries valid.
-func Detect(fsys fs.FS) []Ecosystem {
+// Detect returns the shipped languages that the project under root is, in name
+// order: each whose detect file is a regular file at the project's root. It
+// panics if a shipped entry is invalid; Defaults returns that error, and a test
+// keeps the shipped entries valid.
+func Detect(root *os.Root) []Ecosystem {
 	ds, err := defaults()
 	if err != nil {
 		panic(err)
 	}
 	var out []Ecosystem
 	for _, e := range ds {
-		if e.Recognise(fsys) {
+		if e.Recognise(root) {
 			out = append(out, e)
 		}
 	}

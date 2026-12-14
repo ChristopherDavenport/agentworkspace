@@ -2,7 +2,7 @@
   "go": {
     "detect": ["go.mod", "go.work"],
     "caches": [
-      { "name": "mod", "dir": ["go", "env", "GOMODCACHE"], "env": "GOMODCACHE", "access": "shared" },
+      { "name": "mod", "dir": ["go", "env", "GOMODCACHE"], "env": "GOMODCACHE", "access": "shared", "read_root": true },
       { "name": "build", "dir": ["go", "env", "GOCACHE"], "env": "GOCACHE", "access": "place" }
     ],
     "env": { "GOPROXY": "off", "GOSUMDB": "off", "GOTOOLCHAIN": "local" },
@@ -30,7 +30,7 @@
   "npm": {
     "detect": ["package.json"],
     "caches": [
-      { "name": "cache", "dir": ["npm", "config", "get", "cache"], "env": "npm_config_cache", "access": "shared" }
+      { "name": "cache", "dir": ["npm", "config", "get", "cache"], "env": "npm_config_cache", "access": "shared", "overlay": true }
     ],
     "env": { "npm_config_offline": "true", "npm_config_update_notifier": "false" },
     "version": ["node", "--version"],
@@ -40,14 +40,15 @@
     ],
     "after_fetch": [["npm", "install", "--offline", "--ignore-scripts"]],
     "notes": [
-      "Packages come from the shared, read-only cache offline (npm_config_offline); a new package comes through the fetch step.",
-      "Install scripts do not run in a fetch (--ignore-scripts)."
+      "Packages come from the shared cache offline (npm_config_offline), which npm writes into through an overlay; a new package comes through the fetch step.",
+      "Install scripts do not run in a fetch (--ignore-scripts, and npm_config_ignore_scripts for every command)."
     ],
     "fetch": {
       "hosts": ["registry.npmjs.org"],
       "manifests": ["package.json", "package-lock.json", "npm-shrinkwrap.json", "**/package.json"],
       "env": {
         "npm_config_cache": "{staging}/cache",
+        "npm_config_ignore_scripts": "true",
         "npm_config_update_notifier": "false",
         "npm_config_fund": "false",
         "npm_config_audit": "false"
@@ -67,7 +68,7 @@
   "pnpm": {
     "detect": ["pnpm-lock.yaml", "pnpm-workspace.yaml"],
     "caches": [
-      { "name": "store", "dir": ["sh", "-c", "dirname \"$(pnpm store path)\""], "env": "npm_config_store_dir", "access": "shared" }
+      { "name": "store", "dir": ["sh", "-c", "dirname \"$(pnpm store path)\""], "env": "npm_config_store_dir", "access": "shared", "overlay": true }
     ],
     "env": { "npm_config_offline": "true" },
     "version": ["pnpm", "--version"],
@@ -76,14 +77,15 @@
     ],
     "after_fetch": [["pnpm", "install", "--offline", "--ignore-scripts", "--ignore-pnpmfile"]],
     "notes": [
-      "Packages come from the shared, read-only store offline (npm_config_offline); a new package comes through the fetch step.",
-      "Install scripts and pnpmfiles do not run in a fetch."
+      "Packages come from the shared store offline (npm_config_offline), which pnpm writes into through an overlay; a new package comes through the fetch step.",
+      "Install scripts and pnpmfiles do not run in a fetch (--ignore-scripts, and npm_config_ignore_scripts for every command)."
     ],
     "fetch": {
       "hosts": ["registry.npmjs.org"],
       "manifests": ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "**/package.json"],
       "env": {
         "npm_config_store_dir": "{staging}/store",
+        "npm_config_ignore_scripts": "true",
         "npm_config_update_notifier": "false"
       },
       "run": [
@@ -111,9 +113,26 @@
   "cargo": {
     "detect": ["Cargo.toml"],
     "caches": [
-      { "name": "cargo", "dir": ["sh", "-c", "echo \"${CARGO_HOME:-$HOME/.cargo}\""], "env": "CARGO_HOME", "access": "shared" }
+      {
+        "name": "registry",
+        "dir": ["sh", "-c", "echo \"${CARGO_HOME:-$HOME/.cargo}/registry\""],
+        "env": "CARGO_HOME",
+        "under": "registry",
+        "access": "shared",
+        "overlay": true,
+        "replace": ["index/**"],
+        "read_root": true
+      },
+      {
+        "name": "git",
+        "dir": ["sh", "-c", "echo \"${CARGO_HOME:-$HOME/.cargo}/git\""],
+        "env": "CARGO_HOME",
+        "under": "git",
+        "access": "shared",
+        "overlay": true
+      }
     ],
-    "env": { "CARGO_NET_OFFLINE": "true" },
+    "env": { "CARGO_HOME": "/home/dax/.cargo", "CARGO_NET_OFFLINE": "true" },
     "version": ["rustc", "--version"],
     "pins": [
       { "file": "rust-toolchain.toml", "match": "channel\\s*=\\s*\"([^\"]+)\"" },
@@ -121,14 +140,14 @@
     ],
     "after_fetch": [["cargo", "fetch", "--offline"]],
     "notes": [
-      "Crates come from the shared, read-only cargo home offline (CARGO_NET_OFFLINE); a new crate comes through the fetch step.",
+      "Crates come from the shared registry and git caches offline (CARGO_NET_OFFLINE), mounted under the place's own cargo home, which holds no credential; a new crate comes through the fetch step.",
       "The fetch's build targets are empty stubs and are never brought back."
     ],
     "fetch": {
       "hosts": ["index.crates.io", "static.crates.io"],
       "manifests": ["Cargo.toml", "Cargo.lock", "**/Cargo.toml"],
       "stubs": ["**/*.rs"],
-      "env": { "CARGO_HOME": "{staging}/cargo" },
+      "env": { "CARGO_HOME": "{staging}" },
       "run": [["cargo", "add", "--", "{add}"], ["cargo", "fetch"]],
       "back": { "whole": ["**/Cargo.lock", "**/Cargo.toml"] }
     }
@@ -136,7 +155,7 @@
   "uv": {
     "detect": ["pyproject.toml", "uv.lock"],
     "caches": [
-      { "name": "cache", "dir": ["uv", "cache", "dir"], "env": "UV_CACHE_DIR", "access": "shared" },
+      { "name": "cache", "dir": ["uv", "cache", "dir"], "env": "UV_CACHE_DIR", "access": "shared", "overlay": true, "replace": ["simple-v*/**"] },
       { "name": "python", "dir": ["uv", "python", "dir"], "env": "UV_PYTHON_INSTALL_DIR", "access": "shared" }
     ],
     "env": { "UV_OFFLINE": "1", "UV_PYTHON_DOWNLOADS": "never", "UV_LINK_MODE": "copy" },

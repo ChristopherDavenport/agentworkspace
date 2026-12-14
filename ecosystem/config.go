@@ -6,8 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"maps"
+	"os"
 	"path"
 	"regexp"
 	"slices"
@@ -188,10 +188,12 @@ type generic struct {
 // Name is the language's name.
 func (g *generic) Name() string { return g.name }
 
-// Recognise reports whether one of the language's detect files is in fsys.
-func (g *generic) Recognise(fsys fs.FS) bool {
+// Recognise reports whether one of the language's detect names is a regular file
+// at the project's root under root. A link, a FIFO or a device of that name does
+// not count, and none is opened.
+func (g *generic) Recognise(root *os.Root) bool {
 	for _, d := range g.c.Detect {
-		if _, err := fs.Stat(fsys, d); err == nil {
+		if fi, err := root.Lstat(d); err == nil && fi.Mode().IsRegular() {
 			return true
 		}
 	}
@@ -393,6 +395,24 @@ func checkConfig(name string, c Config) error {
 			return fmt.Errorf("%s env %q: a URL with user information is a credential; it is not set in the place", field, k)
 		}
 	}
+	mounted := map[string]string{}
+	for _, cache := range c.Caches {
+		if cache.Under == "" {
+			continue
+		}
+		home, ok := c.Env[cache.Env]
+		if !ok {
+			return fmt.Errorf("%s cache %q: under %q: the offline variable %q, the home it is mounted under, is not set", field, cache.Name, cache.Under, cache.Env)
+		}
+		if !path.IsAbs(home) || path.Clean(home) != home {
+			return fmt.Errorf("%s cache %q: under %q: the home %s=%q is not an absolute, clean path", field, cache.Name, cache.Under, cache.Env, home)
+		}
+		where := path.Join(home, cache.Under)
+		if other, dup := mounted[where]; dup {
+			return fmt.Errorf("%s cache %q: %q is also the cache %q", field, cache.Name, where, other)
+		}
+		mounted[where] = cache.Name
+	}
 	for _, p := range c.Pins {
 		if !plainPath(p.File) {
 			return fmt.Errorf("%s pin %q: want a plain relative file name", field, p.File)
@@ -448,11 +468,50 @@ func checkCache(entry string, c Cache) error {
 		}
 	case !path.IsAbs(c.Dir.Path) || path.Clean(c.Dir.Path) != c.Dir.Path:
 		return fmt.Errorf("%s dir %q: want an absolute, clean path", field, c.Dir.Path)
+	case credentialDir(c.Dir.Path):
+		return fmt.Errorf("%s dir %q: it is a credential or a whole home directory, which a place never mounts; mount the one cache under it with under", field, c.Dir.Path)
 	}
 	if c.Env != "" && !envName.MatchString(c.Env) {
 		return fmt.Errorf("%s env %q: want a variable name", field, c.Env)
 	}
+	if c.Under != "" {
+		if c.Env == "" {
+			return fmt.Errorf("%s under %q: give env, the variable that names the home it is mounted under", field, c.Under)
+		}
+		if !plainPath(c.Under) {
+			return fmt.Errorf("%s under %q: want a relative, clean path with no .. element, not .", field, c.Under)
+		}
+	}
+	if c.Overlay && c.Access != Shared {
+		return fmt.Errorf("%s overlay: only a shared cache is an overlay", field)
+	}
+	if c.ReadRoot && c.Access != Shared {
+		return fmt.Errorf("%s read_root: only a shared cache is a read root", field)
+	}
+	for _, r := range c.Replace {
+		if !relativePattern(r) {
+			return fmt.Errorf("%s replace %q: want a relative pattern with no .. element", field, r)
+		}
+	}
 	return nil
+}
+
+// credentialHomes are the names a literal cache directory must not have: a
+// credential file, a credential directory, or a whole tool home that holds them
+// (the cargo home is ~/.cargo, which holds credentials.toml). A cache is one
+// directory under such a home, mounted with Under.
+var credentialHomes = []string{"credentials.toml", "credentials", ".ssh", ".gnupg", ".docker", ".aws", ".npmrc", ".cargo"}
+
+// credentialDir reports whether a literal directory is one of credentialHomes by
+// its last element. A command's directory is checked when the maker resolves it,
+// since its output is not known here.
+func credentialDir(p string) bool {
+	return slices.Contains(credentialHomes, path.Base(p))
+}
+
+// relativePattern is a relative pattern with no .. element.
+func relativePattern(p string) bool {
+	return p != "" && !path.IsAbs(p) && !slices.Contains(strings.Split(p, "/"), "..")
 }
 
 // checkFetch refuses a fetch section the fetch cannot run: each run command

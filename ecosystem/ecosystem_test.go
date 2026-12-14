@@ -2,14 +2,37 @@ package ecosystem_test
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
-	"testing/fstest"
 
 	"github.com/ChristopherDavenport/agentworkspace/ecosystem"
 )
+
+// rootWith is a project directory under t.TempDir() holding files, each relative
+// path mapped to its content, opened as the *os.Root the project is read through.
+func rootWith(t *testing.T, files map[string]string) *os.Root {
+	t.Helper()
+	dir := t.TempDir()
+	for name, body := range files {
+		p := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { root.Close() })
+	return root
+}
 
 // shipped returns the shipped languages by name, failing the test when they do
 // not build.
@@ -82,9 +105,11 @@ func TestShippedRecipesRunNoPackageCode(t *testing.T) {
 					sub = cmd[1]
 				}
 				switch {
-				case (prog == "npm" || prog == "pnpm") && slices.Contains([]string{"install", "ci", "add"}, sub):
-					if !slices.Contains(cmd, "--ignore-scripts") {
-						t.Errorf("%v runs install scripts; want --ignore-scripts", cmd)
+				case prog == "npm" || prog == "pnpm":
+					// Every npm and pnpm command of a fetch, fetch included, runs no
+					// install script: by its flag, or by the fetch's environment.
+					if !scriptsOff(cmd, req.Env) {
+						t.Errorf("%v may run install scripts; want --ignore-scripts or npm_config_ignore_scripts=true in the fetch", cmd)
 					}
 				case prog == "uv":
 					if sub == "sync" || sub == "lock" || sub == "add" {
@@ -205,6 +230,57 @@ func TestFromConfigRefuses(t *testing.T) {
 		{"pin with no group", func(c *ecosystem.Config) {
 			c.Pins = []ecosystem.Pin{{File: "tool.toml", Match: "tool"}}
 		}},
+		{"offline NPM_KEY", func(c *ecosystem.Config) { c.Env["NPM_KEY"] = "x" }},
+		{"offline AWS_ACCESS_KEY_ID", func(c *ecosystem.Config) { c.Env["AWS_ACCESS_KEY_ID"] = "x" }},
+		{"offline ACCESS_KEY", func(c *ecosystem.Config) { c.Env["ACCESS_KEY"] = "x" }},
+		{"offline KEY", func(c *ecosystem.Config) { c.Env["KEY"] = "x" }},
+		{"under with no env", func(c *ecosystem.Config) {
+			c.Caches[0].Under = "store"
+			c.Caches[0].Env = ""
+		}},
+		{"under names no offline home", func(c *ecosystem.Config) { c.Caches[0].Under = "store" }},
+		{"under home not absolute", func(c *ecosystem.Config) {
+			c.Env["TOOL_STORE"] = "home"
+			c.Caches[0].Under = "store"
+		}},
+		{"under home not clean", func(c *ecosystem.Config) {
+			c.Env["TOOL_STORE"] = "/home/tool/"
+			c.Caches[0].Under = "store"
+		}},
+		{"under escapes", func(c *ecosystem.Config) {
+			c.Env["TOOL_STORE"] = "/home/tool"
+			c.Caches[0].Under = "../store"
+		}},
+		{"under is the home itself", func(c *ecosystem.Config) {
+			c.Env["TOOL_STORE"] = "/home/tool"
+			c.Caches[0].Under = "."
+		}},
+		{"under is absolute", func(c *ecosystem.Config) {
+			c.Env["TOOL_STORE"] = "/home/tool"
+			c.Caches[0].Under = "/store"
+		}},
+		{"two caches under one place", func(c *ecosystem.Config) {
+			c.Env["TOOL_STORE"] = "/home/tool"
+			c.Caches[0].Under = "store"
+			c.Caches = append(c.Caches, ecosystem.Cache{Name: "other", Env: "TOOL_STORE", Under: "store",
+				Access: ecosystem.Shared, Dir: ecosystem.CacheDir{Path: "/var/cache/other"}})
+		}},
+		{"overlay on a place cache", func(c *ecosystem.Config) {
+			c.Caches[0].Access = ecosystem.PerPlace
+			c.Caches[0].Overlay = true
+		}},
+		{"read root on a place cache", func(c *ecosystem.Config) {
+			c.Caches[0].Access = ecosystem.PerPlace
+			c.Caches[0].ReadRoot = true
+		}},
+		{"replace escapes", func(c *ecosystem.Config) { c.Caches[0].Replace = []string{"../index/**"} }},
+		{"replace absolute", func(c *ecosystem.Config) { c.Caches[0].Replace = []string{"/index"} }},
+		{"cache dir is the whole cargo home", func(c *ecosystem.Config) {
+			c.Caches[0].Dir = ecosystem.CacheDir{Path: "/home/dax/.cargo"}
+		}},
+		{"cache dir is a credentials file", func(c *ecosystem.Config) {
+			c.Caches[0].Dir = ecosystem.CacheDir{Path: "/home/dax/.cargo/credentials.toml"}
+		}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -230,7 +306,9 @@ func TestParseConfigIsStrict(t *testing.T) {
 	}{
 		{"ingest in a fetch is refused", `{"tool":{"detect":["t"],"caches":[],"version":["t"],"fetch":{"hosts":["a.b"],"manifests":["t"],"run":[["t"]],"back":{},"ingest":[["cp"]]}}}`, false},
 		{"an unknown top-level field is refused", `{"tool":{"detect":["t"],"caches":[],"version":["t"],"replace":["x"]}}`, false},
-		{"a cache's read_root is refused", `{"tool":{"detect":["t"],"caches":[{"name":"c","dir":"/c","access":"shared","read_root":true}],"version":["t"]}}`, false},
+		{"a cache's read_root is a field", `{"tool":{"detect":["t"],"caches":[{"name":"c","dir":"/c","access":"shared","read_root":true}],"version":["t"]}}`, true},
+		{"a cache's under and overlay are fields", `{"tool":{"detect":["t"],"caches":[{"name":"c","dir":"/c","access":"shared","under":"c","env":"H","overlay":true,"replace":["x/**"]}],"version":["t"]}}`, true},
+		{"a cache's ingest is refused", `{"tool":{"detect":["t"],"caches":[{"name":"c","dir":"/c","access":"shared","ingest":true}],"version":["t"]}}`, false},
 		{"a dir that is neither a string nor an array", `{"tool":{"detect":["t"],"caches":[{"name":"c","dir":3,"access":"shared"}],"version":["t"]}}`, false},
 		{"access that is not shared or place", `{"tool":{"detect":["t"],"caches":[{"name":"c","dir":"/c","access":"temp"}],"version":["t"]}}`, false},
 		{"trailing data", `{"tool":{"detect":["t"],"caches":[],"version":["t"]}} {}`, false},
@@ -320,20 +398,20 @@ func TestDependenciesRefusals(t *testing.T) {
 func TestDetect(t *testing.T) {
 	tests := []struct {
 		name  string
-		files fstest.MapFS
+		files map[string]string
 		want  []string
 	}{
-		{"go module", fstest.MapFS{"go.mod": {Data: []byte("module x\n")}}, []string{"go"}},
-		{"pnpm and npm", fstest.MapFS{"package.json": {Data: []byte("{}")}, "pnpm-lock.yaml": {Data: []byte("")}}, []string{"npm", "pnpm"}},
-		{"uv project", fstest.MapFS{"pyproject.toml": {Data: []byte("")}}, []string{"uv"}},
-		{"cargo crate", fstest.MapFS{"Cargo.toml": {Data: []byte("")}}, []string{"cargo"}},
-		{"nothing recognised", fstest.MapFS{"README": {Data: []byte("")}}, nil},
-		{"a detect file in a subdirectory is not the root's", fstest.MapFS{"sub/go.mod": {Data: []byte("")}}, nil},
+		{"go module", map[string]string{"go.mod": "module x\n"}, []string{"go"}},
+		{"pnpm and npm", map[string]string{"package.json": "{}", "pnpm-lock.yaml": ""}, []string{"npm", "pnpm"}},
+		{"uv project", map[string]string{"pyproject.toml": ""}, []string{"uv"}},
+		{"cargo crate", map[string]string{"Cargo.toml": ""}, []string{"cargo"}},
+		{"nothing recognised", map[string]string{"README": ""}, nil},
+		{"a detect file in a subdirectory is not the root's", map[string]string{"sub/go.mod": ""}, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var got []string
-			for _, e := range ecosystem.Detect(tt.files) {
+			for _, e := range ecosystem.Detect(rootWith(t, tt.files)) {
 				got = append(got, e.Name())
 			}
 			if !reflect.DeepEqual(got, tt.want) {
@@ -344,7 +422,7 @@ func TestDetect(t *testing.T) {
 }
 
 func TestPinWant(t *testing.T) {
-	fsys := fstest.MapFS{"go.mod": {Data: []byte("module x\n\ngo 1.26\n\ntoolchain go1.26.12\n")}}
+	root := rootWith(t, map[string]string{"go.mod": "module x\n\ngo 1.26\n\ntoolchain go1.26.12\n"})
 	tests := []struct {
 		name    string
 		pin     ecosystem.Pin
@@ -359,7 +437,7 @@ func TestPinWant(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, ok, err := tt.pin.Want(fsys)
+			got, ok, err := tt.pin.Want(root)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("error = %v, want error %v", err, tt.wantErr)
 			}
@@ -404,5 +482,122 @@ func TestEcosystemReturnsCopies(t *testing.T) {
 	}
 	if got := e.Toolchain().Version[0]; got != "tool" {
 		t.Errorf("Toolchain changed through a returned slice: %q", got)
+	}
+}
+
+// scriptsOff is the test's own reading of the rule: an npm or pnpm command runs
+// no install script when it names --ignore-scripts, or the fetch sets
+// npm_config_ignore_scripts to true. The shipped recipes are held to it above.
+func scriptsOff(cmd []string, env map[string]string) bool {
+	return slices.Contains(cmd, "--ignore-scripts") || env["npm_config_ignore_scripts"] == "true"
+}
+
+func TestScriptsOffCountsTheFlagOrTheEnv(t *testing.T) {
+	tests := []struct {
+		name string
+		cmd  []string
+		env  map[string]string
+		want bool
+	}{
+		{"the flag alone", []string{"npm", "ci", "--ignore-scripts"}, nil, true},
+		{"the env alone", []string{"pnpm", "fetch", "--ignore-pnpmfile"}, map[string]string{"npm_config_ignore_scripts": "true"}, true},
+		{"neither", []string{"pnpm", "fetch", "--ignore-pnpmfile"}, nil, false},
+		{"the env set to false", []string{"npm", "ci"}, map[string]string{"npm_config_ignore_scripts": "false"}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := scriptsOff(tt.cmd, tt.env); got != tt.want {
+				t.Errorf("scriptsOff(%v, %v) = %v, want %v", tt.cmd, tt.env, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestNpmAndPnpmFetchesTurnScriptsOff holds every npm and pnpm command of each
+// shipped fetch, fetch included, to scriptsOff, and the fetch's environment to
+// npm_config_ignore_scripts, so pnpm fetch, which takes no such flag, is covered.
+func TestNpmAndPnpmFetchesTurnScriptsOff(t *testing.T) {
+	for _, name := range []string{"npm", "pnpm"} {
+		t.Run(name, func(t *testing.T) {
+			req, err := shipped(t)[name].Dependencies(".", []string{"pkg"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if req.Env["npm_config_ignore_scripts"] != "true" {
+				t.Errorf("fetch env npm_config_ignore_scripts = %q, want true", req.Env["npm_config_ignore_scripts"])
+			}
+			var saw bool
+			for _, cmd := range req.Commands {
+				if cmd[0] == name {
+					saw = true
+				}
+				if (cmd[0] == "npm" || cmd[0] == "pnpm") && !scriptsOff(cmd, req.Env) {
+					t.Errorf("%v may run install scripts", cmd)
+				}
+			}
+			if !saw {
+				t.Errorf("no %s command in the fetch", name)
+			}
+		})
+	}
+}
+
+// TestCargoCachesHoldNoCredentials holds the cargo entry to the rule that a place
+// never holds a credential: its caches are the registry and git directories under
+// the place's own cargo home, never the home, whose credentials.toml holds the
+// registry token. The fetch runs with CARGO_HOME at its staging directory.
+func TestCargoCachesHoldNoCredentials(t *testing.T) {
+	e := shipped(t)["cargo"]
+	home := e.Offline()["CARGO_HOME"]
+	if home != "/home/dax/.cargo" {
+		t.Fatalf("CARGO_HOME in the place = %q", home)
+	}
+	var names []string
+	for _, c := range e.Caches() {
+		names = append(names, c.Name)
+		if c.Under == "" || c.Env != "CARGO_HOME" {
+			t.Errorf("cache %q is not mounted under the place's CARGO_HOME: under %q, env %q", c.Name, c.Under, c.Env)
+		}
+	}
+	if want := []string{"registry", "git"}; !reflect.DeepEqual(names, want) {
+		t.Errorf("cargo caches = %v, want %v", names, want)
+	}
+	req, err := e.Dependencies(".", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.Env["CARGO_HOME"] != "{staging}" {
+		t.Errorf("fetch CARGO_HOME = %q, want {staging}", req.Env["CARGO_HOME"])
+	}
+	if !reflect.DeepEqual(req.Caches, names) {
+		t.Errorf("fetch caches = %v, want %v", req.Caches, names)
+	}
+	m := ecosystem.Member(e)
+	var paths []string
+	for _, c := range m.Caches {
+		paths = append(paths, c.Path)
+	}
+	if want := []string{home + "/registry", home + "/git"}; !reflect.DeepEqual(paths, want) {
+		t.Errorf("cargo places = %v, want %v: the home itself is never mounted", paths, want)
+	}
+}
+
+// TestKeyIsAWordOfACredentialName holds the credential check to KEY as a word of
+// a name, so NPM_KEY and AWS_ACCESS_KEY_ID are refused, and a name that only
+// contains the letters is not.
+func TestKeyIsAWordOfACredentialName(t *testing.T) {
+	for _, k := range []string{"NPM_KEY", "AWS_ACCESS_KEY_ID", "ACCESS_KEY", "KEY", "npm-key"} {
+		c := base()
+		c.Env = map[string]string{k: "x"}
+		if _, err := ecosystem.FromConfig("tool", c); err == nil {
+			t.Errorf("%s is set in the place: want a refusal", k)
+		}
+	}
+	for _, k := range []string{"KEYBOARD_LAYOUT", "MONKEY_PATCH", "TURNKEYS"} {
+		c := base()
+		c.Env = map[string]string{k: "x"}
+		if _, err := ecosystem.FromConfig("tool", c); err != nil {
+			t.Errorf("%s is refused: %v", k, err)
+		}
 	}
 }

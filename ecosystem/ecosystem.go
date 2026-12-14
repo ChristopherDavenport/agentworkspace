@@ -6,12 +6,14 @@
 // from outside the place, and each part says where it runs:
 //
 //   - Recognise: is the project this language. Reads the project through an
-//     fs.FS.
+//     *os.Root, so it cannot leave the project and never blocks on a FIFO.
 //   - Toolchain: the version wanted, the pins that ask for it, and the command
 //     that checks the place has it. The check runs inside, offline.
-//   - Caches: directories the place needs. A shared cache is read-only inside;
-//     a place's own cache is writable and kept to that place. The maker
-//     resolves where a cache lives on the host and puts it in the place.
+//   - Caches: directories the place needs. The host copy of a shared cache is
+//     never written by a place; inside it is read-only, or an overlay where the
+//     language writes into it. A place's own cache is writable and kept to that
+//     place. The maker resolves where a cache lives on the host and puts it in
+//     the place, except a cache mounted under a home directory (Cache.Under).
 //   - Offline: the variables that keep the toolchain from reaching out. They
 //     are set inside.
 //   - Dependencies: a fetch.Request that adds or resolves packages. It runs
@@ -27,22 +29,28 @@
 // (manifests, lockfiles and caches), never as network. Registry credentials
 // go to the fetch side only; the place never holds them, so an Offline
 // variable or an AfterFetch command never carries one. Anything that runs
-// inside runs with the Offline variables. A shared cache is read-only inside,
-// so a place cannot poison the host's cache for the next place.
+// inside runs with the Offline variables. The host copy of a shared cache is
+// never written by a place, so a place cannot poison the host's cache for the
+// next place.
 //
 // The package imports fetch and never the reverse, and nothing here opens a
 // place or names a kind of place. The plan a part returns is data a maker
 // applies: a dax box turns the caches into mounts and the variables into its
-// environment; local work uses it only to state what it found.
+// environment; local work uses it only to state what it found. Member and
+// ObservedWarm turn an ecosystem into the place statement's members (package
+// agentworkspace's Ecosystem), and import the root package, which imports
+// nothing of this one.
 //
 // FromConfig is the generic implementation, from JSON. Detect and Shipped
 // give the shipped languages, which are config, not code.
 package ecosystem
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
 	"regexp"
 	"strings"
 
@@ -55,9 +63,9 @@ import (
 type Ecosystem interface {
 	// Name is the language's name, such as "go" or "npm".
 	Name() string
-	// Recognise reports whether the project in fsys is this language's, from
-	// its files.
-	Recognise(fsys fs.FS) bool
+	// Recognise reports whether the project under root is this language's, from
+	// its files: one of its detect names is a regular file at the project's root.
+	Recognise(root *os.Root) bool
 	// Toolchain is the version the language wants, its pins and the command
 	// that prints the version the place has.
 	Toolchain() Toolchain
@@ -82,8 +90,9 @@ type Ecosystem interface {
 type Access int
 
 const (
-	// Shared is a cache the host keeps for every place. It is read-only inside,
-	// so nothing a place does reaches it.
+	// Shared is a cache the host keeps for every place. The host copy is never
+	// written by a place: inside, the place sees it read-only, or as an overlay
+	// when Cache.Overlay says the language writes into it.
 	Shared Access = iota + 1
 	// PerPlace is a cache kept to one place. It is writable inside.
 	PerPlace
@@ -105,13 +114,33 @@ type Cache struct {
 	// Name keys the cache within its language. The fetch fills it under the
 	// staging directory's subdirectory of the same name.
 	Name string `json:"name"`
-	// Env, when given, is the variable set in the place to the cache's path.
+	// Env, when given, is the variable set in the place to the cache's path. With
+	// Under, it names the variable that holds the home directory the cache is
+	// mounted under, which the language's Offline variables must set to an
+	// absolute, clean path.
 	Env string `json:"env,omitempty"`
 	// Access is Shared or PerPlace.
 	Access Access `json:"access"`
 	// Dir is where the cache lives on the host, a literal path or a command
 	// that prints one. The maker resolves it.
 	Dir CacheDir `json:"dir"`
+	// Under, when given, mounts the cache inside the place at Under below the home
+	// directory Env names, so the cache is one directory under the home and not
+	// the home itself. Relative, clean, with no .. element, and not ".".
+	Under string `json:"under,omitempty"`
+	// Overlay, on a shared cache, says the language writes into it inside the
+	// place (uv and npm do): the place sees an overlay on the host copy, so the
+	// writes stay in the place. Only a shared cache may be an overlay.
+	Overlay bool `json:"overlay,omitempty"`
+	// Replace lists paths within the cache that an ingest overwrites rather than
+	// keeps: the brought-back cache replaces the old one there instead of
+	// merging, which an index needs. Each is a relative pattern with no .. element.
+	// fetch.Request has no field for it; the maker applies it to the bring-back.
+	Replace []string `json:"replace,omitempty"`
+	// ReadRoot makes the cache a read root of the place's tools: read, grep and
+	// glob may follow a dependency into it, and never write it. Only a shared
+	// cache may be one.
+	ReadRoot bool `json:"read_root,omitempty"`
 }
 
 // CacheDir is where a cache lives on the host: a literal path, or a command that
@@ -146,17 +175,14 @@ type Pin struct {
 // its file.
 const pinFileLimit = 64 << 10
 
-// Want returns the version a pin asks for in fsys: its first group. ok is false
-// when the file is absent or does not match, which is no request, not an error.
-func (p Pin) Want(fsys fs.FS) (version string, ok bool, err error) {
-	f, err := fsys.Open(p.File)
-	if err != nil {
-		return "", false, nil
-	}
-	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, pinFileLimit))
-	if err != nil {
-		return "", false, fmt.Errorf("%s: %w", p.File, err)
+// Want returns the version a pin asks for under root: its first group. ok is
+// false when the file is absent or does not match, which is no request, not an
+// error. The file is read through root, confined to it, and only if it is a
+// regular file: a link, a FIFO or a device is an error, never opened.
+func (p Pin) Want(root *os.Root) (version string, ok bool, err error) {
+	b, ok, err := readProject(root, p.File, pinFileLimit)
+	if err != nil || !ok {
+		return "", false, err
 	}
 	re, err := regexp.Compile(p.Match)
 	if err != nil {
@@ -169,13 +195,56 @@ func (p Pin) Want(fsys fs.FS) (version string, ok bool, err error) {
 	return string(m[1]), true, nil
 }
 
+// readProject reads at most limit bytes of the regular file rel under root. ok is
+// false when rel is absent. The file is checked with Lstat before it is opened,
+// so a FIFO or a device is refused without being opened; the open is
+// non-blocking, and the opened file must be the one Lstat saw.
+func readProject(root *os.Root, rel string, limit int64) (b []byte, ok bool, err error) {
+	before, err := root.Lstat(rel)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("%s: %w", rel, err)
+	}
+	if !before.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("%s: want a regular file, not a link, a FIFO or a device", rel)
+	}
+	f, err := root.OpenFile(rel, os.O_RDONLY|openNonblock, 0)
+	if err != nil {
+		return nil, false, fmt.Errorf("%s: %w", rel, err)
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, false, fmt.Errorf("%s: %w", rel, err)
+	}
+	if !fi.Mode().IsRegular() || !os.SameFile(fi, before) {
+		return nil, false, fmt.Errorf("%s: want the regular file that was checked, not a link, a FIFO or a file that changed", rel)
+	}
+	b, err = io.ReadAll(io.LimitReader(f, limit))
+	if err != nil {
+		return nil, false, fmt.Errorf("%s: %w", rel, err)
+	}
+	return b, true, nil
+}
+
 // credentialName reports whether a variable name holds a credential: a token,
-// a password, a secret, an auth setting or a key. A variable the place holds
-// must not be one.
+// a password, a secret, an auth setting, a key or an access key. A variable the
+// place holds must not be one. KEY counts as a word of the name, so NPM_KEY is
+// one and KEYBOARD is not.
 func credentialName(name string) bool {
 	n := strings.ToLower(name)
-	for _, word := range []string{"token", "password", "passwd", "secret", "credential", "auth", "apikey", "api_key", "netrc", "username"} {
+	for _, word := range []string{"token", "password", "passwd", "secret", "credential", "auth", "apikey", "api_key", "access_key", "netrc", "username"} {
 		if strings.Contains(n, word) {
+			return true
+		}
+	}
+	words := strings.FieldsFunc(n, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	})
+	for _, w := range words {
+		if w == "key" {
 			return true
 		}
 	}

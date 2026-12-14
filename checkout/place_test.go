@@ -186,7 +186,7 @@ func TestAbandonGoesOnPastAFailedPack(t *testing.T) {
 	id := filepath.Base(dir)
 	pd.answer = func(joined string, _ io.Reader) (int, string, bool) {
 		if isKill(joined) {
-			return killIncomplete, "checkout: processes remain after 20 passes: 77\n", true
+			return killIncomplete, "checkout: processes remain after 100 passes: 77\n", true
 		}
 		return 0, "", false
 	}

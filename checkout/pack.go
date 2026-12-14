@@ -33,21 +33,44 @@ const hostGit = `g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -
 `
 
 // KillScript ends every process in the place except PID 1, the sleep process
-// and the script itself, whatever state each one reports. Each pass reads a
-// process's whole stat file and takes its state as the first field after the
-// last ") ". A process counts as gone only when that state is Z and its task
-// directory has exactly one entry, so a zombie leader with other threads is
-// still live. Each live process gets SIGSTOP, then SIGKILL, and the scan repeats
-// until no live process remains, at most 20 passes. It exits 0 when the place is
-// clean. It exits 3 when processes remain after 20 passes, and first prints a
-// survivor line for each one: survivor <pid> <state> <ppid> <comm>. Its
-// arguments are KillArgs: the sleep pid, the proc root and the kill command.
-const KillScript = hostGit + `spare=$1 proc=$2 killcmd=$3
+// and the script itself, whatever state each one reports. It runs its reads on
+// shell builtins and forks nothing but the kill command and, between passes,
+// sleep, so a place without cat, a PATH someone planted, or a pid limit that
+// fails a fork cannot make a read fail into a skip. Each pass reads a process's
+// whole stat file, line by line into one value, and takes its state as the first
+// field after the last ") ". A process whose directory is gone is skipped. A
+// process whose directory is still there but whose stat cannot be read is live:
+// it is a survivor with state U, ppid 0 and comm ?. A process counts as gone only
+// when its state is Z and its task directory has exactly one entry, so a zombie
+// leader with other threads is still live.
+//
+// Each pass first runs kill -STOP -1, which stops every process the script may
+// signal, so a fork chain cannot slip between a scan and its kills, and then
+// kill -CONT on the sleep process, which that stop reached. The kill command
+// must be the shell's kill builtin, as production passes: a builtin signals from
+// the script's own process, which kill -1 spares, so the script keeps running.
+// An external kill would be the caller, and the script's own shell would be
+// stopped and never continue. A kill planted on PATH is never run, since the
+// shell finds its builtin of that name first.
+//
+// Each live process gets SIGSTOP, then SIGKILL. After the kills the script waits
+// delay seconds (its fourth argument, 0.1 when empty), so a killed process has
+// gone before the next scan: inside a kata VM one still reads R or D for a
+// moment after SIGKILL. The wait is sleep 0.1, or sleep 1 when that fails. A
+// failed sleep only shortens the wait; the scan still decides, so it leaves
+// survivors reported (exit 3), never a false clean exit 0. The scan repeats until
+// no live process remains, at most 100 passes. It exits 0 when the place is
+// clean. It exits 3 when processes remain after 100 passes, and first prints a
+// survivor line for each one: survivor <pid> <state> <ppid> <comm>. Its arguments
+// are KillArgs: the sleep pid, the proc root, the kill command and the delay.
+const KillScript = hostGit + `spare=$1 proc=$2 killcmd=$3 delay=${4:-0.1}
 self=$$
 nl='
 '
 passes=0
 while :; do
+	"$killcmd" -STOP -1 2>/dev/null
+	"$killcmd" -CONT "$spare" 2>/dev/null
 	found=
 	report=
 	for d in "$proc"/[0-9]*; do
@@ -55,10 +78,30 @@ while :; do
 		case $pid in
 		1 | "$spare" | "$self") continue ;;
 		esac
-		stat=$(cat "$d/stat" 2>/dev/null) || continue
-		set -- ${stat##*) }
-		state=${1-}
-		ppid=${2-}
+		stat=
+		lines=0
+		while IFS= read -r line || [ -n "$line" ]; do
+			if [ "$lines" -eq 0 ]; then
+				stat=$line
+			else
+				stat="$stat$nl$line"
+			fi
+			lines=$((lines + 1))
+		done 2>/dev/null < "$d/stat"
+		if [ "$lines" -eq 0 ]; then
+			if [ ! -d "$d" ]; then
+				continue
+			fi
+			state=U
+			ppid=0
+			comm='?'
+		else
+			set -- ${stat##*) }
+			state=${1-}
+			ppid=${2-}
+			head=${stat%) *}
+			comm=${head#*\(}
+		fi
 		tasks=0
 		for t in "$d"/task/*; do
 			if [ -e "$t" ]; then
@@ -68,16 +111,14 @@ while :; do
 		if [ "$state" = Z ] && [ "$tasks" -eq 1 ]; then
 			continue
 		fi
-		head=${stat%) *}
-		comm=${head#*\(}
 		found="$found $pid"
 		report="$report${nl}survivor $pid $state $ppid $comm"
 	done
 	if [ -z "$found" ]; then
 		exit 0
 	fi
-	if [ "$passes" -ge 20 ]; then
-		printf 'checkout: processes remain after 20 passes:%s\n' "$found"
+	if [ "$passes" -ge 100 ]; then
+		printf 'checkout: processes remain after 100 passes:%s\n' "$found"
 		printf '%s\n' "$report"
 		exit 3
 	fi
@@ -88,22 +129,31 @@ while :; do
 	for pid in $found; do
 		"$killcmd" -KILL "$pid" 2>/dev/null
 	done
+	sleep "$delay" 2>/dev/null || sleep 1 2>/dev/null
 done
 `
 
 // The places' production values for KillArgs: the process table and the kill
-// command.
+// command. productionKill names the shell's kill builtin, not a program:
+// KillScript needs a builtin, so kill -STOP -1 spares the script's own shell.
+// It must stay the builtin's bare name: a path, or a program found on PATH,
+// would be run instead, and an external kill would stop the script's own shell.
 const (
 	productionProc = "/proc"
 	productionKill = "kill"
 )
 
+// killDelay is the seconds KillScript waits after each pass's kills, before the
+// next scan. A test passes 0 instead.
+const killDelay = "0.1"
+
 // KillArgs are the arguments of KillScript: the pid of the place's sleep
-// process, which the script spares, then the process table's root and the
-// command that signals a process. A place passes productionProc and
-// productionKill; a test passes a fake table and a fake kill.
+// process, which the script spares, then the process table's root, the command
+// that signals a process, and the delay between passes, killDelay. A place
+// passes productionProc and productionKill; a test passes a fake table, a fake
+// kill and its own delay.
 func KillArgs(sleepPID int, procRoot, killCommand string) []string {
-	return []string{strconv.Itoa(sleepPID), procRoot, killCommand}
+	return []string{strconv.Itoa(sleepPID), procRoot, killCommand, killDelay}
 }
 
 // killFailure is the error for a KillScript run that exited killIncomplete. It

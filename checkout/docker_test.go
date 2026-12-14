@@ -300,6 +300,32 @@ func TestMakeRefusesAMissingResumeBranchBeforeAnyClone(t *testing.T) {
 	}
 }
 
+// TestMakeRefusesTwoResumeBranchesForOneRepository checks that two From entries
+// for one repository refuse Make before any clone, volume or container, even
+// when both branches exist.
+func TestMakeRefusesTwoResumeBranchesForOneRepository(t *testing.T) {
+	f := newDockerFixture(t)
+	a := filepath.Join(f.ws, "a")
+	gitRun(t, f.g, a, "branch", "feature")
+	gitRun(t, f.g, a, "branch", "other")
+	cloned := false
+	hookBeforeClone(t, func(string) { cloned = true })
+	req := makeRequest(f.ws)
+	req.From = []agentworkspace.ResumeFrom{{Path: "a", Branch: "feature"}, {Path: "a", Branch: "other"}}
+	_, err := f.m.Make(context.Background(), req)
+	if err == nil || !strings.Contains(err.Error(), "twice") {
+		t.Fatalf("Make with two resume branches for a: %v", err)
+	}
+	if cloned {
+		t.Error("a clone was made before the refusal")
+	}
+	requireCalls(t, f.docker, "volume create", false)
+	requireCalls(t, f.docker, "run -d", false)
+	if entries, _ := os.ReadDir(f.state); len(entries) != 0 {
+		t.Errorf("the state directory after the refusal: %d entries, want none", len(entries))
+	}
+}
+
 func TestMakeResumesFromABranch(t *testing.T) {
 	f := newDockerFixture(t)
 	a := filepath.Join(f.ws, "a")

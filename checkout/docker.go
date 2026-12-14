@@ -332,6 +332,9 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	}
 	resume := map[string]string{}
 	for _, f := range req.From {
+		if _, dup := resume[f.Path]; dup {
+			return agentworkspace.Made{}, fmt.Errorf("checkout: resume at %q is given twice: a repository takes one resume branch", f.Path)
+		}
 		i := slices.IndexFunc(tree.Repos, func(r agentworkspace.Repo) bool { return r.Path == f.Path })
 		if i < 0 {
 			return agentworkspace.Made{}, fmt.Errorf("checkout: resume at %q: the location holds no repository there", f.Path)

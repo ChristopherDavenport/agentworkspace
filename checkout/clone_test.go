@@ -261,6 +261,68 @@ func TestAGloballyExcludedFileNeverReachesTheClone(t *testing.T) {
 	}
 }
 
+// TestTheDefaultGlobalIgnoreFileReachesTheClone checks the global ignore file
+// git reads when core.excludesFile is unset: $XDG_CONFIG_HOME/git/ignore, or
+// $HOME/.config/git/ignore when XDG_CONFIG_HOME is unset. Its patterns must
+// reach the clone's excludes. The place's git has another home, so the check
+// runs there with that home, where only the clone's own excludes can name the
+// file.
+func TestTheDefaultGlobalIgnoreFileReachesTheClone(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		xdg  bool // XDG_CONFIG_HOME is set, to a directory of its own
+	}{
+		{name: "XDG_CONFIG_HOME set", xdg: true},
+		{name: "XDG_CONFIG_HOME unset", xdg: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			configDir := filepath.Join(home, ".config")
+			if tc.xdg {
+				configDir = filepath.Join(home, "xdg")
+				t.Setenv("XDG_CONFIG_HOME", configDir)
+			}
+			writeFile(t, filepath.Join(configDir, "git", "ignore"), "secret.env\n")
+			g := testGit(t)
+			if !tc.xdg {
+				g.Env = withoutVar(g.Env, "XDG_CONFIG_HOME")
+			}
+
+			ctx := context.Background()
+			root := t.TempDir()
+			repo := filepath.Join(root, "app")
+			newRepo(t, g, repo)
+			secret := filepath.Join(repo, "secret.env")
+			writeFile(t, secret, "token")
+			writeFile(t, filepath.Join(repo, "open.txt"), "visible")
+
+			cloneDir := filepath.Join(root, "clones", "p-ign", "app")
+			if _, err := Clone(ctx, g, "p-ign", repo, cloneDir, &ObjectSlots{}, ""); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Lstat(filepath.Join(cloneDir, "secret.env")); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("secret.env reached the clone: %v", err)
+			}
+			place := &Git{Path: g.Path, Env: setEnv(setEnv(g.Env, "HOME="+t.TempDir()), "XDG_CONFIG_HOME=")}
+			if _, err := place.Run(ctx, cloneDir, "check-ignore", "-q", "secret.env"); err != nil {
+				t.Errorf("the clone's excludes do not name secret.env: %v", err)
+			}
+		})
+	}
+}
+
+// withoutVar is env without the entry for name.
+func withoutVar(env []string, name string) []string {
+	var out []string
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, name+"=") {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
 // TestCloneRedactsRemoteCredentials checks that a remote's URL and push URL
 // reach the clone's config without the credentials in them, and that a remote
 // whose URL cannot be redacted is left out of the clone whole.

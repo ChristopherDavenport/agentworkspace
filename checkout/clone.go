@@ -267,6 +267,8 @@ func Clone(ctx context.Context, g *Git, id, repo, cloneDir string, slots *Object
 	}
 	if ok {
 		excludes = append(excludes, global)
+	} else if def := defaultExcludes(g.Env); def != "" {
+		excludes = append(excludes, def)
 	}
 	if err := appendExcludes(filepath.Join(cloneDir, ".git", "info", "exclude"), excludes...); err != nil {
 		return rc, err
@@ -543,6 +545,35 @@ func borrowedDirs(ctx context.Context, g *Git, top string) ([]string, error) {
 		return nil, err
 	}
 	return objectDirs(common)
+}
+
+// defaultExcludes is the global ignore file git reads when core.excludesFile is
+// unset: $XDG_CONFIG_HOME/git/ignore, or $HOME/.config/git/ignore when
+// XDG_CONFIG_HOME is unset or empty, as git takes it. It reads env, the
+// runner's environment, and is "" when neither HOME nor XDG_CONFIG_HOME is set.
+// The file need not exist; appendExcludes skips one that does not.
+func defaultExcludes(env []string) string {
+	dir := envValue(env, "XDG_CONFIG_HOME")
+	if dir == "" {
+		home := envValue(env, "HOME")
+		if home == "" {
+			return ""
+		}
+		dir = filepath.Join(home, ".config")
+	}
+	return filepath.Join(dir, "git", "ignore")
+}
+
+// envValue is the value of name in env, "" when it is unset. As the process
+// takes it, the last entry for a name wins.
+func envValue(env []string, name string) string {
+	value := ""
+	for _, kv := range env {
+		if n, v, ok := strings.Cut(kv, "="); ok && n == name {
+			value = v
+		}
+	}
+	return value
 }
 
 // appendExcludes appends the patterns of each of srcs to the exclude file at

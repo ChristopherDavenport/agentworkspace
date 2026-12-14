@@ -1,0 +1,175 @@
+{
+  "go": {
+    "detect": ["go.mod", "go.work"],
+    "caches": [
+      { "name": "mod", "dir": ["go", "env", "GOMODCACHE"], "env": "GOMODCACHE", "access": "shared" },
+      { "name": "build", "dir": ["go", "env", "GOCACHE"], "env": "GOCACHE", "access": "place" }
+    ],
+    "env": { "GOPROXY": "off", "GOSUMDB": "off", "GOTOOLCHAIN": "local" },
+    "version": ["go", "env", "GOVERSION"],
+    "pins": [{ "file": "go.mod", "match": "(?m)^toolchain\\s+go(\\S+)" }],
+    "notes": [
+      "Modules are not downloaded in the place (GOPROXY=off); the module cache is shared and read-only.",
+      "A new dependency comes through the fetch step, not through go get in the place."
+    ],
+    "fetch": {
+      "hosts": ["proxy.golang.org", "sum.golang.org"],
+      "manifests": ["go.mod", "go.sum", "go.work", "go.work.sum", "**/go.mod", "**/go.sum"],
+      "env": {
+        "GOMODCACHE": "{staging}/mod",
+        "GOFLAGS": "-modcacherw",
+        "GOPROXY": "https://proxy.golang.org",
+        "GOSUMDB": "sum.golang.org",
+        "GOTOOLCHAIN": "local",
+        "GOCACHE": "/tmp/gocache"
+      },
+      "run": [["go", "get", "--", "{add}"], ["go", "mod", "download", "all"]],
+      "back": { "whole": ["**/go.mod", "**/go.sum", "go.work.sum"] }
+    }
+  },
+  "npm": {
+    "detect": ["package.json"],
+    "caches": [
+      { "name": "cache", "dir": ["npm", "config", "get", "cache"], "env": "npm_config_cache", "access": "shared" }
+    ],
+    "env": { "npm_config_offline": "true", "npm_config_update_notifier": "false" },
+    "version": ["node", "--version"],
+    "pins": [
+      { "file": ".nvmrc", "match": "^\\s*v?(\\S+)" },
+      { "file": ".node-version", "match": "^\\s*v?(\\S+)" }
+    ],
+    "after_fetch": [["npm", "install", "--offline", "--ignore-scripts"]],
+    "notes": [
+      "Packages come from the shared, read-only cache offline (npm_config_offline); a new package comes through the fetch step.",
+      "Install scripts do not run in a fetch (--ignore-scripts)."
+    ],
+    "fetch": {
+      "hosts": ["registry.npmjs.org"],
+      "manifests": ["package.json", "package-lock.json", "npm-shrinkwrap.json", "**/package.json"],
+      "env": {
+        "npm_config_cache": "{staging}/cache",
+        "npm_config_update_notifier": "false",
+        "npm_config_fund": "false",
+        "npm_config_audit": "false"
+      },
+      "run": [
+        ["npm", "install", "--package-lock-only", "--ignore-scripts", "--", "{add?}"],
+        ["npm", "ci", "--ignore-scripts"]
+      ],
+      "back": {
+        "whole": ["package-lock.json", "npm-shrinkwrap.json"],
+        "json_fields": {
+          "**/package.json": ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]
+        }
+      }
+    }
+  },
+  "pnpm": {
+    "detect": ["pnpm-lock.yaml", "pnpm-workspace.yaml"],
+    "caches": [
+      { "name": "store", "dir": ["sh", "-c", "dirname \"$(pnpm store path)\""], "env": "npm_config_store_dir", "access": "shared" }
+    ],
+    "env": { "npm_config_offline": "true" },
+    "version": ["pnpm", "--version"],
+    "pins": [
+      { "file": "package.json", "match": "\"packageManager\"\\s*:\\s*\"pnpm@([^\"+]+)" }
+    ],
+    "after_fetch": [["pnpm", "install", "--offline", "--ignore-scripts", "--ignore-pnpmfile"]],
+    "notes": [
+      "Packages come from the shared, read-only store offline (npm_config_offline); a new package comes through the fetch step.",
+      "Install scripts and pnpmfiles do not run in a fetch."
+    ],
+    "fetch": {
+      "hosts": ["registry.npmjs.org"],
+      "manifests": ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "**/package.json"],
+      "env": {
+        "npm_config_store_dir": "{staging}/store",
+        "npm_config_update_notifier": "false"
+      },
+      "run": [
+        [
+          ["pnpm", "add", "--ignore-scripts", "--ignore-pnpmfile", "--", "{add}"],
+          ["pnpm", "install", "--lockfile-only", "--ignore-scripts", "--ignore-pnpmfile"]
+        ],
+        ["pnpm", "fetch", "--ignore-pnpmfile"]
+      ],
+      "back": {
+        "whole": ["pnpm-lock.yaml"],
+        "json_fields": {
+          "**/package.json": ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]
+        }
+      },
+      "refuse": {
+        "exists": ["**/.pnpmfile.cjs"],
+        "contains": {
+          "pnpm-workspace.yaml": ["pnpmfile", "configDependencies"],
+          "**/package.json": ["pnpmfile", "configDependencies"]
+        }
+      }
+    }
+  },
+  "cargo": {
+    "detect": ["Cargo.toml"],
+    "caches": [
+      { "name": "cargo", "dir": ["sh", "-c", "echo \"${CARGO_HOME:-$HOME/.cargo}\""], "env": "CARGO_HOME", "access": "shared" }
+    ],
+    "env": { "CARGO_NET_OFFLINE": "true" },
+    "version": ["rustc", "--version"],
+    "pins": [
+      { "file": "rust-toolchain.toml", "match": "channel\\s*=\\s*\"([^\"]+)\"" },
+      { "file": "rust-toolchain", "match": "^\\s*(\\S+)" }
+    ],
+    "after_fetch": [["cargo", "fetch", "--offline"]],
+    "notes": [
+      "Crates come from the shared, read-only cargo home offline (CARGO_NET_OFFLINE); a new crate comes through the fetch step.",
+      "The fetch's build targets are empty stubs and are never brought back."
+    ],
+    "fetch": {
+      "hosts": ["index.crates.io", "static.crates.io"],
+      "manifests": ["Cargo.toml", "Cargo.lock", "**/Cargo.toml"],
+      "stubs": ["**/*.rs"],
+      "env": { "CARGO_HOME": "{staging}/cargo" },
+      "run": [["cargo", "add", "--", "{add}"], ["cargo", "fetch"]],
+      "back": { "whole": ["**/Cargo.lock", "**/Cargo.toml"] }
+    }
+  },
+  "uv": {
+    "detect": ["pyproject.toml", "uv.lock"],
+    "caches": [
+      { "name": "cache", "dir": ["uv", "cache", "dir"], "env": "UV_CACHE_DIR", "access": "shared" },
+      { "name": "python", "dir": ["uv", "python", "dir"], "env": "UV_PYTHON_INSTALL_DIR", "access": "shared" }
+    ],
+    "env": { "UV_OFFLINE": "1", "UV_PYTHON_DOWNLOADS": "never", "UV_LINK_MODE": "copy" },
+    "version": ["uv", "--version"],
+    "pins": [
+      {
+        "file": ".python-version",
+        "match": "^\\s*(\\S+)",
+        "version": ["uv", "python", "list", "--only-installed"]
+      }
+    ],
+    "after_fetch": [["uv", "sync", "--frozen", "--no-install-workspace"]],
+    "notes": [
+      "Packages come from the shared cache offline (UV_OFFLINE); a new package comes through the fetch step.",
+      "A fetch builds no source distribution (--no-build, UV_NO_BUILD)."
+    ],
+    "fetch": {
+      "hosts": ["pypi.org", "files.pythonhosted.org"],
+      "manifests": ["pyproject.toml", "uv.lock", ".python-version", "**/pyproject.toml", "**/.python-version"],
+      "env": {
+        "UV_CACHE_DIR": "{staging}/cache",
+        "UV_PYTHON_DOWNLOADS": "never",
+        "UV_LINK_MODE": "copy",
+        "UV_NO_BUILD": "1"
+      },
+      "run": [
+        [
+          ["uv", "add", "--no-sync", "--no-build", "--", "{add}"],
+          ["uv", "lock", "--no-build"]
+        ],
+        ["uv", "sync", "--frozen", "--no-build", "--no-install-workspace", "--all-packages", "--all-extras", "--all-groups"]
+      ],
+      "back": { "whole": ["**/pyproject.toml", "uv.lock"] }
+    }
+  }
+}

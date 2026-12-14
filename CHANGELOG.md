@@ -25,6 +25,21 @@ versions may break the API.
   any failure. `BringBack` is the bring-back alone. A failed command or
   a cancelled context brings nothing back. `ExpandStaging` replaces
   `{staging}` for a Runner.
+- Added: `ecosystem`, what a language needs in an isolated place, in the
+  root module and standard library only, importing `fetch` and never
+  the reverse. `Ecosystem` is the contract: `Recognise`, `Toolchain`
+  (`Pin.Want` reads a pin), `Caches` (`Shared` read-only or `PerPlace`),
+  `Offline` variables, `Dependencies` (a `fetch.Request` built from the
+  steps that run with `add`), `AfterFetch` and `Context`. `FromConfig`
+  is the generic implementation from JSON (`ParseConfig` is strict:
+  an unknown field, such as an ingest, is refused). It refuses a
+  credential among the offline variables, a URL with user information,
+  a placeholder or a credential in an after-fetch command, and a fetch
+  section `fetch` would refuse. `Shipped`, `Defaults` and `Detect` give
+  the shipped languages (Go, npm, pnpm, cargo, uv), whose fetch recipes
+  run no package code: npm and pnpm install with `--ignore-scripts`,
+  uv builds no source distribution (`--no-build`, `UV_NO_BUILD`), and no
+  recipe has an ingest.
 
 ## v0.0.15 - 2026-12-11
 

@@ -875,10 +875,19 @@ func pinRefs(id, cloneDir string) [2]string {
 
 // Unpin deletes the refs/workspace-pin/<id>/ pins in repo, which keep what a
 // place's clones borrow from being pruned. Worktrees of one repository share
-// these refs, so it must not run for two of them at once.
+// these refs, so it must not run for two of them at once. A repository that is
+// gone, or is no longer a git repository, has no pins to delete: it counts as
+// unpinned, so the place that pinned it can still be removed.
 func Unpin(ctx context.Context, g *Git, repo, id string) error {
 	if err := checkID(id); err != nil {
 		return err
+	}
+	gone, err := notARepo(ctx, g, repo)
+	if err != nil {
+		return err
+	}
+	if gone {
+		return nil
 	}
 	refs, err := gitText(ctx, g, repo, "for-each-ref", "--format=%(refname)", "refs/workspace-pin/"+id+"/")
 	if err != nil {
@@ -890,4 +899,20 @@ func Unpin(ctx context.Context, g *Git, repo, id string) error {
 		}
 	}
 	return nil
+}
+
+// notARepo is whether repo is gone: its path does not exist, or git finds no
+// repository at it. A git failure that is the context's own end is an error, not
+// an answer.
+func notARepo(ctx context.Context, g *Git, repo string) (bool, error) {
+	if _, err := os.Stat(repo); errors.Is(err, fs.ErrNotExist) {
+		return true, nil
+	}
+	if _, err := gitText(ctx, g, repo, "rev-parse", "--git-dir"); err != nil {
+		if ctx.Err() != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
 }

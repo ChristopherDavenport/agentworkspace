@@ -252,6 +252,9 @@ func (m *DockerMaker) sweepPlace(ctx context.Context, id string) (sweepOutcome, 
 	switch {
 	case !mf.Made:
 		if err := m.unmakeRecorded(ctx, id, dir, mf); err != nil {
+			if errors.Is(err, container.ErrLocked) {
+				return sweepDone(lock, sweepBusy, nil), true
+			}
 			return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: unmake it, so a later sweep can try again: %w", id, err)), true
 		}
 		return sweepDone(lock, sweepUnmade, nil), true

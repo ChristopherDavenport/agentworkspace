@@ -167,6 +167,10 @@ type lander struct {
 // the result: Repo.Err says why the repository did not land, Retryable whether
 // another Return may get past it, and a terminal Err keeps the bundle, which
 // Repo.Bundle then names. Refs say what did land, even beside an error.
+//
+// Land runs for one repository at a time. The caller must not land two
+// repositories, or two worktrees of one, of the same place concurrently: they
+// share refs/workspace-landing/<id>/.
 func Land(ctx context.Context, g *Git, req LandRequest) (Landed, error) {
 	given := req.Bundle
 	if err := checkLandRequest(ctx, g, req); err != nil {

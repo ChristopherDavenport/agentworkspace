@@ -631,6 +631,9 @@ func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Ret
 	if !mf.Made {
 		return agentworkspace.Returned{}, fmt.Errorf("checkout: place %s is not made: its Make did not finish, so there is no work to return", id)
 	}
+	if mf.Mode == rwModeName {
+		return agentworkspace.Returned{}, errRWNotBuilt
+	}
 	// An abandon that began packs and keeps the work, and lands none of it; a
 	// return of that place would land it, so it is finished by Abandon alone.
 	if mf.Abandoning {

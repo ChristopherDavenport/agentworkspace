@@ -26,6 +26,13 @@ type Manifest struct {
 	ID string `json:"id"`
 	// Location is the absolute host path the place was made over.
 	Location string `json:"location"`
+	// Mode is the mode the place was made in: "rw" for rw mode, and "" for clone
+	// mode.
+	Mode string `json:"mode,omitempty"`
+	// RW is the rw plan the place was made from, which records what it covers,
+	// what it makes read-only and the identities a return checks. It is nil for
+	// a clone-mode place.
+	RW *RWPlan `json:"rw,omitempty"`
 	// Made is whether Make finished. An unfinished place is unmade, never
 	// packed.
 	Made bool `json:"made"`

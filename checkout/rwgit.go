@@ -455,7 +455,7 @@ func AddPlaceModule(ctx context.Context, g *Git, pg PlaceGitDir, subPath, module
 	if err := checkID(pg.ID); err != nil {
 		return "", err
 	}
-	if err := checkElement("the module's name", moduleName); err != nil {
+	if err := checkModuleName(moduleName); err != nil {
 		return "", err
 	}
 	if subPath == "." || !filepath.IsLocal(subPath) || filepath.Clean(subPath) != subPath {
@@ -501,6 +501,17 @@ func AddPlaceModule(ctx context.Context, g *Git, pg PlaceGitDir, subPath, module
 		return "", errors.Join(err, os.RemoveAll(dst))
 	}
 	return "gitdir: " + placeDir + "\n", nil
+}
+
+// checkModuleName refuses a submodule name that is not a clean relative path
+// under modules/. A submodule is named by its path in the superproject, so
+// libs/sub is a name of two elements; "", ".", an absolute path and any ".."
+// element are refused.
+func checkModuleName(name string) error {
+	if name == "" || name == "." || !filepath.IsLocal(name) || filepath.Clean(name) != name {
+		return fmt.Errorf("checkout: the module's name %q is not a clean path under modules/", name)
+	}
+	return nil
 }
 
 // checkElement refuses a name that is not one path element: empty, "." or

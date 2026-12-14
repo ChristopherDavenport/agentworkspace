@@ -2,7 +2,6 @@ package checkout
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -227,18 +226,6 @@ func TestMakeRefusesARemoteDocker(t *testing.T) {
 	}
 	requireCalls(t, f.docker, "volume create", false)
 	requireCalls(t, f.docker, "run -d", false)
-}
-
-func TestMakeRefusesAModeItDoesNotSupport(t *testing.T) {
-	f := newDockerFixture(t)
-	req := makeRequest(f.ws)
-	req.Mode = agentworkspace.ModeRW
-	if _, err := f.m.Make(context.Background(), req); !errors.Is(err, agentworkspace.ErrModeUnsupported) {
-		t.Fatalf("Make in rw mode: %v, want ErrModeUnsupported", err)
-	}
-	if len(f.docker.calls) != 0 {
-		t.Errorf("docker was called for a refused request: %v", f.docker.calls)
-	}
 }
 
 func TestMakeUnmakesAPlaceWhoseImageLacksGit(t *testing.T) {

@@ -333,10 +333,6 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	if cerr := req.Check(); cerr != nil {
 		return agentworkspace.Made{}, fmt.Errorf("checkout: the request is refused: %w", cerr)
 	}
-	if req.Mode == agentworkspace.ModeRW {
-		// rw mode is built in a later part; until then this maker refuses it.
-		return agentworkspace.Made{}, fmt.Errorf("checkout: %w: %q is not built yet", agentworkspace.ErrModeUnsupported, string(req.Mode))
-	}
 	hosts, err := m.fetchHostsFor(req.Ecosystems)
 	if err != nil {
 		return agentworkspace.Made{}, err
@@ -388,14 +384,17 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	if err := container.CheckSource(ctx, location, lockDir); err != nil {
 		return agentworkspace.Made{}, fmt.Errorf("checkout: location %s: %w", location, err)
 	}
-	if err := CheckOverlayPath(location); err != nil {
-		return agentworkspace.Made{}, err
-	}
-	if err := CheckOverlayPath(stateDir); err != nil {
-		return agentworkspace.Made{}, err
-	}
-	if err := CheckOverlayHost(ctx, m.o.Docker); err != nil {
-		return agentworkspace.Made{}, err
+	// An rw place has no overlays, so the overlay checks are clone mode's alone.
+	if req.Mode != agentworkspace.ModeRW {
+		if err := CheckOverlayPath(location); err != nil {
+			return agentworkspace.Made{}, err
+		}
+		if err := CheckOverlayPath(stateDir); err != nil {
+			return agentworkspace.Made{}, err
+		}
+		if err := CheckOverlayHost(ctx, m.o.Docker); err != nil {
+			return agentworkspace.Made{}, err
+		}
 	}
 	// The image's content id is read before anything is made, and recorded in the
 	// manifest with the first write: a wipe of an overlay after a crash runs through
@@ -403,6 +402,9 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	imageID, err := container.ImageDigest(ctx, m.o.Docker, req.Image)
 	if err != nil {
 		return agentworkspace.Made{}, fmt.Errorf("checkout: the image %s: %w", req.Image, err)
+	}
+	if req.Mode == agentworkspace.ModeRW {
+		return m.makeRW(ctx, req, location, stateDir, lockDir, imageID, hosts)
 	}
 
 	// Step 3: the place's id and directory, its lock, and the manifest, written

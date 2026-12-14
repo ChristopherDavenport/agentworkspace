@@ -123,6 +123,8 @@ func (m *DockerMaker) Fetch(ctx context.Context, id string, req agentworkspace.F
 		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: place %s has ended", id)
 	case !mf.Made:
 		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: place %s is not made: its Make did not finish, so Sweep unmakes it", id)
+	case mf.Mode == rwModeName:
+		return agentworkspace.FetchResult{}, errors.New("checkout: fetch in rw mode is not built yet")
 	}
 	if !slices.Contains(mf.Ecosystems, req.Ecosystem) {
 		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: place %s was not made with ecosystem %q", id, req.Ecosystem)
@@ -282,6 +284,11 @@ func (m *DockerMaker) sweepPlace(ctx context.Context, id string) (sweepOutcome, 
 			return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: unmake it, so a later sweep can try again: %w", id, err)), true
 		}
 		return sweepDone(lock, sweepUnmade, nil), true
+	case mf.Mode == rwModeName:
+		// Returning an rw place is a later part, so Sweep leaves it as it is and says so.
+		o := sweepDone(lock, sweepKept, nil)
+		o.refused = errRWNotBuilt.Error()
+		return o, true
 	case mf.Ended || mf.Abandoned:
 		return sweepDone(lock, sweepKept, nil), true
 	}
@@ -464,7 +471,7 @@ func (m *DockerMaker) unmakeRecorded(ctx context.Context, id, dir string, mf Man
 	}
 	st := &makeState{id: id, name: mf.ContainerName, image: mf.ImageID, dir: dir, overlays: filepath.Join(dir, overlaysDir)}
 	for _, mr := range mf.Repos {
-		if mr.Clone != "" {
+		if mr.Clone != "" || mf.Mode == rwModeName {
 			st.cloned = append(st.cloned, mr.Path)
 		}
 	}
@@ -496,6 +503,9 @@ func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Re
 	}
 	if !mf.Made {
 		return agentworkspace.Returned{}, fmt.Errorf("checkout: place %s is not made: its Make did not finish, so Sweep unmakes it", id)
+	}
+	if mf.Mode == rwModeName {
+		return agentworkspace.Returned{}, errRWNotBuilt
 	}
 	dir, err := m.placeDir(id)
 	if err != nil {

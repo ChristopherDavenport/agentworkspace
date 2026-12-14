@@ -149,7 +149,7 @@ func (m *DockerMaker) commit(ctx context.Context, lp *livePlace, dir string, mf 
 	cctx, cancel := context.WithTimeout(ctx, commitTimeout)
 	defer cancel()
 	argv := append([]string{"sh", "-c", CommitScript, "sh"}, CommitArgs(repos)...)
-	out, _, _, err := lp.c.Exec(cctx, argv, nil, "", nil)
+	out, _, exit, err := lp.c.Exec(cctx, argv, nil, "", nil)
 	if terr := timedOut(ctx, cctx, "the commit of the place's work", commitTimeout); terr != nil {
 		return terr
 	}
@@ -164,6 +164,14 @@ func (m *DockerMaker) commit(ctx context.Context, lp *livePlace, dir string, mf 
 		dirs[k] = r.Dir
 	}
 	states := commitStates(out, dirs)
+	// The script exits 0 when every repository was handled and 4 when one
+	// failed. Any other status means it did not run to its end, so no line is
+	// trusted and every repository keeps its clone.
+	if exit != 0 && exit != 4 {
+		for k := range states {
+			states[k] = unparsedCommit
+		}
+	}
 	for k, i := range idx {
 		state := states[k]
 		if err := recordRepo(dir, mf, i, func(r *ManifestRepo) { r.Committed = state }); err != nil {
@@ -310,7 +318,7 @@ func dropInvalidRefs[V any](refs map[string]V, repo string) []string {
 // or a pin under refs/workspace-detached/ named by its digits. The whole name
 // must use only the characters A-Z, a-z, 0-9, ".", "_", "/" and "-", and be at
 // most maxRefName bytes. It may not hold "..", "//", a segment that begins with
-// "-" or ".", or end in "/" or ".lock".
+// "-" or ".", a segment that ends in ".lock", or end in "/".
 func validRef(name string) bool {
 	if len(name) > maxRefName || strings.ContainsFunc(name, func(r rune) bool {
 		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '/' || r == '-')
@@ -328,7 +336,7 @@ func validRef(name string) bool {
 		return false
 	}
 	for _, seg := range strings.Split(rest, "/") {
-		if seg == "" || seg[0] == '-' || seg[0] == '.' {
+		if seg == "" || seg[0] == '-' || seg[0] == '.' || strings.HasSuffix(seg, ".lock") {
 			return false
 		}
 	}

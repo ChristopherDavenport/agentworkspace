@@ -383,6 +383,7 @@ func TestValidRefAcceptsOnlyTheNamesAReturnCarries(t *testing.T) {
 		{"refs/workspace-detached/12", true},
 		{"refs/heads/../../x", false},
 		{"refs/heads/-x", false},
+		{"refs/heads/a.lock/b", false},
 		{"refs/heads/a//b", false},
 		{"refs/heads/a/", false},
 		{"refs/heads/a/.hidden", false},

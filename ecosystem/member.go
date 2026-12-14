@@ -70,9 +70,7 @@ func build(e Ecosystem, src workspace.Source, warm map[string]bool) workspace.Ec
 			names[c.Env] = true
 		}
 	}
-	for _, k := range sortedKeys(names) {
-		out.Env = append(out.Env, k)
-	}
+	out.Env = append(out.Env, sortedKeys(names)...)
 	out.Offline = true
 	var steps []string
 	for _, cmd := range e.AfterFetch() {

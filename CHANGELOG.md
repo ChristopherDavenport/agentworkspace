@@ -57,16 +57,25 @@ versions may break the API.
   a placeholder or a credential in an after-fetch command, and a fetch
   section `fetch` would refuse. `Shipped`, `Defaults` and `Detect` give
   the shipped languages (Go, npm, pnpm, cargo, uv), whose fetch recipes
-  run no package code: npm and pnpm install with `--ignore-scripts`,
-  uv builds no source distribution (`--no-build`, `UV_NO_BUILD`), and no
-  recipe has an ingest.
+  run no package code: npm and pnpm install with `--ignore-scripts` and
+  `npm_config_ignore_scripts`, uv builds no source distribution
+  (`--no-build`, `UV_NO_BUILD`), and no recipe has an ingest. A cache may
+  sit under a variable's directory (`Cache.Under`, as cargo's `registry`
+  and `git` under `CARGO_HOME`, which keeps its credentials out), be
+  given as an overlay (`Cache.Overlay`), be read through as a read root
+  (`ReadRoot`) or have paths replaced per place (`Replace`). `Recognise`,
+  `Detect` and `Pin.Want` read through an `*os.Root`, refusing links out,
+  FIFOs and devices. `Member` and `ObservedWarm` give an ecosystem's
+  place member, made and observed. `KEY` and `access_key` count as
+  credential names.
 - Added: `ecosystemtest`, the conformance table every `ecosystem`
   implementation holds to, in a place with no network: `Run(t, eco,
   place, fetchRunner, Case)` checks that a warm cache builds, a cold one
   fails fast, a fetch and its after-fetch step build, and that no run
   reaches the network or writes a shared cache. `Place` and `Command`
   are the place's contract, and `FakePlace` and `FakeFetch` are the
-  offline fakes the table ships with. The shipped languages pass it.
+  offline fakes the table ships with. The shipped languages have been
+  run against the fakes only so far, not against a real place.
 
 ## v0.0.15 - 2026-12-11
 

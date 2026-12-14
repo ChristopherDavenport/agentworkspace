@@ -479,7 +479,7 @@ func checkCache(entry string, c Cache) error {
 			return fmt.Errorf("%s under %q: give env, the variable that names the home it is mounted under", field, c.Under)
 		}
 		if !plainPath(c.Under) {
-			return fmt.Errorf("%s under %q: want a relative, clean path with no .. element, not .", field, c.Under)
+			return fmt.Errorf("%s under %q: want a relative, clean path other than . with no .. element", field, c.Under)
 		}
 	}
 	if c.Overlay && c.Access != Shared {

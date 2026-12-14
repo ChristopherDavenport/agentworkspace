@@ -407,8 +407,9 @@ container, and know no kind of place. They need no tag beyond the root's.
   `fetch.Request` names argv commands (no shell), their variables, the
   hosts they may reach, the project files they start from, the caches
   they fill and what comes back. `fetch.Prepare` copies the start files
-  out of an `fs.FS`, refuses links, oversized files and refused content,
-  and diffs each against HEAD. A `fetch.Runner` runs the commands in a
+  out of an `*os.Root`, leaving out what a snapshot of the project would,
+  refuses links, FIFOs, oversized files and refused content, and diffs
+  each against HEAD. A `fetch.Runner` runs the commands in a
   place that reaches only those hosts. `fetch.Fetch` brings the changed
   files back into the project through an `os.Root`, all or nothing.
 - `ecosystem` says what a language needs in such a place: its

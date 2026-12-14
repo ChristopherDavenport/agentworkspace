@@ -398,6 +398,34 @@ the server the servers alone, no file and no command, its `Workspace`
 a `ServerProvider` and no `Starter`. The package doc has the
 details.
 
+## Fetching into a place with no network: fetch and ecosystem
+
+Two packages in the root module serve any place, a `Workspace` or a
+container, and know no kind of place. They need no tag beyond the root's.
+
+- `fetch` brings outside files to a place that has no network. A
+  `fetch.Request` names argv commands (no shell), their variables, the
+  hosts they may reach, the project files they start from, the caches
+  they fill and what comes back. `fetch.Prepare` copies the start files
+  out of an `fs.FS`, refuses links, oversized files and refused content,
+  and diffs each against HEAD. A `fetch.Runner` runs the commands in a
+  place that reaches only those hosts. `fetch.Fetch` brings the changed
+  files back into the project through an `os.Root`, all or nothing.
+- `ecosystem` says what a language needs in such a place: its
+  toolchain, its caches (shared read-only, or kept to the place), the
+  variables that keep it offline, its dependencies as a `fetch` request,
+  the commands that run after a fetch, and notes for the model. The
+  shipped languages (Go, npm, pnpm, cargo, uv) are JSON config
+  (`ecosystems.json`), and `FromConfig` builds one from any config.
+  Credentials go to the fetch side only, and nothing a fetch runs
+  executes package code.
+
+`ecosystemtest` is the conformance table every ecosystem holds to, in a
+place with no network: a warm cache builds, a cold one fails fast, a
+fetch and its after-fetch step build, and nothing writes a shared cache.
+It takes the place and the fetch runner as parameters; the fakes in it
+run offline.
+
 ## Planned
 
 - `Container`: a remote workspace whose server runs in a container.

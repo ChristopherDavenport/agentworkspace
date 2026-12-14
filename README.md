@@ -498,8 +498,11 @@ takes the container's lock (a file in `DefaultLockDir()`, which is
 `os.UserCacheDir()/agentworkspace/containers`, or `WithLockDir`) and makes
 the container; a container of its name already there, made by this package
 or not, is refused, and so is a second `New` of a held name, with
-`ErrLocked`. A container that does not start is removed again, unless docker
-says another container holds the name. Each container carries `OwnerLabel`,
+`ErrLocked`. The name prefix `agentworkspace-run-` is reserved for one-shot
+runs, which `New` refuses. A container that does not start is removed again.
+A run that failed to start removes only a container this owner made under the
+name, by its id, so another owner's container of the name is never removed.
+Each container carries `OwnerLabel`,
 naming this machine and the lock directory, so one owner's calls never touch
 another's containers. `Exec` runs a command in it and returns its exit code,
 which is not an error; cancelling its context ends the docker client only,
@@ -510,10 +513,12 @@ container runs, instance its id, root its work directory, and host the
 docker host's name when `DOCKER_HOST` names a remote one.
 
 `Run` runs a command once in a fresh container, holding a lock of its own for
-the run. A run that ends removes its lock file. When its context ends, `Run`
-waits for docker to return and then removes the container by its name, with
-`docker rm -f -v` on a context of its own. A run whose program crashed
-leaves its lock file and perhaps its container, which `Sweep` finds.
+the run. A run that ends with exit 0 removes its lock file. Any other end (a
+non-zero exit, a docker run that failed, or a cancelled context) waits for
+docker to return and removes the container by its name, with `docker rm -f
+-v` on a context of its own; the lock file goes once that removal succeeds. A
+run whose program crashed leaves its lock file and perhaps its container,
+which `Sweep` finds.
 
 `List` reports the containers this package made, with their owner and whether
 their lock is held now; a container gone while it lists is left out.
@@ -521,8 +526,10 @@ their lock is held now; a container gone while it lists is left out.
 held (`ErrLocked`) or that another owner made. `Sweep` takes labels, which it
 refuses empty, and a `recover` function: it considers only containers carrying
 those labels, of this owner, with a lock file here whose lock it can take, and
-removes each only after `recover` returned nil for it under the lock, so
-the work in a crashed session's container is taken back before it goes.
+whose name still holds the listed container once the lock is taken. It removes
+each only after `recover` returned nil for it under the lock, so the work in a
+crashed session's container is taken back before it goes; `recover` is not run
+for a one-shot run's container, which is removed with its lock file.
 
 `ImageEnv` reads an image's own environment, which `Config.Env` never adds
 behind the caller's back, and `ImageDigest` an image's content id.

@@ -47,7 +47,8 @@ versions may break the API.
   the lock is held, `Remove(ctx, name, opts...)` takes the lock first, and
   `Sweep(ctx, labels, recover, opts...)` removes only containers carrying
   the labels, of this owner, with a free lock here, after `recover` returns
-  nil; `DefaultLockDir`; `ImageEnv` and `ImageDigest`. `Exec` and `Run`
+  nil (not for a one-shot run's container, which goes with its lock file);
+  `DefaultLockDir`; `ImageEnv` and `ImageDigest`. `Exec` and `Run`
   keep at most `MaxOutput` (1 MiB) of each stream, ending a cut stream with
   `[output cut at N bytes]`. Only network `none` exists so far.
 - Added: the egress proxy in `container`, ported from dax's box proxy: `ProxyRules`

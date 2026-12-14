@@ -161,12 +161,17 @@ type Container struct {
 // container's lock first, and refuses with ErrLocked when another open file
 // holds it. It refuses a container of the name that this package did not make,
 // one another owner made, and one this owner made (remove that with Remove
-// first). Every container New makes carries OwnerLabel. A container New makes
-// is removed again when it does not start. The lock is released by Close, or
-// when New fails.
+// first). It refuses a name that starts with the prefix one-shot runs are
+// given, which is reserved for them. Every container New makes carries
+// OwnerLabel. A container New makes is removed again when it does not start,
+// and only when this owner made it. The lock is released by Close, or when
+// New fails.
 func New(ctx context.Context, cfg Config, opts ...Option) (*Container, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
+	}
+	if strings.HasPrefix(cfg.Name, runPrefix) {
+		return nil, fmt.Errorf("container: the name prefix %q is reserved for one-shot runs; choose another name", runPrefix)
 	}
 	o := newOptions(opts)
 	dir, owner, err := o.scope()
@@ -222,10 +227,9 @@ func (c *Container) start(ctx context.Context, owner string) error {
 	}
 	out, err := dockerOutput(ctx, c.docker, runArgs, nil)
 	if err != nil {
-		// A name another container holds is not ours to remove.
-		if !strings.Contains(err.Error(), "already in use") {
-			_ = removeNamed(c.docker, name)
-		}
+		// The failed run may have left a container under the name. Only one
+		// this owner made is removed, and by its id.
+		_ = removeOwnNamed(c.docker, name, owner)
 		return err
 	}
 	c.id = strings.TrimSpace(string(out))
@@ -278,6 +282,23 @@ func removeNamed(d Docker, name string) error {
 	rctx, cancel := context.WithTimeout(context.Background(), removeWait)
 	defer cancel()
 	_, err := dockerOutput(rctx, d, []string{"rm", "-f", "-v", name}, nil)
+	if err != nil && !noSuchContainer(err) {
+		return err
+	}
+	return nil
+}
+
+// removeOwnNamed removes the container docker lists under name by its id, when
+// it carries owner. Another owner's container of the name, or none, is left
+// alone. It runs on a context of its own (removeWait), as removeNamed does.
+func removeOwnNamed(d Docker, name, owner string) error {
+	rctx, cancel := context.WithTimeout(context.Background(), removeWait)
+	defer cancel()
+	have, err := findNamed(rctx, d, name)
+	if err != nil || have == nil || have.owner != owner {
+		return err
+	}
+	_, err = dockerOutput(rctx, d, []string{"rm", "-f", "-v", have.id}, nil)
 	if err != nil && !noSuchContainer(err) {
 		return err
 	}
@@ -417,12 +438,14 @@ func Run(ctx context.Context, cfg Config, argv []string, stdin io.Reader, opts .
 // RunStream is Run with the command's standard output and standard error
 // written to stdout and stderr as it prints them, nothing kept. The run's name
 // is locked in the lock directory for the run's duration. A run that ends on
-// its own removes its lock file, since --rm has removed its container. When ctx
-// ends first, the docker run ends with it; once docker has returned, the
-// container it made is removed by its name with docker rm -f -v, on a context
-// of its own (removeWait), because the docker run alone would leave the
-// container running. A container that cannot be removed keeps its lock file,
-// free, so Sweep finds it.
+// its own with exit code 0 removes its lock file, since --rm has removed its
+// container. Any other end (a non-zero exit code, a docker run that failed,
+// or a cancelled context) removes the container by its name with docker rm
+// -f -v, on a context of its own (removeWait): the docker run alone may leave
+// the container running, and the code does not say it is gone. The lock file
+// goes once that removal succeeds, a container already gone counting as
+// removed; one that cannot be removed keeps its lock file, free, so Sweep
+// finds it.
 func RunStream(ctx context.Context, cfg Config, argv []string, stdin io.Reader, stdout, stderr io.Writer, opts ...Option) (int, error) {
 	name, err := randomName()
 	if err != nil {
@@ -452,12 +475,13 @@ func RunStream(ctx context.Context, cfg Config, argv []string, stdin io.Reader, 
 	}
 	d := o.docker
 	exit, err := d.Run(ctx, oneShot, stdin, stdout, stderr)
-	if err == nil && ctx.Err() == nil {
-		// The run ended on its own, and --rm removed its container.
-		return exit, endRun(dir, name, f, true)
+	if err == nil && exit == 0 && ctx.Err() == nil {
+		// The run ended on its own with exit 0, and --rm removed its container.
+		return 0, endRun(dir, name, f, true)
 	}
-	// Cut short, or docker failed: the container may still run. docker has
-	// returned, so it is removed by name on a context of its own.
+	// Cut short, docker failed, or the command exited with a code: the
+	// container may still run. docker has returned, so it is removed by name
+	// on a context of its own.
 	removeErr := removeNamed(d, name)
 	if err != nil && ctx.Err() != nil {
 		exit, err = -1, ctx.Err()
@@ -499,7 +523,9 @@ type Info struct {
 
 // List is the containers carrying this package's label, running or not, each
 // with its owner. A container that is gone by the time docker inspects it (a
-// one-shot run that ended) is skipped, not an error.
+// one-shot run that ended) is skipped, not an error. The lock probe takes a
+// lock for an instant, so a New or a Remove at the same moment may see
+// ErrLocked.
 func List(ctx context.Context, opts ...Option) ([]Info, error) {
 	o := newOptions(opts)
 	dir, owner, err := o.scope()
@@ -610,12 +636,15 @@ func Remove(ctx context.Context, name string, opts ...Option) error {
 // holds their lock: a container whose owner is gone leaves its lock file
 // free. A container with no lock file was not made by New or Run in this
 // directory and is left alone, and so is one whose lock is held, which belongs
-// to a live process. Before a container is removed, recover runs with its
-// name, holding its lock (nil recovers nothing), and the container is removed
-// only when recover returns nil; a recover error is joined into the result and
-// the container is left. A one-shot run's lock file goes with its container.
-// labels must not be empty: an empty set would sweep every container this
-// package made. Sweep returns the names it removed.
+// to a live process. Once a container's lock is taken, the name must still
+// hold the same container; one that moved on since the listing is left alone.
+// Before a container is removed, recover runs with its name, holding its lock
+// (nil recovers nothing), and the container is removed only when recover
+// returns nil; a recover error is joined into the result and the container is
+// left. recover is not run for a one-shot run's container, which keeps no work
+// to take back, and its lock file goes with it. labels must not be empty: an
+// empty set would sweep every container this package made. Sweep returns the
+// names it removed.
 func Sweep(ctx context.Context, labels map[string]string, recover func(ctx context.Context, name string) error, opts ...Option) ([]string, error) {
 	if len(labels) == 0 {
 		return nil, errors.New("container: Sweep needs labels; an empty set would sweep every container this package made")
@@ -647,34 +676,45 @@ func Sweep(ctx context.Context, labels map[string]string, recover func(ctx conte
 			errs = append(errs, err)
 			continue
 		}
-		if err := sweepOne(ctx, o.docker, dir, f, in, recover); err != nil {
+		done, err := sweepOne(ctx, o.docker, dir, f, in, recover)
+		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		removed = append(removed, in.Name)
+		if done {
+			removed = append(removed, in.Name)
+		}
 	}
 	return removed, errors.Join(errs...)
 }
 
-// sweepOne ends the container in, whose name f holds the lock of: recover
-// first, then docker rm -f -v by its id, then the lock file of a one-shot
+// sweepOne ends the container in, whose name f holds the lock of, and reports
+// whether it did. Under the lock it first checks that the name still holds
+// in's container: when the name holds none or another, the container is left
+// and nothing runs. Then recover runs first (not for a one-shot run's
+// container), then docker rm -f -v by its id, then the lock file of a one-shot
 // run's container. The lock is released before it returns.
-func sweepOne(ctx context.Context, d Docker, dir string, f *os.File, in Info, recover func(context.Context, string) error) (err error) {
+func sweepOne(ctx context.Context, d Docker, dir string, f *os.File, in Info, recover func(context.Context, string) error) (done bool, err error) {
 	defer func() { err = errors.Join(err, unlock(f)) }()
-	if recover != nil {
+	cur, err := findNamed(ctx, d, in.Name)
+	if err != nil || cur == nil || cur.id != in.ID {
+		return false, err
+	}
+	oneShot := strings.HasPrefix(in.Name, runPrefix)
+	if recover != nil && !oneShot {
 		if rerr := recover(ctx, in.Name); rerr != nil {
-			return fmt.Errorf("container: recovering %q: %w", in.Name, rerr)
+			return false, fmt.Errorf("container: recovering %q: %w", in.Name, rerr)
 		}
 	}
 	if _, rerr := dockerOutput(ctx, d, []string{"rm", "-f", "-v", in.ID}, nil); rerr != nil && !noSuchContainer(rerr) {
-		return fmt.Errorf("container: removing %q: %w", in.Name, rerr)
+		return false, fmt.Errorf("container: removing %q: %w", in.Name, rerr)
 	}
-	if strings.HasPrefix(in.Name, runPrefix) {
+	if oneShot {
 		if rerr := os.Remove(lockPath(dir, in.Name)); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
-			return fmt.Errorf("container: removing the lock of %q: %w", in.Name, rerr)
+			return false, fmt.Errorf("container: removing the lock of %q: %w", in.Name, rerr)
 		}
 	}
-	return nil
+	return true, nil
 }
 
 // carries reports whether have holds every key of want with its value.
@@ -712,8 +752,8 @@ func findNamed(ctx context.Context, d Docker, name string) (*named, error) {
 
 // dockerOutput runs docker through d and returns its standard output, kept
 // bounded. A command that could not run, or that exited with a non-zero code,
-// is an error: a dockerFailure for the code, which carries the first lines of
-// its standard error.
+// is an error: a dockerFailure for the code, which carries the last lines of
+// its standard error, where the error is.
 func dockerOutput(ctx context.Context, d Docker, args []string, stdin io.Reader) ([]byte, error) {
 	var so, se capture
 	exit, err := d.Run(ctx, args, stdin, &so, &se)
@@ -721,7 +761,7 @@ func dockerOutput(ctx context.Context, d Docker, args []string, stdin io.Reader)
 	case err != nil:
 		return so.bytes(), err
 	case exit != 0:
-		return so.bytes(), &dockerFailure{sub: subcommand(args), exit: exit, msg: firstLines(se.text(), 3)}
+		return so.bytes(), &dockerFailure{sub: subcommand(args), exit: exit, msg: lastLines(se.text(), 5)}
 	}
 	return so.bytes(), nil
 }

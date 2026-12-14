@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // maxMessage bounds the stderr text an error carries.
@@ -70,21 +71,25 @@ func subcommand(args []string) string {
 	return args[0]
 }
 
-// firstLines is the first n non-blank lines of s, trimmed, joined with
-// newlines and cut to maxMessage bytes.
-func firstLines(s string, n int) string {
+// lastLines is the last n non-blank lines of s, trimmed, joined with newlines.
+// A failing docker command often prints its progress first (an image pull's
+// layers, say) and its error last, so the end is what an error keeps. It is
+// cut to maxMessage bytes from the front, keeping the end.
+func lastLines(s string, n int) string {
 	var keep []string
-	for line := range strings.SplitSeq(s, "\n") {
-		if line = strings.TrimSpace(line); line != "" {
-			keep = append(keep, line)
-			if len(keep) == n {
-				break
-			}
+	all := strings.Split(s, "\n")
+	for i := len(all) - 1; i >= 0 && len(keep) < n; i-- {
+		if line := strings.TrimSpace(all[i]); line != "" {
+			keep = append([]string{line}, keep...)
 		}
 	}
 	msg := strings.Join(keep, "\n")
 	if len(msg) > maxMessage {
-		msg = msg[:maxMessage] + "…"
+		cut := len(msg) - maxMessage
+		for cut < len(msg) && !utf8.RuneStart(msg[cut]) {
+			cut++
+		}
+		msg = "…" + msg[cut:]
 	}
 	return msg
 }

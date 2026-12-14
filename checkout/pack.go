@@ -31,51 +31,106 @@ const hostGit = `g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -
 `
 
 // KillScript ends every process in the place except PID 1, the sleep process
-// given as its first argument, and the script itself. It sends SIGSTOP to each
-// remaining process, then SIGKILL, then scans /proc again, and repeats until
-// no other live process remains, at most 20 passes. Zombies and processes that
-// are gone are ignored. It exits 0 when the place is clean and 3 when processes
-// remain after 20 passes. Its arguments are KillArgs. Two environment variables
-// are test hooks and are not set in a place: PROC replaces /proc as the process
-// table, and KILL replaces kill as the command that signals a process.
-const KillScript = hostGit + `spare=$1
+// and the script itself, whatever state each one reports. Each pass reads a
+// process's whole stat file and takes its state as the first field after the
+// last ") ". A process counts as gone only when that state is Z and its task
+// directory has exactly one entry, so a zombie leader with other threads is
+// still live. Each live process gets SIGSTOP, then SIGKILL, and the scan repeats
+// until no live process remains, at most 20 passes. It exits 0 when the place is
+// clean. It exits 3 when processes remain after 20 passes, and first prints a
+// survivor line for each one: survivor <pid> <state> <ppid> <comm>. Its
+// arguments are KillArgs: the sleep pid, the proc root and the kill command.
+const KillScript = hostGit + `spare=$1 proc=$2 killcmd=$3
 self=$$
+nl='
+'
 passes=0
 while :; do
 	found=
-	for d in "${PROC:-/proc}"/[0-9]*; do
+	report=
+	for d in "$proc"/[0-9]*; do
 		pid=${d##*/}
 		case $pid in
 		1 | "$spare" | "$self") continue ;;
 		esac
-		read -r line 2>/dev/null < "$d/stat" || continue
-		set -- ${line##*)}
-		case ${1-} in
-		Z) continue ;;
-		esac
+		stat=$(cat "$d/stat" 2>/dev/null) || continue
+		set -- ${stat##*) }
+		state=${1-}
+		ppid=${2-}
+		tasks=0
+		for t in "$d"/task/*; do
+			if [ -e "$t" ]; then
+				tasks=$((tasks + 1))
+			fi
+		done
+		if [ "$state" = Z ] && [ "$tasks" -eq 1 ]; then
+			continue
+		fi
+		head=${stat%) *}
+		comm=${head#*\(}
 		found="$found $pid"
+		report="$report${nl}survivor $pid $state $ppid $comm"
 	done
 	if [ -z "$found" ]; then
 		exit 0
 	fi
 	if [ "$passes" -ge 20 ]; then
 		printf 'checkout: processes remain after 20 passes:%s\n' "$found"
+		printf '%s\n' "$report"
 		exit 3
 	fi
 	passes=$((passes + 1))
 	for pid in $found; do
-		"${KILL:-kill}" -STOP "$pid" 2>/dev/null
+		"$killcmd" -STOP "$pid" 2>/dev/null
 	done
 	for pid in $found; do
-		"${KILL:-kill}" -KILL "$pid" 2>/dev/null
+		"$killcmd" -KILL "$pid" 2>/dev/null
 	done
 done
 `
 
+// The places' production values for KillArgs: the process table and the kill
+// command.
+const (
+	productionProc = "/proc"
+	productionKill = "kill"
+)
+
 // KillArgs are the arguments of KillScript: the pid of the place's sleep
-// process, which the script spares.
-func KillArgs(sleepPID int) []string {
-	return []string{strconv.Itoa(sleepPID)}
+// process, which the script spares, then the process table's root and the
+// command that signals a process. A place passes productionProc and
+// productionKill; a test passes a fake table and a fake kill.
+func KillArgs(sleepPID int, procRoot, killCommand string) []string {
+	return []string{strconv.Itoa(sleepPID), procRoot, killCommand}
+}
+
+// killFailure is the error for a KillScript run that exited killIncomplete. It
+// wraps ErrKillIncomplete and names each survivor line the script printed, so
+// the failure says what was left. A line that is not a survivor line in the
+// script's form is left out.
+func killFailure(out []byte) error {
+	var survivors []string
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.SplitN(line, " ", 5)
+		if len(f) != 5 || f[0] != "survivor" || !isDigits(f[1]) || !isDigits(f[3]) || !isLetters(f[2]) {
+			continue
+		}
+		survivors = append(survivors, line)
+	}
+	if len(survivors) == 0 {
+		return fmt.Errorf("%w: the kill script named no survivor", ErrKillIncomplete)
+	}
+	return fmt.Errorf("%w: %s", ErrKillIncomplete, strings.Join(survivors, "; "))
+}
+
+// isDigits is whether s is a non-empty run of decimal digits.
+func isDigits(s string) bool {
+	return s != "" && strings.Trim(s, "0123456789") == ""
+}
+
+// isLetters is whether s is a non-empty run of ASCII letters.
+func isLetters(s string) bool {
+	return s != "" && strings.Trim(s, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz") == ""
 }
 
 // KillResult maps the exit status of KillScript to an error: nil for 0,

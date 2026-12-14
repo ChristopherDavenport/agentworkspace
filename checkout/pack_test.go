@@ -314,60 +314,67 @@ func TestParseCommitOutput(t *testing.T) {
 
 // fakeProcs makes a process table under a new temporary directory, with one
 // entry per pid. Each value is the pid's stat line; an empty value is a
-// directory with no stat file, a process gone between two reads.
-func fakeProcs(t *testing.T, procs map[string]string) string {
+// directory with no stat file, a process gone between two reads. A pid has one
+// task entry unless threads gives it more.
+func fakeProcs(t *testing.T, procs map[string]string, threads map[string]int) string {
 	t.Helper()
 	proc := filepath.Join(t.TempDir(), "proc")
 	for pid, stat := range procs {
 		mkdir(t, filepath.Join(proc, pid))
-		if stat != "" {
-			writeFile(t, filepath.Join(proc, pid, "stat"), stat+"\n")
+		if stat == "" {
+			continue
+		}
+		writeFile(t, filepath.Join(proc, pid, "stat"), stat+"\n")
+		n := max(threads[pid], 1)
+		for i := 1; i <= n; i++ {
+			mkdir(t, filepath.Join(proc, pid, "task", fmt.Sprint(i)))
 		}
 	}
 	return proc
 }
 
 // fakeKill is a kill command for a fake process table: it logs each call's
-// signal and pid to $LOG, and under -KILL removes the pid's entry from $PROC,
-// except for the pid $STUCK names, which it never removes.
+// signal and pid to $LOG, and under -KILL removes the pid's entry from the
+// table, whose path is formatted in, except for the pid $STUCK names, which it
+// never removes.
 const fakeKill = `#!/bin/sh
 echo "$1 $2" >> "$LOG"
 if [ "$1" = -KILL ] && [ "$2" != "$STUCK" ]; then
-	rm -rf "$PROC/$2"
+	rm -rf "%s/$2"
 fi
 `
 
-// killEnv is the environment of a kill run under a fake process table, and
-// the log of the signals sent.
-func killEnv(t *testing.T, procs map[string]string, stuck string) (env []string, proc, logFile string) {
+// killRun runs KillScript over a fake process table of procs, with threads
+// giving extra task entries, and sleep pid 50 spared. stuck is the pid the fake
+// kill never removes. It returns the script's output and exit status, and the
+// log of the signals sent.
+func killRun(t *testing.T, procs map[string]string, threads map[string]int, stuck string) (out []byte, status int, proc, logFile string) {
 	t.Helper()
-	proc = fakeProcs(t, procs)
+	proc = fakeProcs(t, procs, threads)
 	dir := t.TempDir()
 	kill := filepath.Join(dir, "kill")
-	if err := os.WriteFile(kill, []byte(fakeKill), 0o755); err != nil {
+	if err := os.WriteFile(kill, fmt.Appendf(nil, fakeKill, proc), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	logFile = filepath.Join(dir, "log")
-	env = []string{
+	env := []string{
 		"PATH=" + os.Getenv("PATH"),
-		"PROC=" + proc,
-		"KILL=" + kill,
 		"LOG=" + logFile,
 		"STUCK=" + stuck,
 	}
-	return env, proc, logFile
+	out, status = runSh(t, env, nil, KillScript, KillArgs(50, proc, kill)...)
+	return out, status, proc, logFile
 }
 
 func TestKillSparesThePinnedAndTheZombies(t *testing.T) {
-	env, proc, logFile := killEnv(t, map[string]string{
+	out, status, proc, logFile := killRun(t, map[string]string{
 		"1":  "1 (init) S 0 1 1",
 		"50": "50 (sleep) S 1 1 1",
 		"60": "60 (sh) S 50 1 1",
 		"61": "61 (defunct) Z 60 1 1",
 		"62": "62 (a (weird) name) S 1 1 1",
 		"63": "",
-	}, "")
-	out, status := runSh(t, env, nil, KillScript, KillArgs(50)...)
+	}, nil, "")
 	if status != 0 {
 		t.Fatalf("exit %d, output %q", status, out)
 	}
@@ -396,11 +403,10 @@ func TestKillSparesThePinnedAndTheZombies(t *testing.T) {
 }
 
 func TestKillGivesUpAfterTwentyPasses(t *testing.T) {
-	env, _, logFile := killEnv(t, map[string]string{
+	out, status, _, logFile := killRun(t, map[string]string{
 		"1":   "1 (init) S 0 1 1",
 		"777": "777 (stuck) S 1 1 1",
-	}, "777")
-	out, status := runSh(t, env, nil, KillScript, KillArgs(50)...)
+	}, nil, "777")
 	if status != 3 {
 		t.Fatalf("exit %d, want 3", status)
 	}
@@ -410,6 +416,80 @@ func TestKillGivesUpAfterTwentyPasses(t *testing.T) {
 	kills := strings.Count(string(mustRead(t, logFile)), "-KILL 777\n")
 	if kills != 20 {
 		t.Fatalf("SIGKILL to 777 sent %d times, want 20", kills)
+	}
+}
+
+// signalsOf is the signals each pid got, as the fake kill logged them.
+func signalsOf(t *testing.T, logFile string) map[string]map[string]bool {
+	t.Helper()
+	signalled := map[string]map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSpace(string(mustRead(t, logFile))), "\n") {
+		sig, pid, _ := strings.Cut(line, " ")
+		if signalled[pid] == nil {
+			signalled[pid] = map[string]bool{}
+		}
+		signalled[pid][sig] = true
+	}
+	return signalled
+}
+
+func TestKillReadsTheWholeStat(t *testing.T) {
+	// The comm holds a newline and ") Z": read line by line, the process would
+	// look like a zombie and be skipped. Read whole, its state is S.
+	out, status, proc, logFile := killRun(t, map[string]string{
+		"1":  "1 (init) S 0 1 1",
+		"50": "50 (sleep) S 1 1 1",
+		"70": "70 (evil\n) Z) S 1 1 1",
+	}, nil, "")
+	if status != 0 {
+		t.Fatalf("exit %d, output %q", status, out)
+	}
+	if _, err := os.Stat(filepath.Join(proc, "70")); err == nil {
+		t.Error("pid 70 survived the kill")
+	}
+	if signalled := signalsOf(t, logFile); !signalled["70"]["-KILL"] {
+		t.Errorf("pid 70 got %v, want SIGKILL", signalled["70"])
+	}
+}
+
+func TestKillDoesNotCountAZombieLeaderWithTwoTasksAsGone(t *testing.T) {
+	out, status, proc, logFile := killRun(t, map[string]string{
+		"1":  "1 (init) S 0 1 1",
+		"50": "50 (sleep) S 1 1 1",
+		"80": "80 (lead) Z 1 1 1",
+	}, map[string]int{"80": 2}, "")
+	if status != 0 {
+		t.Fatalf("exit %d, output %q", status, out)
+	}
+	if signalled := signalsOf(t, logFile); !signalled["80"]["-STOP"] || !signalled["80"]["-KILL"] {
+		t.Errorf("pid 80 got %v, want SIGSTOP then SIGKILL", signalled["80"])
+	}
+	if _, err := os.Stat(filepath.Join(proc, "80")); err == nil {
+		t.Error("the zombie leader with two tasks was counted gone and left running")
+	}
+}
+
+func TestKillFailureNamesTheSurvivors(t *testing.T) {
+	out, status, _, _ := killRun(t, map[string]string{
+		"1":   "1 (init) S 0 1 1",
+		"777": "777 (stuck) S 1 1 1",
+	}, nil, "777")
+	if status != killIncomplete {
+		t.Fatalf("exit %d, want %d", status, killIncomplete)
+	}
+	err := killFailure(out)
+	if !errors.Is(err, ErrKillIncomplete) {
+		t.Fatalf("killFailure = %v, want ErrKillIncomplete", err)
+	}
+	if !strings.Contains(err.Error(), "survivor 777 S 1 stuck") {
+		t.Fatalf("error %q does not name the survivor", err)
+	}
+}
+
+func TestKillArgsCarriesTheProcRootAndTheKillCommand(t *testing.T) {
+	want := []string{"50", "/proc", "kill"}
+	if got := KillArgs(50, productionProc, productionKill); !slices.Equal(got, want) {
+		t.Fatalf("KillArgs = %q, want %q", got, want)
 	}
 }
 

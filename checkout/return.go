@@ -84,19 +84,36 @@ func bundled(mr ManifestRepo) bool {
 
 // kill ends every process in the place but its sleep, sleepPID, with
 // KillScript. It returns an error wrapping ErrKillIncomplete when processes
-// remain after the script's passes.
+// remain after the script's passes, naming each survivor, and a retryable
+// error when the kill runs past killTimeout.
 func (m *DockerMaker) kill(ctx context.Context, lp *livePlace, sleepPID int) error {
 	kctx, cancel := context.WithTimeout(ctx, killTimeout)
 	defer cancel()
-	argv := append([]string{"sh", "-c", KillScript, "sh"}, KillArgs(sleepPID)...)
+	argv := append([]string{"sh", "-c", KillScript, "sh"}, KillArgs(sleepPID, productionProc, productionKill)...)
 	out, _, exit, err := lp.c.Exec(kctx, argv, nil, "", nil)
+	if terr := timedOut(ctx, kctx, "the kill of the place's processes", killTimeout); terr != nil {
+		return terr
+	}
 	if err != nil {
 		return fmt.Errorf("checkout: kill the place's processes: %w", err)
+	}
+	if exit == killIncomplete {
+		return fmt.Errorf("checkout: kill the place's processes: %w", killFailure(out))
 	}
 	if kerr := KillResult(exit); kerr != nil {
 		return fmt.Errorf("checkout: kill the place's processes: %w: %s", kerr, lastLine(string(out)))
 	}
 	return nil
+}
+
+// timedOut is the error for a step that ran past d: what names it, and that a
+// later return may try it again. It is nil when the step's context did not
+// expire, or when the caller's context ended, which is not a timeout.
+func timedOut(ctx, step context.Context, what string, d time.Duration) error {
+	if ctx.Err() != nil || !errors.Is(step.Err(), context.DeadlineExceeded) {
+		return nil
+	}
+	return fmt.Errorf("checkout: %s timed out after %s: the return can be tried again", what, d)
 }
 
 // commit runs CommitScript over the repositories whose commit step has not run

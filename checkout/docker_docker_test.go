@@ -266,3 +266,114 @@ func TestDockerReturn(t *testing.T) {
 		t.Errorf("the place's state directory is kept: %v", err)
 	}
 }
+
+// TestDockerStatusAndAbandon makes a place over one repository on real docker.
+// Inside it the agent commits once and writes a file it does not commit. Status
+// reports the repository one commit ahead with a dirty path. Abandon keeps the
+// bundle, which it names in its result, keeps the repository's pins, removes the
+// clone and ends the container. The test removes what it kept. The image is
+// AGENTWORKSPACE_CHECKOUT_IMAGE and the runtime AGENTWORKSPACE_CHECKOUT_RUNTIME
+// (runsc when unset); the test is skipped when the image is unset.
+func TestDockerStatusAndAbandon(t *testing.T) {
+	image := os.Getenv("AGENTWORKSPACE_CHECKOUT_IMAGE")
+	if image == "" {
+		t.Skip("AGENTWORKSPACE_CHECKOUT_IMAGE is unset: name an image with sh and git to run it")
+	}
+	runtime := agentworkspace.Runtime(os.Getenv("AGENTWORKSPACE_CHECKOUT_RUNTIME"))
+	if runtime == "" {
+		runtime = agentworkspace.RuntimeRunsc
+	}
+	ctx := context.Background()
+	g := testGit(t)
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	newRepo(t, g, repo)
+	state := filepath.Join(root, "state")
+	m, err := NewDocker(DockerOptions{StateDir: state, LockDir: filepath.Join(root, "lock"), Git: g})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var c *container.Container
+	madeContainer = func(made *container.Container) { c = made }
+	t.Cleanup(func() { madeContainer = func(*container.Container) {} })
+	var id string
+	t.Cleanup(func() {
+		cctx := context.WithoutCancel(ctx)
+		if c != nil {
+			if err := c.Close(cctx); err != nil {
+				t.Errorf("close the place's container: %v", err)
+			}
+		}
+		if id != "" {
+			if err := RemoveOverlays(cctx, container.CLI{}, id, placePrefix+id, image, filepath.Join(state, id, overlaysDir)); err != nil {
+				t.Errorf("remove the overlays: %v", err)
+			}
+			if err := Unpin(cctx, g, repo, id); err != nil {
+				t.Errorf("unpin %s: %v", repo, err)
+			}
+		}
+		if err := os.RemoveAll(state); err != nil {
+			t.Errorf("remove the state directory: %v", err)
+		}
+	})
+	made, err := m.Make(ctx, agentworkspace.MakeRequest{Location: repo, Image: image, Runtime: runtime})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id = made.ID
+	if c == nil {
+		t.Fatal("Make did not hand over the place's container")
+	}
+
+	// The agent commits once and leaves one file uncommitted, through the place's
+	// container.
+	evalRepo, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(argv ...string) {
+		t.Helper()
+		o, e, code, err := c.Exec(ctx, argv, nil, "", nil)
+		if err != nil || code != 0 {
+			t.Fatalf("exec %q: exit %d, error %v, output %q, stderr %q", argv, code, err, o, e)
+		}
+	}
+	run("sh", "-c", fmt.Sprintf("echo agent > %[1]s/agent.txt && git -C %[1]s add agent.txt && git -C %[1]s -c user.name=agent -c user.email=agent@example.test -c commit.gpgsign=false commit -q -m 'the agent work'", evalRepo))
+	run("sh", "-c", fmt.Sprintf("echo dirty > %s/dirty.txt", evalRepo))
+
+	st, err := m.Status(ctx, id)
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if len(st.Repos) != 1 {
+		t.Fatalf("status repos = %+v, want the one repository", st.Repos)
+	}
+	if rs := st.Repos[0]; rs.Path != "." || rs.Head == "" || rs.Ahead != 1 || rs.Dirty < 1 {
+		t.Errorf("status = %+v, want the repository one commit ahead with a dirty path", rs)
+	}
+
+	ret, err := m.Abandon(ctx, id)
+	if err != nil {
+		t.Fatalf("abandon: %v", err)
+	}
+	if len(ret.Repos) != 1 || ret.Repos[0].Bundle == "" || ret.Repos[0].Err != "abandoned" || ret.Repos[0].Retryable {
+		t.Fatalf("abandon repos = %+v, want the one repository with a kept bundle, abandoned", ret.Repos)
+	}
+	if fi, err := os.Stat(ret.Repos[0].Bundle); err != nil || fi.Size() == 0 {
+		t.Errorf("the kept bundle %s: size %v, error %v; want a bundle", ret.Repos[0].Bundle, fi, err)
+	}
+	out, err := exec.CommandContext(ctx, "docker", "ps", "-a", "-q", "--filter", "name="+placePrefix+id).CombinedOutput()
+	if err != nil {
+		t.Fatalf("docker ps: %v: %s", err, out)
+	}
+	if strings.TrimSpace(string(out)) != "" {
+		t.Errorf("docker ps left %q behind", strings.TrimSpace(string(out)))
+	}
+	if pins := gitRun(t, g, repo, "for-each-ref", "refs/workspace-pin/"+id+"/"); pins == "" {
+		t.Error("the repository's pins are gone; the kept bundle needs them")
+	}
+	if _, err := os.Stat(filepath.Join(state, id)); err != nil {
+		t.Errorf("the state directory with the kept bundle is gone: %v", err)
+	}
+}

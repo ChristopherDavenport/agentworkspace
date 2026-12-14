@@ -807,6 +807,36 @@ func TestBorrowedDirsMatchTheClone(t *testing.T) {
 	}
 }
 
+// TestCopyUntrackedHoldsAgainstAParentSwappedForALink checks the window between
+// the check of a file's parent directories and the copy: a directory swapped
+// for a link in it is not followed, so the file is not copied from outside.
+func TestCopyUntrackedHoldsAgainstAParentSwappedForALink(t *testing.T) {
+	base := t.TempDir()
+	from := filepath.Join(base, "from")
+	to := filepath.Join(base, "to")
+	mkdir(t, to)
+	outside := filepath.Join(base, "outside")
+	writeFile(t, filepath.Join(from, "d", "f.txt"), "inside")
+	writeFile(t, filepath.Join(outside, "f.txt"), "outside")
+	old := copyUntrackedHook
+	t.Cleanup(func() { copyUntrackedHook = old })
+	copyUntrackedHook = func() {
+		if err := os.RemoveAll(filepath.Join(from, "d")); err != nil {
+			t.Fatal(err)
+		}
+		symlink(t, outside, filepath.Join(from, "d"))
+	}
+
+	err := copyUntracked(from, to, "d/f.txt")
+	if err == nil {
+		got, _ := os.ReadFile(filepath.Join(to, "d", "f.txt"))
+		t.Fatalf("copyUntracked followed a link swapped in after its check: the clone holds %q", got)
+	}
+	if _, err := os.Lstat(filepath.Join(to, "d")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a refused copy made %s", filepath.Join(to, "d"))
+	}
+}
+
 // TestCopyUntrackedNeverFollowsALink checks the guard on the copy: a file under
 // a link in the working tree is refused, and a link is copied as a link to the
 // same target, never followed.

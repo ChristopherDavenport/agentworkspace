@@ -538,51 +538,68 @@ func appendExcludes(to string, srcs ...string) error {
 	return err
 }
 
+// copyUntrackedHook runs in copyUntracked between its check of a file's parent
+// directories and its open of the file. It does nothing outside the tests,
+// which set it to swap a directory for a link in that window.
+var copyUntrackedHook = func() {}
+
 // copyUntracked copies the untracked file rel from the working tree at from to
 // the clone at to. A regular file keeps its mode, and a symbolic link is made
 // again as a link to the same target, never followed. A directory (a nested
 // repository) and any other kind of file are not copied. A parent of rel that
 // is a symbolic link, or not a directory, is an error: it is never followed,
-// on either side.
+// on either side. Both trees are opened as os.Root, and every step is taken
+// through the root, so a parent swapped for a link after its check cannot lead
+// the copy out of its tree.
 func copyUntracked(from, to, rel string) error {
-	if err := realDirs(from, filepath.Dir(rel), false); err != nil {
+	src, err := os.OpenRoot(from)
+	if err != nil {
 		return err
 	}
-	src := filepath.Join(from, rel)
-	fi, err := os.Lstat(src)
+	defer src.Close()
+	dst, err := os.OpenRoot(to)
+	if err != nil {
+		return err
+	}
+	defer dst.Close()
+	if err := realDirs(src, filepath.Dir(rel), false); err != nil {
+		return err
+	}
+	copyUntrackedHook()
+	fi, err := src.Lstat(rel)
 	if err != nil {
 		return err
 	}
 	if !fi.Mode().IsRegular() && fi.Mode()&fs.ModeSymlink == 0 {
 		return nil
 	}
-	if err := realDirs(to, filepath.Dir(rel), true); err != nil {
+	if err := realDirs(dst, filepath.Dir(rel), true); err != nil {
 		return err
 	}
-	dst := filepath.Join(to, rel)
 	if fi.Mode()&fs.ModeSymlink != 0 {
-		target, err := os.Readlink(src)
+		target, err := src.Readlink(rel)
 		if err != nil {
 			return err
 		}
-		return os.Symlink(target, dst)
+		return dst.Symlink(target, rel)
 	}
-	return copyFile(src, dst, fi.Mode().Perm())
+	return copyRootFile(src, dst, rel, fi.Mode().Perm())
 }
 
 // realDirs checks that each directory of rel under root is a real directory,
 // not a symbolic link, creating the missing ones when create is set. It never
-// follows a link.
-func realDirs(root, rel string, create bool) error {
-	cur := root
+// follows a link: each check is on the directory alone, and a root refuses a
+// path that would leave its tree.
+func realDirs(root *os.Root, rel string, create bool) error {
+	cur := ""
 	for _, part := range strings.Split(filepath.ToSlash(rel), "/") {
 		if part == "" || part == "." {
 			continue
 		}
 		cur = filepath.Join(cur, part)
-		fi, err := os.Lstat(cur)
+		fi, err := root.Lstat(cur)
 		if errors.Is(err, fs.ErrNotExist) && create {
-			if err := os.Mkdir(cur, 0o755); err != nil {
+			if err := root.Mkdir(cur, 0o755); err != nil {
 				return err
 			}
 			continue
@@ -591,10 +608,32 @@ func realDirs(root, rel string, create bool) error {
 			return err
 		}
 		if !fi.IsDir() {
-			return fmt.Errorf("checkout: %s is not a real directory; it is not followed", cur)
+			return fmt.Errorf("checkout: %s is not a real directory; it is not followed", filepath.Join(root.Name(), cur))
 		}
 	}
 	return nil
+}
+
+// copyRootFile copies the regular file rel from the root src to rel in the root
+// dst, which must not exist, and gives it perm whatever the umask.
+func copyRootFile(src, dst *os.Root, rel string, perm fs.FileMode) error {
+	in, err := src.Open(rel)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := dst.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, in)
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	return dst.Chmod(rel, perm)
 }
 
 // copyFile copies the regular file src to dst, which must not exist, and gives

@@ -506,6 +506,20 @@ func TestFetchBundleRefusesATreeThatNamesGitsDirectory(t *testing.T) {
 	}
 }
 
+// TestAFailedRefCheckIsNotABadName is a name the landing checks while its
+// context has ended, so git cannot run. The failure is not a name git refuses:
+// the landing's failure is retryable, not a refusal of the bundle's branch.
+func TestAFailedRefCheckIsNotABadName(t *testing.T) {
+	g := testGit(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	l := &lander{ctx: ctx, g: g, req: LandRequest{Scratch: t.TempDir()}}
+
+	if _, err := l.cleanName("refs/heads/", "main"); err == nil || isTerminal(err) {
+		t.Fatalf("cleanName with a cancelled context: err = %v; want a retryable failure", err)
+	}
+}
+
 // landCloneOf makes the clone a place starts from, with Clone itself, at the
 // branch from ("" for HEAD), and points its alternates back at the host so git
 // in the clone can read the objects. It returns the clone's manifest record.

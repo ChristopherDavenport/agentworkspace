@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -314,11 +315,24 @@ func (l *lander) headOf(oid, ref string) (landHead, bool, error) {
 // is. Any other is sanitised, and a note names the change. prefix is the ref
 // name's start, which git checks the whole name with.
 func (l *lander) cleanName(prefix, name string) (string, error) {
-	if nameCharset.MatchString(name) && l.refOK(prefix+name) {
-		return name, nil
+	if nameCharset.MatchString(name) {
+		ok, err := l.refOK(prefix + name)
+		if err != nil {
+			return "", err
+		}
+		if ok {
+			return name, nil
+		}
 	}
 	clean := sanitizeName(name)
-	if clean == "" || !nameCharset.MatchString(clean) || !l.refOK(prefix+clean) {
+	if clean == "" || !nameCharset.MatchString(clean) {
+		return "", refusef("the bundle's ref %s has no name a branch takes", prefix+name)
+	}
+	ok, err := l.refOK(prefix + clean)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
 		return "", refusef("the bundle's ref %s has no name a branch takes", prefix+name)
 	}
 	l.notes = append(l.notes, fmt.Sprintf("checkout: the bundle's ref %s lands as %s: git's ref rules and the landing charset do not take its name as it is", prefix+name, prefix+clean))
@@ -354,10 +368,20 @@ func sanitizeName(name string) string {
 	}
 }
 
-// refOK reports whether git takes ref as a full ref name.
-func (l *lander) refOK(ref string) bool {
+// refOK reports whether git takes ref as a full ref name. Only git's exit status
+// from check-ref-format says a name is bad. Any other failure, such as a
+// cancelled context or git that cannot run, is an error, so the repository
+// stays retryable.
+func (l *lander) refOK(ref string) (bool, error) {
 	_, err := l.g.Run(l.ctx, l.req.Scratch, "check-ref-format", ref)
-	return err == nil
+	if err == nil {
+		return true, nil
+	}
+	var exit *exec.ExitError
+	if l.ctx.Err() == nil && errors.As(err, &exit) {
+		return false, nil
+	}
+	return false, retry(err)
 }
 
 // quarantine makes the bare repository q in the scratch directory. Its object
@@ -718,7 +742,11 @@ func (l *lander) landHead(h landHead, checked map[string]bool, fromOld map[strin
 // fast-forwards. It returns the branch's name and the oid it holds now, which is
 // zeroOID for a new branch.
 func (l *lander) place(base, oid string, checked map[string]bool) (string, string, error) {
-	if !l.refOK("refs/heads/" + base) {
+	ok, err := l.refOK("refs/heads/" + base)
+	if err != nil {
+		return "", "", err
+	}
+	if !ok {
 		return "", "", refusef("the branch name %q is not one git takes", base)
 	}
 	for n := 1; n <= 99; n++ {

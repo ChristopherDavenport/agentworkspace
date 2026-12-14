@@ -41,6 +41,13 @@ func TestRulesAllows(t *testing.T) {
 		{"*.domain refuses the apex", allow, "githubusercontent.com", false},
 		{"*.domain refuses a name that only ends in it", allow, "evilgithubusercontent.com", false},
 		{"an entry in capitals matches the name", allow, "github.com", true},
+		{"a zone under a domain is refused", ProxyRules{Allow: []string{"*.allowed.test"}}, "2606:4700:4700::1111%25x.allowed.test", false},
+		{"a zone under * is refused", ProxyRules{Allow: []string{"*"}}, "2606:4700:4700::1111%25x.allowed.test", false},
+		{"a zone in the address form under * is refused", ProxyRules{Allow: []string{"*"}}, "fe80::1%eth0", false},
+		{"an address with no zone under * is taken", ProxyRules{Allow: []string{"*"}}, "2606:4700:4700::1111", true},
+		{"an address under a domain is refused", ProxyRules{Allow: []string{"*.allowed.test"}}, "2606:4700:4700::1111", false},
+		{"a host with a percent sign is refused by an exact entry", ProxyRules{Allow: []string{"allowed.test"}}, "allowed.test%25x", false},
+		{"a host with an empty label is refused under *", ProxyRules{Allow: []string{"*"}}, "a..test", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := tc.rules.allows(tc.host); got != tc.want {
@@ -117,6 +124,10 @@ func TestBlocked(t *testing.T) {
 		{"255.255.255.255", true},
 		{"::ffff:127.0.0.1", true},
 		{"::ffff:10.0.0.1", true},
+		{"64:ff9b::808:808", true},
+		{"64:ff9b::", true},
+		{"64:ff9b:1::1", true},
+		{"64:ff9c::1", false},
 		{"8.8.8.8", false},
 		{"100.128.0.1", false},
 		{"2606:4700:4700::1111", false},
@@ -398,6 +409,50 @@ func TestProxyRefusesLocalAddresses(t *testing.T) {
 	}
 }
 
+// A host with a zone is refused by name, under a domain and under *, on both a
+// CONNECT and an absolute-URI request, and nothing is dialled: the zone names an
+// interface of this machine, which no rule opens.
+func TestProxyRefusesZonedHosts(t *testing.T) {
+	const zoned = "2606:4700:4700::1111%25x.allowed.test"
+	for _, tc := range []struct {
+		name  string
+		allow []string
+	}{
+		{"under a domain", []string{"*.allowed.test"}},
+		{"under *", []string{"*"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pt := newProxyTest(t, ProxyRules{Allow: tc.allow})
+			for _, req := range []string{
+				"CONNECT [" + zoned + "]:443 HTTP/1.1\r\nHost: [" + zoned + "]:443\r\n\r\n",
+				"GET http://[" + zoned + "]/ HTTP/1.1\r\nHost: [" + zoned + "]\r\nConnection: close\r\n\r\n",
+			} {
+				if got := rawExchange(t, pt.url.Host, req); !strings.HasPrefix(got, "HTTP/1.1 403") {
+					t.Errorf("%q = %q, want 403", strings.SplitN(req, "\r\n", 2)[0], got)
+				}
+			}
+			if len(pt.net.dialed) != 0 {
+				t.Errorf("a zoned host was dialled: %q", pt.net.dialed)
+			}
+		})
+	}
+}
+
+// rawExchange sends request to the proxy at addr over a connection of its own,
+// and returns what the proxy writes back before it closes or the read ends.
+func rawExchange(t *testing.T, addr, request string) string {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fmt.Fprint(conn, request)
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	b, _ := io.ReadAll(conn)
+	return string(b)
+}
+
 // A Deny prefix refuses a dial the blocked rule lets through: the proxy's
 // dialer Control checks the address dialled, so the cases run on the
 // function itself and no network is needed.
@@ -417,6 +472,9 @@ func TestProxyDenyPrefixes(t *testing.T) {
 		{"a public address with no deny", nil, "8.8.8.8:443", nil},
 		{"a private address is blocked with no deny", nil, "10.0.0.1:443", errBlocked},
 		{"a private address is blocked with a deny", []string{"93.184.215.0/24"}, "10.0.0.1:443", errBlocked},
+		{"an address with a zone is blocked with no deny", nil, "[2606:4700:4700::1111%eth0]:443", errBlocked},
+		{"an address with a zone is blocked whatever the deny", []string{"10.0.0.0/8"}, "[2606:4700:4700::1111%eth0]:443", errBlocked},
+		{"a NAT64 address is blocked", nil, "[64:ff9b::808:808]:443", errBlocked},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "egress.json")

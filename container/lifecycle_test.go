@@ -356,6 +356,124 @@ func TestNewRefusesTheOwnerLabelAsAConfigLabel(t *testing.T) {
 	}
 }
 
+// TestCheckBinds: a writable bind that holds the lock directory, lies in it, or
+// holds the proxy's program is refused, the error naming the paths. A read-only
+// bind, a volume and a writable bind beside the lock directory are allowed.
+func TestCheckBinds(t *testing.T) {
+	base := resolvedTempDir(t)
+	lock := filepath.Join(base, "locks")
+	inside := filepath.Join(lock, "box")
+	beside := filepath.Join(base, "beside")
+	for _, d := range []string{inside, beside} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tests := []struct {
+		name  string
+		mount *Mount   // added to the configuration, when not nil
+		want  []string // fragments of the error; none means the bind is allowed
+	}{
+		{"a writable bind of the lock directory's parent", &Mount{Source: base, Target: "/up"}, []string{base, lock}},
+		{"a writable bind of the lock directory", &Mount{Source: lock, Target: "/lock"}, []string{lock}},
+		{"a writable bind inside the lock directory", &Mount{Source: inside, Target: "/in"}, []string{inside, lock}},
+		{"a writable bind holding the proxy's program", &Mount{Source: fixture.root, Target: "/root"}, []string{fixture.root, fixture.binary}},
+		{"a read-only bind of the lock directory's parent", &Mount{Source: base, Target: "/up", ReadOnly: true}, nil},
+		{"a read-only bind holding the proxy's program", &Mount{Source: fixture.root, Target: "/root", ReadOnly: true}, nil},
+		{"a writable bind beside the lock directory", &Mount{Source: beside, Target: "/beside"}, nil},
+		{"a volume", &Mount{Source: "gocache", Target: "/cache", Volume: true}, nil},
+		{"the configuration's own mounts", nil, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := allowed()
+			if tt.mount != nil {
+				cfg.Mounts = append(cfg.Mounts, *tt.mount)
+			}
+			err := checkBinds(cfg, lock)
+			if len(tt.want) == 0 {
+				if err != nil {
+					t.Fatalf("checkBinds = %v, want nil", err)
+				}
+				return
+			}
+			for _, w := range tt.want {
+				if err == nil || !strings.Contains(err.Error(), w) {
+					t.Fatalf("checkBinds = %v, want an error naming %q", err, w)
+				}
+			}
+		})
+	}
+}
+
+// TestNewAndRunRefuseAWritableBindOfTheLockDir: New and Run refuse the bind
+// before any container is made or run.
+func TestNewAndRunRefuseAWritableBindOfTheLockDir(t *testing.T) {
+	fastPolls(t)
+	base := resolvedTempDir(t)
+	lock := filepath.Join(base, "locks")
+	cfg := testConfig()
+	cfg.Mounts = append(cfg.Mounts, Mount{Source: base, Target: "/up"})
+	f := &fakeDocker{rules: startRules()}
+	opts := []Option{WithDocker(f), WithLockDir(lock)}
+	if _, err := New(context.Background(), cfg, opts...); err == nil || !strings.Contains(err.Error(), "overlaps the lock directory") {
+		t.Fatalf("New = %v, want the bind refused", err)
+	}
+	if _, _, exit, err := Run(context.Background(), cfg, []string{"true"}, nil, opts...); err == nil || exit != -1 || !strings.Contains(err.Error(), "overlaps the lock directory") {
+		t.Fatalf("Run = exit %d, %v, want the bind refused", exit, err)
+	}
+	if got := f.callsWith("run"); len(got) != 0 {
+		t.Fatalf("ran %q with the bind refused", got)
+	}
+	if !lockFree(t, lock, "aw-test") {
+		t.Fatal("a refused New kept the lock")
+	}
+}
+
+// TestNewAndRunRefuseTheReservedLabelPrefix: a label key that begins with the
+// package's label prefix is refused, the owner label and the sidecar's included,
+// before docker is asked anything.
+func TestNewAndRunRefuseTheReservedLabelPrefix(t *testing.T) {
+	fastPolls(t)
+	for _, key := range []string{OwnerLabel, proxyLabel, label + ".other"} {
+		t.Run(key, func(t *testing.T) {
+			f := &fakeDocker{rules: startRules()}
+			_, opts := testOpts(t, f)
+			cfg := testConfig()
+			cfg.Labels = map[string]string{key: "x"}
+			if _, err := New(context.Background(), cfg, opts...); err == nil || !strings.Contains(err.Error(), "reserved") {
+				t.Fatalf("New = %v, want the label refused", err)
+			}
+			if _, _, exit, err := Run(context.Background(), cfg, []string{"true"}, nil, opts...); err == nil || exit != -1 || !strings.Contains(err.Error(), "reserved") {
+				t.Fatalf("Run = exit %d, %v, want the label refused", exit, err)
+			}
+			if got := f.callsWith(""); len(got) != 0 {
+				t.Fatalf("docker was asked %q with the label refused", got)
+			}
+		})
+	}
+}
+
+// TestRemoveChecksTheName: Remove refuses a name docker would not take before it
+// looks the name up or locks anything, so a name with a path in it makes no lock.
+func TestRemoveChecksTheName(t *testing.T) {
+	for _, name := range []string{"", "a", "../x", "x/y", "-x"} {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeDocker{}
+			dir, opts := testOpts(t, f)
+			if err := Remove(context.Background(), name, opts...); err == nil || !strings.Contains(err.Error(), "container") {
+				t.Fatalf("Remove(%q) = %v, want the name refused", name, err)
+			}
+			if got := f.callsWith(""); len(got) != 0 {
+				t.Fatalf("docker was asked %q for a refused name", got)
+			}
+			if names := lockFiles(t, dir); len(names) != 0 {
+				t.Fatalf("a refused name made lock files: %v", names)
+			}
+		})
+	}
+}
+
 func TestNewRemovesAFailedStart(t *testing.T) {
 	fastPolls(t)
 	// A pull's progress comes first and the real error last: the error keeps

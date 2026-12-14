@@ -174,11 +174,14 @@ func newOwnerID() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-// withOwner is a copy of labels with the owner label set to owner. A caller
-// may not set that key: it is the one label the package sets itself.
+// withOwner is a copy of labels with the owner label set to owner. Every key
+// that begins with label is this package's: a caller may not set one, the
+// owner label included, and a sidecar's own label is one of them.
 func withOwner(labels map[string]string, owner string) (map[string]string, error) {
-	if _, ok := labels[OwnerLabel]; ok {
-		return nil, fmt.Errorf("container: label key %q is reserved for the container's owner", OwnerLabel)
+	for _, k := range slices.Sorted(maps.Keys(labels)) {
+		if strings.HasPrefix(k, label) {
+			return nil, fmt.Errorf("container: label key %q is reserved: the keys beginning with %q are this package's", k, label)
+		}
 	}
 	out := make(map[string]string, len(labels)+1)
 	maps.Copy(out, labels)
@@ -264,6 +267,44 @@ func checkEndpoint(cfg Config, endpoint string) error {
 	return nil
 }
 
+// checkBinds refuses a writable bind mount that could hold the egress proxy's
+// own files. The lock directory holds a network allow's sidecar rules, which the
+// proxy reads again whenever they change, and the owner ID; a writable bind of
+// it, of a directory that holds it, or of one inside it, could rewrite the
+// rules, so it is refused. When the configuration has a proxy, a writable bind
+// of a directory that holds the proxy's program could replace the program the
+// sidecar runs, so that is refused too. A read-only bind and a volume cannot
+// hold either. The lock directory is resolved, as the bind sources are; it
+// exists, since the lock directory is made before the check.
+func checkBinds(cfg Config, lockDir string) error {
+	lock, err := filepath.EvalSymlinks(lockDir)
+	if err != nil {
+		return fmt.Errorf("container: the lock directory %s: %w", lockDir, err)
+	}
+	var program string
+	if cfg.Proxy != nil {
+		if program, err = cfg.Proxy.binary(); err != nil {
+			return err
+		}
+	}
+	for _, m := range cfg.Mounts {
+		if m.Volume || m.ReadOnly {
+			continue
+		}
+		src, err := m.source()
+		if err != nil {
+			return err
+		}
+		if within(lock, src) || within(src, lock) {
+			return fmt.Errorf("container: writable bind of %s overlaps the lock directory %s, where the egress proxy's rules and owner ID are kept: the box could rewrite the proxy's rules; mount %s read-only or choose another source", src, lock, src)
+		}
+		if program != "" && within(program, src) {
+			return fmt.Errorf("container: writable bind of %s holds the egress proxy's program %s: the box could replace the program the proxy runs; mount %s read-only or choose another source", src, program, src)
+		}
+	}
+	return nil
+}
+
 // New makes the container cfg describes and waits until it runs. It takes the
 // container's lock first, and refuses with ErrLocked when another open file
 // holds it. It refuses a container of the name that this package did not make,
@@ -287,11 +328,18 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Container, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A reserved label is refused before anything is made.
+	if _, err := withOwner(cfg.Labels, owner); err != nil {
+		return nil, err
+	}
 	endpoint, err := dockerEndpoint(ctx, o.docker)
 	if err != nil {
 		return nil, err
 	}
 	if err := checkEndpoint(cfg, endpoint); err != nil {
+		return nil, err
+	}
+	if err := checkBinds(cfg, dir); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -625,6 +673,9 @@ func RunStream(ctx context.Context, cfg Config, argv []string, stdin io.Reader, 
 	if err := checkEndpoint(cfg, endpoint); err != nil {
 		return -1, err
 	}
+	if err := checkBinds(cfg, dir); err != nil {
+		return -1, err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return -1, fmt.Errorf("container: lock directory: %w", err)
 	}
@@ -788,6 +839,11 @@ func held(dir, name string) (bool, error) {
 // ErrLocked. A name whose container is gone still has its egress removed, if
 // a crashed New or Run left some.
 func Remove(ctx context.Context, name string, opts ...Option) error {
+	// The name is checked before anything is looked up or locked: a name docker
+	// would not take is no container's, and its lock file would be a path.
+	if err := nameError(name); err != nil {
+		return err
+	}
 	o := newOptions(opts)
 	dir, owner, err := o.scope()
 	if err != nil {

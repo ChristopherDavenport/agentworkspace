@@ -31,23 +31,31 @@ const ProxyPort = "3128"
 // host names it takes: an exact name, *.domain for every name below domain
 // (not domain itself), or the single entry * for any name. An empty Allow
 // refuses every request. Deny lists address prefixes the proxy never dials,
-// on top of the addresses it always refuses (not public unicast ones); the
-// maker of a container puts this machine's own addresses here, from
-// HostAddresses, since a name that resolves to one of them would otherwise
-// reach the docker host.
+// on top of the addresses it always refuses (not public unicast ones). The
+// sidecar's rules also deny this machine's own addresses (HostAddresses),
+// which startEgress adds, since a name that resolves to one of them would
+// otherwise reach the docker host.
 type ProxyRules struct {
 	Allow []string       `json:"allow"`
 	Deny  []netip.Prefix `json:"deny,omitempty"`
 }
 
-// allows reports whether r takes host, a name in lower case: an entry of
-// Allow names it, or * does.
+// allows reports whether r takes host, a name in lower case as the request
+// spelled it: an entry of Allow names it, or * does. An entry other than * names
+// a host only when the host is made of host-name bytes, so a host with a zone
+// (its '%') is taken by no such entry. * takes a host name, or an address with
+// no zone: a zone names an interface of this machine, which no rule opens.
 func (r ProxyRules) allows(host string) bool {
 	for _, a := range r.Allow {
-		a = strings.ToLower(a)
-		if a == "*" {
-			return true
+		if strings.ToLower(a) == "*" {
+			return anyHost(host)
 		}
+	}
+	if !hostName(host) {
+		return false
+	}
+	for _, a := range r.Allow {
+		a = strings.ToLower(a)
 		if d, ok := strings.CutPrefix(a, "*."); ok {
 			if strings.HasSuffix(host, "."+d) {
 				return true
@@ -59,11 +67,34 @@ func (r ProxyRules) allows(host string) bool {
 	return false
 }
 
+// anyHost reports whether * takes host, as SplitHostPort gave it: an address,
+// bracketed in the request and so unbracketed here, with no zone, or a host name.
+func anyHost(host string) bool {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.Zone() == ""
+	}
+	return hostName(host)
+}
+
+// hostName reports whether s is made of host-name bytes only, with no empty
+// label: the form a host takes when an entry can name it.
+func hostName(s string) bool {
+	if s == "" || strings.HasPrefix(s, ".") || strings.HasSuffix(s, ".") || strings.Contains(s, "..") {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isHostByte(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 // HostAddresses returns every address of this machine's interfaces, each as
-// a single-address prefix (a /32 or a /128), unmapped. The maker of a
-// container calls it on the docker host and puts the result in
-// ProxyRules.Deny, so the sidecar's proxy never dials the host's own
-// addresses, its public ones included, which blocked does not name.
+// a single-address prefix (a /32 or a /128), unmapped. startEgress calls it on
+// the docker host and adds the result to the ProxyRules.Deny it writes, so the
+// sidecar's proxy never dials the host's own addresses, its public ones
+// included, which blocked does not name.
 func HostAddresses() ([]netip.Prefix, error) {
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
@@ -202,7 +233,7 @@ func WriteProxyRules(path string, r ProxyRules) error {
 }
 
 // errBlocked is a destination no rule may open: not a public unicast
-// address.
+// address, or one with a zone.
 var errBlocked = errors.New("not a public address")
 
 // errDenied is a destination the rules deny: one of ProxyRules.Deny's
@@ -211,27 +242,43 @@ var errDenied = errors.New("denied by the rules")
 
 // blocked reports whether ip is one a proxy never dials: loopback, private
 // (RFC 1918, unique local), link-local, shared (CGNAT, 100.64.0.0/10),
-// multicast, unspecified, or otherwise not global unicast.
+// multicast, unspecified, NAT64 (an IPv4 address behind a translator, which
+// may be a private one), or otherwise not global unicast.
 func blocked(ip netip.Addr) bool {
 	ip = ip.Unmap()
 	return !ip.IsValid() || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() || ip.IsMulticast() ||
-		ip.IsUnspecified() || !ip.IsGlobalUnicast() || cgnat.Contains(ip)
+		ip.IsUnspecified() || !ip.IsGlobalUnicast() || cgnat.Contains(ip) || inAny(ip, nat64)
 }
 
 var cgnat = netip.MustParsePrefix("100.64.0.0/10")
 
+// nat64 are the prefixes of IPv6 addresses that a NAT64 translator maps to an
+// IPv4 one: the well-known prefix (RFC 6052) and the local-use one (RFC 8215).
+var nat64 = []netip.Prefix{netip.MustParsePrefix("64:ff9b::/96"), netip.MustParsePrefix("64:ff9b:1::/48")}
+
+// inAny reports whether ip lies in one of ps.
+func inAny(ip netip.Addr, ps []netip.Prefix) bool {
+	for _, p := range ps {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 // checkDial refuses a connection to an address that is blocked, or that
 // one of deny's prefixes holds, on the address dialled. It runs after a
 // name was resolved, so a name that resolves to this machine or a private
-// network is refused however it was asked for.
+// network is refused however it was asked for. An address with a zone is
+// refused too: the zone names an interface of this machine.
 func checkDial(address string, deny []netip.Prefix) error {
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
 		return err
 	}
 	ip, err := netip.ParseAddr(host)
-	if err != nil || blocked(ip) {
+	if err != nil || ip.Zone() != "" || blocked(ip) {
 		return fmt.Errorf("%s: %w", host, errBlocked)
 	}
 	ip = ip.Unmap()

@@ -5,7 +5,9 @@ package checkout
 // its parts. The design is docs/checkout.md, Fetch.
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
@@ -210,12 +212,19 @@ func (mf Manifest) imagePATH() string {
 	return mf.ImagePath
 }
 
-// imagePATH reads the PATH the image sets from the image's environment, which
-// ImageEnv reads without pulling it, and returns fixedPATH when it sets none.
-func imagePATH(ctx context.Context, d container.Docker, image string) (string, error) {
-	env, err := container.ImageEnv(ctx, d, image)
+// imagePATH reads the PATH the image sets from the image's environment, named by
+// its content id, and returns fixedPATH when it sets none. Only PATH is read: every
+// other entry is ignored, so an image is never refused for another name (and
+// container.ImageEnv, which refuses an entry that is not NAME=value, is not used).
+// Docker's image inspect does not pull the image.
+func imagePATH(ctx context.Context, d container.Docker, imageID string) (string, error) {
+	out, err := runDocker(ctx, d, nil, "image", "inspect", "--format", "{{json .Config.Env}}", imageID)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("the environment: %w", err)
+	}
+	var env []string
+	if err := json.Unmarshal(bytes.TrimSpace(out), &env); err != nil {
+		return "", fmt.Errorf("the environment is not a list of strings: %w", err)
 	}
 	for _, e := range env {
 		if v, ok := strings.CutPrefix(e, "PATH="); ok && v != "" {
@@ -223,6 +232,16 @@ func imagePATH(ctx context.Context, d container.Docker, image string) (string, e
 		}
 	}
 	return fixedPATH, nil
+}
+
+// envNamesPATH is whether env, a list of NAME=value entries, sets PATH.
+func envNamesPATH(env []string) bool {
+	for _, kv := range env {
+		if name, _, _ := strings.Cut(kv, "="); name == "PATH" {
+			return true
+		}
+	}
+	return false
 }
 
 // The caps on a fetch's diffs: each at most diffCap bytes, and those of a fetch
@@ -403,9 +422,12 @@ func (m *DockerMaker) fetchInto(ctx context.Context, id string, lp *livePlace, m
 		res.Failed = "after-fetch: " + err.Error()
 		return res, nil
 	}
-	// The steps run with the image's PATH, recorded at Make, which is where the
-	// image's tools are; the fixed PATH misses e.g. /usr/local/cargo/bin.
-	env = append([]string{"PATH=" + mf.imagePATH()}, env...)
+	// The steps run with the PATH DockerOptions.Env sets, which the place's
+	// container already runs with, else with the image's PATH recorded at Make,
+	// where the image's tools are; the fixed PATH misses e.g. /usr/local/cargo/bin.
+	if !envNamesPATH(m.o.Env) {
+		env = append([]string{"PATH=" + mf.imagePATH()}, env...)
+	}
 	for _, cmd := range steps {
 		if len(cmd) == 0 {
 			res.Failed = "after-fetch: an empty command"

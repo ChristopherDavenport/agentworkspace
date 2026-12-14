@@ -1,0 +1,333 @@
+package checkout
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/ChristopherDavenport/agentworkspace"
+)
+
+// dockerFixture is a folder, ws, holding two repositories, a and b, and a
+// DockerMaker over the fake docker. The state and lock directories are beside
+// ws, under the same temporary root.
+type dockerFixture struct {
+	g      *Git
+	ws     string
+	state  string
+	docker *fakeDocker
+	m      *DockerMaker
+}
+
+func newDockerFixture(t *testing.T) *dockerFixture {
+	t.Helper()
+	g := testGit(t)
+	root := t.TempDir()
+	ws := filepath.Join(root, "ws")
+	mkdir(t, ws)
+	newRepo(t, g, filepath.Join(ws, "a"))
+	newRepo(t, g, filepath.Join(ws, "b"))
+	f := &dockerFixture{g: g, ws: ws, state: filepath.Join(root, "state"), docker: newFakeDocker()}
+	m, err := NewDocker(DockerOptions{
+		StateDir: f.state,
+		LockDir:  filepath.Join(root, "lock"),
+		User:     "1000:1000",
+		Docker:   f.docker,
+		Git:      g,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.m = m
+	return f
+}
+
+// makeRequest is a request to make a runc place over loc, from the image
+// example/dev:1.
+func makeRequest(loc string) agentworkspace.MakeRequest {
+	return agentworkspace.MakeRequest{
+		Location: loc,
+		Image:    "example/dev:1",
+		Runtime:  agentworkspace.RuntimeRunc,
+		Limits:   agentworkspace.MakeLimits{CPUs: 2, MemoryBytes: 1 << 30, PIDs: 256},
+	}
+}
+
+// onlyPlace is the one place directory under the state directory.
+func onlyPlace(t *testing.T, state string) string {
+	t.Helper()
+	entries, err := os.ReadDir(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("the state directory holds %d entries, want one place", len(entries))
+	}
+	return filepath.Join(state, entries[0].Name())
+}
+
+// mountTargets is the dst of each --mount in a docker command line, in order.
+func mountTargets(call string) []string {
+	var dsts []string
+	fields := strings.Fields(call)
+	for i := 0; i+1 < len(fields); i++ {
+		if fields[i] != "--mount" {
+			continue
+		}
+		for _, kv := range strings.Split(fields[i+1], ",") {
+			if dst, ok := strings.CutPrefix(kv, "dst="); ok {
+				dsts = append(dsts, dst)
+			}
+		}
+	}
+	return dsts
+}
+
+// hookBeforeClone sets beforeClone to fn for the rest of the test.
+func hookBeforeClone(t *testing.T, fn func(clone string)) {
+	t.Helper()
+	beforeClone = fn
+	t.Cleanup(func() { beforeClone = func(string) {} })
+}
+
+func TestMakeOverAFolderOfTwoRepos(t *testing.T) {
+	f := newDockerFixture(t)
+	var clones []string
+	hookBeforeClone(t, func(clone string) {
+		// The manifest names the clone before the clone is made.
+		place := filepath.Dir(filepath.Dir(clone))
+		mf, err := ReadManifest(place)
+		if err != nil {
+			t.Errorf("manifest before clone %s: %v", clone, err)
+			return
+		}
+		named := slices.ContainsFunc(mf.Repos, func(r ManifestRepo) bool { return r.Clone == clone })
+		if _, serr := os.Stat(clone); !named || serr == nil {
+			t.Errorf("clone %s: named in the manifest %v, already on disk %v", clone, named, serr == nil)
+		}
+		clones = append(clones, clone)
+	})
+
+	made, err := f.m.Make(context.Background(), makeRequest(f.ws))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(clones) != 2 {
+		t.Fatalf("clones made: %d, want 2", len(clones))
+	}
+
+	var paths []string
+	for _, r := range made.Repos {
+		paths = append(paths, r.Path)
+		if r.Head == "" || r.Branch != "main" {
+			t.Errorf("repo %s: head %q branch %q, want a head on main", r.Path, r.Head, r.Branch)
+		}
+	}
+	if want := []string{"a", "b"}; !slices.Equal(paths, want) {
+		t.Errorf("repos = %v, want %v", paths, want)
+	}
+
+	// The outside overlay first, then the clones at their host paths, then the
+	// object directories, one per repository.
+	ws, err := filepath.EvalSymlinks(f.ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := requireCalls(t, f.docker, "run -d --init", true)[0]
+	want := []string{ws, filepath.Join(ws, "a"), filepath.Join(ws, "b"), ObjectsMount + "/0", ObjectsMount + "/1"}
+	if got := mountTargets(run); !slices.Equal(got, want) {
+		t.Errorf("mount targets = %v, want %v", got, want)
+	}
+	requireCalls(t, f.docker, "volume create", true)
+
+	place := onlyPlace(t, f.state)
+	mf, err := ReadManifest(place)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !mf.Made {
+		t.Error("manifest is not marked made")
+	}
+	if mf.SleepPID != 4242 {
+		t.Errorf("sleep pid = %d, want 4242", mf.SleepPID)
+	}
+	if mf.OutsideUpper == "" || mf.ContainerID == "" || mf.ImageID == "" {
+		t.Errorf("manifest lacks the outside upper, container id or image id: %+v", mf)
+	}
+	if made.ID != mf.ID || mf.ContainerName != placePrefix+made.ID {
+		t.Errorf("place id %q, manifest id %q, container %q", made.ID, mf.ID, mf.ContainerName)
+	}
+}
+
+func TestMakeOverASingleRepoHasNoOutsideOverlay(t *testing.T) {
+	f := newDockerFixture(t)
+	made, err := f.m.Make(context.Background(), makeRequest(filepath.Join(f.ws, "a")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(made.Repos) != 1 || made.Repos[0].Path != "." {
+		t.Errorf("repos = %+v, want the location itself", made.Repos)
+	}
+	requireCalls(t, f.docker, "volume create", false)
+	if mf, err := ReadManifest(onlyPlace(t, f.state)); err != nil {
+		t.Fatal(err)
+	} else if mf.OutsideUpper != "" || len(mf.Volumes) != 0 {
+		t.Errorf("manifest records an overlay: upper %q, volumes %v", mf.OutsideUpper, mf.Volumes)
+	}
+}
+
+func TestMakeRefusesALocationInTheStateDirectory(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		at   func(f *dockerFixture) string
+	}{
+		{"under the state directory", func(f *dockerFixture) string {
+			loc := filepath.Join(f.state, "ws")
+			newRepo(t, f.g, loc)
+			return loc
+		}},
+		{"the state directory itself", func(f *dockerFixture) string {
+			mkdir(t, f.state)
+			return f.state
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDockerFixture(t)
+			_, err := f.m.Make(context.Background(), makeRequest(tc.at(f)))
+			if err == nil {
+				t.Fatal("Make over a location in the state directory succeeded")
+			}
+			if len(f.docker.calls) != 0 {
+				t.Errorf("docker was called before the refusal: %v", f.docker.calls)
+			}
+		})
+	}
+}
+
+func TestMakeRefusesARemoteDocker(t *testing.T) {
+	f := newDockerFixture(t)
+	f.docker.rules = append([]fakeRule{{has: "context inspect", out: "tcp://build.example:2376\n"}}, f.docker.rules...)
+	if _, err := f.m.Make(context.Background(), makeRequest(f.ws)); err == nil {
+		t.Fatal("Make on a remote docker succeeded")
+	}
+	requireCalls(t, f.docker, "volume create", false)
+	requireCalls(t, f.docker, "run -d", false)
+}
+
+func TestMakeRefusesAModeItDoesNotSupport(t *testing.T) {
+	f := newDockerFixture(t)
+	req := makeRequest(f.ws)
+	req.Mode = agentworkspace.ModeRW
+	if _, err := f.m.Make(context.Background(), req); !errors.Is(err, agentworkspace.ErrModeUnsupported) {
+		t.Fatalf("Make in rw mode: %v, want ErrModeUnsupported", err)
+	}
+	if len(f.docker.calls) != 0 {
+		t.Errorf("docker was called for a refused request: %v", f.docker.calls)
+	}
+}
+
+func TestMakeUnmakesAPlaceWhoseImageLacksGit(t *testing.T) {
+	ctx := context.Background()
+	f := newDockerFixture(t)
+	f.docker.rules = append([]fakeRule{{has: "command -v git", exit: 1}}, f.docker.rules...)
+	_, err := f.m.Make(ctx, makeRequest(f.ws))
+	if err == nil || !strings.Contains(err.Error(), "lacks git or sh") {
+		t.Fatalf("Make with an image that lacks git: %v", err)
+	}
+	if entries, rerr := os.ReadDir(f.state); rerr != nil || len(entries) != 0 {
+		t.Errorf("the state directory after the failure: %v (%v), want empty", entries, rerr)
+	}
+	if left := f.docker.volumesLeft(); len(left) != 0 {
+		t.Errorf("overlay volumes left: %v", left)
+	}
+	requireCalls(t, f.docker, "volume create", true)
+	requireCalls(t, f.docker, "volume rm -f", true)
+	requireCalls(t, f.docker, "rm -f -v "+fakeContainerID, true)
+	for _, repo := range []string{filepath.Join(f.ws, "a"), filepath.Join(f.ws, "b")} {
+		if pins := gitRun(t, f.g, repo, "for-each-ref", "refs/workspace-pin/"); pins != "" {
+			t.Errorf("pins left in %s: %s", repo, pins)
+		}
+	}
+}
+
+func TestMakeRecordsTheSleepPID(t *testing.T) {
+	f := newDockerFixture(t)
+	if _, err := f.m.Make(context.Background(), makeRequest(f.ws)); err != nil {
+		t.Fatal(err)
+	}
+	if mf, err := ReadManifest(onlyPlace(t, f.state)); err != nil {
+		t.Fatal(err)
+	} else if mf.SleepPID != 4242 {
+		t.Errorf("sleep pid = %d, want 4242", mf.SleepPID)
+	}
+}
+
+func TestMakeRefusesAPlaceWithoutOneSleep(t *testing.T) {
+	for _, out := range []string{"", "4242\n4243\n"} {
+		f := newDockerFixture(t)
+		f.docker.rules = append([]fakeRule{{has: "for p in /proc", out: out}}, f.docker.rules...)
+		if _, err := f.m.Make(context.Background(), makeRequest(f.ws)); err == nil {
+			t.Errorf("Make with sleep output %q succeeded", out)
+		}
+		if entries, _ := os.ReadDir(f.state); len(entries) != 0 {
+			t.Errorf("sleep output %q: the place was left behind", out)
+		}
+	}
+}
+
+func TestMakeRefusesAMissingResumeBranchBeforeAnyClone(t *testing.T) {
+	f := newDockerFixture(t)
+	cloned := false
+	hookBeforeClone(t, func(string) { cloned = true })
+	req := makeRequest(f.ws)
+	req.From = []agentworkspace.ResumeFrom{{Path: "a", Branch: "nope"}}
+	_, err := f.m.Make(context.Background(), req)
+	if err == nil || !strings.Contains(err.Error(), "nope") {
+		t.Fatalf("Make resuming a missing branch: %v", err)
+	}
+	if cloned {
+		t.Error("a clone was made before the resume branch was checked")
+	}
+	requireCalls(t, f.docker, "volume create", false)
+	if entries, _ := os.ReadDir(f.state); len(entries) != 0 {
+		t.Errorf("the state directory after the refusal: %d entries, want none", len(entries))
+	}
+}
+
+func TestMakeResumesFromABranch(t *testing.T) {
+	f := newDockerFixture(t)
+	a := filepath.Join(f.ws, "a")
+	gitRun(t, f.g, a, "branch", "feature")
+	req := makeRequest(f.ws)
+	req.From = []agentworkspace.ResumeFrom{{Path: "a", Branch: "feature"}}
+	made, err := f.m.Make(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var branch string
+	for _, r := range made.Repos {
+		if r.Path == "a" {
+			branch = r.Branch
+		}
+	}
+	if branch != "feature" {
+		t.Errorf("repo a starts on %q, want feature", branch)
+	}
+	if !slices.Contains(made.Notes, "a: starts from feature") {
+		t.Errorf("notes = %v, want a note that a starts from feature", made.Notes)
+	}
+}
+
+func TestNewDockerRefusesARelativeDirectory(t *testing.T) {
+	g := testGit(t)
+	if _, err := NewDocker(DockerOptions{StateDir: "state", LockDir: t.TempDir(), Docker: newFakeDocker(), Git: g}); err == nil {
+		t.Error("NewDocker with a relative state directory succeeded")
+	}
+	if _, err := NewDocker(DockerOptions{StateDir: t.TempDir(), LockDir: t.TempDir(), MaxBundle: -1, Docker: newFakeDocker(), Git: g}); err == nil {
+		t.Error("NewDocker with a negative max bundle succeeded")
+	}
+}

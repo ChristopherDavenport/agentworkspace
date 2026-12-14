@@ -1,0 +1,712 @@
+package checkout
+
+// The docker maker. Make turns a location on the computer into a place: a
+// clone of each repository the location holds, an overlay of the rest, and a
+// container that runs them, with the place's work carried back as git objects
+// later. Fetch, Return, Discards, Status, Abandon and Sweep are not here yet.
+// The design is docs/checkout.md; the mounts and their order are dax's
+// internal/box PrepareClone (#283), ported here over container's Docker seam.
+
+import (
+	"cmp"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/ChristopherDavenport/agentworkspace"
+	"github.com/ChristopherDavenport/agentworkspace/container"
+)
+
+// placePrefix starts the name of every place's container; the place's id
+// follows it.
+const placePrefix = "agentworkspace-checkout-"
+
+// clonesDir and overlaysDir are the directories under a place's state
+// directory that hold its clones and its overlays' directories.
+const (
+	clonesDir   = "clones"
+	overlaysDir = "overlays"
+)
+
+// offeringPath is where the workspace offering binary is mounted, read-only.
+const offeringPath = "/usr/local/bin/workspace-offer"
+
+// defaultMaxBundle is the largest bundle a return may write, in bytes. It is
+// used by Return, which is not here yet.
+const defaultMaxBundle = 2 << 30
+
+// The limits of a clone's ignored entries, as dax's prepare.go sets them: at
+// most maxOverlays directories are overlays for the whole place, and a file
+// is copied up to maxCopyFile bytes each and maxCopyTotal bytes together.
+const (
+	maxOverlays  = 64
+	maxCopyFile  = 1 << 20
+	maxCopyTotal = 64 << 20
+)
+
+// sleepScript prints the pid of the place's keep-alive sleep: the sleep
+// process whose parent is PID 1, which the container runs with --init.
+const sleepScript = `for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = sleep ] && [ "$(awk "{print \$4}" $p/stat)" = 1 ] && echo ${p#/proc/}; done`
+
+// beforeClone runs before each clone is made, after the manifest records the
+// clone's directory and before the clone exists. A test sets it to see the
+// order.
+var beforeClone = func(clone string) {}
+
+// DockerOptions configure a DockerMaker. The zero value of each field takes
+// the default its comment names.
+type DockerOptions struct {
+	// StateDir holds each place's state: its manifest, clones and overlay
+	// directories. Default: $XDG_STATE_HOME/agentworkspace/checkout, else
+	// ~/.local/state/agentworkspace/checkout.
+	StateDir string
+	// LockDir holds the containers' locks, which container.New takes. Default:
+	// container.DefaultLockDir().
+	LockDir string
+	// Network is the network every place runs on. Default: none.
+	Network container.Network
+	// User is the uid:gid the place's processes run as. Default: the uid and
+	// gid of this process.
+	User string
+	// Env are NAME=value entries added to every place's environment.
+	Env []string
+	// Offering is a host path of a binary mounted read-only at
+	// /usr/local/bin/workspace-offer in every place. Default: none.
+	Offering string
+	// MaxBundle is the largest bundle a return may write, in bytes, used by
+	// Return. Default: 2 GiB.
+	MaxBundle int64
+	// Docker is the seam that runs the docker CLI. Default: the real CLI,
+	// container.CLI{}.
+	Docker container.Docker
+	// Git runs the host's git. Default: NewGit().
+	Git *Git
+}
+
+// DockerMaker makes places with the docker seam in its options. Make calls for
+// different places may run at once: each place has its own state directory
+// and lock.
+type DockerMaker struct {
+	o DockerOptions
+}
+
+// NewDocker resolves the options' defaults and returns the maker. The
+// directories it names must be absolute; the others are checked when a place
+// is made.
+func NewDocker(opts DockerOptions) (*DockerMaker, error) {
+	if opts.StateDir == "" {
+		dir, err := defaultStateDir()
+		if err != nil {
+			return nil, err
+		}
+		opts.StateDir = dir
+	}
+	if opts.LockDir == "" {
+		dir, err := container.DefaultLockDir()
+		if err != nil {
+			return nil, fmt.Errorf("checkout: %w", err)
+		}
+		opts.LockDir = dir
+	}
+	for _, dir := range []string{opts.StateDir, opts.LockDir} {
+		if !filepath.IsAbs(dir) {
+			return nil, fmt.Errorf("checkout: directory %q is not absolute", dir)
+		}
+	}
+	opts.StateDir = filepath.Clean(opts.StateDir)
+	opts.LockDir = filepath.Clean(opts.LockDir)
+	if opts.Offering != "" && !filepath.IsAbs(opts.Offering) {
+		return nil, fmt.Errorf("checkout: offering %q is not absolute", opts.Offering)
+	}
+	if opts.MaxBundle < 0 {
+		return nil, fmt.Errorf("checkout: max bundle %d is negative", opts.MaxBundle)
+	}
+	if opts.Network.Mode == "" {
+		opts.Network.Mode = container.NetworkNone
+	}
+	if opts.User == "" {
+		opts.User = fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+	}
+	if opts.MaxBundle == 0 {
+		opts.MaxBundle = defaultMaxBundle
+	}
+	if opts.Docker == nil {
+		opts.Docker = container.CLI{}
+	}
+	if opts.Git == nil {
+		g, err := NewGit()
+		if err != nil {
+			return nil, err
+		}
+		opts.Git = g
+	}
+	opts.Env = slices.Clone(opts.Env)
+	return &DockerMaker{o: opts}, nil
+}
+
+// defaultStateDir is $XDG_STATE_HOME/agentworkspace/checkout when that is an
+// absolute path, else ~/.local/state/agentworkspace/checkout, as the XDG base
+// directory specification says.
+func defaultStateDir() (string, error) {
+	if v := os.Getenv("XDG_STATE_HOME"); v != "" && filepath.IsAbs(v) {
+		return filepath.Join(v, "agentworkspace", "checkout"), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("checkout: no state directory: %w; give StateDir", err)
+	}
+	return filepath.Join(home, ".local", "state", "agentworkspace", "checkout"), nil
+}
+
+// Make makes a place over the request's location and starts it in a container.
+// It refuses a request that does not Check; a location that is, holds or lies
+// in the state or lock directory; a docker endpoint that is not this machine's
+// socket; and a docker that cannot mount overlays. It returns the place's id,
+// descriptor, place statement and repositories. On any error after the place's
+// directory is made, what was made is unmade (the container, the overlay
+// volumes, the pins, the clones), and the returned error says what failed.
+func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) (made agentworkspace.Made, err error) {
+	if req.Mode == "" {
+		req.Mode = agentworkspace.ModeClone
+	}
+	if cerr := req.Check(); cerr != nil {
+		return agentworkspace.Made{}, fmt.Errorf("checkout: the request is refused: %w", cerr)
+	}
+
+	// Step 2: the location, the directories it must stay clear of, and the
+	// checks that need no place.
+	location, err := filepath.EvalSymlinks(req.Location)
+	if err != nil {
+		return agentworkspace.Made{}, fmt.Errorf("checkout: location %s: %w", req.Location, err)
+	}
+	stateDir, err := resolvedDir(m.o.StateDir)
+	if err != nil {
+		return agentworkspace.Made{}, err
+	}
+	lockDir, err := resolvedDir(m.o.LockDir)
+	if err != nil {
+		return agentworkspace.Made{}, err
+	}
+	for _, d := range []struct{ kind, path string }{{"state", stateDir}, {"lock", lockDir}} {
+		if overlaps(location, d.path) {
+			return agentworkspace.Made{}, fmt.Errorf("checkout: location %s overlaps the %s directory %s: choose a location apart from it", location, d.kind, d.path)
+		}
+	}
+	if err := container.CheckLocalEndpoint(ctx, m.o.Docker); err != nil {
+		return agentworkspace.Made{}, fmt.Errorf("checkout: %w", err)
+	}
+	if err := container.CheckSource(ctx, location, lockDir); err != nil {
+		return agentworkspace.Made{}, fmt.Errorf("checkout: location %s: %w", location, err)
+	}
+	if err := CheckOverlayPath(location); err != nil {
+		return agentworkspace.Made{}, err
+	}
+	if err := CheckOverlayPath(stateDir); err != nil {
+		return agentworkspace.Made{}, err
+	}
+	if err := CheckOverlayHost(ctx, m.o.Docker); err != nil {
+		return agentworkspace.Made{}, err
+	}
+
+	// Step 3: the place's id and directory, its lock, and the manifest, written
+	// before anything else is made.
+	id, err := newPlaceID()
+	if err != nil {
+		return agentworkspace.Made{}, err
+	}
+	dir := filepath.Join(stateDir, id)
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		return agentworkspace.Made{}, fmt.Errorf("checkout: place directory: %w", err)
+	}
+	lock, err := LockDir(dir)
+	if err != nil {
+		os.Remove(dir)
+		return agentworkspace.Made{}, err
+	}
+	name := placePrefix + id
+	st := &makeState{id: id, name: name, image: req.Image, dir: dir, overlays: filepath.Join(dir, overlaysDir)}
+	defer func() {
+		if err != nil {
+			made = agentworkspace.Made{}
+			err = errors.Join(err, m.unmake(context.WithoutCancel(ctx), st))
+		}
+		err = errors.Join(err, lock.Unlock())
+	}()
+	if err = WriteManifest(dir, Manifest{
+		ID:            id,
+		Location:      location,
+		ContainerName: name,
+		Runtime:       req.Runtime,
+		User:          m.o.User,
+		Limits:        req.Limits,
+	}); err != nil {
+		return agentworkspace.Made{}, err
+	}
+
+	// Step 4: the walk, and each resume branch checked against its repository
+	// before anything is cloned.
+	tree, err := Walk(ctx, m.o.Git, location)
+	if err != nil {
+		return agentworkspace.Made{}, err
+	}
+	resume := map[string]string{}
+	for _, f := range req.From {
+		i := slices.IndexFunc(tree.Repos, func(r agentworkspace.Repo) bool { return r.Path == f.Path })
+		if i < 0 {
+			return agentworkspace.Made{}, fmt.Errorf("checkout: resume at %q: the location holds no repository there", f.Path)
+		}
+		if tree.Repos[i].Unclonable != "" {
+			return agentworkspace.Made{}, fmt.Errorf("checkout: resume at %q: %s", f.Path, tree.Repos[i].Unclonable)
+		}
+		if _, err = ResolveFrom(ctx, m.o.Git, filepath.Join(location, f.Path), f.Branch); err != nil {
+			return agentworkspace.Made{}, err
+		}
+		resume[f.Path] = f.Branch
+	}
+
+	// Step 5: the clones, in walk order. Each one is in the manifest before it
+	// is made, so a crash in the middle is unmade.
+	works := make([]repoWork, len(tree.Repos))
+	rcs := make([]ManifestRepo, len(tree.Repos))
+	taken := map[string]bool{}
+	slots := &ObjectSlots{}
+	repoPaths := map[string]bool{} // every repository's host path, clonable or not
+	for _, r := range tree.Repos {
+		repoPaths[filepath.Join(location, r.Path)] = true
+	}
+	var notes []string
+	for i, r := range tree.Repos {
+		if r.Unclonable != "" {
+			continue
+		}
+		abs := filepath.Join(location, r.Path)
+		clone := filepath.Join(dir, clonesDir, CloneDirName(abs, taken))
+		if err = UpdateManifest(dir, func(mf *Manifest) {
+			mf.Repos = append(mf.Repos, ManifestRepo{Path: abs, Clone: clone})
+		}); err != nil {
+			return agentworkspace.Made{}, err
+		}
+		beforeClone(clone)
+		from := resume[r.Path]
+		rc, cerr := Clone(ctx, m.o.Git, id, abs, clone, slots, from)
+		if cerr != nil {
+			return agentworkspace.Made{}, cerr
+		}
+		st.cloned = append(st.cloned, abs)
+		if err = UpdateManifest(dir, func(mf *Manifest) {
+			for j := range mf.Repos {
+				if mf.Repos[j].Clone == clone {
+					mf.Repos[j] = rc
+				}
+			}
+		}); err != nil {
+			return agentworkspace.Made{}, err
+		}
+		rcs[i] = rc
+		works[i] = repoWork{abs: abs, clone: clone}
+		if from != "" {
+			notes = append(notes, fmt.Sprintf("%s: starts from %s", relTo(location, abs), from))
+		}
+
+		// The repositories inside this one are excluded from its git status,
+		// and their mount points made in it, so docker makes none as root.
+		for _, o := range tree.Repos {
+			inner := filepath.Join(location, o.Path)
+			if inner == abs || !contains(abs, inner) {
+				continue
+			}
+			rel, rerr := filepath.Rel(abs, inner)
+			if rerr != nil {
+				return agentworkspace.Made{}, rerr
+			}
+			if err = appendLine(filepath.Join(clone, ".git", "info", "exclude"), "/"+filepath.ToSlash(rel)+"/"); err != nil {
+				return agentworkspace.Made{}, err
+			}
+			if err = os.MkdirAll(filepath.Join(clone, rel), 0o755); err != nil {
+				return agentworkspace.Made{}, err
+			}
+		}
+
+		// The ignored entries of the repository, in path order, with what each
+		// is (its Lstat), as the overlays and copies below read them.
+		listed, lerr := m.o.Git.Run(ctx, abs, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
+		if lerr != nil {
+			return agentworkspace.Made{}, lerr
+		}
+		var entries []string
+		for _, e := range strings.Split(string(listed), "\x00") {
+			if e != "" {
+				entries = append(entries, e)
+			}
+		}
+		slices.SortFunc(entries, func(a, b string) int {
+			return strings.Compare(strings.TrimSuffix(a, "/"), strings.TrimSuffix(b, "/"))
+		})
+		infos := make([]fs.FileInfo, len(entries))
+		for j, e := range entries {
+			fi, serr := os.Lstat(filepath.Join(abs, strings.TrimSuffix(e, "/")))
+			if serr != nil {
+				return agentworkspace.Made{}, serr
+			}
+			infos[j] = fi
+		}
+		works[i].entries, works[i].infos = entries, infos
+	}
+
+	// Step 6: the overlays and the mounts. The Location's overlay comes first,
+	// when the Location is not itself a repository; then each clonable
+	// repository's ignored directories and small files, in walk order.
+	var first, binds []container.Mount
+	overlayNo := 0 // overlays made, numbering their volumes and directories
+	ignored := 0
+	copied := int64(0)
+	hasOutside := !slices.ContainsFunc(tree.Repos, func(r agentworkspace.Repo) bool { return r.Path == "." })
+	if hasOutside {
+		o, oerr := MakeOverlay(ctx, m.o.Docker, lockDir, id, name, location, st.overlays, overlayNo)
+		if oerr != nil {
+			return agentworkspace.Made{}, oerr
+		}
+		overlayNo++
+		first = []container.Mount{{Source: o.Volume, Target: location, Volume: true}}
+		if err = recordVolume(dir, o.Volume, location); err != nil {
+			return agentworkspace.Made{}, err
+		}
+		if err = UpdateManifest(dir, func(mf *Manifest) { mf.OutsideUpper = o.Upper }); err != nil {
+			return agentworkspace.Made{}, err
+		}
+	}
+	for i, r := range tree.Repos {
+		if r.Unclonable != "" {
+			continue
+		}
+		w := works[i]
+		for j, e := range w.entries {
+			rel := strings.TrimSuffix(e, "/")
+			src := filepath.Join(w.abs, rel)
+			fi := w.infos[j]
+			switch {
+			case strings.HasSuffix(e, "/") && fi.IsDir():
+				// A repository is mounted at its own path, not overlaid. One
+				// deeper inside is a clone mounted over this overlay.
+				if repoPaths[src] {
+					continue
+				}
+				if ignored == maxOverlays {
+					notes = append(notes, fmt.Sprintf("%s is not in the place: a place has at most %d overlays", relTo(location, src), maxOverlays))
+					continue
+				}
+				if err = realDirsAt(w.clone, rel, true); err != nil {
+					return agentworkspace.Made{}, err
+				}
+				o, oerr := MakeOverlay(ctx, m.o.Docker, lockDir, id, name, src, st.overlays, overlayNo)
+				if oerr != nil {
+					return agentworkspace.Made{}, oerr
+				}
+				overlayNo++
+				ignored++
+				binds = append(binds, container.Mount{Source: o.Volume, Target: src, Volume: true})
+				if err = recordVolume(dir, o.Volume, src); err != nil {
+					return agentworkspace.Made{}, err
+				}
+			case fi.Mode().IsRegular():
+				size := fi.Size()
+				if size > maxCopyFile || copied+size > maxCopyTotal {
+					notes = append(notes, fmt.Sprintf("%s is not copied: a file is copied up to 1 MiB, and 64 MiB in all", relTo(location, src)))
+					continue
+				}
+				if err = realDirsAt(w.abs, filepath.Dir(rel), false); err != nil {
+					return agentworkspace.Made{}, err
+				}
+				if err = realDirsAt(w.clone, filepath.Dir(rel), true); err != nil {
+					return agentworkspace.Made{}, err
+				}
+				if err = copyFile(src, filepath.Join(w.clone, rel), fi.Mode().Perm()); err != nil {
+					return agentworkspace.Made{}, err
+				}
+				copied += size
+			default:
+				notes = append(notes, fmt.Sprintf("%s is not copied: it is a link or another kind of file", relTo(location, src)))
+			}
+		}
+	}
+	// Each clone is mounted at its repository's host path; a repository that
+	// cannot be cloned is bound read-only from the host.
+	for i, r := range tree.Repos {
+		abs := filepath.Join(location, r.Path)
+		if r.Unclonable != "" {
+			binds = append(binds, container.Mount{Source: abs, Target: abs, ReadOnly: true})
+			notes = append(notes, fmt.Sprintf("%s: %s; read-only from your machine, its .git included", relTo(location, abs), r.Unclonable))
+			continue
+		}
+		binds = append(binds, container.Mount{Source: works[i].clone, Target: abs})
+	}
+	// The mounts in order: the outside overlay, then each clone, read-only
+	// repository and overlay sorted by depth then path, so a parent is mounted
+	// before what lies inside it; then each object directory read-only.
+	var recs []Mount
+	for _, b := range binds {
+		if !b.Volume {
+			recs = append(recs, Mount{Source: b.Source, Target: b.Target, ReadOnly: b.ReadOnly, Kind: "bind"})
+		}
+	}
+	slices.SortStableFunc(binds, func(a, b container.Mount) int {
+		if n := cmp.Compare(strings.Count(a.Target, "/"), strings.Count(b.Target, "/")); n != 0 {
+			return n
+		}
+		return strings.Compare(a.Target, b.Target)
+	})
+	mounts := append(first, binds...)
+	for i, d := range slots.Dirs() {
+		target := ObjectsMount + "/" + strconv.Itoa(i)
+		mounts = append(mounts, container.Mount{Source: d, Target: target, ReadOnly: true})
+		recs = append(recs, Mount{Source: d, Target: target, ReadOnly: true, Kind: "objects"})
+	}
+	if err = UpdateManifest(dir, func(mf *Manifest) {
+		mf.Mounts = append(mf.Mounts, recs...)
+		mf.Ignored = tree.Ignored
+	}); err != nil {
+		return agentworkspace.Made{}, err
+	}
+	// The walk's limits: what the place sees only through the outside overlay.
+	if hasOutside {
+		var parts []string
+		if tree.DeepDirs > 0 {
+			parts = append(parts, fmt.Sprintf("%d directories past depth %d", tree.DeepDirs, maxDepth))
+		}
+		if tree.Bare > 0 {
+			parts = append(parts, fmt.Sprintf("%d bare repositories", tree.Bare))
+		}
+		if tree.Unreadable > 0 {
+			parts = append(parts, fmt.Sprintf("%d unreadable directories", tree.Unreadable))
+		}
+		if len(parts) > 0 {
+			notes = append(notes, andList(parts)+" are seen through the outside overlay only")
+		}
+	}
+
+	// Step 7: the container, with the mounts above, its labels and limits.
+	labels := map[string]string{}
+	maps.Copy(labels, req.Labels)
+	labels[checkoutLabel] = id
+	if m.o.Offering != "" {
+		mounts = append(mounts, container.Mount{Source: m.o.Offering, Target: offeringPath, ReadOnly: true})
+	}
+	c, err := container.New(ctx, container.Config{
+		Image:   req.Image,
+		Runtime: container.Runtime(req.Runtime),
+		Name:    name,
+		User:    m.o.User,
+		WorkDir: filepath.Join(location, req.Workdir),
+		Env:     m.o.Env,
+		Mounts:  mounts,
+		Network: m.o.Network,
+		Limits: container.Limits{
+			CPUs:        req.Limits.CPUs,
+			MemoryBytes: req.Limits.MemoryBytes,
+			PIDs:        int64(req.Limits.PIDs),
+		},
+		Labels: labels,
+	}, container.WithDocker(m.o.Docker), container.WithLockDir(lockDir))
+	if err != nil {
+		return agentworkspace.Made{}, err
+	}
+	st.container = c
+	desc := c.Descriptor()
+	if err = UpdateManifest(dir, func(mf *Manifest) {
+		mf.ContainerID = c.ID()
+		mf.ImageID = desc.Ref
+	}); err != nil {
+		return agentworkspace.Made{}, err
+	}
+
+	// Step 8: the image needs sh and git.
+	_, _, exit, xerr := c.Exec(ctx, []string{"sh", "-c", "command -v git >/dev/null && command -v sh >/dev/null"}, nil, "", nil)
+	if xerr != nil {
+		return agentworkspace.Made{}, fmt.Errorf("checkout: check the image: %w", xerr)
+	}
+	if exit != 0 {
+		return agentworkspace.Made{}, fmt.Errorf("checkout: the image %s lacks git or sh, which a place needs", req.Image)
+	}
+
+	// Step 9: the real sleep's pid, recorded before anything else runs in the
+	// place.
+	out, _, exit, xerr := c.Exec(ctx, []string{"sh", "-c", sleepScript}, nil, "", nil)
+	if xerr != nil {
+		return agentworkspace.Made{}, fmt.Errorf("checkout: find the place's sleep: %w", xerr)
+	}
+	pids := strings.Fields(string(out))
+	if exit != 0 || len(pids) != 1 {
+		return agentworkspace.Made{}, fmt.Errorf("checkout: the place has %d sleep processes under PID 1, want one (exit %d)", len(pids), exit)
+	}
+	pid, perr := strconv.Atoi(pids[0])
+	if perr != nil {
+		return agentworkspace.Made{}, fmt.Errorf("checkout: the place's sleep pid %q: %w", pids[0], perr)
+	}
+	if err = UpdateManifest(dir, func(mf *Manifest) { mf.SleepPID = pid }); err != nil {
+		return agentworkspace.Made{}, err
+	}
+
+	// Step 10: the place is made.
+	if err = UpdateManifest(dir, func(mf *Manifest) { mf.Made = true }); err != nil {
+		return agentworkspace.Made{}, err
+	}
+	repos := make([]agentworkspace.Repo, 0, len(tree.Repos))
+	for i, r := range tree.Repos {
+		if r.Unclonable == "" {
+			r.Head = rcs[i].StartHead
+			r.Branch = strings.TrimPrefix(rcs[i].StartBranch, "refs/heads/")
+		}
+		repos = append(repos, r)
+	}
+	return agentworkspace.Made{
+		ID:         id,
+		Workdir:    req.Workdir,
+		Descriptor: desc,
+		Place:      c.Config().Place(),
+		Repos:      repos,
+		DeepDirs:   tree.DeepDirs,
+		Notes:      notes,
+	}, nil
+}
+
+// makeState is what a Make has made so far, so that a failure unmakes exactly
+// that.
+type makeState struct {
+	id, name, image string
+	dir, overlays   string
+	container       *container.Container
+	cloned          []string // the path of each repository cloned, whose pins are unpinned
+}
+
+// unmake removes what a failed Make made: the container, the overlay volumes
+// and their directories, the pins in each cloned repository, and the place's
+// directory with its clones. The directory goes only when all of that is gone;
+// otherwise it stays with its manifest, for a recovery to finish. Each step's
+// error is collected.
+func (m *DockerMaker) unmake(ctx context.Context, st *makeState) error {
+	var errs []error
+	if st.container != nil {
+		if err := st.container.Close(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("checkout: end the container: %w", err))
+		}
+	}
+	if err := RemoveOverlays(ctx, m.o.Docker, st.id, st.name, st.image, st.overlays); err != nil {
+		errs = append(errs, err)
+	}
+	for _, repo := range st.cloned {
+		if err := Unpin(ctx, m.o.Git, repo, st.id); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	if err := os.RemoveAll(st.dir); err != nil {
+		return fmt.Errorf("checkout: remove the place's directory: %w", err)
+	}
+	return nil
+}
+
+// repoWork is what one clonable repository leaves for the steps after its
+// clone: the clone, and its ignored entries with their Lstat.
+type repoWork struct {
+	abs     string        // the repository's path on the host
+	clone   string        // the clone's directory
+	entries []string      // its ignored entries in path order; a directory ends in "/"
+	infos   []fs.FileInfo // each entry's Lstat, parallel to entries
+}
+
+// recordVolume records in dir's manifest the overlay volume, mounted at target.
+func recordVolume(dir, volume, target string) error {
+	return UpdateManifest(dir, func(mf *Manifest) {
+		mf.Volumes = append(mf.Volumes, volume)
+		mf.Mounts = append(mf.Mounts, Mount{Source: volume, Target: target, Kind: "volume"})
+	})
+}
+
+// resolvedDir makes dir when it is missing, and returns it with its symbolic
+// links resolved.
+func resolvedDir(dir string) (string, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("checkout: directory %s: %w", dir, err)
+	}
+	r, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", fmt.Errorf("checkout: directory %s: %w", dir, err)
+	}
+	return r, nil
+}
+
+// contains reports whether p is dir or lies under it. Both are clean absolute
+// paths.
+func contains(dir, p string) bool {
+	rel, err := filepath.Rel(dir, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// overlaps reports whether a is b, holds it or lies under it.
+func overlaps(a, b string) bool {
+	return contains(b, a) || contains(a, b)
+}
+
+// relTo is p relative to base, for the notes; p itself when it has no such
+// path.
+func relTo(base, p string) string {
+	rel, err := filepath.Rel(base, p)
+	if err != nil {
+		return p
+	}
+	return rel
+}
+
+// andList joins parts as an English list: "a", "a and b", "a, b and c".
+func andList(parts []string) string {
+	if len(parts) < 2 {
+		return strings.Join(parts, "")
+	}
+	return strings.Join(parts[:len(parts)-1], ", ") + " and " + parts[len(parts)-1]
+}
+
+// appendLine appends line and a newline to the file at name, which is made
+// when it does not exist.
+func appendLine(name, line string) error {
+	f, err := os.OpenFile(name, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(line + "\n")
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// realDirsAt is realDirs for the host directory dir: it opens dir as a root,
+// so each directory of rel is checked, and made when create is set, without
+// following a link.
+func realDirsAt(dir, rel string, create bool) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return realDirs(root, rel, create)
+}
+
+// newPlaceID is a random place id: 12 lowercase hex digits.
+func newPlaceID() (string, error) {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("checkout: place id: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}

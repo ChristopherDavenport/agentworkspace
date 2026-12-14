@@ -268,6 +268,26 @@ type FetchResult struct {
 	// Files are the files the fetch brought, relative to the location. No
 	// staging path is named.
 	Files []string `json:"files,omitempty"`
+	// Diffs are the unified diffs of the files the fetch brought, in the order
+	// it brought them, each against the file's content at the start head. A
+	// file the fetch brought that is unchanged from its start head has none.
+	// See FileDiff for the caps.
+	Diffs []FileDiff `json:"diffs,omitempty"`
+}
+
+// FileDiff is the difference a fetch made to one file it brought: a unified
+// diff of the file against its content at the start head, relative to the
+// location. Each diff is capped at 16 KiB, and a diff cut there ends with a line
+// "[diff cut at N bytes]", N being the bytes shown. The diffs together are capped
+// at 64 KiB: once one would pass that, it is not shown, and the last FileDiff has
+// an empty Path and a Diff "[more diffs not shown: K files]", K being the files
+// left out.
+type FileDiff struct {
+	// Path is the file's path, relative to the location; "" on the line that
+	// counts the diffs not shown.
+	Path string `json:"path"`
+	// Diff is the unified diff, with control characters shown as escapes.
+	Diff string `json:"diff"`
 }
 
 // Returned is what a return carries back: the repositories it landed or

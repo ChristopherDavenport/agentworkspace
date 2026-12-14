@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/ChristopherDavenport/agentworkspace"
 	"github.com/ChristopherDavenport/agentworkspace/container"
@@ -219,6 +220,82 @@ func imagePATH(ctx context.Context, d container.Docker, image string) (string, e
 	return fixedPATH, nil
 }
 
+// The caps on a fetch's diffs: each at most diffCap bytes, and those of a fetch
+// together at most diffTotal. A diff cut at diffCap ends with a marker line that
+// fits within it.
+const (
+	diffCap   = 16 << 10
+	diffTotal = 64 << 10
+)
+
+// fetchDiffs returns the diffs of the files a fetch brought, in the order it
+// brought them. Each is the file's content in root, the clone, after the
+// bring-back, against its content at the start head, and its path is relative to
+// the location: rp is the repository's path relative to the location. A file
+// whose content is unchanged from the start head has none. Past diffTotal, the
+// diffs not shown are counted by a last entry with an empty path.
+func fetchDiffs(root *os.Root, head fetch.Head, rp string, brought []fetch.Brought) []agentworkspace.FileDiff {
+	var diffs []agentworkspace.FileDiff
+	for _, b := range brought {
+		text := headDiff(root, head, b.Path)
+		if text == "" {
+			continue
+		}
+		diffs = append(diffs, agentworkspace.FileDiff{
+			Path: filepath.Join(rp, filepath.FromSlash(b.Path)),
+			Diff: capDiff(text),
+		})
+	}
+	var out []agentworkspace.FileDiff
+	total := 0
+	for i, d := range diffs {
+		if total+len(d.Diff) > diffTotal {
+			return append(out, agentworkspace.FileDiff{Diff: fmt.Sprintf("[more diffs not shown: %d files]", len(diffs)-i)})
+		}
+		total += len(d.Diff)
+		out = append(out, d)
+	}
+	return out
+}
+
+// headDiff is the unified diff of the file rel of root against its content at
+// head, "" when the two are the same. A file it cannot read, or whose start
+// content it cannot read, gives a diff that says so, so a fetch's result is never
+// missing a file it brought without a word.
+func headDiff(root *os.Root, head fetch.Head, rel string) string {
+	cur, err := root.ReadFile(rel)
+	if err != nil {
+		return "[diff not shown: " + err.Error() + "]"
+	}
+	old, ok, err := head(rel)
+	if err != nil {
+		return "[diff not shown: " + err.Error() + "]"
+	}
+	if !ok {
+		old = nil // a file the start head does not hold is empty there
+	}
+	return fetch.DiffText(old, cur)
+}
+
+// capDiff returns text, cut to leave room for its marker when it is longer than
+// diffCap. A cut text ends, after a newline, with "[diff cut at N bytes]", N
+// being the bytes of text shown. The cut is made on a rune boundary.
+func capDiff(text string) string {
+	if len(text) <= diffCap {
+		return text
+	}
+	const room = 32 // the newline and the marker line, which is at most 26 bytes
+	n := diffCap - room
+	for n > 0 && !utf8.RuneStart(text[n]) {
+		n--
+	}
+	kept := text[:n]
+	if !strings.HasSuffix(kept, "\n") {
+		kept += "\n"
+	}
+	return kept + fmt.Sprintf("[diff cut at %d bytes]\n", n)
+}
+
 // tailBytes is the last fetch.MaxOutput bytes of s.
 func tailBytes(s string) string {
 	if len(s) > fetch.MaxOutput {
@@ -311,6 +388,7 @@ func (m *DockerMaker) fetchInto(ctx context.Context, id string, lp *livePlace, m
 	for _, b := range out.Brought {
 		res.Files = append(res.Files, filepath.Join(rp, filepath.FromSlash(b.Path)))
 	}
+	res.Diffs = fetchDiffs(root, fetchHead(ctx, m.o.Git, repo), rp, out.Brought)
 
 	steps := eco.AfterFetch()
 	if len(steps) == 0 {

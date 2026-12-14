@@ -88,6 +88,11 @@ type FetchResult struct {
     Exit   int
     Output string   // the last fetch.MaxOutput bytes
     Files  []string // brought files, relative to Location; no staging path
+    Diffs  []FileDiff // unified diff of each brought file against its start-head content; each cut at 16 KiB, all at 64 KiB
+}
+type FileDiff struct {
+    Path string // relative to Location; "" on the line "[more diffs not shown: K files]"
+    Diff string
 }
 
 type Returned struct {

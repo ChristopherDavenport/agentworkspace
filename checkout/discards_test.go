@@ -166,6 +166,81 @@ func TestDiscardsDoesNotFollowALinkOut(t *testing.T) {
 	}
 }
 
+// TestDiscardsListsAnUnreadableDirectoryAndGoesOn checks a directory of upper
+// with no read permission: it is listed as unreadable, and the entries beside it
+// are still listed. It is checked both where lower has the directory too, which
+// walks into it, and where it does not, which sums it. Root reads a directory
+// whatever its mode, so the test is skipped as root.
+func TestDiscardsListsAnUnreadableDirectoryAndGoesOn(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a directory whatever its mode")
+	}
+	for _, tc := range []struct {
+		name    string
+		inLower bool
+	}{
+		{name: "a directory lower does not have", inLower: false},
+		{name: "a directory lower has too", inLower: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			upper, lower := filepath.Join(root, "upper"), filepath.Join(root, "lower")
+			mkdir(t, upper)
+			mkdir(t, lower)
+			locked := filepath.Join(upper, "locked")
+			writeFile(t, filepath.Join(locked, "a.txt"), "xxx")
+			writeFile(t, filepath.Join(upper, "ok.txt"), "y")
+			if tc.inLower {
+				mkdir(t, filepath.Join(lower, "locked"))
+			}
+			if err := os.Chmod(locked, 0); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(locked, 0o755) })
+
+			got, err := Discards(upper, lower, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []agentworkspace.Discard{
+				{Path: "locked", Kind: "unreadable"},
+				{Path: "ok.txt", Size: 1, Kind: "file"},
+			}
+			if !slices.Equal(got.Items, want) || got.Total != 2 || got.Bytes != 1 {
+				t.Errorf("Discards = %+v, want %+v, total 2, bytes 1", got, want)
+			}
+		})
+	}
+}
+
+// TestDiscardsSkipsAnEntryThatVanishes removes an entry between the listing of
+// its directory and its check, as a process of the place could. The walk goes
+// on, and the entry is neither listed nor counted.
+func TestDiscardsSkipsAnEntryThatVanishes(t *testing.T) {
+	root := t.TempDir()
+	upper, lower := filepath.Join(root, "upper"), filepath.Join(root, "lower")
+	mkdir(t, upper)
+	mkdir(t, lower)
+	writeFile(t, filepath.Join(upper, "a.txt"), "x")
+	writeFile(t, filepath.Join(upper, "b.txt"), "yy")
+	writeFile(t, filepath.Join(upper, "c.txt"), "zzz")
+	discardsHook = func(rel string) {
+		if rel == "b.txt" {
+			os.Remove(filepath.Join(upper, rel))
+		}
+	}
+	t.Cleanup(func() { discardsHook = func(string) {} })
+
+	got, err := Discards(upper, lower, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []agentworkspace.Discard{{Path: "a.txt", Size: 1, Kind: "file"}, {Path: "c.txt", Size: 3, Kind: "file"}}
+	if !slices.Equal(got.Items, want) || got.Total != 2 || got.Bytes != 4 {
+		t.Errorf("Discards = %+v, want %+v, total 2, bytes 4", got, want)
+	}
+}
+
 // TestDiscardsReportsAWhiteout is a whiteout, the character device overlay makes
 // for a file it deletes. It needs mknod, which needs privilege, so the test is
 // skipped where mknod refuses.

@@ -720,13 +720,13 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		return agentworkspace.Made{}, err
 	}
 
-	// Step 8: the image needs sh and git.
-	_, _, exit, xerr := c.Exec(ctx, []string{"sh", "-c", "command -v git >/dev/null && command -v sh >/dev/null"}, nil, "", nil)
+	// Step 8: the image needs sh, git and rm.
+	_, _, exit, xerr := c.Exec(ctx, []string{"sh", "-c", "command -v git && command -v sh && command -v rm"}, nil, "", nil)
 	if xerr != nil {
 		return agentworkspace.Made{}, fmt.Errorf("checkout: check the image: %w", xerr)
 	}
 	if exit != 0 {
-		return agentworkspace.Made{}, fmt.Errorf("checkout: the image %s lacks git or sh, which a place needs", req.Image)
+		return agentworkspace.Made{}, fmt.Errorf("checkout: the image %s lacks git or sh, or rm, which a place needs", req.Image)
 	}
 
 	// Step 9: the real sleep's pid, recorded before anything else runs in the

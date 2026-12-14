@@ -240,6 +240,36 @@ func TestCommitDoesNotRunAHook(t *testing.T) {
 	}
 }
 
+func TestCommitClearsTheLocksAKilledGitLeft(t *testing.T) {
+	g := testGit(t)
+	repo := filepath.Join(t.TempDir(), "repo")
+	newRepo(t, g, repo)
+	start, err := TreeOf(context.Background(), g, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The locks a git killed mid-write leaves: the index, a branch's ref and
+	// packed-refs. The repository's own git directory holds each of them.
+	index := filepath.Join(repo, ".git", "index.lock")
+	writeFile(t, index, "")
+	writeFile(t, filepath.Join(repo, ".git", "refs", "heads", "main.lock"), "")
+	writeFile(t, filepath.Join(repo, ".git", "packed-refs.lock"), "")
+	writeFile(t, filepath.Join(repo, "README"), "changed")
+
+	lines, status := commitRepos(t, CommitRepo{Dir: repo, StartTree: start})
+	if status != 0 {
+		t.Fatalf("exit %d", status)
+	}
+	if want := []CommitLine{{State: "committed", Dir: repo}}; !slices.Equal(lines, want) {
+		t.Fatalf("lines = %v, want %v", lines, want)
+	}
+	for _, lock := range []string{index, filepath.Join(repo, ".git", "refs", "heads", "main.lock"), filepath.Join(repo, ".git", "packed-refs.lock")} {
+		if _, err := os.Stat(lock); !os.IsNotExist(err) {
+			t.Errorf("%s is left behind: %v", lock, err)
+		}
+	}
+}
+
 func TestCommitTakesANestedGitlinkAsItsStart(t *testing.T) {
 	g := testGit(t)
 	repo := filepath.Join(t.TempDir(), "repo")

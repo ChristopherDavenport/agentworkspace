@@ -393,12 +393,64 @@ linked_worktrees() {
 	}
 }
 
+# lock_walk DIR: removes each *.lock file under DIR, the sh loop over globs that
+# stands in for find where find is missing. It goes into subdirectories, not
+# through links.
+lock_walk() {
+	for lw_f in "$1"/* "$1"/.[!.]*; do
+		if [ -d "$lw_f" ] && [ ! -L "$lw_f" ]; then
+			lock_walk "$lw_f"
+			continue
+		fi
+		case $lw_f in
+		*.lock)
+			if [ -f "$lw_f" ] && [ ! -L "$lw_f" ]; then
+				rm -f "$lw_f"
+			fi
+			;;
+		esac
+	done
+}
+
+# clear_lock_dir GITDIR: removes the stale locks of one git directory: its
+# index.lock, HEAD.lock and packed-refs.lock, and each *.lock under refs/.
+clear_lock_dir() {
+	c_gd=$1
+	rm -f "$c_gd/index.lock" "$c_gd/HEAD.lock" "$c_gd/packed-refs.lock"
+	if command -v find >/dev/null 2>&1; then
+		find "$c_gd/refs" -name '*.lock' -type f -exec rm -f {} + 2>/dev/null
+		return 0
+	fi
+	lock_walk "$c_gd/refs"
+}
+
+# clear_locks DIR: removes the stale locks of the git directory of the worktree
+# DIR and of the common directory it shares with the repository. It returns 1
+# when git cannot name the directories.
+clear_locks() {
+	l_gd=$(g -C "$1" rev-parse --absolute-git-dir) || return 1
+	l_common=$(g -C "$1" rev-parse --git-common-dir) || return 1
+	case $l_common in
+	/*) ;;
+	*) l_common=$1/$l_common ;;
+	esac
+	clear_lock_dir "$l_gd"
+	clear_lock_dir "$l_common"
+	return 0
+}
+
 # commit_repo DIR START N PATH OID...: commits the work of the main worktree
-# and of each linked worktree of DIR, then pins their detached heads.
+# and of each linked worktree of DIR, then pins their detached heads. Each
+# worktree's stale locks go first, since the kill that ran before this script
+# left no process that holds them.
 commit_repo() {
 	r_dir=$1 r_start=$2 r_n=$3
 	shift 3
 	pin_n=0
+	if ! clear_locks "$r_dir"; then
+		failed_at "$r_dir" "git could not read the git directory of $r_dir"
+		return 1
+	fi
 	if ! r_wts=$(linked_worktrees "$r_dir"); then
 		failed_at "$r_dir" "git could not list the worktrees"
 		return 1
@@ -415,6 +467,10 @@ commit_repo() {
 		fi
 		if ! r_wt_start=$(g -C "$r_wt" rev-parse 'HEAD^{tree}'); then
 			failed_at "$r_dir" "git could not read the HEAD tree of $r_wt"
+			return 1
+		fi
+		if ! clear_locks "$r_wt"; then
+			failed_at "$r_dir" "git could not read the git directory of $r_wt"
 			return 1
 		fi
 		commit_wt "$r_dir" "$r_wt" "$r_wt_start" 0 || return 1

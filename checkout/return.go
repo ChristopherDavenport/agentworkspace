@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -1007,12 +1008,41 @@ func keepsClone(mr ManifestRepo) bool {
 }
 
 // removeTree removes the file or directory at p. A p that is already gone is not
-// an error.
+// an error. A directory without write permission (a staged module cache, a build
+// step that made its own) is made writable first, so RemoveAll does not fail on it
+// forever; see makeWritable.
 func removeTree(p string) error {
+	if err := makeWritable(p); err != nil {
+		return fmt.Errorf("checkout: remove %s: %w", p, err)
+	}
 	if err := os.RemoveAll(p); err != nil {
 		return fmt.Errorf("checkout: remove %s: %w", p, err)
 	}
 	return nil
+}
+
+// makeWritable gives each directory under p, and p itself when it is one, owner
+// read, write and search permission. filepath.WalkDir does not follow a link: a
+// link is an entry of its own, and it is never chmodded, so nothing outside the
+// tree a link names is changed. A directory is changed before its entries are
+// read, so one without read permission can be listed. An error the walk meets is
+// left for RemoveAll to report.
+func makeWritable(p string) error {
+	return filepath.WalkDir(p, func(name string, d fs.DirEntry, err error) error {
+		if err != nil || !d.IsDir() {
+			return nil
+		}
+		fi, err := os.Lstat(name)
+		if err != nil || !fi.IsDir() {
+			return nil
+		}
+		if fi.Mode().Perm()&0o700 != 0o700 {
+			if err := os.Chmod(name, fi.Mode().Perm()|0o700); err != nil {
+				return fmt.Errorf("make %s writable: %w", name, err)
+			}
+		}
+		return nil
+	})
 }
 
 // recordRepo applies update to repository i of mf, in memory and in the

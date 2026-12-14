@@ -933,6 +933,7 @@ func (m *DockerMaker) refreshStartTrees(ctx context.Context, dir, location strin
 			for k := range mf.Repos {
 				if mf.Repos[k].Clone == works[i].clone {
 					mf.Repos[k].StartTree = tree
+					mf.Repos[k].Gitlinks = links
 				}
 			}
 		}); err != nil {

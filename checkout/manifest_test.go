@@ -38,6 +38,17 @@ func sampleManifest() Manifest {
 			Stash:       "def",
 			Pins:        []string{"refs/workspace-pin/place-1/app/start", "refs/workspace-pin/place-1/app/stash"},
 			From:        "feature",
+			Gitlinks:    map[string]string{"vendor/dep": "0123456789abcdef0123456789abcdef01234567"},
+			Committed:   "failed: git could not commit /home/me/work/app",
+			Bundle:      "/state/place-1/bundles/app.bundle",
+			Err:         "checkout: unbundle: early EOF",
+			Retryable:   true,
+		}, {
+			Path:      "/home/me/work/lib",
+			Clone:     "/state/place-1/clones/lib",
+			StartHead: "def",
+			Committed: "clean",
+			Landed:    true,
 		}},
 		Ignored:      []string{"build"},
 		SleepPID:     4242,
@@ -71,7 +82,7 @@ func TestManifestRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{`"sleep_pid": 4242`, `"outside_upper": "/state/place-1/upper"`, `"volumes": [`} {
+	for _, key := range []string{`"sleep_pid": 4242`, `"outside_upper": "/state/place-1/upper"`, `"volumes": [`, `"gitlinks": {`, `"committed": "failed: git could not commit /home/me/work/app"`, `"landed": true`, `"retryable": true`} {
 		if !strings.Contains(string(raw), key) {
 			t.Errorf("the manifest lacks %s", key)
 		}

@@ -122,6 +122,24 @@ type ManifestRepo struct {
 	From string `json:"from,omitempty"`
 	// ReadOnly is whether the repository is bound read-only, not cloned.
 	ReadOnly bool `json:"read_only,omitempty"`
+	// Gitlinks are the nested clones inside this one, by path, each at the
+	// commit it started at: the gitlinks TreeOfWith took for StartTree. It is
+	// empty when no nested clone is mounted in this one.
+	Gitlinks map[string]string `json:"gitlinks,omitempty"`
+	// Committed is what the commit step of a return did to the clone's
+	// worktrees: "committed", "clean" or "failed: <reason>". It is "" before
+	// that step has run for the clone.
+	Committed string `json:"committed,omitempty"`
+	// Bundle is the host path of the bundle a return saved of the clone's moved
+	// refs, or "" when none is saved.
+	Bundle string `json:"bundle,omitempty"`
+	// Landed is whether the clone's work is in the person's repository, or
+	// whether there was none to land.
+	Landed bool `json:"landed,omitempty"`
+	// Err is the last error a return met for this repository, or "" when none.
+	Err string `json:"err,omitempty"`
+	// Retryable is whether Err is worth another return.
+	Retryable bool `json:"retryable,omitempty"`
 }
 
 // WriteManifest writes m to dir/manifest.json. It writes the format version

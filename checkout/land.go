@@ -93,11 +93,12 @@ func retry(err error) error {
 
 // refusalWords are the words in a failed git call's standard error that refuse
 // the work itself: an object check that failed (fsck and its messages), or a
-// bundle git could not read.
+// bundle git could not read, including one whose pack is cut short ("early
+// EOF"). "index-pack died" is not here: git also says it when the disk is full.
 var refusalWords = []string{
 	"fsck", "hasDotgit", "bad object", "missing", "error in object",
 	"does not look like a v2 or v3 bundle", "unrecognized header",
-	"lacks these prerequisite commits",
+	"lacks these prerequisite commits", "early EOF",
 }
 
 // refusesWork reports whether the failed git call err refused the work, by the
@@ -108,10 +109,10 @@ func refusesWork(err error) bool {
 	return slices.ContainsFunc(refusalWords, func(w string) bool { return strings.Contains(msg, w) })
 }
 
-// fault is the stop for a git call of the fetch, the one step whose standard
-// error can tell a refused object from an I/O failure: a cancelled context is
-// retryable, a failure that refuses the work is terminal, and any other failure
-// is retryable.
+// fault is the stop for a git call whose standard error can tell a refused
+// object or bundle from an I/O failure: the unbundle and the fetch. A cancelled
+// context is retryable, a failure that refuses the work is terminal, and any
+// other failure is retryable.
 func fault(ctx context.Context, err error, what string) error {
 	switch {
 	case ctx.Err() != nil:
@@ -122,8 +123,8 @@ func fault(ctx context.Context, err error, what string) error {
 	return retry(fmt.Errorf("%s: %w", what, err))
 }
 
-// bundleFault is the stop for a git call that reads the bundle's header,
-// unbundles it or writes the bundle's heads. Our own pack step made the bundle,
+// bundleFault is the stop for a git call that reads the bundle's header or
+// names a head's object in the quarantine. Our own pack step made the bundle,
 // so a retry cannot help: whatever git says, the bundle is refused, unless the
 // context has ended.
 func bundleFault(ctx context.Context, err error, what string) error {
@@ -471,7 +472,7 @@ func (l *lander) quarantine(q string, heads []landHead) error {
 		return retry(err)
 	}
 	if _, err := l.g.Run(l.ctx, q, "bundle", "unbundle", l.req.Bundle); err != nil {
-		return bundleFault(l.ctx, err, "the bundle does not unbundle")
+		return fault(l.ctx, err, "the bundle does not unbundle")
 	}
 	for _, h := range heads {
 		if _, err := l.g.Run(l.ctx, q, "update-ref", "refs/land/"+h.key, h.oid); err != nil {

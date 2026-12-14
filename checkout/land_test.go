@@ -715,6 +715,52 @@ func TestLandRefusesATruncatedBundle(t *testing.T) {
 	}
 }
 
+// fakeGit is a Git whose executable is a shell script under t.TempDir(). When
+// one of the call's arguments is subcommand, the script runs body (shell); any
+// other call runs the real git, base. The Git keeps base's environment.
+func fakeGit(t *testing.T, base *Git, subcommand, body string) *Git {
+	t.Helper()
+	script := "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = '" + subcommand + "' ]; then\n" + body + "\n  fi\ndone\nexec '" + base.Path + "' \"$@\"\n"
+	path := filepath.Join(t.TempDir(), "git")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return &Git{Path: path, Env: base.Env}
+}
+
+// TestLandRetriesAFullDiskInUnbundle is a sound bundle whose unbundle fails for
+// want of disk space. The failure is retryable, not a refusal, so the bundle is
+// not kept, and a Return with the disk freed lands it.
+func TestLandRetriesAFullDiskInUnbundle(t *testing.T) {
+	g := testGit(t)
+	person, work, start := landSetup(t, g)
+	commit(t, g, work, "b.txt", "b")
+	bundle := landBundle(t, g, work, "main")
+
+	full := fakeGit(t, g, "unbundle", "printf '%s\\n' 'fatal: write error: No space left on device' >&2\nexit 1")
+	got, err := Land(context.Background(), full, landRequest(t, person, bundle, start))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repo.Err == "" || !got.Repo.Retryable {
+		t.Fatalf("Err = %q, Retryable = %t; want a retryable failure", got.Repo.Err, got.Repo.Retryable)
+	}
+	if got.Repo.Bundle != "" {
+		t.Errorf("Bundle = %q, want no bundle kept for a retryable failure", got.Repo.Bundle)
+	}
+	if branches := branchesOf(t, g, person); !slices.Equal(branches, []string{"refs/heads/main"}) {
+		t.Errorf("branches = %q, want only main", branches)
+	}
+
+	got, err = Land(context.Background(), g, landRequest(t, person, bundle, start))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repo.Err != "" {
+		t.Fatalf("the retry with a free disk: Err = %q; want it to land", got.Repo.Err)
+	}
+}
+
 // TestRefusesWorkClassifiesGitsStderr is the classification of a failed git
 // call. The stderr that refuses the work (an object check's failure, a bundle
 // git cannot read) refuses it; a full disk, a ref lock or an I/O error does not.
@@ -731,6 +777,9 @@ func TestRefusesWorkClassifiesGitsStderr(t *testing.T) {
 		{"error: '/tmp/x.bundle' does not look like a v2 or v3 bundle file", true},
 		{"error: unrecognized header: xyz", true},
 		{"error: Repository lacks these prerequisite commits:", true},
+		{"fatal: early EOF\nerror: index-pack died", true},
+		{"fatal: write error: No space left on device", false},
+		{"fatal: write error: No space left on device\nerror: index-pack died", false},
 		{"error: unable to write file: No space left on device", false},
 		{"error: cannot lock ref 'refs/land/heads/main': Unable to create '/r/refs/land/heads/main.lock': File exists.", false},
 		{"fatal: read error: Input/output error", false},

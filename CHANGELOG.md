@@ -42,6 +42,13 @@ versions may break the API.
   `[output cut at N bytes]`. The containers carry a config label, the hash of
   their configuration, so a changed configuration is detected. Only network
   `none` exists so far, and no proxy comes with it yet.
+- Added: the egress proxy in `container`, ported from dax's box proxy: `ProxyRules`
+  is an allow list of host names (exact, `*.domain` for names below it, or `*` for any)
+  plus `Deny` address prefixes the proxy never dials, with `HostAddresses` returning this
+  machine's own addresses for the docker host to deny; `NewProxy` and `ServeProxy` serve
+  it, `CheckProxy` asks whether it answers, `ReadProxyRules` and `WriteProxyRules` hold its
+  rules file, and `ProxyMain` is the body of a hidden subcommand a sidecar runs. The
+  sidecar wiring that makes network `allow` work end to end comes next.
 - Added: the place statement, RFC 0001 draft 0.5 (section 13, "Place
   statement"): a JSON object describing the place where a workspace's
   tools act, carried as the MCP resource `workspace:///place`. Its

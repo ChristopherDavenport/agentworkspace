@@ -508,6 +508,19 @@ writers they are given as it comes, keeping none of it.
 The docker tests run real containers under `go test -tags docker
 ./container/ -run Docker`, on each runtime docker lists (runc and runsc).
 
+The package also holds the egress proxy a container's network `allow` will
+go through, ported from dax's box proxy. A `ProxyRules` has `Allow`, host
+names taken exactly, as `*.domain` (every name below `domain`, not `domain`
+itself) or as `*` (any name), and `Deny`, address prefixes the proxy never
+dials on top of the addresses it always refuses (this machine, private and
+link-local ones, CGNAT). `HostAddresses` lists this machine's own addresses,
+for the docker host to put in `Deny`. `NewProxy` and `ServeProxy` serve the
+proxy (CONNECT and absolute-URI plain HTTP, ports 80 and 443 only), and
+`ReadProxyRules` and `WriteProxyRules` hold its rules file. A bad or missing
+file refuses every request. `ProxyMain` is what a program's hidden subcommand
+runs for the sidecar. The sidecar wiring is not built yet, so network `allow`
+does not work end to end.
+
 ## Planned
 
 - `Container`: a remote workspace whose server runs in a container.

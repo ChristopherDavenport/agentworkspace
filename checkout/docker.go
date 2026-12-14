@@ -70,6 +70,11 @@ const sleepScript = `for p in /proc/[0-9]*; do read -r c < $p/comm 2>/dev/null |
 // order.
 var beforeClone = func(clone string) {}
 
+// madeContainer is called with a place's container once Make has made it,
+// before anything runs in it. A test sets it to keep the handle, since the
+// container's lock is held by this process and Attach would not take it.
+var madeContainer = func(*container.Container) {}
+
 // DockerOptions configure a DockerMaker. The zero value of each field takes
 // the default its comment names.
 type DockerOptions struct {
@@ -602,6 +607,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		return agentworkspace.Made{}, err
 	}
 	st.container = c
+	madeContainer(c)
 	desc := c.Descriptor()
 	if err = UpdateManifest(dir, func(mf *Manifest) {
 		mf.ContainerID = c.ID()

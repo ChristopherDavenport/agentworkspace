@@ -180,6 +180,89 @@ func TestAReturnWhoseKillFailsReRunsItsPack(t *testing.T) {
 	}
 }
 
+// TestLostWorktreesFollowEveryMemoryMount: a worktree under any tmpfs target of the
+// place, or under /tmp, is lost, and a relative gitdir resolves lexically against
+// the repository's path in the place, so one that climbs out of the repository to
+// a mount is lost too, while one inside the repository is not.
+func TestLostWorktreesFollowEveryMemoryMount(t *testing.T) {
+	const repo = "/ws/repo"
+	clone := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(clone, ".git", "worktrees"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gitdirs := map[string]string{
+		"abs":       "/tmp/a/.git\n",
+		"home":      "/home/agent/b/.git\n",
+		"climbs":    "../../../../../home/agent/w/.git\n",
+		"inside":    "../../../wt/.git\n",
+		"elsewhere": "/srv/c/.git\n",
+		"notgit":    "/home/agent/d\n",
+	}
+	for name, content := range gitdirs {
+		dir := filepath.Join(clone, ".git", "worktrees", name)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(dir, "gitdir"), content)
+	}
+	mf := &Manifest{Repos: []ManifestRepo{{Path: repo, Clone: clone}}, Tmpfs: []Tmpfs{{Target: "/home/agent"}}}
+	got := lostWorktrees(mf, nil)
+	want := []string{"/home/agent/b", "/home/agent/w", "/tmp/a"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("lostWorktrees = %v, want %v", got, want)
+	}
+}
+
+// TestRecordLostNamesEachWorktreeOnceAndCleansIt: a path the place wrote keeps no
+// control character and is cut to maxLostPath bytes; a repeat is not recorded
+// again, in memory or in the manifest.
+func TestRecordLostNamesEachWorktreeOnceAndCleansIt(t *testing.T) {
+	dir := t.TempDir()
+	if err := WriteManifest(dir, Manifest{ID: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	mf, err := ReadManifest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	long := "/tmp/" + strings.Repeat("b", 5000)
+	if err := recordLost(dir, &mf, []string{"/tmp/a", "/tmp/a\x00\x07", long, ""}); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordLost(dir, &mf, []string{"/tmp/a", long[:4096]}); err != nil {
+		t.Fatal(err)
+	}
+	if len(mf.LostWorktrees) != 2 || mf.LostWorktrees[0] != "/tmp/a" || len(mf.LostWorktrees[1]) != maxLostPath {
+		t.Fatalf("in memory LostWorktrees = %q", mf.LostWorktrees)
+	}
+	back, err := ReadManifest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(back.LostWorktrees, mf.LostWorktrees) {
+		t.Fatalf("manifest LostWorktrees = %q, want %q", back.LostWorktrees, mf.LostWorktrees)
+	}
+}
+
+// TestAReturnReportsTheLostWorktreesItRemembers: the lost worktrees the manifest
+// records are reported by every return, so a return tried again still names them.
+func TestAReturnReportsTheLostWorktreesItRemembers(t *testing.T) {
+	f, pd, dir, _, mf := packFixture(t)
+	id := filepath.Base(dir)
+	_, answers := agentWork(t, f, mf.Repos[0], mf.Repos[1])
+	pd.answer = withoutKill(answers, 0)
+	if err := UpdateManifest(dir, func(d *Manifest) { d.LostWorktrees = []string{"/tmp/wt"} }); err != nil {
+		t.Fatal(err)
+	}
+	out, err := f.m.Return(context.Background(), id)
+	if err != nil {
+		t.Fatalf("Return: %v", err)
+	}
+	if !slices.Equal(out.LostWorktrees, []string{"/tmp/wt"}) {
+		t.Fatalf("LostWorktrees = %v, want the manifest's /tmp/wt", out.LostWorktrees)
+	}
+}
+
 // TestAReturnRerunLeavesOutAVolumeThatIsGone has the kill exit 3 and the place's
 // overlay volumes gone. The rerun mounts no volume (docker would make each one
 // empty), and the worktrees under the gone location's mount are reported lost.

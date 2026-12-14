@@ -515,6 +515,7 @@ func (m *DockerMaker) abandonPlace(ctx context.Context, id, dir string, lp *live
 	}
 	mf.Abandoning = true
 	out, perr := m.stopAndPack(ctx, id, dir, lp, &mf)
+	out.LostWorktrees = slices.Clone(mf.LostWorktrees)
 	if perr != nil {
 		out.Notes = append(out.Notes, fmt.Sprintf("checkout: abandon %s: the place's work could not be packed, so only what was already saved is kept: %v", id, perr))
 	}

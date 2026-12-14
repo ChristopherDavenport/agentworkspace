@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/ChristopherDavenport/agentworkspace/container"
 )
@@ -128,20 +129,26 @@ func mountsByDepth(a, b container.Mount) int {
 }
 
 // lostWorktrees names the worktrees of the place's clones that a rerun cannot
-// keep: those under /tmp, which a fresh container does not have, and those under
-// the target of a volume that is gone (gone). The manifest does not list the
-// worktrees, so they are read from each clone's .git/worktrees, where git keeps
-// one directory per worktree whose gitdir file names the worktree's .git by its
-// path in the place. Git is not run, and no link or special file is followed,
-// since the place wrote them. The result is sorted and has no repeats.
+// keep: those under a memory mount the fresh containers lack (every target of
+// mf.Tmpfs, and /tmp), and those under the target of a volume that is gone
+// (gone). The manifest does not list the worktrees, so they are read from each
+// clone's .git/worktrees, where git keeps one directory per worktree whose gitdir
+// file names the worktree's .git by its path in the place. Git is not run, and no
+// link or special file is followed, since the place wrote them. The result is
+// sorted and has no repeats.
 func lostWorktrees(mf *Manifest, gone []string) []string {
+	targets := []string{"/tmp"}
+	for _, t := range mf.Tmpfs {
+		targets = append(targets, t.Target)
+	}
 	var lost []string
 	for _, mr := range mf.Repos {
 		if mr.Clone == "" {
 			continue
 		}
-		for _, wt := range cloneWorktrees(mr.Clone) {
-			if under(wt, "/tmp") || slices.ContainsFunc(gone, func(g string) bool { return under(wt, g) }) {
+		for _, wt := range cloneWorktrees(mr.Path, mr.Clone) {
+			if slices.ContainsFunc(targets, func(t string) bool { return under(wt, t) }) ||
+				slices.ContainsFunc(gone, func(g string) bool { return under(wt, g) }) {
 				lost = append(lost, wt)
 			}
 		}
@@ -151,9 +158,12 @@ func lostWorktrees(mf *Manifest, gone []string) []string {
 }
 
 // cloneWorktrees is the worktree directories, by their paths in the place, that
-// the clone's .git/worktrees names. A gitdir file counts only when it is a regular
-// file of plain directories, and its first line is a path ending in /.git.
-func cloneWorktrees(clone string) []string {
+// the clone's .git/worktrees names. repo is the repository's path in the place,
+// where the clone is mounted. A gitdir file counts only when it is a regular file
+// of plain directories, and its first line is a path ending in /.git. A relative
+// path is relative to the worktree's own directory under .git/worktrees, as git
+// writes it, and is resolved lexically against repo.
+func cloneWorktrees(repo, clone string) []string {
 	root := filepath.Join(clone, ".git", "worktrees")
 	if !plainDir(filepath.Join(clone, ".git")) || !plainDir(root) {
 		return nil
@@ -176,13 +186,20 @@ func cloneWorktrees(clone string) []string {
 		if !ok {
 			continue
 		}
-		wts = append(wts, path.Dir(line))
+		gitfile := path.Clean(line)
+		if !path.IsAbs(gitfile) {
+			gitfile = path.Join(repo, ".git", "worktrees", e.Name(), line)
+		}
+		if !strings.HasSuffix(gitfile, "/.git") {
+			continue
+		}
+		wts = append(wts, path.Dir(gitfile))
 	}
 	return wts
 }
 
 // gitdirLine is the first line of the gitdir file at file, when it is a path
-// ending in /.git. Only maxGitdir bytes are read.
+// ending in /.git, absolute or relative. Only maxGitdir bytes are read.
 func gitdirLine(file string) (string, bool) {
 	f, err := os.Open(file)
 	if err != nil {
@@ -194,10 +211,55 @@ func gitdirLine(file string) (string, bool) {
 		return "", false
 	}
 	line, _, _ := strings.Cut(strings.TrimSpace(string(buf)), "\n")
-	if !strings.HasPrefix(line, "/") || !strings.HasSuffix(line, "/.git") {
+	if !strings.HasSuffix(line, "/.git") {
 		return "", false
 	}
 	return line, true
+}
+
+// maxLostPath caps each path of the worktrees a place lost, since the place wrote
+// them and a path may be any length.
+const maxLostPath = 4 << 10
+
+// cleanLost is p with its control characters dropped and cut to maxLostPath
+// bytes, so a lost worktree's path is safe to print and to keep.
+func cleanLost(p string) string {
+	p = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, p)
+	if len(p) > maxLostPath {
+		p = strings.ToValidUTF8(p[:maxLostPath], "")
+	}
+	return p
+}
+
+// appendLost is have with each of paths added once, each cleaned by cleanLost.
+// An empty path is left out.
+func appendLost(have, paths []string) []string {
+	out := slices.Clone(have)
+	for _, p := range paths {
+		p = cleanLost(p)
+		if p == "" || slices.Contains(out, p) {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// recordLost adds paths to the worktrees mf records as lost, once each, and
+// writes the manifest in dir with the same addition. A call that adds nothing
+// writes nothing.
+func recordLost(dir string, mf *Manifest, paths []string) error {
+	next := appendLost(mf.LostWorktrees, paths)
+	if len(next) == len(mf.LostWorktrees) {
+		return nil
+	}
+	mf.LostWorktrees = next
+	return UpdateManifest(dir, func(d *Manifest) { d.LostWorktrees = appendLost(d.LostWorktrees, paths) })
 }
 
 // plainDir is whether p is a directory and not a link to one.

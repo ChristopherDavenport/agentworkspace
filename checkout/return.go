@@ -227,6 +227,9 @@ func (m *DockerMaker) commit(ctx context.Context, ex placeExec, dir string, mf *
 	if outputCut(out) {
 		return fmt.Errorf("checkout: the commit script's output: %w; the return can be tried again", errOutputCut)
 	}
+	if err := recordLost(dir, mf, lostPaths(out)); err != nil {
+		return err
+	}
 	states := commitStates(out, dirs)
 	for k, i := range idx {
 		state := states[k]
@@ -259,6 +262,11 @@ func commitStates(out []byte, dirs []string) []string {
 	failed := make([]bool, len(dirs))
 	reasons := make([]string, len(dirs))
 	for _, line := range lines {
+		if line.State == "lost" {
+			// A lost worktree says nothing about its repository's commit; its
+			// repository's own line does. lostPaths reads it.
+			continue
+		}
 		if line.State == "failed" {
 			for k, d := range dirs {
 				if line.Dir == d {
@@ -287,6 +295,22 @@ func commitStates(out []byte, dirs []string) []string {
 		}
 	}
 	return states
+}
+
+// lostPaths is the path of each worktree CommitScript reported lost, in the
+// output's order. A cut or unparsed output names none.
+func lostPaths(out []byte) []string {
+	lines, err := ParseCommitOutput(out)
+	if err != nil {
+		return nil
+	}
+	var paths []string
+	for _, line := range lines {
+		if line.State == "lost" {
+			paths = append(paths, line.Dir)
+		}
+	}
+	return paths
 }
 
 // longestDir is the index of the longest of dirs that ok accepts, or -1 when
@@ -619,6 +643,7 @@ func (m *DockerMaker) returnPlace(ctx context.Context, id string, lp *livePlace,
 		return agentworkspace.Returned{}, err
 	}
 	pre, err := m.stopAndPack(ctx, id, dir, lp, &mf)
+	pre.LostWorktrees = slices.Clone(mf.LostWorktrees)
 	if err != nil {
 		return pre, fmt.Errorf("checkout: return %s: %w", id, err)
 	}
@@ -694,7 +719,10 @@ func (m *DockerMaker) rerunPack(ctx context.Context, id, dir string, lp *livePla
 	if err != nil {
 		return pre, err
 	}
-	pre.LostWorktrees = lost
+	if err := recordLost(dir, mf, lost); err != nil {
+		return pre, err
+	}
+	pre.LostWorktrees = slices.Clone(mf.LostWorktrees)
 	return pre, m.packRepos(ctx, ex, dir, mf)
 }
 
@@ -759,6 +787,9 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 	// return stays a refusal, so it is not landed again. The notes of the refs
 	// dropped so far come from the entries, so each return says them again.
 	out := pre
+	// The lost worktrees are the manifest's, so a return that is tried again
+	// reports those an earlier one found.
+	out.LostWorktrees = slices.Clone(mf.LostWorktrees)
 	out.Notes = append(out.Notes, dropNotes(&mf)...)
 	for i, mr := range mf.Repos {
 		if mr.Landed || mr.Bundle == "" || (mr.Err != "" && !mr.Retryable) {

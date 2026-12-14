@@ -88,6 +88,11 @@ type Manifest struct {
 	// before the place's container is removed, so a crash after that resumes with
 	// the rerun.
 	Rerun bool `json:"rerun,omitempty"`
+	// LostWorktrees are the worktrees of the place's clones that a return could
+	// not keep: those a fresh container lacks, under a memory mount or a gone
+	// volume, and those the place's own pack found missing. Each is named once,
+	// and every return reports them, so a return tried again still does.
+	LostWorktrees []string `json:"lost_worktrees,omitempty"`
 	// Ended is whether the place is over: its container and overlays are
 	// ended, and nothing is left for a return to do. A return or an abandon
 	// sets it when it keeps the state directory for the work kept in it, so a

@@ -29,6 +29,11 @@ const maxDepth = 8
 // errNoRepository is the refusal of a walk that finds no repository.
 var errNoRepository = errors.New("holds no git repository")
 
+// notRepository is the reason a directory with a .git that git does not take
+// as its own repository is unclonable. Nothing inside such a directory is
+// walked.
+const notRepository = "not a repository"
+
 // Tree is what a walk of a location found.
 type Tree struct {
 	// Location is the absolute path the walk started at, with its symbolic
@@ -73,6 +78,14 @@ func Walk(ctx context.Context, g *Git, location string) (Tree, error) {
 	var walkErr error
 	out, err := g.Run(ctx, resolved, "rev-parse", "--show-toplevel")
 	top := strings.TrimSpace(string(out))
+	if hasGit(resolved) && (err != nil || top == "") {
+		// A .git here that git will not take is a broken or refused repository,
+		// never a plain folder, so git's answer is the walk's.
+		if err == nil {
+			err = errors.New(notRepository)
+		}
+		return Tree{}, fmt.Errorf("checkout: %s: %w", resolved, err)
+	}
 	if err == nil && top != "" {
 		if real, err := filepath.EvalSymlinks(top); err == nil {
 			top = real
@@ -168,6 +181,9 @@ func (w *walk) addRepo(p string, ignored bool) error {
 	}
 	repo.Unclonable = reason
 	w.repos = append(w.repos, found{path: p, depth: w.depth(p), ignored: ignored, repo: repo})
+	if reason == notRepository {
+		return nil
+	}
 	subs, err := w.submodules(p)
 	if err != nil {
 		return err
@@ -282,14 +298,29 @@ func (w *walk) inRoot(p string) bool {
 
 // inspect reads the repository at p: its start oid, branch and remote, and
 // why it cannot be cloned, "" when it can. The reasons are checked in order,
-// and the first one holds. Only a git call that fails for another reason is
-// an error.
+// and the first one holds. A .git that git does not take as p's own
+// repository is "not a repository", since git must find p as the top of one.
+// Only a git call that fails for another reason is an error.
 func (w *walk) inspect(p string) (agentworkspace.Repo, string, error) {
 	var repo agentworkspace.Repo
+	top, err := w.text(p, "rev-parse", "--show-toplevel")
+	if err != nil {
+		if cerr := w.ctx.Err(); cerr != nil {
+			return repo, "", cerr
+		}
+		return repo, notRepository, nil
+	}
+	if !samePath(top, p) {
+		return repo, notRepository, nil
+	}
 	out, err := w.g.Run(w.ctx, p, "rev-parse", "-q", "--verify", "HEAD")
 	if err != nil {
 		if cerr := w.ctx.Err(); cerr != nil {
 			return repo, "", cerr
+		}
+		// Only git's answer "no" is an unborn HEAD. Any other failure is not one.
+		if !gitMissing(err) {
+			return repo, "", err
 		}
 		return repo, "unborn HEAD: make the first commit", nil
 	}
@@ -446,6 +477,24 @@ func (w *walk) collapsedDirs(p string, ignored ...string) ([]string, error) {
 		}
 	}
 	return dirs, nil
+}
+
+// samePath reports whether a and b name the same directory once their symbolic
+// links are resolved. A path that does not resolve, or an empty one, is not the
+// same as any.
+func samePath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ra, err := filepath.EvalSymlinks(a)
+	if err != nil {
+		return false
+	}
+	rb, err := filepath.EvalSymlinks(b)
+	if err != nil {
+		return false
+	}
+	return ra == rb
 }
 
 // hasGit reports whether dir holds a .git that is a directory (a repository)

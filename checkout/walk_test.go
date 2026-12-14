@@ -458,3 +458,96 @@ func TestWalkFindsEveryGitlinkTheIndexHolds(t *testing.T) {
 		t.Errorf("repos = %+v, want %+v", got, want)
 	}
 }
+
+// TestWalkRefusesABrokenGitDirectory checks that a directory whose .git git
+// does not take as its own repository is unclonable, "not a repository", so an
+// unignored one refuses the walk by name.
+func TestWalkRefusesABrokenGitDirectory(t *testing.T) {
+	g := testGit(t)
+	for _, tc := range []struct {
+		name   string
+		broken func(t *testing.T, dir string)
+	}{
+		{"an empty .git directory", func(t *testing.T, dir string) {
+			mkdir(t, filepath.Join(dir, ".git"))
+		}},
+		{"a .git directory with garbage HEAD", func(t *testing.T, dir string) {
+			newRepo(t, g, dir)
+			writeFile(t, filepath.Join(dir, ".git", "HEAD"), "garbage\n")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := resolvedTemp(t)
+			newRepo(t, g, filepath.Join(root, "a"))
+			tc.broken(t, filepath.Join(root, "b"))
+			_, err := Walk(context.Background(), g, root)
+			if err == nil || !strings.Contains(err.Error(), "/b: not a repository") {
+				t.Fatalf("Walk = %v; want a refusal naming /b: not a repository", err)
+			}
+		})
+	}
+}
+
+// TestAnIgnoredBrokenGitDirectoryIsReadOnly checks that the same broken .git
+// below a directory the parent repository ignores is listed read-only, with
+// its reason, and does not refuse the walk.
+func TestAnIgnoredBrokenGitDirectoryIsReadOnly(t *testing.T) {
+	g := testGit(t)
+	root := resolvedTemp(t)
+	newRepo(t, g, root)
+	commit(t, g, root, ".gitignore", "b/\n")
+	mkdir(t, filepath.Join(root, "b", ".git"))
+	tr, err := Walk(context.Background(), g, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []listing{
+		{path: "."},
+		{path: "b", unclonable: "not a repository", readOnly: true},
+	}
+	if got := listed(tr); !slices.Equal(got, want) {
+		t.Errorf("repos = %+v, want %+v", got, want)
+	}
+}
+
+// TestWalkRefusesALocationGitWillNotOpen checks that a location whose own .git
+// git refuses makes Walk fail with git's answer, instead of treating the
+// location as a plain folder. GIT_TEST_ASSUME_DIFFERENT_OWNER makes git act as
+// if another user owned the repository; a git that ignores it skips the test.
+func TestWalkRefusesALocationGitWillNotOpen(t *testing.T) {
+	g := testGit(t)
+	root := resolvedTemp(t)
+	newRepo(t, g, root)
+	refused := *g
+	refused.Env = append(slices.Clone(g.Env), "GIT_TEST_ASSUME_DIFFERENT_OWNER=1")
+	out, err := refused.Run(context.Background(), root, "rev-parse", "--show-toplevel")
+	if err == nil && strings.TrimSpace(string(out)) != "" {
+		t.Skip("this git does not honour GIT_TEST_ASSUME_DIFFERENT_OWNER")
+	}
+	_, err = Walk(context.Background(), &refused, root)
+	if err == nil || strings.Contains(err.Error(), errNoRepository.Error()) {
+		t.Fatalf("Walk = %v; want git's refusal of the location's repository", err)
+	}
+}
+
+// TestAnUnbornCheckFailureIsAnErrorNotUnborn checks that only git's answer "no"
+// makes a HEAD unborn. A shim git fails the HEAD check with status 128, and the
+// walk must report that failure, not an unborn repository.
+func TestAnUnbornCheckFailureIsAnErrorNotUnborn(t *testing.T) {
+	g := testGit(t)
+	root := resolvedTemp(t)
+	newRepo(t, g, root)
+	shim := filepath.Join(t.TempDir(), "git")
+	writeFile(t, shim, "#!/bin/sh\n"+
+		"case \"$*\" in\n"+
+		"*\"--verify HEAD\"*) echo 'fatal: injected failure' >&2; exit 128;;\n"+
+		"esac\n"+
+		"exec '"+g.Path+"' \"$@\"\n")
+	if err := os.Chmod(shim, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Walk(context.Background(), &Git{Path: shim, Env: g.Env}, root)
+	if err == nil || strings.Contains(err.Error(), "unborn") || !strings.Contains(err.Error(), "injected failure") {
+		t.Fatalf("Walk = %v; want git's failure named, not an unborn HEAD", err)
+	}
+}

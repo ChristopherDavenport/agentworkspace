@@ -133,10 +133,10 @@ func (g *Git) run(ctx context.Context, dir string, stdin io.Reader, env []string
 	cmd.Stderr = stderr
 	err := cmd.Run()
 	if out.over {
-		return nil, &gitError{verb: verb, msg: fmt.Sprintf("its output passed %d bytes", maxStdout), code: -1}
+		return nil, &gitError{verb: verb, msg: fmt.Sprintf("its output passed %d bytes", maxStdout), cause: errOverflow}
 	}
 	if err != nil {
-		return nil, &gitError{verb: verb, msg: lastLines(stderr.buf.String(), err), code: exitCode(err)}
+		return nil, &gitError{verb: verb, msg: lastLines(stderr.buf.String(), err), cause: err}
 	}
 	return out.buf.Bytes(), nil
 }
@@ -181,11 +181,12 @@ func (c *capture) Write(p []byte) (int, error) {
 	return room, errOverflow
 }
 
-// gitError is a git call that failed: its subcommand, what it said, and its
-// exit status (-1 when it did not exit).
+// gitError is a git call that failed: its subcommand, what it said, and the
+// error the call returned. That is an *exec.ExitError when git exited, which
+// Unwrap gives back, so errors.As reaches the exit status.
 type gitError struct {
 	verb, msg string
-	code      int
+	cause     error
 }
 
 // Error names the subcommand and what git said.
@@ -193,20 +194,18 @@ func (e *gitError) Error() string {
 	return "git " + e.verb + ": " + e.msg
 }
 
-// gitMissing reports whether err is git's answer "no" (exit status 1): an
-// unset config key, a HEAD that is detached, or a ref that is not there.
-func gitMissing(err error) bool {
-	var ge *gitError
-	return errors.As(err, &ge) && ge.code == 1
+// Unwrap is the error the call returned.
+func (e *gitError) Unwrap() error {
+	return e.cause
 }
 
-// exitCode is the exit status of err, or -1 when the command did not exit.
-func exitCode(err error) int {
+// gitMissing reports whether err is git's answer "no" (exit status 1): an
+// unset config key, a HEAD that is detached, or a ref that is not there. Any
+// other failure, including one that exits with another status, is not that
+// answer.
+func gitMissing(err error) bool {
 	var exit *exec.ExitError
-	if errors.As(err, &exit) {
-		return exit.ExitCode()
-	}
-	return -1
+	return errors.As(err, &exit) && exit.ExitCode() == 1
 }
 
 // lastLines is the last errorLines lines of stderr, cleaned, or err's text

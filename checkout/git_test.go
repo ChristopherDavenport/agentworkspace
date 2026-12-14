@@ -143,6 +143,23 @@ func TestRunRunsWithStdin(t *testing.T) {
 	}
 }
 
+// TestRunErrorWrapsTheExitStatus checks that a failing call's error reaches
+// its *exec.ExitError, so errors.As gives the exit status: git's answer "no"
+// is status 1, and gitMissing reads it that way.
+func TestRunErrorWrapsTheExitStatus(t *testing.T) {
+	g := testGit(t)
+	repo := filepath.Join(t.TempDir(), "r")
+	newRepo(t, g, repo)
+	_, err := g.Run(context.Background(), repo, "rev-parse", "-q", "--verify", "refs/heads/no-such-branch")
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("error %v does not wrap an *exec.ExitError with status 1", err)
+	}
+	if !gitMissing(err) {
+		t.Errorf("gitMissing(%v) = false, want true", err)
+	}
+}
+
 func TestRunFailureNamesTheSubcommand(t *testing.T) {
 	g := testGit(t)
 	repo := filepath.Join(t.TempDir(), "r")

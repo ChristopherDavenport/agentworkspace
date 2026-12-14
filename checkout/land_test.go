@@ -505,3 +505,115 @@ func TestFetchBundleRefusesATreeThatNamesGitsDirectory(t *testing.T) {
 		t.Errorf("branches = %q, want no pulled branch", branches)
 	}
 }
+
+// landCloneOf makes the clone a place starts from, with Clone itself, at the
+// branch from ("" for HEAD), and points its alternates back at the host so git
+// in the clone can read the objects. It returns the clone's manifest record.
+func landCloneOf(t *testing.T, g *Git, person, dir, from string) ManifestRepo {
+	t.Helper()
+	rc, err := Clone(context.Background(), g, landID, person, filepath.Join(dir, "place", "work"), &ObjectSlots{}, from)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostAlternates(t, rc)
+	gitRun(t, g, rc.Clone, "config", "commit.gpgsign", "false")
+	return rc
+}
+
+// landRequestOf is the request to land bundle in person from the start that a
+// clone's manifest record holds, filled as a Return fills it.
+func landRequestOf(t *testing.T, person, bundle string, rc ManifestRepo) LandRequest {
+	t.Helper()
+	req := LandRequest{
+		Repo:        person,
+		Bundle:      bundle,
+		ID:          landID,
+		StartRefs:   rc.StartRefs,
+		StartHead:   rc.StartHead,
+		StartBranch: rc.StartBranch,
+		Scratch:     t.TempDir(),
+	}
+	if rc.From != "" {
+		req.From = []string{rc.From}
+	}
+	return req
+}
+
+// bundleOf makes a bundle in the clone of rc of revs, excluding the manifest's
+// start head and every start ref's oid, as a Return makes it.
+func bundleOf(t *testing.T, g *Git, rc ManifestRepo, revs ...string) string {
+	t.Helper()
+	args := append([]string{}, revs...)
+	args = append(args, "^"+rc.StartHead)
+	for _, oid := range rc.StartRefs {
+		args = append(args, "^"+oid)
+	}
+	return landBundle(t, g, rc.Clone, args...)
+}
+
+// TestLandTakesTheStartBranchOfAClonesManifest is a place that started on main.
+// Its clone commits twice on another branch and once on main, and the bundle
+// names the other branch first. The landing takes main, the start branch, as
+// the one the summary reports, and counts the three commits.
+func TestLandTakesTheStartBranchOfAClonesManifest(t *testing.T) {
+	g := testGit(t)
+	person, dir := landPerson(t, g)
+	start := gitRun(t, g, person, "rev-parse", "HEAD")
+	rc := landCloneOf(t, g, person, dir, "")
+	gitRun(t, g, rc.Clone, "checkout", "--quiet", "-b", "other", start)
+	commit(t, g, rc.Clone, "o1.txt", "1")
+	commit(t, g, rc.Clone, "o2.txt", "2")
+	gitRun(t, g, rc.Clone, "checkout", "--quiet", "main")
+	commit(t, g, rc.Clone, "m1.txt", "m")
+	mainHead := gitRun(t, g, rc.Clone, "rev-parse", "HEAD")
+	bundle := bundleOf(t, g, rc, "refs/heads/other", "refs/heads/main")
+
+	got, err := Land(context.Background(), g, landRequestOf(t, person, bundle, rc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repo.Err != "" {
+		t.Fatalf("Err = %q, want the repository to land", got.Repo.Err)
+	}
+	if want := "workspace/" + landID + "/main"; got.Repo.Branch != want {
+		t.Errorf("Branch = %q, want %q", got.Repo.Branch, want)
+	}
+	if got.Repo.Head != mainHead || got.Repo.Commits != 3 {
+		t.Errorf("Head, Commits = %s, %d; want %s, 3", got.Repo.Head, got.Repo.Commits, mainHead)
+	}
+}
+
+// TestLandCountsFromADetachedStart is a place that started detached on a commit
+// no ref names: main is one commit behind it. Its clone commits once on the
+// detached head. The landing counts that one commit, so the start head is
+// excluded too, not only the start refs.
+func TestLandCountsFromADetachedStart(t *testing.T) {
+	g := testGit(t)
+	person, dir := landPerson(t, g)
+	first := gitRun(t, g, person, "rev-parse", "HEAD")
+	gitRun(t, g, person, "checkout", "--quiet", "--detach", first)
+	commit(t, g, person, "x.txt", "x")
+	start := gitRun(t, g, person, "rev-parse", "HEAD")
+	rc := landCloneOf(t, g, person, dir, "")
+	if rc.StartBranch != "" || rc.StartHead != start {
+		t.Fatalf("StartBranch %q, StartHead %q; want detached at %s", rc.StartBranch, rc.StartHead, start)
+	}
+	commit(t, g, rc.Clone, "c.txt", "c")
+	head := gitRun(t, g, rc.Clone, "rev-parse", "HEAD")
+	gitRun(t, g, rc.Clone, "update-ref", "refs/workspace-detached/1", head)
+	bundle := bundleOf(t, g, rc, "refs/workspace-detached/1")
+
+	got, err := Land(context.Background(), g, landRequestOf(t, person, bundle, rc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repo.Err != "" {
+		t.Fatalf("Err = %q, want the detached head to land", got.Repo.Err)
+	}
+	if want := "workspace/" + landID + "/HEAD-" + head[:7]; got.Repo.Branch != want {
+		t.Errorf("Branch = %q, want %q", got.Repo.Branch, want)
+	}
+	if got.Repo.Head != head || got.Repo.Commits != 1 {
+		t.Errorf("Head, Commits = %s, %d; want %s, 1", got.Repo.Head, got.Repo.Commits, head)
+	}
+}

@@ -26,12 +26,14 @@ import (
 // LandRequest is one repository's landing: the bundle its return carried, the
 // place it came from, and what the place started from.
 type LandRequest struct {
-	Repo      string            // the person's repository (its top directory)
-	Bundle    string            // the bundle file
-	ID        string            // the place id, used in workspace/<id>/...
-	StartRefs map[string]string // ref name -> oid at the start (from the manifest)
-	From      []string          // branch names given in MakeRequest.From for this repo
-	Scratch   string            // a directory for the quarantine repo, removed after
+	Repo        string            // the person's repository (its top directory)
+	Bundle      string            // the bundle file
+	ID          string            // the place id, used in workspace/<id>/...
+	StartHead   string            // the commit HEAD was at when the place started (the manifest's StartHead)
+	StartBranch string            // the full ref HEAD named at the start, such as refs/heads/main; "" when detached
+	StartRefs   map[string]string // ref name -> oid at the start (from the manifest)
+	From        []string          // branch names given in MakeRequest.From for this repo
+	Scratch     string            // a directory for the quarantine repo, removed after
 }
 
 // Landed is what landing one bundle made. Repo is the repository's part of the
@@ -185,6 +187,12 @@ func checkLandRequest(ctx context.Context, g *Git, req LandRequest) error {
 			return fmt.Errorf("checkout: land: the start of %s is %q, not an oid", ref, oid)
 		}
 	}
+	if req.StartHead != "" && !oidPattern.MatchString(req.StartHead) {
+		return fmt.Errorf("checkout: land: the start head is %q, not an oid", req.StartHead)
+	}
+	if req.StartBranch != "" && !strings.HasPrefix(req.StartBranch, "refs/heads/") {
+		return fmt.Errorf("checkout: land: the start branch %q is not a refs/heads/ name", req.StartBranch)
+	}
 	return nil
 }
 
@@ -203,7 +211,7 @@ func (l *lander) land(res *Landed) error {
 	if err := l.quarantine(q, heads); err != nil {
 		return err
 	}
-	starts := startOIDs(l.req.StartRefs)
+	starts := startOIDs(l.req.StartRefs, l.req.StartHead)
 	changes, err := l.rangeChanges(q, heads, starts)
 	if err != nil {
 		return err
@@ -383,11 +391,11 @@ func (l *lander) quarantine(q string, heads []landHead) error {
 	return nil
 }
 
-// startOIDs is the distinct oids the start refs name, sorted.
-func startOIDs(refs map[string]string) []string {
+// startOIDs is the distinct oids the start refs name and the start head, sorted.
+func startOIDs(refs map[string]string, head string) []string {
 	seen := map[string]bool{}
 	var out []string
-	for _, oid := range refs {
+	for _, oid := range append(slices.Collect(maps.Values(refs)), head) {
 		if oid != "" && !seen[oid] {
 			seen[oid] = true
 			out = append(out, oid)
@@ -775,14 +783,22 @@ func (l *lander) isAncestor(old, oid string) (bool, error) {
 	return true, nil
 }
 
-// summarize fills the repository's part of the return: the branch of the head
-// that was checked out at the start (or the first landed head), its oid, and
-// the commits the bundle brought, counted in the person's repository.
+// summarize fills the repository's part of the return: the head of the start
+// branch (or, when the start was detached, the detached head, or else the first
+// head), its branch as it landed, its oid, and the commits the bundle brought,
+// counted in the person's repository.
 func (l *lander) summarize(res *Landed, heads []landHead, starts []string) error {
 	pick := 0
-	if start := l.req.StartRefs["HEAD"]; start != "" {
+	if l.req.StartBranch != "" {
 		for i, h := range heads {
-			if !h.detached && l.req.StartRefs["refs/heads/"+h.name] == start {
+			if h.ref == l.req.StartBranch {
+				pick = i
+				break
+			}
+		}
+	} else {
+		for i, h := range heads {
+			if h.detached {
 				pick = i
 				break
 			}

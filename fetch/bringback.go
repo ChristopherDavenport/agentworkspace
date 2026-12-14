@@ -17,11 +17,16 @@ import (
 	"strings"
 )
 
-// Brought is one path a fetch wrote into the project, and how: "new", "whole",
-// or "fields" and the comma-separated members it took.
+// Brought is one path a fetch wrote into the project. How is "new", "whole", or
+// "fields" and the comma-separated members it took. Data is the content the
+// write put at Path: the fetch's copy for "new" and "whole", and the project's
+// object with the named members taken from the fetch's copy for "fields". A
+// caller that shows what changed reads Data; the project's file at Path may be
+// changed by anything that can write it after the bring-back.
 type Brought struct {
 	Path string
 	How  string
+	Data []byte
 }
 
 // errNotObject is what a file that is not a JSON object is refused with.
@@ -72,7 +77,7 @@ func BringBack(p *Prepared, dst string) ([]Brought, error) {
 	}
 	out := make([]Brought, len(plan))
 	for i, w := range plan {
-		out[i] = Brought{Path: w.path, How: w.how}
+		out[i] = Brought{Path: w.path, How: w.how, Data: w.data}
 	}
 	return out, nil
 }

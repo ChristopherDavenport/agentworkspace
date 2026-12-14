@@ -510,11 +510,26 @@ func checkCache(entry string, c Cache) error {
 // directory under such a home, mounted with Under.
 var credentialHomes = []string{"credentials.toml", "credentials", ".ssh", ".gnupg", ".docker", ".aws", ".npmrc", ".cargo"}
 
-// credentialDir reports whether a literal directory is one of credentialHomes by
-// its last element. A command's directory is checked when the maker resolves it,
-// since its output is not known here.
+// credentialDir reports whether a literal directory is a credential, or a whole
+// home directory a place never mounts: one of credentialHomes by its last
+// element; the root, /home, /root, /Users; a path exactly one element under /home
+// or /Users, which is a user's home; or {home} alone, the home the maker gives. A
+// command's directory is checked when the maker resolves it, since its output is
+// not known here.
 func credentialDir(p string) bool {
-	return slices.Contains(credentialHomes, path.Base(p))
+	if slices.Contains(credentialHomes, path.Base(p)) {
+		return true
+	}
+	switch p {
+	case "/", "/home", "/root", "/Users", homePlaceholder:
+		return true
+	}
+	for _, parent := range []string{"/home/", "/Users/"} {
+		if rest, ok := strings.CutPrefix(p, parent); ok && rest != "" && !strings.Contains(rest, "/") {
+			return true
+		}
+	}
+	return false
 }
 
 // checkHome refuses a value in which {home} stands anywhere but at its start, or

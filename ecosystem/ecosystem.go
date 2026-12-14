@@ -143,7 +143,8 @@ type Cache struct {
 	// Replace lists paths within the cache that an ingest overwrites rather than
 	// keeps: the brought-back cache replaces the old one there instead of
 	// merging, which an index needs. Each is a relative pattern with no .. element.
-	// fetch.Request has no field for it; the maker applies it to the bring-back.
+	// fetch.Request has no field for it; the maker applies it when the cache is
+	// ingested into the place, not at the bring-back.
 	Replace []string `json:"replace,omitempty"`
 	// ReadRoot makes the cache a read root of the place's tools: read, grep and
 	// glob may follow a dependency into it, and never write it. Only a shared

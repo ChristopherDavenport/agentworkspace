@@ -28,8 +28,9 @@ func Member(e Ecosystem, resolved map[string]string) workspace.Ecosystem {
 // ObservedWarm is e as an observed member of a place statement, carrying the warm
 // flag of each cache, keyed by cache name, that the place was seen to hold. It
 // names the caches Member does, with the same places, resolved as Member takes
-// them; MergePlace takes the warm flags onto the made member of the same name and
-// place.
+// them. It stands beside the made member of the same name: MergePlace keeps both,
+// since a member is kept by its name and source, and the warm flags stay on this
+// observed member, never on the made one.
 func ObservedWarm(e Ecosystem, resolved map[string]string, warm map[string]bool) workspace.Ecosystem {
 	return build(e, resolved, workspace.SourceObserved, warm)
 }

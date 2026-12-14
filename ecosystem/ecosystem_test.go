@@ -381,6 +381,46 @@ func TestHomePlaceholderInConfig(t *testing.T) {
 	}
 }
 
+// TestCacheDirRefusesWholeHomes holds a literal cache directory to the rule that a
+// place never mounts a credential or a whole home directory: the root, /home,
+// /root, /Users, one element under /home or /Users, {home} alone, and the
+// credential names. A directory under such a home, one element deeper, is fine.
+func TestCacheDirRefusesWholeHomes(t *testing.T) {
+	tests := []struct {
+		dir     string
+		refused bool
+	}{
+		{"/", true},
+		{"/home", true},
+		{"/root", true},
+		{"/Users", true},
+		{"/home/chris", true},
+		{"/Users/chris", true},
+		{"/home/chris/", true},
+		{"{home}", true},
+		{"{home}/.cargo", true},
+		{"/home/chris/.ssh", true},
+		{"/home/chris/.cargo", true},
+		{"/home/chris/cache", false},
+		{"/Users/chris/cache", false},
+		{"/root/cache", false},
+		{"{home}/cache", false},
+		{"{home}/.cache/go-build", false},
+		{"/var/cache/tool", false},
+		{"/srv", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.dir, func(t *testing.T) {
+			c := base()
+			c.Caches[0].Dir = ecosystem.CacheDir{Path: tt.dir}
+			_, err := ecosystem.FromConfig("tool", c)
+			if (err != nil) != tt.refused {
+				t.Fatalf("FromConfig with dir %q: error = %v, want refused %v", tt.dir, err, tt.refused)
+			}
+		})
+	}
+}
+
 // homeLike reports whether a value names a real home directory: under /home or
 // /Users, or /root.
 func homeLike(v string) bool {

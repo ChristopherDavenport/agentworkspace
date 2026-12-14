@@ -19,14 +19,15 @@ import (
 // the container's name, in this process or another.
 var ErrLocked = errors.New("container: the lock is held")
 
-// Timings of the start and of Run's kill, vars so a test can shorten them.
+// Timings of the start and of Run's removal, vars so a test can shorten them.
 var (
 	// startWait is how long New waits for a started container to run.
 	startWait = 30 * time.Second
 	// pollEvery is how often New asks whether the container runs yet.
 	pollEvery = 100 * time.Millisecond
-	// killWait bounds the docker kill that ends a cancelled Run.
-	killWait = 30 * time.Second
+	// removeWait bounds the docker rm that ends a cancelled Run's container.
+	// It runs on a context of its own, so a cancelled context cannot stop it.
+	removeWait = 5 * time.Second
 )
 
 // Option configures New, Run, Remove, List or Sweep. Each takes the ones
@@ -157,7 +158,7 @@ func (c *Container) start(ctx context.Context, reuse bool) error {
 	c.id = strings.TrimSpace(string(out))
 	if err := waitRunning(ctx, c.docker, name); err != nil {
 		// Best effort: the container is ours, and the error is the start.
-		c.docker.Run(context.WithoutCancel(ctx), []string{"rm", "-f", name}, nil)
+		c.docker.Run(context.WithoutCancel(ctx), []string{"rm", "-f", "-v", name}, nil, nil, nil)
 		return err
 	}
 	return nil
@@ -207,25 +208,33 @@ func (c *Container) ExecArgv(argv, env []string, dir string) ([]string, error) {
 // Exec runs argv in the container as one process, with env added to its
 // environment and dir as its directory (the work directory when empty),
 // feeding it stdin when stdin is not nil. It returns what the command wrote
-// to standard output and standard error (each cut at MaxOutput) and the
-// command's exit code, which is docker's: an exit code is not an error. The
-// error is for a command that did not run to an exit (docker failed, the
-// context ended, or the container is closed). A command a caller starts
-// that keeps running after argv exits is ended at Close.
+// to standard output and standard error (each bounded at MaxOutput, with a
+// marker line when cut) and the command's exit code, which is docker's: an exit code
+// is not an error. The error is for a command that did not run to an exit
+// (docker failed, the context ended, or the container is closed). A command a
+// caller starts that keeps running after argv exits is ended at Close.
 func (c *Container) Exec(ctx context.Context, argv, env []string, dir string, stdin io.Reader) (stdout, stderr []byte, exit int, err error) {
+	var so, se capture
+	exit, err = c.ExecStream(ctx, argv, env, dir, stdin, &so, &se)
+	return so.bytes(), se.bytes(), exit, err
+}
+
+// ExecStream is Exec with the command's standard output and standard error
+// written to stdout and stderr as it prints them, nothing kept, so a caller
+// may stream a large output. The exit code and the error are Exec's.
+func (c *Container) ExecStream(ctx context.Context, argv, env []string, dir string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 	if err := c.checkOpen(); err != nil {
-		return nil, nil, -1, err
+		return -1, err
 	}
 	// ExecArgv starts with "docker", which the Docker seam does not take.
 	full, err := c.ExecArgv(argv, env, dir)
 	if err != nil {
-		return nil, nil, -1, err
+		return -1, err
 	}
-	out, errOut, err := c.docker.Run(ctx, full[1:], stdin)
-	return exitOf(ctx, out, errOut, err)
+	return c.docker.Run(ctx, full[1:], stdin, stdout, stderr)
 }
 
-// Close ends the container with docker rm -f and releases the lock. A
+// Close ends the container with docker rm -f -v and releases the lock. A
 // container that is already gone counts as ended. When docker fails, Close
 // keeps the container's lock and returns the error, so a later Close can
 // try again. Close after a successful Close does nothing.
@@ -235,7 +244,7 @@ func (c *Container) Close(ctx context.Context) error {
 	if c.closed {
 		return nil
 	}
-	if _, err := dockerOutput(ctx, c.docker, []string{"rm", "-f", c.cfg.Name}, nil); err != nil && !noSuchContainer(err) {
+	if _, err := dockerOutput(ctx, c.docker, []string{"rm", "-f", "-v", c.cfg.Name}, nil); err != nil && !noSuchContainer(err) {
 		return err
 	}
 	c.closed = true
@@ -269,56 +278,66 @@ func (c *Container) releaseLocked() error {
 }
 
 // Run runs argv once in a fresh container of cfg's image and configuration,
-// removed when argv ends, and returns what it wrote and its exit code. The
-// container gets a random name of its own (cfg.Name is ignored), so runs do
-// not collide. When ctx ends first, the container is killed by that name
-// too: the docker command alone would leave it running. Its lock is not
-// taken; it is not a container New keeps.
+// removed when argv ends, and returns what it wrote (bounded, as Exec's is)
+// and its exit code. The container gets a random name of its own (cfg.Name
+// is ignored), so runs do not collide. Its lock is not taken; it is not a
+// container New keeps. See RunStream for a run whose output is streamed.
 func Run(ctx context.Context, cfg Config, argv []string, stdin io.Reader, opts ...Option) (stdout, stderr []byte, exit int, err error) {
+	var so, se capture
+	exit, err = RunStream(ctx, cfg, argv, stdin, &so, &se, opts...)
+	return so.bytes(), se.bytes(), exit, err
+}
+
+// RunStream is Run with the command's standard output and standard error
+// written to stdout and stderr as it prints them, nothing kept. When ctx ends
+// first, the docker run ends with it, and the container it made is removed by
+// its name with docker rm -f -v, on a context of its own (removeWait): the
+// docker run alone would leave the container running.
+func RunStream(ctx context.Context, cfg Config, argv []string, stdin io.Reader, stdout, stderr io.Writer, opts ...Option) (int, error) {
 	name, err := randomName()
 	if err != nil {
-		return nil, nil, -1, err
+		return -1, err
 	}
 	cfg.Name = name
-	if err := cfg.Validate(); err != nil {
-		return nil, nil, -1, err
-	}
-	d := newOptions(opts).docker
 	oneShot, err := cfg.OneShotArgs(argv)
 	if err != nil {
-		return nil, nil, -1, err
+		return -1, err
 	}
+	d := newOptions(opts).docker
 
 	done := make(chan struct{})
-	killed := make(chan error, 1)
+	removed := make(chan error, 1)
 	go func() {
 		// Either event ends the wait; when both are ready, the context's
-		// end still means the container must be killed.
+		// end still means the container must be removed.
 		select {
 		case <-ctx.Done():
 		case <-done:
 		}
 		if ctx.Err() == nil {
-			killed <- nil
+			removed <- nil
 			return
 		}
-		kctx, cancel := context.WithTimeout(context.Background(), killWait)
+		rctx, cancel := context.WithTimeout(context.Background(), removeWait)
 		defer cancel()
-		_, _, err := d.Run(kctx, []string{"kill", name}, nil)
+		_, err := dockerOutput(rctx, d, []string{"rm", "-f", "-v", name}, nil)
 		if err != nil && !noSuchContainer(err) {
-			killed <- err
+			removed <- err
 			return
 		}
-		killed <- nil
+		removed <- nil
 	}()
-	out, errOut, err := d.Run(ctx, oneShot, stdin)
+	exit, err := d.Run(ctx, oneShot, stdin, stdout, stderr)
 	close(done)
-	killErr := <-killed
-	stdout, stderr, exit, err = exitOf(ctx, out, errOut, err)
-	if killErr != nil {
-		err = errors.Join(err, fmt.Errorf("container: ending %q: %w", name, killErr))
+	removeErr := <-removed
+	if err != nil && ctx.Err() != nil {
+		exit, err = -1, ctx.Err()
 	}
-	return stdout, stderr, exit, err
+	if removeErr != nil {
+		exit = -1
+		err = errors.Join(err, fmt.Errorf("container: removing %q: %w", name, removeErr))
+	}
+	return exit, err
 }
 
 // Info is a container of this package's, as List finds it.
@@ -434,27 +453,20 @@ func findNamed(ctx context.Context, d Docker, name string) (*named, error) {
 	return nil, nil
 }
 
-// dockerOutput runs docker through d and returns its standard output.
+// dockerOutput runs docker through d and returns its standard output, kept
+// bounded. A command that could not run, or that exited with a non-zero code,
+// is an error: a dockerFailure for the code, which carries the first lines of
+// its standard error.
 func dockerOutput(ctx context.Context, d Docker, args []string, stdin io.Reader) ([]byte, error) {
-	out, _, err := d.Run(ctx, args, stdin)
-	return out, err
-}
-
-// exitOf is a docker command's result as Exec and Run report it: its exit
-// code, and no error when it exited. A command that did not exit (the
-// context ended, or it could not run) has exit -1 and an error.
-func exitOf(ctx context.Context, out, errOut []byte, err error) ([]byte, []byte, int, error) {
-	if err == nil {
-		return out, errOut, 0, nil
+	var so, se capture
+	exit, err := d.Run(ctx, args, stdin, &so, &se)
+	switch {
+	case err != nil:
+		return so.bytes(), err
+	case exit != 0:
+		return so.bytes(), &dockerFailure{sub: subcommand(args), exit: exit, msg: firstLines(se.text(), 3)}
 	}
-	if ctx.Err() != nil {
-		return out, errOut, -1, ctx.Err()
-	}
-	var ee interface{ ExitCode() int }
-	if errors.As(err, &ee) && ee.ExitCode() >= 0 {
-		return out, errOut, ee.ExitCode(), nil
-	}
-	return out, errOut, -1, err
+	return so.bytes(), nil
 }
 
 // noSuchContainer reports whether docker said the container is not there.

@@ -1,73 +1,61 @@
 package container
 
 import (
-	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os/exec"
 	"strings"
+	"time"
 )
-
-// MaxOutput is the most a CLI keeps of each of docker's standard output and
-// standard error. Output past it is read and dropped, so docker is never
-// held up writing, and the returned bytes are the first MaxOutput of it.
-const MaxOutput = 1 << 20
 
 // maxMessage bounds the stderr text an error carries.
 const maxMessage = 2000
 
 // CLI is the default Docker: the docker command on PATH, run with
-// exec.CommandContext, so a cancelled context ends the docker command
-// (a container a command started in is not ended by that: Close and the
-// lifecycle do that). It keeps at most MaxOutput of each stream. A command
-// that fails returns an error that names the docker subcommand and the
-// first lines of its standard error, and wraps the command's own error, so
-// errors.As still finds an *exec.ExitError and its exit code.
+// exec.CommandContext, so a cancelled context ends the docker command (a
+// container a command started in is not ended by that: Close and the
+// lifecycle do that). Its standard output and standard error are written to
+// the writers as docker prints them, with nothing kept. A command that exits
+// with a code returns that code and no error; one that could not run, or that
+// the context ended, returns -1 and an error that names the docker subcommand
+// and wraps the command's own error.
 type CLI struct{}
 
-// Run runs docker with args and stdin (nil is an empty input).
-func (CLI) Run(ctx context.Context, args []string, stdin io.Reader) (stdout, stderr []byte, err error) {
+// waitDelay bounds how long a docker command's pipes may stay open after it
+// has exited, or after the context ended and it was killed, so a process of
+// its own that holds them cannot keep Run waiting.
+const waitDelay = 5 * time.Second
+
+// Run runs docker with args and stdin (nil is an empty input), writing what
+// it prints to stdout and stderr (nil discards it).
+func (CLI) Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Stdin = stdin
-	var so, se capped
-	so.max, se.max = MaxOutput, MaxOutput
-	cmd.Stdout, cmd.Stderr = &so, &se
-	if err := cmd.Run(); err != nil {
-		msg := firstLines(se.buf.String(), 3)
-		if msg == "" {
-			msg = err.Error()
-		}
-		return so.buf.Bytes(), se.buf.Bytes(), &cliError{sub: subcommand(args), msg: msg, err: err}
+	cmd.Stdout = orDiscard(stdout)
+	cmd.Stderr = orDiscard(stderr)
+	cmd.WaitDelay = waitDelay
+	err := cmd.Run()
+	switch {
+	case err == nil:
+		return 0, nil
+	case ctx.Err() != nil:
+		return -1, ctx.Err()
 	}
-	return so.buf.Bytes(), se.buf.Bytes(), nil
-}
-
-// cliError is a failed docker command: its message is docker's own words,
-// and Unwrap is the command's error.
-type cliError struct {
-	sub, msg string
-	err      error
-}
-
-func (e *cliError) Error() string {
-	return fmt.Sprintf("docker %s: %s", e.sub, e.msg)
-}
-
-func (e *cliError) Unwrap() error { return e.err }
-
-// capped is a writer that keeps its first max bytes and drops the rest,
-// reporting every write as complete.
-type capped struct {
-	buf bytes.Buffer
-	max int
-}
-
-func (c *capped) Write(p []byte) (int, error) {
-	if room := c.max - c.buf.Len(); room > 0 {
-		c.buf.Write(p[:min(room, len(p))])
+	var ee *exec.ExitError
+	if errors.As(err, &ee) && ee.ExitCode() >= 0 {
+		return ee.ExitCode(), nil
 	}
-	return len(p), nil
+	return -1, fmt.Errorf("container: docker %s: %w", subcommand(args), err)
+}
+
+// orDiscard is w, or a writer that discards what it is given when w is nil.
+func orDiscard(w io.Writer) io.Writer {
+	if w == nil {
+		return io.Discard
+	}
+	return w
 }
 
 // subcommand is the first argument, docker's subcommand, or "" for none.

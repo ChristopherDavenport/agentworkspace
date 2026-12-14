@@ -18,17 +18,23 @@ import (
 // the call's error; block holds the call until its context ends, and started
 // hears of each call the rule answers.
 type rule struct {
-	prefix  string
-	outs    []string
-	err     error
+	prefix string
+	outs   []string
+	// err is the call's error when it could not run, or an exitStatus for
+	// a call that ran and exited with its code.
+	err error
+	// stderr is what the call writes to its standard error.
+	stderr  string
 	block   bool
 	started chan struct{}
-	seen    int
+	// ctxErr, when set, is sent the context's error as the call begins.
+	ctxErr chan error
+	seen   int
 }
 
 // fakeDocker records the docker calls it is given and answers them from its
 // rules, the first whose prefix matches. A call no rule matches answers
-// nothing and no error.
+// nothing, with exit 0 and no error.
 type fakeDocker struct {
 	mu    sync.Mutex
 	rules []*rule
@@ -36,7 +42,7 @@ type fakeDocker struct {
 	stdin string
 }
 
-func (f *fakeDocker) Run(ctx context.Context, args []string, stdin io.Reader) ([]byte, []byte, error) {
+func (f *fakeDocker) Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 	var in string
 	if stdin != nil {
 		b, _ := io.ReadAll(stdin)
@@ -46,7 +52,7 @@ func (f *fakeDocker) Run(ctx context.Context, args []string, stdin io.Reader) ([
 	f.mu.Lock()
 	f.calls = append(f.calls, slices.Clone(args))
 	f.stdin = in
-	var out string
+	var out, errOut string
 	var err error
 	var block bool
 	for _, r := range f.rules {
@@ -57,21 +63,37 @@ func (f *fakeDocker) Run(ctx context.Context, args []string, stdin io.Reader) ([
 			out = r.outs[min(r.seen, len(r.outs)-1)]
 		}
 		r.seen++
-		err, block = r.err, r.block
+		err, block, errOut = r.err, r.block, r.stderr
 		if r.started != nil {
 			select {
 			case r.started <- struct{}{}:
 			default:
 			}
 		}
+		if r.ctxErr != nil {
+			r.ctxErr <- ctx.Err()
+		}
 		break
 	}
 	f.mu.Unlock()
 	if block {
 		<-ctx.Done()
-		return nil, nil, ctx.Err()
+		return -1, ctx.Err()
 	}
-	return []byte(out), nil, err
+	if stdout != nil {
+		io.WriteString(stdout, out)
+	}
+	if stderr != nil {
+		io.WriteString(stderr, errOut)
+	}
+	switch e := err.(type) {
+	case nil:
+		return 0, nil
+	case exitStatus:
+		return int(e), nil
+	default:
+		return -1, err
+	}
 }
 
 // callsWith is the calls whose arguments start with prefix, joined by spaces.
@@ -96,9 +118,9 @@ func (e exitStatus) ExitCode() int { return int(e) }
 // fastPolls shortens New's waits for a test, and restores them after.
 func fastPolls(t *testing.T) {
 	t.Helper()
-	oldStart, oldPoll, oldKill := startWait, pollEvery, killWait
+	oldStart, oldPoll, oldRemove := startWait, pollEvery, removeWait
 	startWait, pollEvery = 2*time.Second, time.Millisecond
-	t.Cleanup(func() { startWait, pollEvery, killWait = oldStart, oldPoll, oldKill })
+	t.Cleanup(func() { startWait, pollEvery, removeWait = oldStart, oldPoll, oldRemove })
 }
 
 // testOpts is the options a test gives: the fake, and a lock directory of
@@ -163,7 +185,7 @@ func TestNewMakesAndWaits(t *testing.T) {
 	if err := c.Close(context.Background()); err != nil {
 		t.Fatalf("second Close: %v", err)
 	}
-	if got := f.callsWith("rm -f aw-test"); len(got) != 1 {
+	if got := f.callsWith("rm -f -v aw-test"); len(got) != 1 {
 		t.Fatalf("rm calls %q, want one", got)
 	}
 }
@@ -270,7 +292,7 @@ func TestNewRemovesAContainerThatStopsOnStart(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "stopped on start") {
 		t.Fatalf("New: %v", err)
 	}
-	if got := f.callsWith("rm -f aw-test"); len(got) != 1 {
+	if got := f.callsWith("rm -f -v aw-test"); len(got) != 1 {
 		t.Fatalf("rm calls %q, want the stopped container removed", got)
 	}
 	if !lockFree(t, dir, "aw-test") {
@@ -291,7 +313,7 @@ func TestNewTimesOutWaitingForARun(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "did not run within") {
 		t.Fatalf("New: %v", err)
 	}
-	if got := f.callsWith("rm -f aw-test"); len(got) != 1 {
+	if got := f.callsWith("rm -f -v aw-test"); len(got) != 1 {
 		t.Fatalf("rm calls %q, want one", got)
 	}
 }
@@ -345,7 +367,7 @@ func TestExecOnAClosedContainerFails(t *testing.T) {
 func TestCloseReleasesAndRetries(t *testing.T) {
 	fastPolls(t)
 	t.Run("docker fails: the lock is kept, a retry succeeds", func(t *testing.T) {
-		rm := &rule{prefix: "rm -f aw-test", err: errors.New("docker is down")}
+		rm := &rule{prefix: "rm -f -v aw-test", err: errors.New("docker is down")}
 		f := &fakeDocker{rules: append(startRules(), rm)}
 		dir, opts := testOpts(t, f)
 		c, err := New(context.Background(), testConfig(), opts...)
@@ -367,7 +389,7 @@ func TestCloseReleasesAndRetries(t *testing.T) {
 		}
 	})
 	t.Run("a container already gone counts as ended", func(t *testing.T) {
-		rm := &rule{prefix: "rm -f aw-test", err: errors.New("Error response from daemon: No such container: aw-test")}
+		rm := &rule{prefix: "rm -f -v aw-test", err: errors.New("Error response from daemon: No such container: aw-test")}
 		f := &fakeDocker{rules: append(startRules(), rm)}
 		_, opts := testOpts(t, f)
 		c, err := New(context.Background(), testConfig(), opts...)
@@ -378,13 +400,40 @@ func TestCloseReleasesAndRetries(t *testing.T) {
 			t.Fatalf("Close: %v", err)
 		}
 	})
+	t.Run("docker exits with its no-such-container message", func(t *testing.T) {
+		// The shape docker's CLI gives: a non-zero exit, the message on
+		// standard error.
+		rm := &rule{prefix: "rm -f -v aw-test", err: exitStatus(1), stderr: "Error response from daemon: No such container: aw-test\n"}
+		f := &fakeDocker{rules: append(startRules(), rm)}
+		_, opts := testOpts(t, f)
+		c, err := New(context.Background(), testConfig(), opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Close(context.Background()); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	})
+	t.Run("a non-zero exit that is not that message is an error", func(t *testing.T) {
+		rm := &rule{prefix: "rm -f -v aw-test", err: exitStatus(1), stderr: "Error: device busy\n"}
+		f := &fakeDocker{rules: append(startRules(), rm)}
+		_, opts := testOpts(t, f)
+		c, err := New(context.Background(), testConfig(), opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Close(context.Background()); err == nil || !strings.Contains(err.Error(), "device busy") {
+			t.Fatalf("Close = %v, want the stderr named", err)
+		}
+	})
 }
 
 func TestRunKillsOnCancel(t *testing.T) {
 	started := make(chan struct{}, 1)
+	removeCtx := make(chan error, 1)
 	f := &fakeDocker{rules: []*rule{
 		{prefix: "run --rm", block: true, started: started},
-		{prefix: "kill agentworkspace-run-"},
+		{prefix: "rm -f -v agentworkspace-run-", ctxErr: removeCtx},
 	}}
 	_, opts := testOpts(t, f)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -417,8 +466,13 @@ func TestRunKillsOnCancel(t *testing.T) {
 		t.Fatalf("run calls %q", runs)
 	}
 	name := strings.Fields(strings.TrimPrefix(runs[0], "run --rm -i --init --name "))[0]
-	if kills := f.callsWith("kill " + name); len(kills) != 1 {
-		t.Fatalf("kill calls %q, want one for %s", kills, name)
+	if removes := f.callsWith("rm -f -v " + name); len(removes) != 1 {
+		t.Fatalf("rm calls %q, want one for %s", removes, name)
+	}
+	// The removal runs after the run's context ended, so it must have its
+	// own context, which is still live.
+	if err := <-removeCtx; err != nil {
+		t.Fatalf("the removal's context was already over: %v", err)
 	}
 }
 
@@ -433,8 +487,8 @@ func TestRunReturnsOutputAndExit(t *testing.T) {
 	if len(runs) != 1 || strings.Contains(runs[0], "aw-test") || !strings.Contains(runs[0], "--name agentworkspace-run-") {
 		t.Fatalf("run calls %q: the config's name must give way to a run's own", runs)
 	}
-	if kills := f.callsWith("kill"); len(kills) != 0 {
-		t.Fatalf("kill without a cancel: %q", kills)
+	if removes := f.callsWith("rm"); len(removes) != 0 {
+		t.Fatalf("removal without a cancel: %q", removes)
 	}
 }
 

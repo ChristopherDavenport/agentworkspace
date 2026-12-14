@@ -7,7 +7,11 @@ package checkout
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -78,4 +82,113 @@ func (m *DockerMaker) Status(ctx context.Context, id string) (agentworkspace.Pla
 		rows[i].Path = relTo(mf.Location, dirs[i])
 	}
 	return agentworkspace.PlaceStatus{Repos: rows}, nil
+}
+
+// Abandon ends the place id without landing anything, and keeps the work. It
+// packs the place first, as Return does, so the agent's commits and uncommitted
+// work are saved where they can be; a pack that fails is noted and Abandon goes
+// on. Then, per repository, a clean one (nothing to keep) is unpinned and its
+// clone removed. A repository with a saved bundle keeps the bundle and its pins,
+// and loses its clone unless its commit failed. A repository with no bundle, or
+// whose commit failed, keeps its clone and its pins. The container is closed and
+// the overlays removed; the state directory is removed when nothing is kept,
+// and otherwise stays with its manifest, marked Abandoned. Every repository is
+// reported with the error "abandoned", since nothing landed.
+func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Returned, error) {
+	lp, mf, err := m.place(ctx, id)
+	if err != nil {
+		return agentworkspace.Returned{}, err
+	}
+	if !mf.Made {
+		return agentworkspace.Returned{}, fmt.Errorf("checkout: place %s is not made: its Make did not finish, so Sweep unmakes it", id)
+	}
+	dir, err := m.placeDir(id)
+	if err != nil {
+		return agentworkspace.Returned{}, err
+	}
+	var out agentworkspace.Returned
+	if slices.ContainsFunc(mf.Repos, func(mr ManifestRepo) bool { return !bundled(mr) }) {
+		notes, perr := m.pack(ctx, lp, dir, &mf)
+		out.Notes = append(out.Notes, notes...)
+		if perr != nil {
+			out.Notes = append(out.Notes, fmt.Sprintf("checkout: abandon %s: the place's work could not be packed, so only what was already saved is kept: %v", id, perr))
+		}
+	}
+	if mf.OutsideUpper != "" {
+		dl, derr := Discards(ctx, mf.OutsideUpper, mf.Location, discardsMax)
+		if derr != nil {
+			out.Notes = append(out.Notes, fmt.Sprintf("checkout: the files changed outside the repositories could not all be listed: %v", derr))
+		}
+		out.Discards = dl
+	}
+
+	// What each repository keeps is decided before anything is removed. A
+	// repository that is clean has nothing to keep; its bundle, if it has one,
+	// goes with its clone, as Return does for a landed repository.
+	clean := make([]bool, len(mf.Repos))
+	keepClone := make([]bool, len(mf.Repos))
+	kept := false
+	out.Repos = make([]agentworkspace.ReturnedRepo, len(mf.Repos))
+	for i, mr := range mf.Repos {
+		clean[i] = isClean(mr)
+		rr := agentworkspace.ReturnedRepo{Path: relTo(mf.Location, mr.Path), Head: mr.StartHead, Err: "abandoned"}
+		if !clean[i] {
+			keepClone[i] = mr.Bundle == "" || strings.HasPrefix(mr.Committed, "failed")
+			if mr.Bundle != "" {
+				rr.Bundle = mr.Bundle
+				kept = true
+			}
+			if keepClone[i] {
+				rr.Clone = mr.Clone
+				kept = true
+			}
+		}
+		out.Repos[i] = rr
+	}
+
+	// The container goes first, then the overlays, then each repository's files
+	// and pins, the scratch directory and the state directory, as Return ends a
+	// place. An error keeps the place held, as Return does.
+	cctx := context.WithoutCancel(ctx)
+	if err := lp.c.Close(cctx); err != nil {
+		return out, fmt.Errorf("checkout: abandon %s: end the container: %w", id, err)
+	}
+	var errs []error
+	if err := RemoveOverlays(cctx, m.o.Docker, id, mf.ContainerName, mf.ImageID, filepath.Join(dir, overlaysDir)); err != nil {
+		errs = append(errs, err)
+	}
+	for i, mr := range mf.Repos {
+		switch {
+		case clean[i]:
+			if err := Unpin(cctx, m.o.Git, mr.Path, id); err != nil {
+				errs = append(errs, err)
+			}
+			errs = append(errs, removeTree(mr.Clone))
+			if mr.Bundle != "" {
+				errs = append(errs, removeTree(mr.Bundle))
+			}
+		case !keepClone[i]:
+			errs = append(errs, removeTree(mr.Clone))
+		}
+	}
+	errs = append(errs, removeTree(filepath.Join(dir, scratchDir)))
+	// The bundles directory goes only when every bundle in it was removed.
+	os.Remove(filepath.Join(dir, bundlesDir))
+	if kept {
+		if err := UpdateManifest(dir, func(d *Manifest) { d.Abandoned = true }); err != nil {
+			errs = append(errs, err)
+		}
+	} else {
+		errs = append(errs, removeTree(dir))
+	}
+	if err := errors.Join(errs...); err != nil {
+		return out, fmt.Errorf("checkout: abandon %s: %w", id, err)
+	}
+	m.mu.Lock()
+	delete(m.live, id)
+	m.mu.Unlock()
+	if err := lp.lock.Unlock(); err != nil {
+		return out, fmt.Errorf("checkout: abandon %s: %w", id, err)
+	}
+	return out, nil
 }

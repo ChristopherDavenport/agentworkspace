@@ -63,6 +63,10 @@ type Manifest struct {
 	// Tmpfs are the writable memory mounts the place was given, so a recovery
 	// run can rebuild them.
 	Tmpfs []Tmpfs `json:"tmpfs,omitempty"`
+	// Abandoned is whether Abandon ended the place without landing its work.
+	// An abandoned place keeps its state directory only when a repository's
+	// bundle or clone is kept in it.
+	Abandoned bool `json:"abandoned,omitempty"`
 	// Version is the format version, which is 1.
 	Version int `json:"version"`
 }

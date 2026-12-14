@@ -3,6 +3,7 @@ package checkout
 import (
 	"context"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -97,5 +98,101 @@ func TestDockerStatusReadsEachRepository(t *testing.T) {
 	}
 	if !strings.Contains(call, " "+a.Path+" 1 "+a.StartHead) || !strings.Contains(call, " "+b.Path+" 1 "+b.StartHead) {
 		t.Errorf("the status script's arguments do not carry each repository's start: %s", call)
+	}
+}
+
+// TestAbandonKeepsABundleAndPinsAndRemovesACleanRepo packs a place in which a
+// has moved and b has not, then abandons it. a keeps its bundle and its pins
+// and loses its clone, since its commit did not fail. b has nothing to keep, so
+// its clone and its pins go. The container is closed, the place is no longer
+// held, and the state directory stays with a manifest marked abandoned.
+func TestAbandonKeepsABundleAndPinsAndRemovesACleanRepo(t *testing.T) {
+	f, pd, dir, _, mf := packFixture(t)
+	a, b := mf.Repos[0], mf.Repos[1]
+	id := filepath.Base(dir)
+	answerScripts(t, pd, a, b, "BUNDLE OF A", nil, b.StartHead)
+
+	out, err := f.m.Abandon(context.Background(), id)
+	if err != nil {
+		t.Fatalf("Abandon: %v", err)
+	}
+	if len(out.Repos) != 2 {
+		t.Fatalf("Abandon repos = %+v, want two", out.Repos)
+	}
+	bundle := filepath.Join(dir, bundlesDir, filepath.Base(a.Clone)+".bundle")
+	ra, rb := out.Repos[0], out.Repos[1]
+	if ra.Path != "a" || ra.Bundle != bundle || ra.Clone != "" || ra.Err != "abandoned" || ra.Retryable {
+		t.Errorf("a = %+v, want its bundle kept, no clone kept, abandoned and not retryable", ra)
+	}
+	if rb.Path != "b" || rb.Bundle != "" || rb.Clone != "" || rb.Err != "abandoned" {
+		t.Errorf("b = %+v, want nothing kept and abandoned", rb)
+	}
+	if data, err := os.ReadFile(bundle); err != nil || string(data) != "BUNDLE OF A" {
+		t.Errorf("a's bundle file = %q, %v; want the bytes the script wrote", data, err)
+	}
+	for _, c := range []string{a.Clone, b.Clone} {
+		if _, err := os.Stat(c); !os.IsNotExist(err) {
+			t.Errorf("the clone %s is kept: %v", c, err)
+		}
+	}
+	if pins := gitRun(t, f.g, a.Path, "for-each-ref", "refs/workspace-pin/"+id+"/"); pins == "" {
+		t.Errorf("a's pins are gone; the kept bundle needs them")
+	}
+	if pins := gitRun(t, f.g, b.Path, "for-each-ref", "refs/workspace-pin/"+id+"/"); pins != "" {
+		t.Errorf("b's pins are left: %s", pins)
+	}
+	if n := len(f.docker.find("rm -f -v")); n != 1 {
+		t.Errorf("container closes = %d, want one", n)
+	}
+	if f.m.live[id] != nil {
+		t.Error("the abandoned place is still held")
+	}
+	got, err := ReadManifest(dir)
+	if err != nil {
+		t.Fatalf("the kept state directory has no readable manifest: %v", err)
+	}
+	if !got.Abandoned {
+		t.Error("the kept manifest is not marked abandoned")
+	}
+}
+
+// TestAbandonGoesOnPastAFailedPack has the kill fail, so the place cannot be
+// packed. Abandon notes that, still ends the place, and keeps both clones and
+// their pins, since nothing was saved or committed.
+func TestAbandonGoesOnPastAFailedPack(t *testing.T) {
+	f, pd, dir, _, mf := packFixture(t)
+	a, b := mf.Repos[0], mf.Repos[1]
+	id := filepath.Base(dir)
+	pd.answer = func(joined string, _ io.Reader) (int, string, bool) {
+		if isKill(joined) {
+			return killIncomplete, "checkout: processes remain after 20 passes: 77\n", true
+		}
+		return 0, "", false
+	}
+
+	out, err := f.m.Abandon(context.Background(), id)
+	if err != nil {
+		t.Fatalf("Abandon: %v", err)
+	}
+	if !strings.Contains(strings.Join(out.Notes, "\n"), "could not be packed") {
+		t.Errorf("notes = %q, want the failed pack noted", out.Notes)
+	}
+	for i, r := range []ManifestRepo{a, b} {
+		rr := out.Repos[i]
+		if rr.Clone != r.Clone || rr.Bundle != "" || rr.Err != "abandoned" {
+			t.Errorf("%s = %+v, want its clone kept and abandoned", r.Path, rr)
+		}
+		if _, err := os.Stat(r.Clone); err != nil {
+			t.Errorf("the clone of %s is gone: %v", r.Path, err)
+		}
+		if pins := gitRun(t, f.g, r.Path, "for-each-ref", "refs/workspace-pin/"+id+"/"); pins == "" {
+			t.Errorf("the pins of %s are gone while its clone is kept", r.Path)
+		}
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Errorf("the state directory is gone while clones are kept: %v", err)
+	}
+	if got, err := ReadManifest(dir); err != nil || !got.Abandoned {
+		t.Errorf("manifest abandoned = %v, %v; want it marked", got.Abandoned, err)
 	}
 }

@@ -322,7 +322,7 @@ func TestPlaceWithAllow(t *testing.T) {
 	if !reflect.DeepEqual(p.Network, wantNet) {
 		t.Fatalf("Network = %+v, want %+v", p.Network, wantNet)
 	}
-	wantNotes := []workspace.Note{{Source: workspace.SourceMade, Text: "only public addresses on ports 80 and 443 are reachable, through the egress proxy"}}
+	wantNotes := []workspace.Note{{Source: workspace.SourceMade, Text: "only public addresses are reachable, through the egress proxy, on ports 80 and 443 unless a host names its port"}}
 	if !reflect.DeepEqual(p.Notes, wantNotes) {
 		t.Fatalf("Notes = %+v, want %+v", p.Notes, wantNotes)
 	}
@@ -330,6 +330,21 @@ func TestPlaceWithAllow(t *testing.T) {
 	c.Network.Hosts[0] = "changed.example"
 	if p.Network.Hosts[0] != "example.com" {
 		t.Fatal("the statement shares its hosts with the configuration")
+	}
+	// A host that names its port is listed as given, and the note is the same:
+	// the port it names is the one it opens, beside 80 and 443 for the rest.
+	ported := allowed()
+	ported.Network.Hosts = []string{"example.com:8443", "*.example.org"}
+	pp := ported.Place()
+	if err := pp.Validate(); err != nil {
+		t.Fatalf("Place().Validate() with a ported host = %v", err)
+	}
+	wantPorted := &workspace.Network{Source: workspace.SourceMade, Mode: workspace.NetworkAllow, Hosts: []string{"example.com:8443", "*.example.org"}}
+	if !reflect.DeepEqual(pp.Network, wantPorted) {
+		t.Fatalf("ported Network = %+v, want %+v", pp.Network, wantPorted)
+	}
+	if !reflect.DeepEqual(pp.Notes, wantNotes) {
+		t.Fatalf("ported Notes = %+v, want %+v", pp.Notes, wantNotes)
 	}
 	if n := typical().Place(); n.Notes != nil {
 		t.Fatalf("a none network's Notes = %+v, want none", n.Notes)

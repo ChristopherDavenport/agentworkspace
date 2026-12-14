@@ -503,7 +503,7 @@ func (c Config) Place() workspace.Place {
 	var notes []workspace.Note
 	if c.Network.Mode == NetworkAllow {
 		network = workspace.Network{Source: workspace.SourceMade, Mode: workspace.NetworkAllow, Hosts: slices.Clone(c.Network.Hosts)}
-		notes = []workspace.Note{{Source: workspace.SourceMade, Text: "only public addresses on ports 80 and 443 are reachable, through the egress proxy"}}
+		notes = []workspace.Note{{Source: workspace.SourceMade, Text: "only public addresses are reachable, through the egress proxy, on ports 80 and 443 unless a host names its port"}}
 	}
 	files := workspace.Files{Source: workspace.SourceMade}
 	for _, m := range c.Mounts {

@@ -422,10 +422,18 @@ func newContainer(ctx context.Context, cfg Config, opts []Option, allowFetch boo
 			return nil, err
 		}
 	}
-	if err := c.start(ctx, owner); err != nil {
+	if gone, err := c.start(ctx, owner); err != nil {
 		serr := c.egress.stop()
+		// A fetch's lock file goes with its failed start when its container
+		// and egress were removed; otherwise it stays for Sweep.
+		var lerr error
+		if gone && serr == nil && strings.HasPrefix(cfg.Name, fetchPrefix) {
+			if lerr = os.Remove(lf); errors.Is(lerr, fs.ErrNotExist) {
+				lerr = nil
+			}
+		}
 		c.release()
-		return nil, errors.Join(err, serr)
+		return nil, errors.Join(err, serr, lerr)
 	}
 	return c, nil
 }
@@ -451,12 +459,14 @@ func checkName(ctx context.Context, d Docker, name, owner string) error {
 
 // start makes the container, which checkName has found the name free for, and
 // waits until it runs. The container carries the owner label beside the
-// configuration's labels.
-func (c *Container) start(ctx context.Context, owner string) error {
+// configuration's labels. When it fails, start removes what the failed run left
+// under the name, and gone reports whether that removal succeeded (true when
+// nothing was left): a caller removes the name's lock file only then.
+func (c *Container) start(ctx context.Context, owner string) (gone bool, err error) {
 	name := c.cfg.Name
 	labels, err := withOwner(c.cfg.Labels, owner)
 	if err != nil {
-		return err
+		return true, err
 	}
 	run := c.cfg
 	run.Labels = labels
@@ -467,19 +477,17 @@ func (c *Container) start(ctx context.Context, owner string) error {
 		runArgs, err = run.RunArgs()
 	}
 	if err != nil {
-		return err
+		return true, err
 	}
 	out, err := dockerOutput(ctx, c.docker, runArgs, nil)
 	if err != nil {
 		// The failed run may have left a container under the name. Only one
 		// this owner made is removed, and by its id.
-		_ = removeOwnNamed(c.docker, name, owner)
-		return err
+		return removeOwnNamed(c.docker, name, owner) == nil, err
 	}
 	c.id = strings.TrimSpace(string(out))
 	if err := waitRunning(ctx, c.docker, name); err != nil {
-		_ = removeNamed(c.docker, name)
-		return err
+		return removeNamed(c.docker, name) == nil, err
 	}
 	// The image the container runs, by its content id: a tag can move on
 	// after the container was made from it.
@@ -488,10 +496,9 @@ func (c *Container) start(ctx context.Context, owner string) error {
 		c.image, err = contentID(img)
 	}
 	if err != nil {
-		_ = removeNamed(c.docker, name)
-		return fmt.Errorf("container: the image of %q: %w", name, err)
+		return removeNamed(c.docker, name) == nil, fmt.Errorf("container: the image of %q: %w", name, err)
 	}
-	return nil
+	return true, nil
 }
 
 // Descriptor says what the session records of the container: kind
@@ -918,7 +925,8 @@ func held(dir, name string) (bool, error) {
 // make, and one another owner made. It takes the name's lock without waiting:
 // when another open file holds it, Remove removes nothing and returns
 // ErrLocked. A name whose container is gone still has its egress removed, if
-// a crashed New or Run left some.
+// a crashed New or Run left some. A one-shot run's or fetch's lock file goes
+// too, once its container and egress are gone; a named box's stays.
 func Remove(ctx context.Context, name string, opts ...Option) error {
 	// The name is checked before anything is looked up or locked: a name docker
 	// would not take is no container's, and its lock file would be a path.
@@ -957,7 +965,17 @@ func Remove(ctx context.Context, name string, opts ...Option) error {
 		}
 	}
 	// The egress goes under the same lock, after the container.
-	return stopEgressOf(ctx, o.docker, name, owner, dir)
+	if err := stopEgressOf(ctx, o.docker, name, owner, dir); err != nil {
+		return err
+	}
+	// A one-shot's lock file goes with its container and egress, under the
+	// lock, as Sweep removes it; a named box's stays.
+	if oneShotName(name) {
+		if err := os.Remove(lockPath(dir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("container: removing the lock of %q: %w", name, err)
+		}
+	}
+	return nil
 }
 
 // Sweep ends and removes the containers this package made that carry every

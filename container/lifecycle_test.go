@@ -539,6 +539,64 @@ func TestNewRemovesAFailedStart(t *testing.T) {
 	}
 }
 
+// TestNewFailedStartLockFile: a fetch's lock file goes with its failed start
+// when the cleanup removed the container, and stays for Sweep when the removal
+// failed. A named box's lock file stays either way.
+func TestNewFailedStartLockFile(t *testing.T) {
+	fastPolls(t)
+	tests := []struct {
+		name     string
+		rmErr    bool // docker rm of the failed run's container fails
+		wantFile bool // the lock file is still there after the failed start
+	}{
+		{name: fetchPrefix + "ab", rmErr: false, wantFile: false},
+		{name: fetchPrefix + "cd", rmErr: true, wantFile: true},
+		{name: "aw-test", rmErr: false, wantFile: true},
+	}
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("%s rm fails=%v", tt.name, tt.rmErr), func(t *testing.T) {
+			f := &fakeDocker{}
+			dir, opts := testOpts(t, f)
+			owner, err := ownerOf(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The first look at the name is New's, which finds nothing; the
+			// second is the cleanup's, which sees the container the failed run
+			// left, of this owner.
+			f.rules = []*rule{
+				endpointRule(unixEndpoint),
+				{prefix: "ps -a --no-trunc --filter name=", replies: []reply{{}, {out: tt.name + "\tid9\trunning\t1\t" + owner + "\n"}}},
+				{prefix: "run -d", err: exitStatus(125), stderr: "docker: Error response from daemon: failed to start\n"},
+			}
+			if tt.rmErr {
+				f.rules = append(f.rules, &rule{prefix: "rm -f -v id9", err: exitStatus(1), stderr: "device busy\n"})
+			}
+			_, err = newContainer(context.Background(), testConfigNamed(tt.name), opts, true)
+			if err == nil {
+				t.Fatal("New succeeded with a failed start")
+			}
+			_, serr := os.Stat(lockPath(dir, tt.name))
+			switch {
+			case tt.wantFile && serr != nil:
+				t.Fatalf("the lock file of %s is gone after a failed start that kept its container: %v", tt.name, serr)
+			case !tt.wantFile && !errors.Is(serr, fs.ErrNotExist):
+				t.Fatalf("the lock file of %s is still there after a failed start that removed its container: %v", tt.name, serr)
+			}
+			if !lockFree(t, dir, tt.name) {
+				t.Fatal("a failed New kept the lock")
+			}
+		})
+	}
+}
+
+// testConfigNamed is testConfig with the name given.
+func testConfigNamed(name string) Config {
+	c := testConfig()
+	c.Name = name
+	return c
+}
+
 func TestDockerOutputKeepsTheLastLines(t *testing.T) {
 	var eight string
 	for i := 1; i <= 8; i++ {
@@ -1202,6 +1260,52 @@ func TestRemove(t *testing.T) {
 			}
 			if got := f.callsWith("rm"); !slices.Equal(got, tt.wantRm) {
 				t.Fatalf("rm calls %q, want %q", got, tt.wantRm)
+			}
+		})
+	}
+}
+
+// TestRemoveLockFiles: Remove takes a one-shot run's or fetch's lock file away
+// with its container and egress, under the lock, and leaves a named box's.
+func TestRemoveLockFiles(t *testing.T) {
+	tests := []struct {
+		name     string
+		ours     bool // docker lists a container of this owner under the name
+		wantFile bool // the lock file is still there after Remove
+	}{
+		{name: fetchPrefix + "ab", ours: false, wantFile: false}, // a crashed fetch: no container left
+		{name: fetchPrefix + "cd", ours: true, wantFile: false},
+		{name: runPrefix + "ef", ours: true, wantFile: false},
+		{name: "aw-box", ours: false, wantFile: true}, // a named box with no container
+		{name: "aw-boxed", ours: true, wantFile: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &fakeDocker{}
+			dir, opts := testOpts(t, f)
+			owner, err := ownerOf(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var row string
+			if tt.ours {
+				row = tt.name + "\tid1\trunning\t1\t" + owner + "\n"
+			}
+			f.rules = []*rule{{prefix: "ps -a --no-trunc --filter name=^" + tt.name + "$", outs: []string{row}}}
+			lf, err := tryLock(lockPath(dir, tt.name), true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			unlock(lf)
+			if err := Remove(context.Background(), tt.name, opts...); err != nil {
+				t.Fatalf("Remove: %v", err)
+			}
+			_, serr := os.Stat(lockPath(dir, tt.name))
+			switch {
+			case tt.wantFile && serr != nil:
+				t.Fatalf("the lock file of %s is gone after Remove: %v", tt.name, serr)
+			case !tt.wantFile && !errors.Is(serr, fs.ErrNotExist):
+				t.Fatalf("the lock file of %s is still there after Remove: %v", tt.name, serr)
 			}
 		})
 	}

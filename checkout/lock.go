@@ -13,6 +13,9 @@ import (
 // ErrLocked is what LockDir returns when another holder has the lock.
 var ErrLocked = errors.New("checkout: the state directory is locked")
 
+// lockName is the name of the lock file LockDir takes in the state directory.
+const lockName = "lock"
+
 // Lock is an exclusive lock on a state directory, held until Unlock. Build it
 // with LockDir.
 type Lock struct {

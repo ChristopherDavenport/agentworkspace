@@ -205,6 +205,13 @@ func (m *DockerMaker) sweepPlace(ctx context.Context, id string) (string, error)
 	}
 	mf, err := ReadManifest(dir)
 	if err != nil {
+		// A place whose Make stopped before it wrote the manifest made nothing yet:
+		// its directory holds the lock alone, and that goes.
+		if errors.Is(err, os.ErrNotExist) {
+			if empty, serr := holdsOnlyLock(dir); serr == nil && empty {
+				return removeEmptyPlace(dir, lock)
+			}
+		}
 		return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: the manifest cannot be read, so nothing is touched: %w", id, err))
 	}
 	switch {
@@ -223,6 +230,36 @@ func (m *DockerMaker) sweepPlace(ctx context.Context, id string) (string, error)
 		return sweepFailed, fmt.Errorf("checkout: sweep %s: %w", id, err)
 	}
 	return m.sweepContainer(ctx, id, dir)
+}
+
+// holdsOnlyLock is whether dir holds no file but its lock file.
+func holdsOnlyLock(dir string) (bool, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false, err
+	}
+	for _, e := range entries {
+		if e.Name() != lockName {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// removeEmptyPlace removes the state directory dir of a place whose Make never
+// wrote its manifest. The caller holds lock: the lock file goes, the lock is
+// given back, and then the directory, which the action unmade reports.
+func removeEmptyPlace(dir string, lock *Lock) (string, error) {
+	if err := os.Remove(filepath.Join(dir, lockName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep: remove the lock of %s: %w", dir, err))
+	}
+	if err := lock.Unlock(); err != nil {
+		return sweepFailed, err
+	}
+	if err := os.Remove(dir); err != nil {
+		return sweepFailed, fmt.Errorf("checkout: sweep: remove %s: %w", dir, err)
+	}
+	return sweepUnmade, nil
 }
 
 // sweepDone gives back a place's lock and returns action with err. A failed

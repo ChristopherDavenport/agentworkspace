@@ -14,7 +14,7 @@ import (
 // dir/lock, which is not waited for. It returns ErrLocked when another holder
 // has the lock. The lock is released by Unlock, or by the process's exit.
 func LockDir(dir string) (*Lock, error) {
-	file := filepath.Join(dir, "lock")
+	file := filepath.Join(dir, lockName)
 	f, err := os.OpenFile(file, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("checkout: lock %s: %w", file, err)

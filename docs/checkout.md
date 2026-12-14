@@ -38,13 +38,16 @@ type MakeRequest struct {
     Location   string            // absolute host path
     Mode       MakeMode          // "" means ModeClone; ModeRW is refused for now
     Image      string
-    Runtime    string            // "", "runsc", "kata", ...
-    Limits     Limits            // CPUs, MemoryBytes, Pids
+    Runtime    Runtime           // the place statement's Runtime type
+    Limits     MakeLimits        // {CPUs float64, MemoryBytes int64, PIDs int}; the root's
+                                 // Limits is the place statement's, with a Source
     Ecosystems []string          // names from the maker's config
     Labels     map[string]string
     From       []ResumeFrom      // resume earlier work
 }
-type ResumeFrom struct{ Path, Branch string } // Path relative to Location
+// Path relative to Location. Each is validated against the person's repo
+// (the branch exists there) before anything is made.
+type ResumeFrom struct{ Path, Branch string }
 
 type Made struct {
     ID         string
@@ -53,6 +56,7 @@ type Made struct {
     Repos      []Repo
     DeepDirs   int                  // directories past the walk depth, counted, not walked
     FetchHosts map[string][]string  // ecosystem -> hosts, from the maker's config only
+    Notes      []string             // overlays left out, files not copied, a resume branch gone
 }
 type Repo struct {
     Path       string // relative to Location; "" or "." for the Location itself
@@ -63,7 +67,21 @@ type Repo struct {
     ReadOnly   bool   // an ignored unclonable repo, bound read-only
 }
 
-type FetchRequest / FetchResult // mirror fetch.Job / fetch.Result without importing fetch
+// What the model may ask through box_fetch: never commands, hosts, env or host
+// paths. The maker builds the fetch.Job from its own ecosystem config
+// (Ecosystem.Dependencies(dir, add)). Dir must lie inside a cloned repo.
+type FetchRequest struct {
+    Ecosystem string
+    Dir       string   // relative to Location
+    Add       []string // packages to add, as the ecosystem names them
+}
+type FetchResult struct {
+    Ran    bool
+    Failed string   // why, when it did not land
+    Exit   int
+    Output string   // the last fetch.MaxOutput bytes
+    Files  []string // brought files, relative to Location; no staging path
+}
 
 type Returned struct {
     Repos         []ReturnedRepo
@@ -87,7 +105,12 @@ type DiscardList struct {
 type Discard struct{ Path string; Size int64; Kind string } // Kind: file, dir, link, deleted
 type ReviewItem struct{ Path, Reason string } // gitlink, bare-repo layout, hook manager config
 
-type PlaceStatus struct{ ... } // per repo: head, dirty count, ahead count
+type PlaceStatus struct{ Repos []RepoStatus }
+type RepoStatus struct {
+    Path, Head, Branch string
+    Dirty              int // changed or untracked paths
+    Ahead              int // commits past the start oid
+}
 
 type Swept struct{ ID, Action, Err string }
 
@@ -121,11 +144,15 @@ caller cannot widen them.
 
 - Each clonable repository is cloned on the host before the place starts
   (#283 `clone.go`), carrying the person's dirty and untracked files, and
+  small ignored files (`.env` included) under #283's limits and overlay cap
+  (`prepare.go:39-43`), and
   pinned in the person's repository (`refs/workspace-pin/<id>/...`) until its
   return lands.
 - When the Location is not itself one repository, the place gets an overlay of
   the Location (#283 `prepare.go:215-224`) with the clones mounted over it.
-  `Discards` lists that overlay's upper directory only.
+  `Discards` lists that overlay's upper directory only, without following
+  links.
+- `CheckOverlayHost` and `CheckOverlayPath` are kept.
 - The docker backend creates and removes its own overlay volumes (port of #283
   `overlay.go`). Every lower directory and the Location pass
   `container.CheckSource(path, lockDir)`. `Make` refuses a Location that
@@ -152,43 +179,62 @@ identity and `safe.directory` come from there), and sets:
    every process except PID 1, the recorded sleep and itself, then SIGKILL,
    rescanning until clean (zombies ignored), at most 20 passes. Then, per
    repository, with `-c core.hooksPath=/dev/null -c core.fsmonitor=false
-   -c commit.gpgsign=false`: if the tree differs from the start tree, leave new
-   nested repositories out of the index, and commit what is left with the
-   repository's identity or `agentworkspace`.
+   -c commit.gpgsign=false`: compare the main worktree with its start tree
+   and each added worktree with its own HEAD (assume-unchanged handled as
+   `TreeOf` does); where one differs, leave new nested repositories out of the
+   index and commit what is left with the repository's identity or
+   `agentworkspace`. A detached worktree's HEAD gets a temporary ref
+   (`refs/workspace-detached/<n>`) so step B bundles it.
    If the kill cannot finish (pids limit full, 20 passes), the container is
    removed and the pack reruns under `container.Run` with no network over the
    same volumes; worktrees under `/tmp` are reported lost.
-2. **Step B** (per repository whose refs moved, timed out): `git bundle create
-   - --stdin` with the refs and `^<start oid>` lines, streamed into a temporary
+2. **Step B** (per repository with a ref that moved, decided per ref as
+   `branchback.go:246-316` does; timed out): `git bundle create - --stdin`
+   with the moved refs and a `^<oid>` line for every start ref's target, streamed into a temporary
    file in the state directory, renamed when complete. `MaxBundle` (default
    2 GiB) cancels the exec. A failed pack keeps the volumes.
 3. **Host**: read the heads with `git bundle list-heads`; validate each name
    with `check-ref-format` and our charset, sanitising an odd name rather than
    refusing the work. Make a temporary bare repository whose
    `objects/info/alternates` names the person's object directory, `git bundle
-   unbundle` into it, `update-ref` the validated heads, then fetch from it into
-   the person's repository with `-c fetch.fsckObjects=true -c
+   unbundle` into it, `update-ref` the validated heads, and refuse the
+   repository there if a commit adds a gitlink at a path that had none at its
+   start (moving an existing submodule pointer is normal work). Then fetch
+   from it into the person's repository with `-c fetch.fsckObjects=true -c
    transfer.fsckObjects=true --no-tags --recurse-submodules=no
-   --no-write-fetch-head` into `workspace/<id>/<branch>`. A repository that
-   started from a `workspace/...` branch keeps that name, so the work
-   fast-forwards it. A detached head lands as `workspace/<id>/HEAD-<short>`. A
+   --no-write-fetch-head` into temporary refs, and land each with `update-ref
+   <name> <new> <expected old>`, fast-forward only (`branchback.go:414-486`),
+   as `workspace/<id>/<branch>`. A branch named in `From` keeps its name, so
+   the work fast-forwards it; any other `workspace/...` name is nested as
+   usual, so an agent cannot move another session's branch. A detached head lands as `workspace/<id>/HEAD-<short>`. A
    collision takes a `-N` suffix. A branch checked out in one of the person's
    worktrees is never updated.
-4. Gitlinks the agent committed are refused for that repository (terminal, its
-   bundle kept). Committed bare-repo layouts and hook manager configs
+4. A refused repository is terminal. Committed bare-repo layouts and hook manager configs
    (`.husky/`, `lefthook.yml`, `.pre-commit-config.yaml`) go to `Review`.
 5. Pins and overlays are removed only after every repository has landed or
-   ended terminally. `Return` returns the partial result beside an error and
+   ended terminally. A terminal repository with a bundle keeps the bundle and
+   its pins (gc would otherwise drop its prerequisites); one with no bundle
+   (its commit or pack failed) keeps its clone and overlays too. `Abandon`
+   keeps the same. `Return` returns the partial result beside an error and
    can be called again. `Abandon` ends a place whose repositories keep failing.
 
-`FetchBundle` (bringing a bundle into a place) uses the same quarantine path.
+`FetchBundle` (bringing a bundle a box host made into the person's
+repository, #283 `checkout.go:507-554`) uses the same quarantine path.
+
+`box_fetch` shows a diff of what it brought. The content at HEAD is read from
+the person's repository at the start commit, or through exec in the place,
+never with host git in the clone.
 
 ## Recovery
 
 - The manifest is written first, with fsync, under the state directory, and
-  updated before each pin, clone and volume. It records the container id, the
-  image content id, runtime, user, limits and every mount (object directories
-  included).
+  updated before each pin, clone and volume. It records the container name
+  before `New` and the id after, the image content id, runtime, user, limits,
+  every mount (object directories included), and per repository its start
+  refs, start tree, stash and pins, and whether `Make` finished.
+- An unfinished `Make` is unmade (pins, clones, volumes, container removed),
+  never packed. A container that exists but is stopped is removed and
+  treated as gone.
 - `checkout.Sweep` drives recovery: take the manifest lock, `container.Attach`
   the recorded id (takes the container lock), recover, `Close` (which also
   stops an egress sidecar). `container.Sweep` never handles checkout places.
@@ -212,5 +258,8 @@ identity and `safe.directory` come from there), and sets:
 
 Tests for P2-P3: a globally excluded file never reaches the place; a bundle
 whose tree holds `.git/config`, `.GIT`, `.git `, `git~1` or `.git.` is refused
-on both fetch paths; the agent's `git init` inside a repo does not refuse its
-return; resume from `workspace/...` fast-forwards.
+on both fetch paths; a new gitlink is refused and a moved submodule pointer
+lands; resume from a `From` branch fast-forwards and an agent-made
+`workspace/other/x` does not move `other`'s branch; landing refuses a branch
+that moved meanwhile. P4: the agent's `git init` inside a repo does not
+refuse its return; a detached worktree's commits come back.

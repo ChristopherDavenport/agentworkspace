@@ -607,6 +607,83 @@ func TestCloneDirName(t *testing.T) {
 	}
 }
 
+// TestAnAheadSubmoduleCloneHasTheStartTree asks whether a clone of a repository
+// whose submodule is checked out ahead of the commit the superproject records
+// has the tree its start state names. Equal trees mean the pack step sees no
+// change when the agent did nothing. The repository's own tree is logged, not
+// asserted: its submodule moved, so it may differ.
+func TestAnAheadSubmoduleCloneHasTheStartTree(t *testing.T) {
+	g := isolatedGit(t)
+	ctx := context.Background()
+	root := t.TempDir()
+	sub := filepath.Join(root, "lib")
+	newRepo(t, g, sub)
+	repo := filepath.Join(root, "app")
+	newRepo(t, g, repo)
+	gitRun(t, g, repo, "-c", "protocol.file.allow=always", "submodule", "add", sub, "lib")
+	gitRun(t, g, repo, "commit", "--quiet", "-m", "add lib")
+	// The submodule's checkout moves on; the superproject still records the old
+	// commit. The checkout is a clone of lib, so it has no identity of its own.
+	lib := filepath.Join(repo, "lib")
+	gitRun(t, g, lib, "config", "user.name", "Test")
+	gitRun(t, g, lib, "config", "user.email", "test@example.com")
+	commit(t, g, lib, "more.txt", "y")
+
+	cloneDir := filepath.Join(root, "clone")
+	rc, err := Clone(ctx, g, "p-ahead", repo, cloneDir, &ObjectSlots{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostAlternates(t, rc)
+	if got, err := TreeOf(ctx, g, cloneDir); err != nil || got != rc.StartTree {
+		t.Errorf("TreeOf(clone) = %q, %v; want the start tree %q", got, err, rc.StartTree)
+	}
+	got, err := TreeOf(ctx, g, repo)
+	t.Logf("TreeOf(repository) = %q, %v; the start tree is %q; equal: %t", got, err, rc.StartTree, got == rc.StartTree)
+	if err := Unpin(ctx, g, repo, "p-ahead"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAnLFSRepositoryCloneHasTheStartTree asks whether an unchanged clone of a
+// repository with an LFS-tracked file has the tree its start state names. The
+// filter is set in the repository alone, as git lfs install --local sets it, so
+// the clone has none. It is skipped unless git lfs is installed.
+func TestAnLFSRepositoryCloneHasTheStartTree(t *testing.T) {
+	g := isolatedGit(t)
+	ctx := context.Background()
+	if _, err := g.Run(ctx, t.TempDir(), "lfs", "version"); err != nil {
+		t.Skipf("git lfs is not installed: %v", err)
+	}
+	root := t.TempDir()
+	repo := filepath.Join(root, "app")
+	newRepo(t, g, repo)
+	for _, kv := range [][2]string{
+		{"filter.lfs.clean", "git-lfs clean -- %f"},
+		{"filter.lfs.smudge", "git-lfs smudge -- %f"},
+		{"filter.lfs.process", "git-lfs filter-process"},
+		{"filter.lfs.required", "true"},
+	} {
+		gitRun(t, g, repo, "config", kv[0], kv[1])
+	}
+	writeFile(t, filepath.Join(repo, ".gitattributes"), "*.bin filter=lfs diff=lfs merge=lfs -text\n")
+	writeFile(t, filepath.Join(repo, "data.bin"), "large content\n")
+	gitRun(t, g, repo, "add", "--", ".gitattributes", "data.bin")
+	gitRun(t, g, repo, "commit", "--quiet", "-m", "add data")
+
+	rc, err := Clone(ctx, g, "p-lfs", repo, filepath.Join(root, "clone"), &ObjectSlots{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostAlternates(t, rc)
+	if got, err := TreeOf(ctx, g, filepath.Join(root, "clone")); err != nil || got != rc.StartTree {
+		t.Errorf("TreeOf(clone) = %q, %v; want the start tree %q", got, err, rc.StartTree)
+	}
+	if err := Unpin(ctx, g, repo, "p-lfs"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestResolveFrom checks the branch a place resumes from: an existing branch
 // gives its tip, and a branch the repository lacks, an empty name, one with a
 // leading dash, and names git does not take are all refused.

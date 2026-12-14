@@ -2,6 +2,7 @@ package checkout
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"os"
 	"path/filepath"
@@ -207,6 +208,31 @@ func TestLandRefusesANewGitlink(t *testing.T) {
 	}
 }
 
+// TestLandSkipsAStartRefThatIsNotACommit is a start ref that names an annotated
+// tag of a blob. The work adds a submodule pointer, so the landing reads the
+// start's trees. The blob tag is left out of those reads, and the refusal of
+// the new gitlink stays terminal and names its path.
+func TestLandSkipsAStartRefThatIsNotACommit(t *testing.T) {
+	g := testGit(t)
+	person, work, start := landSetup(t, g)
+	blob := gitInput(t, g, person, "data\n", "hash-object", "-w", "--stdin")
+	gitRun(t, g, person, "tag", "-a", "-m", "a blob", "blobtag", blob)
+	tag := gitRun(t, g, person, "rev-parse", "refs/tags/blobtag")
+	gitRun(t, g, work, "update-index", "--add", "--cacheinfo", "160000,"+start+",sub")
+	gitRun(t, g, work, "commit", "--quiet", "-m", "submodule")
+	bundle := landBundle(t, g, work, "main", "^"+start)
+	req := landRequest(t, person, bundle, start)
+	req.StartRefs["refs/tags/blobtag"] = tag
+
+	got, err := Land(context.Background(), g, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got.Repo.Err, `"sub"`) || got.Repo.Retryable {
+		t.Fatalf("Err = %q, Retryable = %t; want a terminal refusal naming sub", got.Repo.Err, got.Repo.Retryable)
+	}
+}
+
 // TestLandAcceptsAMovedGitlink is a commit that moves the pointer of a submodule
 // the start already had. It lands.
 func TestLandAcceptsAMovedGitlink(t *testing.T) {
@@ -381,6 +407,45 @@ func TestLandNamesASanitisedBranch(t *testing.T) {
 	}
 }
 
+// TestLandKeepsTwoNamesThatSanitiseAlike is two branches, x-y and x@y, whose
+// names the landing charset makes the same. Neither refuses the repository: the
+// later one takes a -2 suffix with a note, and each lands at its own head.
+func TestLandKeepsTwoNamesThatSanitiseAlike(t *testing.T) {
+	g := testGit(t)
+	person, work, start := landSetup(t, g)
+	gitRun(t, g, work, "checkout", "--quiet", "-b", "x-y", start)
+	commit(t, g, work, "a.txt", "a")
+	xy := gitRun(t, g, work, "rev-parse", "HEAD")
+	gitRun(t, g, work, "checkout", "--quiet", "-b", "x@y", start)
+	commit(t, g, work, "b.txt", "b")
+	xaty := gitRun(t, g, work, "rev-parse", "HEAD")
+	bundle := landBundle(t, g, work, "refs/heads/x-y", "refs/heads/x@y", "^"+start)
+
+	got, err := Land(context.Background(), g, landRequest(t, person, bundle, start))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repo.Err != "" {
+		t.Fatalf("Err = %q, want both to land", got.Repo.Err)
+	}
+	if len(got.Refs) != 2 {
+		t.Fatalf("Refs = %+v, want two landed heads", got.Refs)
+	}
+	heads := map[string]string{}
+	for _, r := range got.Refs {
+		heads[r.Name] = r.New
+		if at := gitRun(t, g, person, "rev-parse", "refs/heads/"+r.Branch); at != r.New {
+			t.Errorf("%s landed as %s holding %s, want %s", r.Name, r.Branch, at, r.New)
+		}
+	}
+	if heads["refs/heads/x-y"] != xy || heads["refs/heads/x@y"] != xaty {
+		t.Errorf("heads = %q, want x-y at %s and x@y at %s", heads, xy, xaty)
+	}
+	if !slices.ContainsFunc(got.Notes, func(n string) bool { return strings.Contains(n, "-2") }) {
+		t.Errorf("Notes = %q, want a line naming the -2 suffix", got.Notes)
+	}
+}
+
 // TestLandLandsADetachedHead is a detached head, held as a workspace-detached
 // ref in the bundle. It lands as workspace/<id>/HEAD-<7 of its oid>.
 func TestLandLandsADetachedHead(t *testing.T) {
@@ -409,7 +474,7 @@ func TestLandLandsADetachedHead(t *testing.T) {
 // TestLandReviewsAHookManagersConfig is a commit that adds a hook manager's
 // config. The repository still lands, and the review names the path.
 func TestLandReviewsAHookManagersConfig(t *testing.T) {
-	for _, p := range []string{".husky/pre-commit", "lefthook.yml", "tools/lefthook.yaml", ".pre-commit-config.yaml"} {
+	for _, p := range []string{".husky/pre-commit", "packages/app/.husky/pre-commit", "lefthook.yml", "tools/lefthook.yaml", ".pre-commit-config.yaml"} {
 		t.Run(p, func(t *testing.T) {
 			g := testGit(t)
 			person, work, start := landSetup(t, g)
@@ -491,6 +556,51 @@ func TestFetchBundleLandsABranch(t *testing.T) {
 	}
 }
 
+// TestFetchBundleRefusesABranchCheckedOutInAWorktree is a pull into a branch that
+// a linked worktree has checked out. Without force the branch does not move;
+// with force it does.
+func TestFetchBundleRefusesABranchCheckedOutInAWorktree(t *testing.T) {
+	g := testGit(t)
+	person, work, start := landSetup(t, g)
+	gitRun(t, g, person, "branch", "feature", start)
+	gitRun(t, g, person, "worktree", "add", "--quiet", filepath.Join(t.TempDir(), "wt"), "feature")
+	commit(t, g, work, "b.txt", "b")
+	head := gitRun(t, g, work, "rev-parse", "HEAD")
+	bundle := landBundle(t, g, work, "main", "^"+start)
+
+	if _, err := FetchBundle(context.Background(), g, person, bundle, "feature", false); err == nil {
+		t.Fatal("FetchBundle moved a branch checked out in a worktree without force")
+	}
+	if at := gitRun(t, g, person, "rev-parse", "refs/heads/feature"); at != start {
+		t.Errorf("feature holds %s, want the start %s", at, start)
+	}
+	if _, err := FetchBundle(context.Background(), g, person, bundle, "feature", true); err != nil {
+		t.Fatal(err)
+	}
+	if at := gitRun(t, g, person, "rev-parse", "refs/heads/feature"); at != head {
+		t.Errorf("feature holds %s after force, want %s", at, head)
+	}
+}
+
+// TestFetchBundleKeepsAnotherPullsTemporaryRefs is a pull that starts while
+// another pull's temporary ref sits under refs/workspace-pull/. The pull leaves
+// that ref alone, and leaves none of its own behind.
+func TestFetchBundleKeepsAnotherPullsTemporaryRefs(t *testing.T) {
+	g := testGit(t)
+	person, work, start := landSetup(t, g)
+	commit(t, g, work, "b.txt", "b")
+	bundle := landBundle(t, g, work, "main", "^"+start)
+	other := "refs/workspace-pull/0123456789abcdef/keep"
+	gitRun(t, g, person, "update-ref", other, start)
+
+	if _, err := FetchBundle(context.Background(), g, person, bundle, "pulled", false); err != nil {
+		t.Fatal(err)
+	}
+	if refs := gitRun(t, g, person, "for-each-ref", "--format=%(refname)", "refs/workspace-pull/"); refs != other {
+		t.Errorf("refs under refs/workspace-pull/ = %q, want only %s", refs, other)
+	}
+}
+
 // TestFetchBundleRefusesATreeThatNamesGitsDirectory is a pull of a bundle whose
 // tree holds a .git/config. The pull is refused and no branch is made.
 func TestFetchBundleRefusesATreeThatNamesGitsDirectory(t *testing.T) {
@@ -503,5 +613,181 @@ func TestFetchBundleRefusesATreeThatNamesGitsDirectory(t *testing.T) {
 	}
 	if branches := branchesOf(t, g, person); slices.Contains(branches, "refs/heads/pulled") {
 		t.Errorf("branches = %q, want no pulled branch", branches)
+	}
+}
+
+// TestAFailedRefCheckIsNotABadName is a name the landing checks while its
+// context has ended, so git cannot run. The failure is not a name git refuses:
+// the landing's failure is retryable, not a refusal of the bundle's branch.
+func TestAFailedRefCheckIsNotABadName(t *testing.T) {
+	g := testGit(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	l := &lander{ctx: ctx, g: g, req: LandRequest{Scratch: t.TempDir()}}
+
+	if _, err := l.cleanName("refs/heads/", "main"); err == nil || isTerminal(err) {
+		t.Fatalf("cleanName with a cancelled context: err = %v; want a retryable failure", err)
+	}
+}
+
+// TestLandRetriesWhenAFromBranchIsGone is a From branch the person deleted after
+// the place started. That is the repository's state, not the work's, so the
+// repository is retryable and the bundle is not kept.
+func TestLandRetriesWhenAFromBranchIsGone(t *testing.T) {
+	g := testGit(t)
+	person, work, start := landSetup(t, g)
+	gitRun(t, g, person, "branch", "feature", start)
+	gitRun(t, g, work, "checkout", "--quiet", "-b", "feature", start)
+	commit(t, g, work, "b.txt", "b")
+	bundle := landBundle(t, g, work, "feature", "^"+start)
+	gitRun(t, g, person, "branch", "-D", "feature")
+
+	got, err := Land(context.Background(), g, landRequest(t, person, bundle, start, "feature"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repo.Err == "" || !got.Repo.Retryable || got.Repo.Bundle != "" {
+		t.Fatalf("Err = %q, Retryable = %t, Bundle = %q; want a retryable failure with no bundle kept", got.Repo.Err, got.Repo.Retryable, got.Repo.Bundle)
+	}
+}
+
+// TestRefusesWorkClassifiesGitsStderr is the classification of a failed git
+// call. The stderr that refuses the work (an object check's failure, a bundle
+// git cannot read) refuses it; a full disk, a ref lock or an I/O error does not.
+func TestRefusesWorkClassifiesGitsStderr(t *testing.T) {
+	for _, tc := range []struct {
+		stderr  string
+		refusal bool
+	}{
+		{"error: object 2e65efe2a145dda7ee51d1741299f848e5bf752e: hasDotgit: contains '.git'", true},
+		{"fatal: fsck error in packed object", true},
+		{"error: object 4b825dc642cb6eb9a060e54bf8d69288fbee4904: error in object: zeroPaddedFilemode", true},
+		{"error: refs/heads/x: bad object 1234", true},
+		{"fatal: missing blob 0123abcd", true},
+		{"error: '/tmp/x.bundle' does not look like a v2 or v3 bundle file", true},
+		{"error: unrecognized header: xyz", true},
+		{"error: Repository lacks these prerequisite commits:", true},
+		{"error: unable to write file: No space left on device", false},
+		{"error: cannot lock ref 'refs/land/heads/main': Unable to create '/r/refs/land/heads/main.lock': File exists.", false},
+		{"fatal: read error: Input/output error", false},
+		{"fatal: unable to create temporary file: Too many open files", false},
+	} {
+		t.Run(tc.stderr, func(t *testing.T) {
+			if got := refusesWork(errors.New(tc.stderr)); got != tc.refusal {
+				t.Errorf("refusesWork = %t, want %t", got, tc.refusal)
+			}
+		})
+	}
+}
+
+// landCloneOf makes the clone a place starts from, with Clone itself, at the
+// branch from ("" for HEAD), and points its alternates back at the host so git
+// in the clone can read the objects. It returns the clone's manifest record.
+func landCloneOf(t *testing.T, g *Git, person, dir, from string) ManifestRepo {
+	t.Helper()
+	rc, err := Clone(context.Background(), g, landID, person, filepath.Join(dir, "place", "work"), &ObjectSlots{}, from)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostAlternates(t, rc)
+	gitRun(t, g, rc.Clone, "config", "commit.gpgsign", "false")
+	return rc
+}
+
+// landRequestOf is the request to land bundle in person from the start that a
+// clone's manifest record holds, filled as a Return fills it.
+func landRequestOf(t *testing.T, person, bundle string, rc ManifestRepo) LandRequest {
+	t.Helper()
+	req := LandRequest{
+		Repo:        person,
+		Bundle:      bundle,
+		ID:          landID,
+		StartRefs:   rc.StartRefs,
+		StartHead:   rc.StartHead,
+		StartBranch: rc.StartBranch,
+		Scratch:     t.TempDir(),
+	}
+	if rc.From != "" {
+		req.From = []string{rc.From}
+	}
+	return req
+}
+
+// bundleOf makes a bundle in the clone of rc of revs, excluding the manifest's
+// start head and every start ref's oid, as a Return makes it.
+func bundleOf(t *testing.T, g *Git, rc ManifestRepo, revs ...string) string {
+	t.Helper()
+	args := append([]string{}, revs...)
+	args = append(args, "^"+rc.StartHead)
+	for _, oid := range rc.StartRefs {
+		args = append(args, "^"+oid)
+	}
+	return landBundle(t, g, rc.Clone, args...)
+}
+
+// TestLandTakesTheStartBranchOfAClonesManifest is a place that started on main.
+// Its clone commits twice on another branch and once on main, and the bundle
+// names the other branch first. The landing takes main, the start branch, as
+// the one the summary reports, and counts the three commits.
+func TestLandTakesTheStartBranchOfAClonesManifest(t *testing.T) {
+	g := testGit(t)
+	person, dir := landPerson(t, g)
+	start := gitRun(t, g, person, "rev-parse", "HEAD")
+	rc := landCloneOf(t, g, person, dir, "")
+	gitRun(t, g, rc.Clone, "checkout", "--quiet", "-b", "other", start)
+	commit(t, g, rc.Clone, "o1.txt", "1")
+	commit(t, g, rc.Clone, "o2.txt", "2")
+	gitRun(t, g, rc.Clone, "checkout", "--quiet", "main")
+	commit(t, g, rc.Clone, "m1.txt", "m")
+	mainHead := gitRun(t, g, rc.Clone, "rev-parse", "HEAD")
+	bundle := bundleOf(t, g, rc, "refs/heads/other", "refs/heads/main")
+
+	got, err := Land(context.Background(), g, landRequestOf(t, person, bundle, rc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repo.Err != "" {
+		t.Fatalf("Err = %q, want the repository to land", got.Repo.Err)
+	}
+	if want := "workspace/" + landID + "/main"; got.Repo.Branch != want {
+		t.Errorf("Branch = %q, want %q", got.Repo.Branch, want)
+	}
+	if got.Repo.Head != mainHead || got.Repo.Commits != 3 {
+		t.Errorf("Head, Commits = %s, %d; want %s, 3", got.Repo.Head, got.Repo.Commits, mainHead)
+	}
+}
+
+// TestLandCountsFromADetachedStart is a place that started detached on a commit
+// no ref names: main is one commit behind it. Its clone commits once on the
+// detached head. The landing counts that one commit, so the start head is
+// excluded too, not only the start refs.
+func TestLandCountsFromADetachedStart(t *testing.T) {
+	g := testGit(t)
+	person, dir := landPerson(t, g)
+	first := gitRun(t, g, person, "rev-parse", "HEAD")
+	gitRun(t, g, person, "checkout", "--quiet", "--detach", first)
+	commit(t, g, person, "x.txt", "x")
+	start := gitRun(t, g, person, "rev-parse", "HEAD")
+	rc := landCloneOf(t, g, person, dir, "")
+	if rc.StartBranch != "" || rc.StartHead != start {
+		t.Fatalf("StartBranch %q, StartHead %q; want detached at %s", rc.StartBranch, rc.StartHead, start)
+	}
+	commit(t, g, rc.Clone, "c.txt", "c")
+	head := gitRun(t, g, rc.Clone, "rev-parse", "HEAD")
+	gitRun(t, g, rc.Clone, "update-ref", "refs/workspace-detached/1", head)
+	bundle := bundleOf(t, g, rc, "refs/workspace-detached/1")
+
+	got, err := Land(context.Background(), g, landRequestOf(t, person, bundle, rc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repo.Err != "" {
+		t.Fatalf("Err = %q, want the detached head to land", got.Repo.Err)
+	}
+	if want := "workspace/" + landID + "/HEAD-" + head[:7]; got.Repo.Branch != want {
+		t.Errorf("Branch = %q, want %q", got.Repo.Branch, want)
+	}
+	if got.Repo.Head != head || got.Repo.Commits != 1 {
+		t.Errorf("Head, Commits = %s, %d; want %s, 1", got.Repo.Head, got.Repo.Commits, head)
 	}
 }

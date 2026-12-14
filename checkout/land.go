@@ -9,10 +9,13 @@ package checkout
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -26,12 +29,14 @@ import (
 // LandRequest is one repository's landing: the bundle its return carried, the
 // place it came from, and what the place started from.
 type LandRequest struct {
-	Repo      string            // the person's repository (its top directory)
-	Bundle    string            // the bundle file
-	ID        string            // the place id, used in workspace/<id>/...
-	StartRefs map[string]string // ref name -> oid at the start (from the manifest)
-	From      []string          // branch names given in MakeRequest.From for this repo
-	Scratch   string            // a directory for the quarantine repo, removed after
+	Repo        string            // the person's repository (its top directory)
+	Bundle      string            // the bundle file
+	ID          string            // the place id, used in workspace/<id>/...
+	StartHead   string            // the commit HEAD was at when the place started (the manifest's StartHead)
+	StartBranch string            // the full ref HEAD named at the start, such as refs/heads/main; "" when detached
+	StartRefs   map[string]string // ref name -> oid at the start (from the manifest)
+	From        []string          // branch names given in MakeRequest.From for this repo
+	Scratch     string            // a directory for the quarantine repo, removed after
 }
 
 // Landed is what landing one bundle made. Repo is the repository's part of the
@@ -86,10 +91,40 @@ func retry(err error) error {
 	return &stop{msg: "checkout: " + err.Error()}
 }
 
-// fault is the stop for a git call that failed while the bundle was read: a
-// cancelled context is retryable, and any other failure refuses the bundle,
-// since git rejected what it was given.
+// refusalWords are the words in a failed git call's standard error that refuse
+// the work itself: an object check that failed (fsck and its messages), or a
+// bundle git could not read.
+var refusalWords = []string{
+	"fsck", "hasDotgit", "bad object", "missing", "error in object",
+	"does not look like a v2 or v3 bundle", "unrecognized header",
+	"lacks these prerequisite commits",
+}
+
+// refusesWork reports whether the failed git call err refused the work, by the
+// standard error its message holds. Any other failure, such as a full disk, a
+// ref lock or I/O, does not refuse it, and a retry may get past it.
+func refusesWork(err error) bool {
+	msg := err.Error()
+	return slices.ContainsFunc(refusalWords, func(w string) bool { return strings.Contains(msg, w) })
+}
+
+// fault is the stop for a git call that failed while the work was checked: a
+// cancelled context is retryable, a failure that refuses the work is terminal,
+// and any other failure is retryable.
 func fault(ctx context.Context, err error, what string) error {
+	switch {
+	case ctx.Err() != nil:
+		return retry(ctx.Err())
+	case refusesWork(err):
+		return refusef("%s: %v", what, err)
+	}
+	return retry(fmt.Errorf("%s: %w", what, err))
+}
+
+// bundleFault is the stop for a git call that read the bundle's header or
+// wrote the bundle's heads: whatever git says, the bundle is refused, unless
+// the context has ended.
+func bundleFault(ctx context.Context, err error, what string) error {
 	if ctx.Err() != nil {
 		return retry(ctx.Err())
 	}
@@ -132,6 +167,10 @@ type lander struct {
 // the result: Repo.Err says why the repository did not land, Retryable whether
 // another Return may get past it, and a terminal Err keeps the bundle, which
 // Repo.Bundle then names. Refs say what did land, even beside an error.
+//
+// Land runs for one repository at a time. The caller must not land two
+// repositories, or two worktrees of one, of the same place concurrently: they
+// share refs/workspace-landing/<id>/.
 func Land(ctx context.Context, g *Git, req LandRequest) (Landed, error) {
 	given := req.Bundle
 	if err := checkLandRequest(ctx, g, req); err != nil {
@@ -185,6 +224,12 @@ func checkLandRequest(ctx context.Context, g *Git, req LandRequest) error {
 			return fmt.Errorf("checkout: land: the start of %s is %q, not an oid", ref, oid)
 		}
 	}
+	if req.StartHead != "" && !oidPattern.MatchString(req.StartHead) {
+		return fmt.Errorf("checkout: land: the start head is %q, not an oid", req.StartHead)
+	}
+	if req.StartBranch != "" && !strings.HasPrefix(req.StartBranch, "refs/heads/") {
+		return fmt.Errorf("checkout: land: the start branch %q is not a refs/heads/ name", req.StartBranch)
+	}
 	return nil
 }
 
@@ -203,7 +248,10 @@ func (l *lander) land(res *Landed) error {
 	if err := l.quarantine(q, heads); err != nil {
 		return err
 	}
-	starts := startOIDs(l.req.StartRefs)
+	starts, err := l.peelStarts(q, startOIDs(l.req.StartRefs, l.req.StartHead))
+	if err != nil {
+		return err
+	}
 	changes, err := l.rangeChanges(q, heads, starts)
 	if err != nil {
 		return err
@@ -248,7 +296,7 @@ func (l *lander) land(res *Landed) error {
 func (l *lander) listHeads() ([]landHead, error) {
 	out, err := l.g.Run(l.ctx, l.req.Scratch, "bundle", "list-heads", l.req.Bundle)
 	if err != nil {
-		return nil, fault(l.ctx, err, "the bundle does not list its heads")
+		return nil, bundleFault(l.ctx, err, "the bundle does not list its heads")
 	}
 	var heads []landHead
 	seen := map[string]string{}
@@ -267,9 +315,7 @@ func (l *lander) listHeads() ([]landHead, error) {
 		if !ok {
 			continue
 		}
-		if other, dup := seen[h.key]; dup {
-			return nil, refusef("the bundle's refs %s and %s both land as %s", other, h.ref, h.key)
-		}
+		h = l.unique(h, seen)
 		seen[h.key] = h.ref
 		heads = append(heads, h)
 	}
@@ -301,16 +347,52 @@ func (l *lander) headOf(oid, ref string) (landHead, bool, error) {
 	return landHead{}, false, nil
 }
 
+// unique gives h a key that no earlier head in seen holds. Sanitising can make
+// two names the same (x@y and x-y), so a later head whose key is taken takes a
+// -2, -3 suffix on its key and, for a branch, on its landing name, with a note.
+// seen maps each key to the bundle ref that holds it.
+func (l *lander) unique(h landHead, seen map[string]string) landHead {
+	if _, dup := seen[h.key]; !dup {
+		return h
+	}
+	key, short := h.key, h.short
+	for n := 2; ; n++ {
+		suffix := "-" + strconv.Itoa(n)
+		if _, dup := seen[key+suffix]; dup {
+			continue
+		}
+		h.key = key + suffix
+		if !h.detached {
+			h.short = short + suffix
+		}
+		l.notes = append(l.notes, fmt.Sprintf("checkout: the bundle's ref %s has the same name as %s once sanitised, so it is kept under the name %s", h.ref, seen[key], h.key))
+		return h
+	}
+}
+
 // cleanName is name as a branch or detached name the landing takes. A name
 // that is already in the landing charset and that git takes is returned as it
 // is. Any other is sanitised, and a note names the change. prefix is the ref
 // name's start, which git checks the whole name with.
 func (l *lander) cleanName(prefix, name string) (string, error) {
-	if nameCharset.MatchString(name) && l.refOK(prefix+name) {
-		return name, nil
+	if nameCharset.MatchString(name) {
+		ok, err := l.refOK(prefix + name)
+		if err != nil {
+			return "", err
+		}
+		if ok {
+			return name, nil
+		}
 	}
 	clean := sanitizeName(name)
-	if clean == "" || !nameCharset.MatchString(clean) || !l.refOK(prefix+clean) {
+	if clean == "" || !nameCharset.MatchString(clean) {
+		return "", refusef("the bundle's ref %s has no name a branch takes", prefix+name)
+	}
+	ok, err := l.refOK(prefix + clean)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
 		return "", refusef("the bundle's ref %s has no name a branch takes", prefix+name)
 	}
 	l.notes = append(l.notes, fmt.Sprintf("checkout: the bundle's ref %s lands as %s: git's ref rules and the landing charset do not take its name as it is", prefix+name, prefix+clean))
@@ -346,17 +428,31 @@ func sanitizeName(name string) string {
 	}
 }
 
-// refOK reports whether git takes ref as a full ref name.
-func (l *lander) refOK(ref string) bool {
+// refOK reports whether git takes ref as a full ref name. Only git's exit status
+// from check-ref-format says a name is bad. Any other failure, such as a
+// cancelled context or git that cannot run, is an error, so the repository
+// stays retryable.
+func (l *lander) refOK(ref string) (bool, error) {
 	_, err := l.g.Run(l.ctx, l.req.Scratch, "check-ref-format", ref)
-	return err == nil
+	if err == nil {
+		return true, nil
+	}
+	var exit *exec.ExitError
+	if l.ctx.Err() == nil && errors.As(err, &exit) {
+		return false, nil
+	}
+	return false, retry(err)
 }
 
-// quarantine makes the bare repository q in the scratch directory. Its object
-// store borrows the person's through an alternates file, the bundle is
-// unbundled into it (which writes objects only), and each head is held there
+// quarantine makes the bare repository q in the scratch directory, first
+// removing any q left by an earlier attempt, so no stale ref or object is read.
+// Its object store borrows the person's through an alternates file, the bundle
+// is unbundled into it (which writes objects only), and each head is held there
 // as refs/land/<key>. The template is empty, so no hook is copied in.
 func (l *lander) quarantine(q string, heads []landHead) error {
+	if err := os.RemoveAll(q); err != nil {
+		return retry(err)
+	}
 	if _, err := l.g.Run(l.ctx, l.req.Scratch, "init", "--bare", "--quiet", "--template=", q); err != nil {
 		return retry(err)
 	}
@@ -377,17 +473,17 @@ func (l *lander) quarantine(q string, heads []landHead) error {
 	}
 	for _, h := range heads {
 		if _, err := l.g.Run(l.ctx, q, "update-ref", "refs/land/"+h.key, h.oid); err != nil {
-			return fault(l.ctx, err, "the bundle's "+h.ref+" is not an object it holds")
+			return bundleFault(l.ctx, err, "the bundle's "+h.ref+" is not an object it holds")
 		}
 	}
 	return nil
 }
 
-// startOIDs is the distinct oids the start refs name, sorted.
-func startOIDs(refs map[string]string) []string {
+// startOIDs is the distinct oids the start refs name and the start head, sorted.
+func startOIDs(refs map[string]string, head string) []string {
 	seen := map[string]bool{}
 	var out []string
-	for _, oid := range refs {
+	for _, oid := range append(slices.Collect(maps.Values(refs)), head) {
 		if oid != "" && !seen[oid] {
 			seen[oid] = true
 			out = append(out, oid)
@@ -395,6 +491,29 @@ func startOIDs(refs map[string]string) []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+// peelStarts is each of the start oids peeled to the commit it names, sorted and
+// distinct. An oid that does not peel to a commit, such as a tag of a blob or a
+// tree, is left out: the commit-based steps cannot use it.
+func (l *lander) peelStarts(q string, oids []string) ([]string, error) {
+	var out []string
+	for _, oid := range oids {
+		c, err := l.g.Run(l.ctx, q, "rev-parse", "--verify", "--quiet", oid+"^{commit}")
+		if err != nil {
+			if l.ctx.Err() != nil {
+				return nil, retry(l.ctx.Err())
+			}
+			var exit *exec.ExitError
+			if errors.As(err, &exit) {
+				continue
+			}
+			return nil, retry(err)
+		}
+		out = append(out, strings.TrimSpace(string(c)))
+	}
+	slices.Sort(out)
+	return slices.Compact(out), nil
 }
 
 // rangeChanges is every path changed by a commit reachable from the heads and
@@ -526,27 +645,28 @@ func (l *lander) review(q string, heads []landHead, changes []rawChange) ([]agen
 			dirs[d] = true
 		}
 	}
+	trees, err := l.readTrees(q, heads)
+	if err != nil {
+		return nil, err
+	}
 	for _, d := range slices.Sorted(maps.Keys(dirs)) {
-		layout, err := l.bareLayout(q, heads, d)
-		if err != nil {
-			return nil, err
+		if !slices.ContainsFunc(trees, func(t headTree) bool { return t.bareLayout(d) }) {
+			continue
 		}
-		if layout {
-			p := d
-			if p == "" {
-				p = "."
-			}
-			add(p, "the commits lay out a bare repository here (HEAD with objects/ and refs/, or config beside HEAD); git takes it for one once it is checked out")
+		p := d
+		if p == "" {
+			p = "."
 		}
+		add(p, "the commits lay out a bare repository here (HEAD with objects/ and refs/, or config beside HEAD); git takes it for one once it is checked out")
 	}
 	return items, nil
 }
 
 // hookConfig says why a committed path is a hook manager's config, and whether
-// it is one: a .husky/ hook at the top, or a lefthook or pre-commit config at
-// any depth.
+// it is one: a husky hook in a .husky directory at any depth, or a lefthook or
+// pre-commit config at any depth.
 func hookConfig(p string) (string, bool) {
-	if strings.HasPrefix(p, ".husky/") {
+	if slices.Contains(strings.Split(path.Dir(p), "/"), ".husky") {
 		return "a husky hook: it runs on this person's commits", true
 	}
 	switch path.Base(p) {
@@ -556,47 +676,52 @@ func hookConfig(p string) (string, bool) {
 	return "", false
 }
 
-// bareLayout reports whether dir, in the tree of one of the heads, holds a bare
-// repository's layout: HEAD, objects/ and refs/, or config beside HEAD.
-func (l *lander) bareLayout(q string, heads []landHead, dir string) (bool, error) {
-	for _, h := range heads {
-		typ := func(name string) (string, error) {
-			return l.objectType(q, h.oid, path.Join(dir, name))
-		}
-		head, err := typ("HEAD")
-		if err != nil {
-			return false, err
-		}
-		objects, err := typ("objects")
-		if err != nil {
-			return false, err
-		}
-		refs, err := typ("refs")
-		if err != nil {
-			return false, err
-		}
-		config, err := typ("config")
-		if err != nil {
-			return false, err
-		}
-		if head == "blob" && objects == "tree" && refs == "tree" || head == "blob" && config == "blob" {
-			return true, nil
-		}
-	}
-	return false, nil
+// headTree is one head's tree as the review reads it: the type of each entry
+// that is not a directory (blob or commit), by its path, and each directory
+// that holds an entry. Git lists no empty directory, so a directory is there
+// exactly when an entry lies under it.
+type headTree struct {
+	types map[string]string
+	dirs  map[string]bool
 }
 
-// objectType is the type git gives the tree entry at p in commit oid: "blob",
-// "tree" and so on. It is "" when there is no such entry.
-func (l *lander) objectType(q, oid, p string) (string, error) {
-	out, err := l.g.Run(l.ctx, q, "cat-file", "-t", oid+":"+p)
-	if err != nil {
-		if l.ctx.Err() != nil {
-			return "", retry(l.ctx.Err())
+// readTrees reads the tree of each head with one git ls-tree -r per head.
+func (l *lander) readTrees(q string, heads []landHead) ([]headTree, error) {
+	var trees []headTree
+	for _, h := range heads {
+		out, err := l.g.Run(l.ctx, q, "ls-tree", "-r", "--full-tree", "-z", h.oid)
+		if err != nil {
+			return nil, retry(err)
 		}
-		return "", nil
+		t := headTree{types: map[string]string{}, dirs: map[string]bool{}}
+		for _, rec := range strings.Split(string(out), "\x00") {
+			if rec == "" {
+				continue
+			}
+			meta, p, ok := strings.Cut(rec, "\t")
+			f := strings.Fields(meta)
+			if !ok || len(f) != 3 {
+				return nil, retry(fmt.Errorf("ls-tree: %q is not a tree entry", rec))
+			}
+			t.types[p] = f[1]
+			for d := path.Dir(p); d != "."; d = path.Dir(d) {
+				t.dirs[d] = true
+			}
+		}
+		trees = append(trees, t)
 	}
-	return strings.TrimSpace(string(out)), nil
+	return trees, nil
+}
+
+// bareLayout reports whether dir, in this tree, holds a bare repository's
+// layout: HEAD as a file with objects/ and refs/ beside it, or HEAD and config
+// as files beside each other.
+func (t headTree) bareLayout(dir string) bool {
+	head := t.types[path.Join(dir, "HEAD")]
+	objects := t.dirs[path.Join(dir, "objects")]
+	refs := t.dirs[path.Join(dir, "refs")]
+	config := t.types[path.Join(dir, "config")]
+	return head == "blob" && objects && refs || head == "blob" && config == "blob"
 }
 
 // fetchHeads fetches the quarantine's heads into the person's repository under
@@ -663,7 +788,7 @@ func (l *lander) preflightFrom(heads []landHead, checked map[string]bool) (map[s
 			return nil, err
 		}
 		if !ok {
-			return nil, refusef("branch %s is gone from the repository, so the work cannot fast-forward it", h.name)
+			return nil, retry(fmt.Errorf("branch %s is gone from the repository, so the work cannot fast-forward it", h.name))
 		}
 		ff, err := l.isAncestor(old, h.oid)
 		if err != nil {
@@ -710,7 +835,11 @@ func (l *lander) landHead(h landHead, checked map[string]bool, fromOld map[strin
 // fast-forwards. It returns the branch's name and the oid it holds now, which is
 // zeroOID for a new branch.
 func (l *lander) place(base, oid string, checked map[string]bool) (string, string, error) {
-	if !l.refOK("refs/heads/" + base) {
+	ok, err := l.refOK("refs/heads/" + base)
+	if err != nil {
+		return "", "", err
+	}
+	if !ok {
 		return "", "", refusef("the branch name %q is not one git takes", base)
 	}
 	for n := 1; n <= 99; n++ {
@@ -737,7 +866,7 @@ func (l *lander) place(base, oid string, checked map[string]bool) (string, strin
 			return branch, old, nil
 		}
 	}
-	return "", "", refusef("no free branch for %s: -2 to -99 are all taken", base)
+	return "", "", retry(fmt.Errorf("no free branch for %s: -2 to -99 are all taken", base))
 }
 
 // update moves ref to oid, and only from old: zeroOID means the ref must not
@@ -775,14 +904,22 @@ func (l *lander) isAncestor(old, oid string) (bool, error) {
 	return true, nil
 }
 
-// summarize fills the repository's part of the return: the branch of the head
-// that was checked out at the start (or the first landed head), its oid, and
-// the commits the bundle brought, counted in the person's repository.
+// summarize fills the repository's part of the return: the head of the start
+// branch (or, when the start was detached, the detached head, or else the first
+// head), its branch as it landed, its oid, and the commits the bundle brought,
+// counted in the person's repository.
 func (l *lander) summarize(res *Landed, heads []landHead, starts []string) error {
 	pick := 0
-	if start := l.req.StartRefs["HEAD"]; start != "" {
+	if l.req.StartBranch != "" {
 		for i, h := range heads {
-			if !h.detached && l.req.StartRefs["refs/heads/"+h.name] == start {
+			if h.ref == l.req.StartBranch {
+				pick = i
+				break
+			}
+		}
+	} else {
+		for i, h := range heads {
+			if h.detached {
 				pick = i
 				break
 			}
@@ -810,6 +947,16 @@ func (l *lander) summarize(res *Landed, heads []landHead, starts []string) error
 	return nil
 }
 
+// pullPrefix is a temporary ref prefix that no other pull shares:
+// refs/workspace-pull/ and 16 random hex digits, then a slash.
+func pullPrefix() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return "refs/workspace-pull/" + hex.EncodeToString(b[:]) + "/", nil
+}
+
 // dropRefs deletes every ref in repo under prefix.
 func dropRefs(ctx context.Context, g *Git, repo, prefix string) error {
 	listed, err := g.Run(ctx, repo, "for-each-ref", "--format=%(refname)", prefix)
@@ -826,16 +973,20 @@ func dropRefs(ctx context.Context, g *Git, repo, prefix string) error {
 
 // FetchBundle fetches the single head of the bundle at bundle into
 // refs/heads/branch of the repository at repo, through the same quarantine as
-// Land. A branch already there moves only forward unless force, and the branch
-// checked out in repo is refused, since moving it would leave its worktree
-// behind. It returns the commit the branch had before ("" for a new branch).
-// A bundle that names more than one commit is refused.
+// Land. A branch already there moves only forward unless force. A branch
+// checked out in any worktree of repo is refused unless force, since moving it
+// would leave that worktree behind. It returns the commit the branch had before
+// ("" for a new branch). A bundle that names more than one commit is refused.
 func FetchBundle(ctx context.Context, g *Git, repo, bundle, branch string, force bool) (before string, err error) {
 	if _, err := g.Run(ctx, repo, "check-ref-format", "--branch", branch); err != nil {
 		return "", fmt.Errorf("checkout: pull: branch %q: %w", branch, err)
 	}
-	if cur, _ := g.Run(ctx, repo, "symbolic-ref", "-q", "HEAD"); strings.TrimSpace(string(cur)) == "refs/heads/"+branch {
-		return "", fmt.Errorf("checkout: pull: %s is checked out here; pull into another branch or check out another first", branch)
+	checked, err := checkedOutBranches(ctx, g, repo)
+	if err != nil {
+		return "", fmt.Errorf("checkout: pull: %w", err)
+	}
+	if checked["refs/heads/"+branch] && !force {
+		return "", fmt.Errorf("checkout: pull: %s is checked out in a worktree of this repository; pull into another branch, check it out elsewhere, or give --force", branch)
 	}
 	repoAbs, err := filepath.Abs(repo)
 	if err != nil {
@@ -869,8 +1020,8 @@ func FetchBundle(ctx context.Context, g *Git, repo, bundle, branch string, force
 	if err := l.quarantine(q, heads); err != nil {
 		return "", err
 	}
-	const prefix = "refs/workspace-pull/"
-	if err := dropRefs(ctx, g, repoAbs, prefix); err != nil {
+	prefix, err := pullPrefix()
+	if err != nil {
 		return "", fmt.Errorf("checkout: pull: %w", err)
 	}
 	defer func() {

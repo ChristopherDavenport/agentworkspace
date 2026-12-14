@@ -32,8 +32,9 @@ versions may break the API.
   it out of directories, and nested repositories, mount points and
   directories past `MaxDepth` are left out too, as are the paths
   `Options.Skip` names, each named in `Skipped` (at most `MaxSkipped`,
-  the rest counted in `SkippedMore`; `Options.Mark` names the marker
-  files, such as `go.mod`, a skipped directory holds). Directories are
+  those holding a marker file first, the rest counted in `SkippedMore`;
+  `Options.Mark` names the marker files, such as `go.mod`, a skipped
+  directory holds directly or one level down). Directories are
   opened without blocking, so a FIFO in place of one is refused.
   It refuses links, FIFOs and devices, files over `Options.MaxFile`, too
   many files, refused content, and a file swapped after the walk; the

@@ -47,15 +47,17 @@ type Options struct {
 	// relative path with no .. element.
 	Skip []string
 	// Mark are file names, such as go.mod or package.json. A skipped directory
-	// that directly holds one of them, as a regular file, lists it in its
-	// Skip.Holds, so that a caller can say what was left out.
+	// lists in its Skip.Holds each one it holds as a regular file, directly or
+	// one level down in a subdirectory, so that a caller can say what was left
+	// out. A directory named in Never lists only the names it holds directly.
 	Mark []string
 	// MaxDiffTotal bounds the sum of the lengths of every Diff's Text. Once a
 	// difference would pass it, its Text is empty and it is Truncated; its Full
 	// is still written. The default is 256 KiB.
 	MaxDiffTotal int
 	// MaxSkipped is how many Skipped entries are kept; the rest are counted in
-	// Prepared.SkippedMore. The default is 200.
+	// Prepared.SkippedMore. Entries whose Holds name a Mark file are kept before
+	// the rest. The default is 200.
 	MaxSkipped int
 }
 
@@ -82,6 +84,10 @@ const (
 	defaultMaxDiffTotal = 256 << 10
 	defaultMaxSkipped   = 200
 )
+
+// maxHoldEntries bounds how many entries of a skipped directory are read to see
+// which Mark files its subdirectories hold.
+const maxHoldEntries = 1000
 
 // skippedByOption is the reason the walk gives for a path Options.Skip names.
 const skippedByOption = "skipped by option"
@@ -156,9 +162,9 @@ type Prepared struct {
 	Diffs []Diff
 	// Skipped names what the walk left out, in walk order: the directories it
 	// did not enter and the entries it did not open, each with its reason. At
-	// most Options.MaxSkipped are kept.
+	// most Options.MaxSkipped are kept, those with Holds first.
 	Skipped []Skip
-	// SkippedMore counts the entries the walk left out beyond MaxSkipped.
+	// SkippedMore counts the entries the walk left out that Skipped does not keep.
 	SkippedMore int
 
 	opt     Options
@@ -169,8 +175,12 @@ type Prepared struct {
 type Skip struct {
 	Path string // slash-separated, relative to the project's root
 	Why  string
-	// Holds, for a skipped directory, are the Options.Mark names it directly
-	// holds as regular files, in the order Mark gives.
+	// Holds, for a skipped directory, are the Options.Mark names it holds as
+	// regular files: those it holds directly, then those a subdirectory holds
+	// one level down, written "subdirectory/name" with the subdirectories in name
+	// order. Each group is in the order Mark gives. The subdirectories are read
+	// to at most 1000 entries, and a directory that cannot be listed holds only
+	// the names it holds directly.
 	Holds []string
 }
 
@@ -261,6 +271,7 @@ func Prepare(root *os.Root, req Request, head Head, work string, opt Options) (*
 	if err := s.walk(".", 1); err != nil {
 		return nil, err
 	}
+	s.keepSkipped()
 	if err := s.refuse(); err != nil {
 		return nil, err
 	}
@@ -278,6 +289,7 @@ type scan struct {
 	p         *Prepared
 	visited   int
 	seen      []string // the path of every regular file the walk met, copied or not
+	skips     []Skip   // every entry the walk left out, for keepSkipped to choose from
 	rootDev   uint64   // the project's device, when the platform reports one
 	rootDevOK bool
 	diffText  int // the bytes of Text the diffs made so far
@@ -382,32 +394,87 @@ func (s *scan) enterWhy(rel, name string) (string, error) {
 	return "", nil
 }
 
-// skip records that the walk left rel out, and why, unless MaxSkipped are kept
-// already, in which case it is counted.
+// skip records that the walk left rel out, and why.
 func (s *scan) skip(rel, why string) {
 	s.add(Skip{Path: rel, Why: why})
 }
 
 // skipDir records that the walk left the directory rel out, and why, with the
-// Options.Mark names it holds.
+// Options.Mark names it holds. A directory named in Options.Never is never the
+// project's own, and its subdirectories are its packages, so it lists only the
+// names it holds directly.
 func (s *scan) skipDir(rel, why string) {
 	sk := Skip{Path: rel, Why: why}
 	for _, m := range s.p.opt.Mark {
-		// An Lstat does not open the entry, so a FIFO under the name is not waited for.
-		if fi, err := s.project.Lstat(path.Join(rel, m)); err == nil && fi.Mode().IsRegular() {
+		if s.regularAt(path.Join(rel, m)) {
 			sk.Holds = append(sk.Holds, m)
 		}
+	}
+	if !slices.Contains(s.p.opt.Never, path.Base(rel)) {
+		sk.Holds = append(sk.Holds, s.holdsBelow(rel)...)
 	}
 	s.add(sk)
 }
 
-// add keeps sk among the skipped entries, or counts it past MaxSkipped.
-func (s *scan) add(sk Skip) {
-	if len(s.p.Skipped) >= s.p.opt.MaxSkipped {
-		s.p.SkippedMore++
-		return
+// holdsBelow lists the Options.Mark names that the subdirectories of rel hold as
+// regular files, one level down, as "subdirectory/name". The subdirectories are
+// read in name order, from at most maxHoldEntries entries of rel. A rel that
+// cannot be listed holds none of them.
+func (s *scan) holdsBelow(rel string) []string {
+	if len(s.p.opt.Mark) == 0 {
+		return nil
 	}
-	s.p.Skipped = append(s.p.Skipped, sk)
+	ents, err := readDirUpTo(s.project, rel, maxHoldEntries)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range ents {
+		if !e.IsDir() {
+			continue
+		}
+		for _, m := range s.p.opt.Mark {
+			if s.regularAt(path.Join(rel, e.Name(), m)) {
+				out = append(out, e.Name()+"/"+m)
+			}
+		}
+	}
+	return out
+}
+
+// regularAt reports whether rel is a regular file under the project. It is an
+// Lstat, so a link, a FIFO or a device is not one, and nothing is opened.
+func (s *scan) regularAt(rel string) bool {
+	fi, err := s.project.Lstat(rel)
+	return err == nil && fi.Mode().IsRegular()
+}
+
+// add collects sk, a skipped entry, for keepSkipped to choose from.
+func (s *scan) add(sk Skip) {
+	s.skips = append(s.skips, sk)
+}
+
+// keepSkipped sets Prepared.Skipped and SkippedMore from the entries the walk
+// left out. At most MaxSkipped are kept: those with Holds first, in walk order,
+// then the rest in walk order, so a link or a node_modules entry cannot push one
+// out. The kept entries are given in walk order, and the others are counted.
+func (s *scan) keepSkipped() {
+	keep := make([]bool, len(s.skips))
+	n := 0
+	for _, withHolds := range []bool{true, false} {
+		for i, sk := range s.skips {
+			if n < s.p.opt.MaxSkipped && (len(sk.Holds) > 0) == withHolds {
+				keep[i] = true
+				n++
+			}
+		}
+	}
+	for i, sk := range s.skips {
+		if keep[i] {
+			s.p.Skipped = append(s.p.Skipped, sk)
+		}
+	}
+	s.p.SkippedMore = len(s.skips) - n
 }
 
 // walk visits the directory dir, slash-separated and relative to the project's
@@ -641,6 +708,23 @@ func readRegular(root *os.Root, rel string, limit int64) ([]byte, error) {
 		return nil, fmt.Errorf("%s is larger than %d bytes", ShowWord(rel), limit)
 	}
 	return b, nil
+}
+
+// readDirUpTo returns up to n entries of the directory rel under root, sorted by
+// name, read as readDirIn reads them: without blocking, and refusing a link or a
+// file. The entries past n are not read.
+func readDirUpTo(root *os.Root, rel string, n int) ([]fs.DirEntry, error) {
+	f, err := openDir(root, rel)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	ents, err := f.ReadDir(n)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%s: %w", ShowWord(rel), err)
+	}
+	slices.SortFunc(ents, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	return ents, nil
 }
 
 // readDirIn returns the entries of the directory rel under root, sorted by name

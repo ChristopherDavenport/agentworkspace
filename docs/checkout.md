@@ -185,7 +185,8 @@ identity and `safe.directory` come from there), and sets:
 
 1. **Step A** (one `ExecStream` script, timed out, output capped): SIGSTOP
    every process except PID 1, the recorded sleep and itself, then SIGKILL,
-   rescanning until clean (zombies ignored), at most 20 passes. Then, per
+   waiting 0.1 s for the kill to land, rescanning until clean (zombies
+   ignored), at most 100 passes. Then, per
    repository, with `-c core.hooksPath=/dev/null -c core.fsmonitor=false
    -c commit.gpgsign=false`: compare the main worktree with its start tree
    and each added worktree with its own HEAD (assume-unchanged handled as
@@ -193,7 +194,7 @@ identity and `safe.directory` come from there), and sets:
    index and commit what is left with the repository's identity or
    `agentworkspace`. A detached worktree's HEAD gets a temporary ref
    (`refs/workspace-detached/<n>`) so step B bundles it.
-   If the kill cannot finish (pids limit full, 20 passes), the container is
+   If the kill cannot finish (pids limit full, 100 passes), the container is
    removed and the pack reruns under `container.Run` with no network over the
    same volumes; worktrees under `/tmp` are reported lost.
 2. **Step B** (per repository with a ref that moved, decided per ref as

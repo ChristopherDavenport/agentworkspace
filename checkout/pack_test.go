@@ -502,7 +502,11 @@ func runKill(t *testing.T, s killSetup) (out []byte, status int, proc, logFile s
 		"LOG=" + logFile,
 		"STUCK=" + s.stuck,
 	}
-	out, status = runSh(t, env, nil, KillScript, KillArgs(50, proc, kill)...)
+	// The delay is 0: no pass waits for a kill to land. KillArgs' own delay is
+	// checked by TestKillArgsCarriesTheProcRootAndTheKillCommand.
+	argv := KillArgs(50, proc, kill)
+	argv[3] = "0"
+	out, status = runSh(t, env, nil, KillScript, argv...)
 	return out, status, proc, logFile
 }
 
@@ -594,14 +598,15 @@ func TestKillSparesThePinnedAndTheZombies(t *testing.T) {
 			t.Errorf("pid %s exists = %v, want %v", pid, got, alive)
 		}
 	}
-	signalled := map[string]map[string]bool{}
-	for _, line := range strings.Split(strings.TrimSpace(string(mustRead(t, logFile))), "\n") {
-		sig, pid, _ := strings.Cut(line, " ")
-		if signalled[pid] == nil {
-			signalled[pid] = map[string]bool{}
-		}
-		signalled[pid][sig] = true
+	signalled := signalsOf(t, logFile)
+	// Each pass's freeze, kill -STOP -1 and the continue of the sleep, is not a
+	// kill of a process the script found: set those aside, and check the sleep
+	// got only the continue.
+	if got := signalled["50"]; !maps.Equal(got, map[string]bool{"-CONT": true}) {
+		t.Errorf("sleep pid 50 got %v, want only SIGCONT", got)
 	}
+	delete(signalled, "-1")
+	delete(signalled, "50")
 	if want := []string{"60", "62", "63"}; !slices.Equal(slices.Sorted(maps.Keys(signalled)), want) {
 		t.Fatalf("signalled pids = %v, want %v", slices.Sorted(maps.Keys(signalled)), want)
 	}
@@ -612,7 +617,7 @@ func TestKillSparesThePinnedAndTheZombies(t *testing.T) {
 	}
 }
 
-func TestKillGivesUpAfterTwentyPasses(t *testing.T) {
+func TestKillGivesUpAfterAHundredPasses(t *testing.T) {
 	out, status, _, logFile := killRun(t, map[string]string{
 		"1":   "1 (init) S 0 1 1",
 		"777": "777 (stuck) S 1 1 1",
@@ -620,12 +625,36 @@ func TestKillGivesUpAfterTwentyPasses(t *testing.T) {
 	if status != 3 {
 		t.Fatalf("exit %d, want 3", status)
 	}
-	if !strings.Contains(string(out), "after 20 passes") {
+	if !strings.Contains(string(out), "after 100 passes") {
 		t.Fatalf("output %q does not say the passes ran out", out)
 	}
 	kills := strings.Count(string(mustRead(t, logFile)), "-KILL 777\n")
-	if kills != 20 {
-		t.Fatalf("SIGKILL to 777 sent %d times, want 20", kills)
+	if kills != 100 {
+		t.Fatalf("SIGKILL to 777 sent %d times, want 100", kills)
+	}
+}
+
+// TestKillFreezesBeforeEachScan keeps a stuck process alive through the 100
+// passes. Each pass must open with kill -STOP -1, then continue the sleep, then
+// stop and kill the stuck pid. The 101st pass, which exits 3, signals nothing
+// after its freeze and its continue.
+func TestKillFreezesBeforeEachScan(t *testing.T) {
+	out, status, _, logFile := killRun(t, map[string]string{
+		"1":   "1 (init) S 0 1 1",
+		"50":  "50 (sleep) S 1 1 1",
+		"777": "777 (stuck) S 1 1 1",
+	}, nil, "777")
+	if status != killIncomplete {
+		t.Fatalf("exit %d, want %d; output %q", status, killIncomplete, out)
+	}
+	var want []string
+	for range 100 {
+		want = append(want, "-STOP -1", "-CONT 50", "-STOP 777", "-KILL 777")
+	}
+	want = append(want, "-STOP -1", "-CONT 50")
+	got := strings.Split(strings.TrimSpace(string(mustRead(t, logFile))), "\n")
+	if !slices.Equal(got, want) {
+		t.Fatalf("signals = %q\nwant %q", got, want)
 	}
 }
 
@@ -697,7 +726,7 @@ func TestKillFailureNamesTheSurvivors(t *testing.T) {
 }
 
 func TestKillArgsCarriesTheProcRootAndTheKillCommand(t *testing.T) {
-	want := []string{"50", "/proc", "kill"}
+	want := []string{"50", "/proc", "kill", "0.1"}
 	if got := KillArgs(50, productionProc, productionKill); !slices.Equal(got, want) {
 		t.Fatalf("KillArgs = %q, want %q", got, want)
 	}

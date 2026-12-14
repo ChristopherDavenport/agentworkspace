@@ -212,8 +212,9 @@ is noted, and the abandon goes on.
 
 1. **Step A** (one `ExecStream` script, timed out, output capped): SIGSTOP
    every process except PID 1, the recorded sleep and itself, then SIGKILL,
-   waiting 0.1 s for the kill to land, rescanning until clean (zombies
-   ignored), at most 100 passes. Then, per
+   waiting 0.1 s for the kill to land, rescanning until two clean passes in a
+   row, each begun by its own freeze (a zombie waits up to 20 passes, then the
+   kill is done anyway), at most 100 passes. Then, per
    repository, with `-c core.hooksPath=/dev/null -c core.fsmonitor=false
    -c commit.gpgsign=false`: compare the main worktree with HEAD's tree, and
    with its start tree while HEAD is still the start head; compare each added

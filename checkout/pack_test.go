@@ -891,6 +891,7 @@ func continues(t *testing.T, logFile string) int {
 // first two passes, so the script makes those passes with the delay between
 // them, and exits 0 on the pass where the entry is gone. The hook reaps it on
 // the third pass's continue, before that pass scans. A zombie is never signalled.
+// The reaped pass is the first of two clean passes, so the script makes one more.
 func TestKillWaitsForAZombieToBeReaped(t *testing.T) {
 	out, status, proc, logFile := runKill(t, killSetup{
 		procs: map[string]string{
@@ -903,8 +904,8 @@ func TestKillWaitsForAZombieToBeReaped(t *testing.T) {
 	if status != 0 {
 		t.Fatalf("exit %d, want 0; output %q", status, out)
 	}
-	if n := continues(t, logFile); n != 3 {
-		t.Fatalf("passes = %d, want 3: two while the zombie was there, one after it was reaped", n)
+	if n := continues(t, logFile); n != 4 {
+		t.Fatalf("passes = %d, want 4: two while the zombie was there, one clean, one more clean", n)
 	}
 	if _, err := os.Stat(filepath.Join(proc, "61")); err == nil {
 		t.Error("the reaped zombie is still in the table")
@@ -936,6 +937,54 @@ func TestKillGivesUpOnAZombieAfterTwentyPasses(t *testing.T) {
 	}
 	if signalled := signalsOf(t, logFile); len(signalled["61"]) != 0 {
 		t.Errorf("zombie 61 was signalled: %v", signalled["61"])
+	}
+}
+
+// TestKillNeedsTwoCleanPasses: an empty table is clean, but the script takes two
+// clean passes, each begun by its own freeze of the place, before it exits 0.
+func TestKillNeedsTwoCleanPasses(t *testing.T) {
+	out, status, _, logFile := runKill(t, killSetup{
+		procs: map[string]string{
+			"1":  "1 (init) S 0 1 1",
+			"50": "50 (sleep) S 1 1 1",
+		},
+	})
+	if status != 0 {
+		t.Fatalf("exit %d, want 0; output %q", status, out)
+	}
+	want := []string{"-STOP -1", "-CONT 50", "-STOP -1", "-CONT 50"}
+	got := strings.Split(strings.TrimSpace(string(mustRead(t, logFile))), "\n")
+	if !slices.Equal(got, want) {
+		t.Fatalf("signals = %q, want %q", got, want)
+	}
+}
+
+// TestKillFindsAProcessThatAppearsOnTheSecondScan: a process that is not in the
+// table when the first scan runs, but is when the second one does (it appears
+// after the second pass's freeze, as a fork can), is found by the second pass and
+// killed. The script then takes two more clean passes, so it exits 0 with the
+// process gone.
+func TestKillFindsAProcessThatAppearsOnTheSecondScan(t *testing.T) {
+	out, status, proc, logFile := runKill(t, killSetup{
+		procs: map[string]string{
+			"1":  "1 (init) S 0 1 1",
+			"50": "50 (sleep) S 1 1 1",
+		},
+		hook: `if [ "$1" -eq 2 ]; then mkdir -p "$PROC/90/task/1" && printf '%s\n' '90 (late) S 1 1 1' > "$PROC/90/stat"; fi`,
+	})
+	if status != 0 {
+		t.Fatalf("exit %d, want 0; output %q", status, out)
+	}
+	signalled := signalsOf(t, logFile)
+	if !signalled["90"]["-STOP"] || !signalled["90"]["-KILL"] {
+		t.Errorf("pid 90 got %v, want SIGSTOP then SIGKILL", signalled["90"])
+	}
+	if _, err := os.Stat(filepath.Join(proc, "90")); err == nil {
+		t.Error("pid 90 survived the kill")
+	}
+	// Pass 1 clean, pass 2 finds and kills 90, passes 3 and 4 clean.
+	if n := continues(t, logFile); n != 4 {
+		t.Fatalf("passes = %d, want 4", n)
 	}
 }
 

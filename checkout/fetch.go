@@ -122,6 +122,24 @@ func fetchHead(ctx context.Context, g *Git, repo ManifestRepo) fetch.Head {
 	}
 }
 
+// fetchTracked is the fetch's Tracked for repo: whether the repository's start
+// head tracks a file under a directory, asked with host git (ls-tree in the
+// person's repository, never in the clone). A walk enters a directory such as
+// vendor or build only when that answer is yes, so a project's own files under
+// one of those names are fetched.
+func fetchTracked(ctx context.Context, g *Git, repo ManifestRepo) func(dir string) (bool, error) {
+	return func(dir string) (bool, error) {
+		if repo.StartHead == "" {
+			return false, nil
+		}
+		listed, err := g.Run(ctx, repo.Path, "ls-tree", "-r", "-z", "--name-only", repo.StartHead, "--", dir)
+		if err != nil {
+			return false, err
+		}
+		return len(listed) > 0, nil
+	}
+}
+
 // fetchRunner is the runner a fetch's commands run in: the maker's FetchRunner,
 // or, when it names none, a container runner over the docker seam in the place's
 // image, runtime, user, limits and temporary filesystems, reaching the fetch's
@@ -242,7 +260,7 @@ func (m *DockerMaker) fetchInto(ctx context.Context, id string, lp *livePlace, m
 		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: fetch in place %s: the clone: %w", id, err)
 	}
 	defer root.Close()
-	p, err := fetch.Prepare(root, fr, fetchHead(ctx, m.o.Git, repo), work, fetch.Options{})
+	p, err := fetch.Prepare(root, fr, fetchHead(ctx, m.o.Git, repo), work, fetch.Options{Tracked: fetchTracked(ctx, m.o.Git, repo)})
 	if err != nil {
 		return agentworkspace.FetchResult{Failed: "the fetch is refused: " + err.Error()}, nil
 	}

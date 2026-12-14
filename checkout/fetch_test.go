@@ -100,6 +100,30 @@ func TestDockerFetchReadsTheStartHead(t *testing.T) {
 	}
 }
 
+// TestDockerFetchInsideAVendorDirThatHeadTracks has the go fetch in a/vendor/mod,
+// a directory under a name the walk enters only when HEAD tracks something under
+// it. HEAD tracks vendor/mod/go.sum, so the fetch runs and brings the change back.
+func TestDockerFetchInsideAVendorDirThatHeadTracks(t *testing.T) {
+	runner := fetch.RunnerFunc(func(ctx context.Context, job fetch.Job) (fetch.Result, error) {
+		// The request's directory is vendor/mod, so its files are in the input there.
+		writeFile(t, filepath.Join(job.Input, "vendor", "mod", "go.sum"), "fetched\n")
+		return fetch.Result{Ran: len(job.Commands)}, nil
+	})
+	f := fetchFixture(t, runner, "go")
+	a := filepath.Join(f.ws, "a")
+	mkdir(t, filepath.Join(a, "vendor", "mod"))
+	commit(t, f.g, a, "vendor/mod/go.sum", "start\n")
+	id := makeWithEcosystem(t, f, "go")
+
+	res, err := f.m.Fetch(context.Background(), id, agentworkspace.FetchRequest{Ecosystem: "go", Dir: "a/vendor/mod"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Ran || res.Failed != "" || !slices.Equal(res.Files, []string{"a/vendor/mod/go.sum"}) {
+		t.Fatalf("Fetch = %+v, want ran, nothing failed, and a/vendor/mod/go.sum brought", res)
+	}
+}
+
 // TestDockerFetchRefusesADirOutsideAClone asks for directories no clone holds: the
 // location itself, a directory of a repository that the repository ignores (an
 // overlay), and one under it. Each is a result that did not land, with no error,

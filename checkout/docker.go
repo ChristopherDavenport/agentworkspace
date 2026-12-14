@@ -208,6 +208,9 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 	if opts.MaxBundle < 0 {
 		return nil, fmt.Errorf("checkout: max bundle %d is negative", opts.MaxBundle)
 	}
+	if len(opts.Ecosystems) > 0 && opts.FetchRunner == nil && opts.FetchProxy == nil {
+		return nil, errors.New("checkout: ecosystems need a FetchRunner or a FetchProxy, or no fetch could reach its hosts")
+	}
 	if opts.Network.Mode == "" {
 		opts.Network.Mode = container.NetworkNone
 	}

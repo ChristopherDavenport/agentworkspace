@@ -115,9 +115,9 @@ func (m *DockerMaker) Fetch(ctx context.Context, id string, req agentworkspace.F
 		return agentworkspace.FetchResult{}, err
 	}
 	switch {
-	case mf.Returning:
+	case mf.Returning, mf.Rerun:
 		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: place %s is being returned", id)
-	case mf.Abandoned:
+	case mf.Abandoning, mf.Abandoned:
 		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: place %s is abandoned", id)
 	case mf.Ended:
 		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: place %s has ended", id)

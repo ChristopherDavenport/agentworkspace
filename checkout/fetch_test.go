@@ -2,6 +2,7 @@ package checkout
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -156,7 +157,7 @@ func TestDockerFetchRunsAfterFetchInThePlace(t *testing.T) {
 
 // fetchFixture is a dockerFixture over the repositories a and b, whose maker
 // holds the shipped ecosystems named, and whose fetch runs through runner (nil
-// takes the default). The fake docker answers the place's commands.
+// takes one that must never run). The fake docker answers the place's commands.
 func fetchFixture(t *testing.T, runner fetch.Runner, names ...string) *dockerFixture {
 	t.Helper()
 	f := newDockerFixture(t)
@@ -175,6 +176,12 @@ func fetchFixture(t *testing.T, runner fetch.Runner, names ...string) *dockerFix
 			t.Fatal(err)
 		}
 		ecos = append(ecos, e)
+	}
+	if runner == nil {
+		runner = fetch.RunnerFunc(func(context.Context, fetch.Job) (fetch.Result, error) {
+			t.Error("the fixture's fetch ran")
+			return fetch.Result{}, errors.New("the fixture's fetch must not run")
+		})
 	}
 	m, err := NewDocker(DockerOptions{
 		StateDir:    f.state,
@@ -237,7 +244,10 @@ func TestMakeRefusesAnEcosystemTheConfigLacks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := NewDocker(DockerOptions{StateDir: t.TempDir(), LockDir: t.TempDir(), Docker: newFakeDocker(), Git: f.g, Ecosystems: []ecosystem.Ecosystem{goEco, goEco}}); err == nil {
+	if _, err := NewDocker(DockerOptions{StateDir: t.TempDir(), LockDir: t.TempDir(), Docker: newFakeDocker(), Git: f.g, Ecosystems: []ecosystem.Ecosystem{goEco, goEco}, FetchRunner: noFetch(new(int))}); err == nil {
 		t.Error("NewDocker with one ecosystem listed twice did not fail")
+	}
+	if _, err := NewDocker(DockerOptions{StateDir: t.TempDir(), LockDir: t.TempDir(), Docker: newFakeDocker(), Git: f.g, Ecosystems: []ecosystem.Ecosystem{goEco}}); err == nil || !strings.Contains(err.Error(), "FetchRunner or a FetchProxy") {
+		t.Errorf("NewDocker with ecosystems but no runner or proxy = %v, want it refused", err)
 	}
 }

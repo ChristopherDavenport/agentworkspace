@@ -73,7 +73,8 @@ func TestDockerDiscardsOfAPlaceWithNoOutsideOverlay(t *testing.T) {
 
 // TestDockerFetchRefuses checks the refusals of Fetch: a request that does not
 // Check; an ecosystem the place was not made with; and a place whose manifest
-// says it is being returned, abandoned or ended, or is not made, each of which
+// says it is being returned or packed again, abandoning, abandoned or ended, or
+// is not made, each of which
 // refuses the fetch before anything runs in the place.
 func TestDockerFetchRefuses(t *testing.T) {
 	f := fetchFixture(t, nil, "go")
@@ -98,6 +99,8 @@ func TestDockerFetchRefuses(t *testing.T) {
 		{"abandoned", func(mf *Manifest) { mf.Abandoned, mf.Ended = true, true }, "place " + made.ID + " is abandoned"},
 		{"ended", func(mf *Manifest) { mf.Ended = true }, "place " + made.ID + " has ended"},
 		{"not made", func(mf *Manifest) { mf.Made = false }, "place " + made.ID + " is not made"},
+		{"packed again", func(mf *Manifest) { mf.Rerun = true }, "place " + made.ID + " is being returned"},
+		{"abandoning", func(mf *Manifest) { mf.Abandoning = true }, "place " + made.ID + " is abandoned"},
 	} {
 		if err := UpdateManifest(dir, tc.set); err != nil {
 			t.Fatal(err)
@@ -105,7 +108,9 @@ func TestDockerFetchRefuses(t *testing.T) {
 		if _, err := f.m.Fetch(ctx, made.ID, agentworkspace.FetchRequest{Ecosystem: "go", Dir: "a"}); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("Fetch of a place %s = %v, want it refused with %q", tc.name, err, tc.want)
 		}
-		if err := UpdateManifest(dir, func(mf *Manifest) { mf.Returning, mf.Abandoned, mf.Ended, mf.Made = false, false, false, true }); err != nil {
+		if err := UpdateManifest(dir, func(mf *Manifest) {
+			mf.Returning, mf.Rerun, mf.Abandoning, mf.Abandoned, mf.Ended, mf.Made = false, false, false, false, false, true
+		}); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -43,6 +44,10 @@ const offeringPath = "/usr/local/bin/workspace-offer"
 // defaultMaxBundle is the largest bundle a return may write, in bytes. It is
 // used by Return, which is not here yet.
 const defaultMaxBundle = 2 << 30
+
+// defaultLimits are the limits a request takes for each field it leaves zero,
+// when DockerOptions.Limits does not name one: 2 CPUs, 4 GiB and 1024 processes.
+var defaultLimits = agentworkspace.MakeLimits{CPUs: 2, MemoryBytes: 4 << 30, PIDs: 1024}
 
 // The limits of a clone's ignored entries, as dax's prepare.go sets them: at
 // most maxOverlays directories are overlays for the whole place, and a file
@@ -75,8 +80,15 @@ type DockerOptions struct {
 	// Network is the network every place runs on. Default: none.
 	Network container.Network
 	// User is the uid:gid the place's processes run as. Default: the uid and
-	// gid of this process.
+	// gid of this process, which must not be root: NewDocker refuses a root
+	// process unless User names a non-root uid:gid.
 	User string
+	// Runtime is the isolation runtime a request takes when it names none.
+	// Default: runsc.
+	Runtime agentworkspace.Runtime
+	// Limits are the resource limits a request takes for each field it leaves
+	// zero. Default: 2 CPUs, 4 GiB of memory and 1024 processes.
+	Limits agentworkspace.MakeLimits
 	// Env are NAME=value entries added to every place's environment.
 	Env []string
 	// Offering is a host path of a binary mounted read-only at
@@ -134,7 +146,32 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 		opts.Network.Mode = container.NetworkNone
 	}
 	if opts.User == "" {
+		if os.Getuid() == 0 {
+			return nil, errors.New("checkout: this process runs as root, which a place may not: set DockerOptions.User to a non-root uid:gid")
+		}
 		opts.User = fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+	}
+	if err := checkUser(opts.User); err != nil {
+		return nil, err
+	}
+	switch opts.Runtime {
+	case "":
+		opts.Runtime = agentworkspace.RuntimeRunsc
+	case agentworkspace.RuntimeRunc, agentworkspace.RuntimeRunsc, agentworkspace.RuntimeKata:
+	default:
+		return nil, fmt.Errorf("checkout: runtime %q is not runc, runsc or kata", opts.Runtime)
+	}
+	if opts.Limits.CPUs == 0 {
+		opts.Limits.CPUs = defaultLimits.CPUs
+	}
+	if opts.Limits.MemoryBytes == 0 {
+		opts.Limits.MemoryBytes = defaultLimits.MemoryBytes
+	}
+	if opts.Limits.PIDs == 0 {
+		opts.Limits.PIDs = defaultLimits.PIDs
+	}
+	if !(opts.Limits.CPUs > 0) || math.IsInf(opts.Limits.CPUs, 0) || opts.Limits.MemoryBytes < 0 || opts.Limits.PIDs < 0 {
+		return nil, fmt.Errorf("checkout: limits cpus %v, memory %d bytes and pids %d are not positive", opts.Limits.CPUs, opts.Limits.MemoryBytes, opts.Limits.PIDs)
 	}
 	if opts.MaxBundle == 0 {
 		opts.MaxBundle = defaultMaxBundle
@@ -151,6 +188,24 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 	}
 	opts.Env = slices.Clone(opts.Env)
 	return &DockerMaker{o: opts}, nil
+}
+
+// checkUser refuses a user that is not uid:gid in decimal, or whose uid or gid
+// is 0: a place's processes may not run as root, and a container refuses it.
+func checkUser(user string) error {
+	uid, gid, ok := strings.Cut(user, ":")
+	u, uerr := strconv.ParseUint(uid, 10, 32)
+	g, gerr := strconv.ParseUint(gid, 10, 32)
+	if !ok || uerr != nil || gerr != nil {
+		return fmt.Errorf("checkout: user %q is not uid:gid, in decimal", user)
+	}
+	switch {
+	case u == 0:
+		return fmt.Errorf("checkout: user %q is uid 0, root, which a place may not run as", user)
+	case g == 0:
+		return fmt.Errorf("checkout: user %q is gid 0, root's group, which a place may not run as", user)
+	}
+	return nil
 }
 
 // defaultStateDir is $XDG_STATE_HOME/agentworkspace/checkout when that is an
@@ -180,6 +235,20 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	}
 	if cerr := req.Check(); cerr != nil {
 		return agentworkspace.Made{}, fmt.Errorf("checkout: the request is refused: %w", cerr)
+	}
+	// A zero runtime or limit takes the maker's, so the place statement and the
+	// container carry what the place runs with.
+	if req.Runtime == "" {
+		req.Runtime = m.o.Runtime
+	}
+	if req.Limits.CPUs == 0 {
+		req.Limits.CPUs = m.o.Limits.CPUs
+	}
+	if req.Limits.MemoryBytes == 0 {
+		req.Limits.MemoryBytes = m.o.Limits.MemoryBytes
+	}
+	if req.Limits.PIDs == 0 {
+		req.Limits.PIDs = m.o.Limits.PIDs
 	}
 
 	// Step 2: the location, the directories it must stay clear of, and the

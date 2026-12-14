@@ -322,6 +322,76 @@ func TestMakeResumesFromABranch(t *testing.T) {
 	}
 }
 
+// TestMakeGivesAZeroRequestTheDefaults checks that a request naming no runtime
+// or limit runs its place as runsc with 2 CPUs, 4 GiB of memory and 1024
+// processes: in the docker command the fake is given, and in the manifest.
+func TestMakeGivesAZeroRequestTheDefaults(t *testing.T) {
+	f := newDockerFixture(t)
+	req := agentworkspace.MakeRequest{Location: f.ws, Image: "example/dev:1"}
+	if _, err := f.m.Make(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	run := requireCalls(t, f.docker, "run -d --init", true)[0]
+	for _, want := range []string{
+		"--runtime runsc",
+		"--cpus 2 ",
+		"--memory 4294967296 ",
+		"--pids-limit 1024 ",
+	} {
+		if !strings.Contains(run+" ", want) {
+			t.Errorf("run command %q lacks %q", run, want)
+		}
+	}
+	mf, err := ReadManifest(onlyPlace(t, f.state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mf.Runtime != agentworkspace.RuntimeRunsc || mf.Limits != (agentworkspace.MakeLimits{CPUs: 2, MemoryBytes: 4 << 30, PIDs: 1024}) {
+		t.Errorf("manifest runtime %q limits %+v, want runsc with the defaults", mf.Runtime, mf.Limits)
+	}
+}
+
+// TestNewDockerChecksUserRuntimeAndLimits checks the user NewDocker takes: a
+// root uid or gid is refused, named or not, and a user that is not uid:gid in
+// decimal. It checks the runtime and limits it takes as defaults, and refuses a
+// runtime that is not one of the three and a negative limit.
+func TestNewDockerChecksUserRuntimeAndLimits(t *testing.T) {
+	for _, user := range []string{"0:1000", "1000:0", "0:0", "root", "1000", "+1000:1000", "1000:1000:1", ""} {
+		if err := checkUser(user); err == nil {
+			t.Errorf("checkUser(%q) = nil, want a refusal", user)
+		}
+	}
+	if err := checkUser("1000:1000"); err != nil {
+		t.Errorf("checkUser(1000:1000) = %v", err)
+	}
+	g := testGit(t)
+	opts := func() DockerOptions {
+		return DockerOptions{StateDir: t.TempDir(), LockDir: t.TempDir(), User: "1000:1000", Docker: newFakeDocker(), Git: g}
+	}
+	m, err := NewDocker(opts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.o.Runtime != agentworkspace.RuntimeRunsc || m.o.Limits != defaultLimits {
+		t.Errorf("defaults: runtime %q limits %+v", m.o.Runtime, m.o.Limits)
+	}
+	root := opts()
+	root.User = "0:0"
+	if _, err := NewDocker(root); err == nil {
+		t.Error("NewDocker with user 0:0 succeeded")
+	}
+	runtime := opts()
+	runtime.Runtime = "docker"
+	if _, err := NewDocker(runtime); err == nil {
+		t.Error("NewDocker with runtime docker succeeded")
+	}
+	limits := opts()
+	limits.Limits = agentworkspace.MakeLimits{CPUs: -1}
+	if _, err := NewDocker(limits); err == nil {
+		t.Error("NewDocker with negative CPUs succeeded")
+	}
+}
+
 // TestMakeStoresTheStartTreeWithANestedClonesHead makes a place over a folder
 // whose repository a holds a submodule checked out one commit ahead of the
 // commit a records. The start tree in the manifest must be the tree the place

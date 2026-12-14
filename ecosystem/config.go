@@ -26,9 +26,9 @@ type Config struct {
 	// Caches are the directories the place needs.
 	Caches []Cache `json:"caches"`
 	// Env are the offline variables set inside the place. They hold no
-	// credential. A value may start with {home}, the home directory the maker
-	// gives, which the maker expands with ExpandHome; {home} is only the leading
-	// element of a value.
+	// credential. A value may start with {home}, the place's home directory, which
+	// the maker gives and expands with ExpandHome; {home} is only the leading
+	// element of a value, and a host path never holds it.
 	Env map[string]string `json:"env,omitempty"`
 	// Version is the command that prints the toolchain's version, run inside.
 	Version []string `json:"version"`
@@ -410,7 +410,7 @@ func checkConfig(name string, c Config) error {
 			return fmt.Errorf("%s cache %q: under %q: the offline variable %q, the home it is mounted under, is not set", field, cache.Name, cache.Under, cache.Env)
 		}
 		if !homeAbsolute(home) || path.Clean(home) != home {
-			return fmt.Errorf("%s cache %q: under %q: the home %s=%q is not an absolute, clean path or one starting with {home}", field, cache.Name, cache.Under, cache.Env, home)
+			return fmt.Errorf("%s cache %q: under %q: the place's home %s=%q is not an absolute, clean path or one starting with {home}", field, cache.Name, cache.Under, cache.Env, home)
 		}
 		where := path.Join(home, cache.Under)
 		if other, dup := mounted[where]; dup {
@@ -462,9 +462,6 @@ func checkCache(entry string, c Cache) error {
 	if c.Access != Shared && c.Access != PerPlace {
 		return fmt.Errorf("%s access: want shared or place", field)
 	}
-	if err := checkHome(field+" dir", c.Dir.Path); err != nil {
-		return err
-	}
 	switch {
 	case c.Dir.Path != "" && c.Dir.Command != nil:
 		return fmt.Errorf("%s dir: give a path or a command, not both", field)
@@ -474,8 +471,15 @@ func checkCache(entry string, c Cache) error {
 		if err := checkArgv(field+" dir", c.Dir.Command); err != nil {
 			return err
 		}
-	case !homeAbsolute(c.Dir.Path) || path.Clean(c.Dir.Path) != c.Dir.Path:
-		return fmt.Errorf("%s dir %q: want an absolute, clean path or one starting with {home}", field, c.Dir.Path)
+		for _, el := range c.Dir.Command {
+			if strings.Contains(el, homePlaceholder) {
+				return fmt.Errorf("%s dir %q: %s is the place's home, which a command on the host does not have; the host's directory is what the command prints", field, c.Dir.Command, homePlaceholder)
+			}
+		}
+	case strings.Contains(c.Dir.Path, homePlaceholder):
+		return fmt.Errorf("%s dir %q: %s is the place's home, which a cache's host directory does not have; give the host's path", field, c.Dir.Path, homePlaceholder)
+	case !path.IsAbs(c.Dir.Path) || path.Clean(c.Dir.Path) != c.Dir.Path:
+		return fmt.Errorf("%s dir %q: want an absolute, clean host path", field, c.Dir.Path)
 	case credentialDir(c.Dir.Path):
 		return fmt.Errorf("%s dir %q: it is a credential or a whole home directory, which a place never mounts; mount the one cache under it with under", field, c.Dir.Path)
 	}
@@ -510,18 +514,17 @@ func checkCache(entry string, c Cache) error {
 // directory under such a home, mounted with Under.
 var credentialHomes = []string{"credentials.toml", "credentials", ".ssh", ".gnupg", ".docker", ".aws", ".npmrc", ".cargo"}
 
-// credentialDir reports whether a literal directory is a credential, or a whole
-// home directory a place never mounts: one of credentialHomes by its last
-// element; the root, /home, /root, /Users; a path exactly one element under /home
-// or /Users, which is a user's home; or {home} alone, the home the maker gives. A
-// command's directory is checked when the maker resolves it, since its output is
-// not known here.
+// credentialDir reports whether a literal host directory is a credential, or a
+// whole home directory a place never mounts: one of credentialHomes by its last
+// element; the root, /home, /root, /Users; or a path exactly one element under
+// /home or /Users, which is a user's home. A command's directory is checked when
+// the maker resolves it, since its output is not known here.
 func credentialDir(p string) bool {
 	if slices.Contains(credentialHomes, path.Base(p)) {
 		return true
 	}
 	switch p {
-	case "/", "/home", "/root", "/Users", homePlaceholder:
+	case "/", "/home", "/root", "/Users":
 		return true
 	}
 	for _, parent := range []string{"/home/", "/Users/"} {
@@ -546,9 +549,9 @@ func checkHome(field, v string) error {
 	return nil
 }
 
-// homeAbsolute reports whether p is an absolute path, or one that starts with
-// {home}: a path the maker expands with ExpandHome before it is used. Whether p
-// is clean is the caller's check.
+// homeAbsolute reports whether home, the place's home an Under cache is mounted
+// below, is an absolute path, or one that starts with {home}, the place's home the
+// maker gives and ExpandHome expands. Whether home is clean is the caller's check.
 func homeAbsolute(p string) bool {
 	return path.IsAbs(p) || leadingHome(p)
 }

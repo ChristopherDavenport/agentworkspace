@@ -17,7 +17,8 @@ import (
 // mounted under a home, the home the maker gives joined with Under. A cache in
 // resolved is at that place. A cache not in resolved is stated from the entry
 // when the entry knows its place: a literal Dir that is absolute, or a cache
-// under a home that is absolute (a home starting with {home} is not known here).
+// under a place's home that is absolute (a home starting with the place's {home}
+// is not known here).
 // A cache with a command Dir and no entry in resolved is left out. A place that
 // is not absolute and clean is left out too, so Member's result validates
 // against workspace.Place.Validate.

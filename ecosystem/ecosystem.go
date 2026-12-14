@@ -22,10 +22,13 @@
 //     offline.
 //   - Context: notes for the model.
 //
-// A place's home directory is the maker's to give, so no shipped value names
-// one. An offline variable's value, and a cache's literal directory, may start
-// with the placeholder {home}, which stands for the home directory the maker
-// gives; the maker expands it with ExpandHome before it uses the value.
+// Two homes are in play, and each use of {home} says which. The place's home
+// directory is the maker's to give, so no shipped value names one. An offline
+// variable's value may start with the placeholder {home}, which stands for the
+// place's home; the maker expands it with ExpandHome before it sets the
+// variable. A cache's Dir is a host location, an absolute path on the machine
+// the maker runs on, so it never holds {home}: the host's home is not the
+// place's.
 //
 // The insulation rule holds in every implementation. A language reaches the
 // outside only through its implementation of this contract: anything that
@@ -78,8 +81,8 @@ type Ecosystem interface {
 	// Caches are the directories the language needs in the place.
 	Caches() []Cache
 	// Offline are the variables, NAME to value, that keep the toolchain offline
-	// inside the place. They hold no credential. A value may start with {home};
-	// the maker expands it with ExpandHome.
+	// inside the place. They hold no credential. A value may start with {home},
+	// the place's home directory; the maker expands it with ExpandHome.
 	Offline() map[string]string
 	// Dependencies is the fetch request that adds the packages named in add to
 	// the project's directory dir, relative to the project's root ("." for the
@@ -122,15 +125,16 @@ type Cache struct {
 	// staging directory's subdirectory of the same name.
 	Name string `json:"name"`
 	// Env, when given, is the variable set in the place to the cache's path. With
-	// Under, it names the variable that holds the home directory the cache is
-	// mounted under, which the language's Offline variables must set to an
-	// absolute, clean path, or to one that starts with {home}.
+	// Under, it names the variable that holds the place's home directory the cache
+	// is mounted under, which the language's Offline variables must set to an
+	// absolute, clean path, or to one that starts with the place's {home}.
 	Env string `json:"env,omitempty"`
 	// Access is Shared or PerPlace.
 	Access Access `json:"access"`
 	// Dir is where the cache lives on the host: a literal path, which is absolute
-	// and clean or starts with {home}, or a command that prints one. The maker
-	// resolves it.
+	// and clean, or a command that prints one. Neither holds {home}, since that
+	// names the place's home and the host's cache is not in it. The maker resolves
+	// it.
 	Dir CacheDir `json:"dir"`
 	// Under, when given, mounts the cache inside the place at Under below the home
 	// directory Env names, so the cache is one directory under the home and not
@@ -238,16 +242,18 @@ func readProject(root *os.Root, rel string, limit int64) (b []byte, ok bool, err
 	return b, true, nil
 }
 
-// homePlaceholder stands for the home directory the maker gives, at the start of
-// an offline variable's value or a cache's literal directory.
+// homePlaceholder stands for the place's home directory, at the start of an
+// offline variable's value or of a value a cache's Under home is read from. A
+// host path never holds it.
 const homePlaceholder = "{home}"
 
-// ExpandHome returns value with its leading {home} replaced by home, the home
-// directory the maker gives. A value with no {home} is returned as it is. {home}
-// is replaced only at the start of value and only when the value is {home}
-// alone or {home} followed by /; anywhere else, and more than once, it is an
-// error. home must be absolute; an empty or relative home is an error, whatever
-// value is.
+// ExpandHome returns value with its leading {home} replaced by home, the place's
+// home directory the maker gives. It expands an offline variable's value only,
+// never a host path, which holds no {home}. A value with no {home} is returned
+// as it is. {home} is replaced only at the start of value and only when the value
+// is {home} alone or {home} followed by /; anywhere else, and more than once, it
+// is an error. home must be absolute; an empty or relative home is an error,
+// whatever value is.
 func ExpandHome(value, home string) (string, error) {
 	if home == "" || !path.IsAbs(home) {
 		return "", fmt.Errorf("home %q: want an absolute path", home)

@@ -338,9 +338,10 @@ func TestExpandHome(t *testing.T) {
 	}
 }
 
-// TestHomePlaceholderInConfig holds a config's use of {home} to the rule: it may
-// lead an offline variable, a literal cache directory and an under home, and
-// nothing else.
+// TestHomePlaceholderInConfig holds a config's use of {home} to the rule: the
+// place's home may lead an offline variable and an under home, and nothing else.
+// A cache's directory on the host never holds {home}, a literal path or a
+// command's argument, since the host's cache is not in the place's home.
 func TestHomePlaceholderInConfig(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -348,11 +349,18 @@ func TestHomePlaceholderInConfig(t *testing.T) {
 		wantErr bool
 	}{
 		{"an offline variable leads with home", func(c *ecosystem.Config) { c.Env["TOOL_OFFLINE"] = "{home}/tool" }, false},
-		{"a literal dir leads with home", func(c *ecosystem.Config) { c.Caches[0].Dir.Path = "{home}/store" }, false},
 		{"an under home leads with home", func(c *ecosystem.Config) {
 			c.Env["TOOL_STORE"] = "{home}/tool"
 			c.Caches[0].Under = "store"
 		}, false},
+		{"a literal dir leads with home is refused", func(c *ecosystem.Config) { c.Caches[0].Dir.Path = "{home}/store" }, true},
+		{"a literal dir that is home alone is refused", func(c *ecosystem.Config) { c.Caches[0].Dir.Path = "{home}" }, true},
+		{"a command dir with home in an argument is refused", func(c *ecosystem.Config) {
+			c.Caches[0].Dir = ecosystem.CacheDir{Command: []string{"tool", "dir", "{home}/store"}}
+		}, true},
+		{"a command dir with home as its program is refused", func(c *ecosystem.Config) {
+			c.Caches[0].Dir = ecosystem.CacheDir{Command: []string{"{home}/bin/tool", "dir"}}
+		}, true},
 		{"an offline variable with home in the middle", func(c *ecosystem.Config) { c.Env["TOOL_OFFLINE"] = "x{home}" }, true},
 		{"an offline variable with home twice", func(c *ecosystem.Config) { c.Env["TOOL_OFFLINE"] = "{home}/{home}" }, true},
 		{"an offline variable with home not followed by a slash", func(c *ecosystem.Config) { c.Env["TOOL_OFFLINE"] = "{home}tool" }, true},
@@ -383,8 +391,10 @@ func TestHomePlaceholderInConfig(t *testing.T) {
 
 // TestCacheDirRefusesWholeHomes holds a literal cache directory to the rule that a
 // place never mounts a credential or a whole home directory: the root, /home,
-// /root, /Users, one element under /home or /Users, {home} alone, and the
-// credential names. A directory under such a home, one element deeper, is fine.
+// /root, /Users, one element under /home or /Users, and the credential names. A
+// directory under such a home, one element deeper, is fine. A {home} in the
+// directory is refused whatever it names, since the place's home is not on the
+// host.
 func TestCacheDirRefusesWholeHomes(t *testing.T) {
 	tests := []struct {
 		dir     string
@@ -397,15 +407,15 @@ func TestCacheDirRefusesWholeHomes(t *testing.T) {
 		{"/home/chris", true},
 		{"/Users/chris", true},
 		{"/home/chris/", true},
-		{"{home}", true},
-		{"{home}/.cargo", true},
 		{"/home/chris/.ssh", true},
 		{"/home/chris/.cargo", true},
 		{"/home/chris/cache", false},
 		{"/Users/chris/cache", false},
 		{"/root/cache", false},
-		{"{home}/cache", false},
-		{"{home}/.cache/go-build", false},
+		{"{home}", true},
+		{"{home}/.cargo", true},
+		{"{home}/cache", true},
+		{"{home}/.cache/go-build", true},
 		{"/var/cache/tool", false},
 		{"/srv", false},
 	}
@@ -432,10 +442,10 @@ func homeLike(v string) bool {
 	return v == "/root"
 }
 
-// TestShippedEntriesHoldNoAbsoluteHome holds the shipped entries to the rule that
-// no value in the place names a home directory: each offline variable and each
-// literal cache directory is {home}-led or not a home, and the maker gives the
-// home.
+// TestShippedEntriesHoldNoAbsoluteHome holds the shipped entries to the two homes'
+// rules: no offline variable names an absolute home, which the maker gives as
+// {home}, and no cache's host directory names a home or holds {home}, since the
+// host's directory is not the place's home.
 func TestShippedEntriesHoldNoAbsoluteHome(t *testing.T) {
 	cfgs, err := ecosystem.Shipped()
 	if err != nil {
@@ -449,7 +459,15 @@ func TestShippedEntriesHoldNoAbsoluteHome(t *testing.T) {
 		}
 		for _, cache := range c.Caches {
 			if homeLike(cache.Dir.Path) {
-				t.Errorf("%s: cache %q dir %s names an absolute home; use {home}", name, cache.Name, cache.Dir.Path)
+				t.Errorf("%s: cache %q dir %s names an absolute home", name, cache.Name, cache.Dir.Path)
+			}
+			if strings.Contains(cache.Dir.Path, "{home}") {
+				t.Errorf("%s: cache %q dir %s holds {home}; a host directory does not", name, cache.Name, cache.Dir.Path)
+			}
+			for _, el := range cache.Dir.Command {
+				if strings.Contains(el, "{home}") {
+					t.Errorf("%s: cache %q dir command %q holds {home}; a host command does not", name, cache.Name, cache.Dir.Command)
+				}
 			}
 		}
 	}

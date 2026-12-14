@@ -183,8 +183,6 @@ func TestMemberPlacesOneCache(t *testing.T) {
 	}{
 		{"a literal dir is at its path", ecosystem.Cache{Name: "c", Access: ecosystem.Shared, Dir: literal}, "", nil, "/var/cache/c"},
 		{"a resolved place wins over a literal dir", ecosystem.Cache{Name: "c", Access: ecosystem.Shared, Dir: literal}, "", map[string]string{"c": "/srv/c"}, "/srv/c"},
-		{"a literal dir under an unexpanded home is left out", ecosystem.Cache{Name: "c", Access: ecosystem.Shared, Dir: ecosystem.CacheDir{Path: "{home}/store"}}, "", nil, ""},
-		{"a literal dir under a home the maker expanded", ecosystem.Cache{Name: "c", Access: ecosystem.Shared, Dir: ecosystem.CacheDir{Path: "{home}/store"}}, "", map[string]string{"c": "/home/dax/store"}, "/home/dax/store"},
 		{"a command dir with no resolved place is left out", ecosystem.Cache{Name: "c", Access: ecosystem.Shared, Dir: ecosystem.CacheDir{Command: []string{"tool", "dir"}}}, "", nil, ""},
 		{"a command dir is at its resolved place", ecosystem.Cache{Name: "c", Access: ecosystem.Shared, Dir: ecosystem.CacheDir{Command: []string{"tool", "dir"}}}, "", map[string]string{"c": "/var/cache/c"}, "/var/cache/c"},
 		{"a cache under an absolute home", under, "/home/tool", nil, "/home/tool/t"},

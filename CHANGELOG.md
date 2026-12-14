@@ -68,10 +68,10 @@ versions may break the API.
   `npm_config_ignore_scripts`, uv builds no source distribution
   (`--no-build`, `UV_NO_BUILD`), and no recipe has an ingest. A cache may
   sit under a variable's directory (`Cache.Under`, as cargo's `registry`
-  and `git` under `CARGO_HOME`, which keeps its credentials out; a path
-  may start with `{home}`, the home the maker gives, which `ExpandHome`
-  fills in), be
-  given as an overlay (`Cache.Overlay`), be read through as a read root
+  and `git` under `CARGO_HOME`, which keeps its credentials out; an
+  offline variable may start with `{home}`, the place's home, which
+  `ExpandHome` fills in, while a cache's host directory never holds it),
+  be given as an overlay (`Cache.Overlay`), be read through as a read root
   (`ReadRoot`) or have paths replaced per place (`Replace`). `Recognise`,
   `Detect` and `Pin.Want` read through an `*os.Root`, refusing links out,
   FIFOs and devices. `Member` and `ObservedWarm` give an ecosystem's

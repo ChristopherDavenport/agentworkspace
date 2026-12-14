@@ -12,7 +12,7 @@
 // tests that run real containers. The lifecycle locks with flock, so it
 // needs Unix. A container's network is none, which has no route out, or
 // allow, which reaches the hosts its configuration names through an egress
-// proxy sidecar. Allow's docker arguments exist (RunArgsVia, OneShotArgsVia,
-// ProxyArgs, NetworkCreateArgs and EgressCreateArgs); the lifecycle does not
-// start the sidecar yet, so New and Run refuse allow until it does.
+// proxy sidecar. New and Run start an allow container's sidecar and its
+// network before the container, and end them with it; Sweep does not yet
+// clear a sidecar or its network.
 package container

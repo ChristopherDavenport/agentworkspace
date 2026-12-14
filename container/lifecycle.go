@@ -204,8 +204,9 @@ type Container struct {
 	cfg    Config
 	docker Docker
 	id     string
-	image  string // the content id of the image the container runs
-	host   string // the remote docker endpoint's host name, or ""
+	image  string  // the content id of the image the container runs
+	host   string  // the remote docker endpoint's host name, or ""
+	egress *egress // a network allow's sidecar, or nil
 
 	mu     sync.Mutex
 	lock   *os.File // nil once released
@@ -225,6 +226,8 @@ func dockerEndpoint(ctx context.Context, d Docker) (string, error) {
 // checkEndpoint refuses a configuration with a bind mount when the endpoint is
 // not this machine's socket: a bind's source is checked on this machine, and a
 // remote docker would mount its own paths. Volumes are fine on any endpoint.
+// A network allow's sidecar is mounted the same way (its program and rules),
+// so it is refused on a remote endpoint too.
 //
 // A local endpoint's socket is refused as a bind source, or inside one, as the
 // usual sockets are: a docker context may name a socket of its own, such as
@@ -250,6 +253,9 @@ func checkEndpoint(cfg Config, endpoint string) error {
 	if strings.HasPrefix(endpoint, "npipe://") {
 		return nil
 	}
+	if cfg.Network.Mode == NetworkAllow {
+		return errors.New("container: a network allow's sidecar mounts this machine's proxy program and rules, and a remote docker would mount its own paths; use a local docker")
+	}
 	for _, m := range cfg.Mounts {
 		if !m.Volume {
 			return errors.New("container: bind sources are checked on this machine, and a remote docker would mount its own paths; use volumes, or a local docker")
@@ -267,7 +273,8 @@ func checkEndpoint(cfg Config, endpoint string) error {
 // refuses a bind mount when the endpoint is remote (see checkEndpoint). Every
 // container New makes carries OwnerLabel. A container New makes is removed
 // again when it does not start, and only when this owner made it. The lock is
-// released by Close, or when New fails.
+// released by Close, or when New fails. A network allow's egress sidecar and
+// network are started before the container and ended with it (startEgress).
 func New(ctx context.Context, cfg Config, opts ...Option) (*Container, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -298,9 +305,17 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Container, error) {
 		return nil, fmt.Errorf("container: lock %q: %w", cfg.Name, err)
 	}
 	c := &Container{cfg: cfg.clone(), docker: o.docker, lock: f, host: dockerHostName(endpoint)}
+	if cfg.Network.Mode == NetworkAllow {
+		// The sidecar runs first: the container is given its address.
+		if c.egress, err = startEgress(ctx, o.docker, cfg, owner, dir); err != nil {
+			c.release()
+			return nil, err
+		}
+	}
 	if err := c.start(ctx, owner); err != nil {
+		serr := c.egress.stop()
 		c.release()
-		return nil, err
+		return nil, errors.Join(err, serr)
 	}
 	return c, nil
 }
@@ -330,7 +345,12 @@ func (c *Container) start(ctx context.Context, owner string) error {
 	}
 	run := c.cfg
 	run.Labels = labels
-	runArgs, err := run.RunArgs()
+	var runArgs []string
+	if c.egress != nil {
+		runArgs, err = run.RunArgsVia(c.egress.addr)
+	} else {
+		runArgs, err = run.RunArgs()
+	}
 	if err != nil {
 		return err
 	}
@@ -490,10 +510,11 @@ func (c *Container) ExecStream(ctx context.Context, argv, env []string, dir stri
 	return c.docker.Run(ctx, full[1:], stdin, stdout, stderr)
 }
 
-// Close ends the container with docker rm -f -v, by its id, and releases the
-// lock. A container that is already gone counts as ended. When docker fails,
-// Close keeps the container's lock and returns the error, so a later Close can
-// try again. Close after a successful Close does nothing.
+// Close ends the container with docker rm -f -v, by its id, then its egress
+// sidecar and network (a network allow's), and releases the lock. A container
+// that is already gone counts as ended. When docker fails, Close keeps the
+// container's lock and returns the error, so a later Close can try again.
+// Close after a successful Close does nothing.
 func (c *Container) Close(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -501,6 +522,9 @@ func (c *Container) Close(ctx context.Context) error {
 		return nil
 	}
 	if _, err := dockerOutput(ctx, c.docker, []string{"rm", "-f", "-v", c.id}, nil); err != nil && !noSuchContainer(err) {
+		return err
+	}
+	if err := c.egress.stop(); err != nil {
 		return err
 	}
 	c.closed = true
@@ -554,7 +578,9 @@ func Run(ctx context.Context, cfg Config, argv []string, stdin io.Reader, opts .
 // the container running, and the code does not say it is gone. The lock file
 // goes once that removal succeeds, a container already gone counting as
 // removed; one that cannot be removed keeps its lock file, free, so Sweep
-// finds it.
+// finds it. An allow network's sidecar is started for the run and ended after
+// it, and the lock file goes only when the container and the sidecar were both
+// removed.
 func RunStream(ctx context.Context, cfg Config, argv []string, stdin io.Reader, stdout, stderr io.Writer, opts ...Option) (int, error) {
 	name, err := randomName()
 	if err != nil {
@@ -570,8 +596,14 @@ func RunStream(ctx context.Context, cfg Config, argv []string, stdin io.Reader, 
 		return -1, err
 	}
 	cfg.Name = name
-	cfg.Labels = labels
-	oneShot, err := cfg.OneShotArgs(argv)
+	// The run is checked before anything is made. An allow run's arguments need
+	// its sidecar's address, which is known only once the sidecar runs, so they
+	// are checked here with a stand-in address and made after it.
+	if cfg.Network.Mode == NetworkAllow {
+		_, err = cfg.OneShotArgsVia(anyProxyAddr, argv)
+	} else {
+		_, err = cfg.OneShotArgs(argv)
+	}
 	if err != nil {
 		return -1, err
 	}
@@ -590,24 +622,44 @@ func RunStream(ctx context.Context, cfg Config, argv []string, stdin io.Reader, 
 		return -1, fmt.Errorf("container: lock %q: %w", name, err)
 	}
 	d := o.docker
+	// An allow run's sidecar is started under the run's lock, and it takes the
+	// configuration without the owner label, which startEgress adds itself.
+	var eg *egress
+	if cfg.Network.Mode == NetworkAllow {
+		if eg, err = startEgress(ctx, d, cfg, owner, dir); err != nil {
+			return -1, errors.Join(err, endRun(dir, name, f, !errors.Is(err, errEgressKept)))
+		}
+	}
+	cfg.Labels = labels
+	var oneShot []string
+	if eg != nil {
+		oneShot, err = cfg.OneShotArgsVia(eg.addr, argv)
+	} else {
+		oneShot, err = cfg.OneShotArgs(argv)
+	}
+	if err != nil {
+		serr := eg.stop()
+		return -1, errors.Join(err, serr, endRun(dir, name, f, serr == nil))
+	}
 	exit, err := d.Run(ctx, oneShot, stdin, stdout, stderr)
-	if err == nil && exit == 0 && ctx.Err() == nil {
-		// The run ended on its own with exit 0, and --rm removed its container.
-		return 0, endRun(dir, name, f, true)
+	// A run that ended on its own with exit 0 was removed by --rm. Any other
+	// end may leave the container running, so it is removed by name on a
+	// context of its own.
+	gone := err == nil && exit == 0 && ctx.Err() == nil
+	if !gone {
+		removeErr := removeNamed(d, name)
+		gone = removeErr == nil
+		if err != nil && ctx.Err() != nil {
+			exit, err = -1, ctx.Err()
+		}
+		if removeErr != nil {
+			exit = -1
+			err = errors.Join(err, fmt.Errorf("container: removing %q: %w", name, removeErr))
+		}
 	}
-	// Cut short, docker failed, or the command exited with a code: the
-	// container may still run. docker has returned, so it is removed by name
-	// on a context of its own.
-	removeErr := removeNamed(d, name)
-	if err != nil && ctx.Err() != nil {
-		exit, err = -1, ctx.Err()
-	}
-	if removeErr != nil {
-		exit = -1
-		err = errors.Join(err, fmt.Errorf("container: removing %q: %w", name, removeErr))
-		return exit, errors.Join(err, endRun(dir, name, f, false))
-	}
-	return exit, errors.Join(err, endRun(dir, name, f, true))
+	// The sidecar goes whatever happened to the run, after the container.
+	egErr := eg.stop()
+	return exit, errors.Join(err, egErr, endRun(dir, name, f, gone && egErr == nil))
 }
 
 // endRun gives back a run's lock. When its container is gone (gone), the lock

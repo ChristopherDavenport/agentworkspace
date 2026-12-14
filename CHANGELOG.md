@@ -199,8 +199,11 @@ versions may break the API.
   cannot finish. A return or an abandon on a container that is closed, gone or
   stopped skips the kill and lands what is saved; `Abandon` records that it
   began before it packs; `Swept.Returned` carries each return's result; a
-  place ends only when its cleanup had no error (`docs/checkout.md`, Return
-  and Recovery).
+  place ends only when its cleanup had no error; a return's kill counts
+  zombie-only passes as clean and gives up on zombies after 20 passes; a
+  failed commit is tried once more alone, and a retry that cannot finish
+  leaves its repositories uncommitted for the next return (`docs/checkout.md`,
+  Return and Recovery).
 - Added: `checkout`'s docker maker runs `Fetch`: an ecosystem's fetch brings
   the files it changes back into the clone that holds the directory, all or
   nothing, through its runner (`DockerOptions.FetchRunner`, by default a

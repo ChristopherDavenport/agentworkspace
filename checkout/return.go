@@ -546,6 +546,11 @@ func failRepo(dir string, mf *Manifest, i int, err error, retryable bool) error 
 // later call tries them again. A repository refused for good keeps its bundle
 // and its pins, and its clone too when its commit or its pack failed.
 func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Returned, error) {
+	release, err := m.takeTurn(ctx, id)
+	if err != nil {
+		return agentworkspace.Returned{}, err
+	}
+	defer release()
 	lp, mf, err := m.place(ctx, id)
 	if err != nil {
 		return agentworkspace.Returned{}, err

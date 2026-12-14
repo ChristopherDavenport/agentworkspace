@@ -26,6 +26,11 @@ const statusTimeout = 60 * time.Second
 // the Location, the way Return lists it. A place with no outside overlay, whose
 // Location is itself one repository, has none to list.
 func (m *DockerMaker) Discards(ctx context.Context, id string) (agentworkspace.DiscardList, error) {
+	release, err := m.takeTurn(ctx, id)
+	if err != nil {
+		return agentworkspace.DiscardList{}, err
+	}
+	defer release()
 	_, mf, err := m.place(ctx, id)
 	if err != nil {
 		return agentworkspace.DiscardList{}, err
@@ -42,6 +47,11 @@ func (m *DockerMaker) Discards(ctx context.Context, id string) (agentworkspace.D
 // relative to the Location. A repository the script could not read has an
 // empty Head and zero counts.
 func (m *DockerMaker) Status(ctx context.Context, id string) (agentworkspace.PlaceStatus, error) {
+	release, err := m.takeTurn(ctx, id)
+	if err != nil {
+		return agentworkspace.PlaceStatus{}, err
+	}
+	defer release()
 	lp, mf, err := m.place(ctx, id)
 	if err != nil {
 		return agentworkspace.PlaceStatus{}, err
@@ -91,6 +101,11 @@ func (m *DockerMaker) Fetch(ctx context.Context, id string, req agentworkspace.F
 	if err := req.Check(); err != nil {
 		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: the fetch request is refused: %w", err)
 	}
+	release, err := m.takeTurn(ctx, id)
+	if err != nil {
+		return agentworkspace.FetchResult{}, err
+	}
+	defer release()
 	return agentworkspace.FetchResult{}, errors.New("checkout: fetch is not built yet")
 }
 
@@ -111,6 +126,11 @@ func (m *DockerMaker) Sweep(ctx context.Context) ([]agentworkspace.Swept, error)
 // and otherwise stays with its manifest, marked Abandoned. Every repository is
 // reported with the error "abandoned", since nothing landed.
 func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Returned, error) {
+	release, err := m.takeTurn(ctx, id)
+	if err != nil {
+		return agentworkspace.Returned{}, err
+	}
+	defer release()
 	lp, mf, err := m.place(ctx, id)
 	if err != nil {
 		return agentworkspace.Returned{}, err

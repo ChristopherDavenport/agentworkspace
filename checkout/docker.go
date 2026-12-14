@@ -134,11 +134,13 @@ type DockerOptions struct {
 type DockerMaker struct {
 	o DockerOptions
 
-	// mu guards live.
+	// mu guards live and turns.
 	mu sync.Mutex
 	// live holds the places this maker holds, by id: each made place, and each
 	// one a later call took over from its state directory.
 	live map[string]*livePlace
+	// turns holds the turn of each place that a call holds or waits for, by id.
+	turns map[string]*placeTurn
 }
 
 // placeIDPattern is the form of a place id: the twelve lowercase hex digits
@@ -794,6 +796,51 @@ func (m *DockerMaker) keep(id string, lp *livePlace) {
 		m.live = map[string]*livePlace{}
 	}
 	m.live[id] = lp
+}
+
+// placeTurn is a place's turn. Its slot is held by the one call that runs on the
+// place; users counts the calls that hold or wait for the slot, and the entry
+// goes when the last one leaves. users is guarded by DockerMaker.mu.
+type placeTurn struct {
+	slot  chan struct{}
+	users int
+}
+
+// takeTurn waits until no other call runs on the place id, and then takes its
+// turn. It returns the func that gives the turn back. An error is returned, and
+// no turn held, when ctx ends first. A call takes its turn before it reads the
+// place or its manifest, so two calls on one place never share its container or
+// overwrite each other's manifest updates.
+func (m *DockerMaker) takeTurn(ctx context.Context, id string) (func(), error) {
+	m.mu.Lock()
+	if m.turns == nil {
+		m.turns = map[string]*placeTurn{}
+	}
+	t := m.turns[id]
+	if t == nil {
+		t = &placeTurn{slot: make(chan struct{}, 1)}
+		m.turns[id] = t
+	}
+	t.users++
+	m.mu.Unlock()
+	leave := func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		t.users--
+		if t.users == 0 {
+			delete(m.turns, id)
+		}
+	}
+	select {
+	case t.slot <- struct{}{}:
+		return func() {
+			<-t.slot
+			leave()
+		}, nil
+	case <-ctx.Done():
+		leave()
+		return nil, fmt.Errorf("checkout: place %s: waiting for another call on it: %w", id, ctx.Err())
+	}
 }
 
 // place returns the place id this maker holds, and its manifest. A place it

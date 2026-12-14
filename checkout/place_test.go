@@ -2,14 +2,18 @@ package checkout
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/ChristopherDavenport/agentworkspace"
+	"github.com/ChristopherDavenport/agentworkspace/container"
 )
 
 // TestDockerDiscardsListsTheOutsideUpper makes a place over a folder of two
@@ -261,5 +265,127 @@ func TestAbandonKeepsOverlaysAsReturnDoes(t *testing.T) {
 	requireCalls(t, f.docker, "volume rm", false)
 	if _, err := os.Stat(a.Clone); err != nil {
 		t.Errorf("a's clone is gone although its pack failed: %v", err)
+	}
+}
+
+// overlapDocker is a container.Docker that counts the commands in flight and
+// keeps the most it saw at once. Each command sleeps a moment, so two calls that
+// ran at once would be seen together.
+type overlapDocker struct {
+	inner container.Docker
+	mu    sync.Mutex
+	now   int
+	most  int
+}
+
+// Run counts the command in flight while the inner docker runs it.
+func (o *overlapDocker) Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	o.mu.Lock()
+	o.now++
+	o.most = max(o.most, o.now)
+	o.mu.Unlock()
+	defer func() {
+		o.mu.Lock()
+		o.now--
+		o.mu.Unlock()
+	}()
+	time.Sleep(time.Millisecond)
+	return o.inner.Run(ctx, args, stdin, stdout, stderr)
+}
+
+// TestTakeTurnCancelledWaitReturnsCtxErr holds a place's turn, then waits for it
+// with a cancelled context: the wait ends at once with the context's error, and
+// the waiter leaves no turn behind, so the holder's release empties the place.
+func TestTakeTurnCancelledWaitReturnsCtxErr(t *testing.T) {
+	m := &DockerMaker{}
+	release, err := m.takeTurn(context.Background(), "abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.takeTurn(ctx, "abc")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("a cancelled wait: err = %v; want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a cancelled wait for a turn blocked")
+	}
+	release()
+	m.mu.Lock()
+	left := len(m.turns)
+	m.mu.Unlock()
+	if left != 0 {
+		t.Errorf("%d turns are left after the holder released and the waiter cancelled; want 0", left)
+	}
+}
+
+// TestTwoCallsOnOnePlaceTakeTurns runs Return and Abandon on one place at once.
+// Each call takes the place's turn, so no command of one is in flight while the
+// other's is. Whichever call goes second finds the place ended and fails, as a
+// call on a finished place does.
+func TestTwoCallsOnOnePlaceTakeTurns(t *testing.T) {
+	f := newDockerFixture(t)
+	pd := &packDocker{fakeDocker: f.docker}
+	od := &overlapDocker{inner: pd}
+	f.m.o.Docker = od
+	made, err := f.m.Make(context.Background(), makeRequest(f.ws))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := onlyPlace(t, f.state)
+	mf, err := ReadManifest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := mf.Repos[0], mf.Repos[1]
+	pd.answer = func(joined string, _ io.Reader) (int, string, bool) {
+		switch {
+		case isKill(joined):
+			return 0, "", true
+		case isCommit(joined):
+			return 0, "clean " + a.Path + "\nclean " + b.Path + "\n", true
+		case isRefs(a.Path)(joined):
+			return 0, a.StartHead + " refs/heads/main\n", true
+		case isRefs(b.Path)(joined):
+			return 0, b.StartHead + " refs/heads/main\n", true
+		case isBeyond(joined):
+			return 0, "0 refs/heads/main\n", true
+		}
+		return 0, "", false
+	}
+
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	var retErr, abErr error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		_, retErr = f.m.Return(ctx, made.ID)
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		_, abErr = f.m.Abandon(ctx, made.ID)
+	}()
+	close(start)
+	wg.Wait()
+
+	od.mu.Lock()
+	most := od.most
+	od.mu.Unlock()
+	if most > 1 {
+		t.Errorf("%d commands were in flight at once; two calls on one place must take turns", most)
+	}
+	if retErr != nil && abErr != nil {
+		t.Errorf("both calls failed: Return: %v; Abandon: %v", retErr, abErr)
 	}
 }

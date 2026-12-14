@@ -30,13 +30,20 @@ versions may break the API.
   out of an `*os.Root` into a work directory, walking the project as the
   box's snapshot does: `Options.Never`, `OnlyTracked` and `Tracked` keep
   it out of directories, and nested repositories, mount points and
-  directories past `MaxDepth` are left out too, each named in `Skipped`.
+  directories past `MaxDepth` are left out too, as are the paths
+  `Options.Skip` names, each named in `Skipped` (at most `MaxSkipped`,
+  the rest counted in `SkippedMore`; `Options.Mark` names the marker
+  files, such as `go.mod`, a skipped directory holds). Directories are
+  opened without blocking, so a FIFO in place of one is refused.
   It refuses links, FIFOs and devices, files over `Options.MaxFile`, too
   many files, refused content, and a file swapped after the walk; the
   request's `Dir` must be a real directory and is made in the input. Each
   copy is diffed against `Head`, a callback that gives the content at HEAD
-  (`Diff`: `Changed`, a bounded `Text`, and `Full`, the file holding a
-  long difference whole). `Show` escapes what reaches a person. A
+  (`Diff`: `Changed`, a bounded `Text` of unified hunks from a Myers
+  diff, and `Full`, the file holding a long difference whole), with
+  `Options.MaxDiffTotal` bounding the text across files. `Show` escapes
+  text that reaches a person and `ShowWord` keeps a path or name to one
+  line. A
   `Runner` (`RunnerFunc` adapts a function) runs a `Job` in a confined
   place and returns a `Result` (exit status, bounded output). `Fetch`
   runs once and brings back the changed files into a project directory
@@ -61,12 +68,15 @@ versions may break the API.
   `npm_config_ignore_scripts`, uv builds no source distribution
   (`--no-build`, `UV_NO_BUILD`), and no recipe has an ingest. A cache may
   sit under a variable's directory (`Cache.Under`, as cargo's `registry`
-  and `git` under `CARGO_HOME`, which keeps its credentials out), be
+  and `git` under `CARGO_HOME`, which keeps its credentials out; a path
+  may start with `{home}`, the home the maker gives, which `ExpandHome`
+  fills in), be
   given as an overlay (`Cache.Overlay`), be read through as a read root
   (`ReadRoot`) or have paths replaced per place (`Replace`). `Recognise`,
   `Detect` and `Pin.Want` read through an `*os.Root`, refusing links out,
   FIFOs and devices. `Member` and `ObservedWarm` give an ecosystem's
-  place member, made and observed. `KEY` and `access_key` count as
+  place member, made and observed, from the cache directories the maker
+  resolved. `KEY` and `access_key` count as
   credential names.
 - Added: `ecosystemtest`, the conformance table every `ecosystem`
   implementation holds to, in a place with no network: `Run(t, eco,

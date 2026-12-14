@@ -833,6 +833,58 @@ func TestCommitScriptThatDidNotFinishRecordsNothing(t *testing.T) {
 	}
 }
 
+// TestCommitOutputThatWasCutRecordsNothing has the commit script exit 0 with a
+// cut output: its lines past the cut are not in it, so the return is an error
+// that records no commit state, closes nothing, and a second return, with the
+// output whole, runs the commit again and records what it finds.
+func TestCommitOutputThatWasCutRecordsNothing(t *testing.T) {
+	f, pd, dir, _, mf := packFixture(t)
+	a, b := mf.Repos[0], mf.Repos[1]
+	id := filepath.Base(dir)
+	cut := true
+	pd.answer = func(joined string, _ io.Reader) (int, string, bool) {
+		switch {
+		case isKill(joined):
+			return 0, "", true
+		case isCommit(joined):
+			if cut {
+				return 0, "clean " + a.Path + "\n[output cut at 1048512 bytes]\n", true
+			}
+			return 0, "clean " + a.Path + "\nclean " + b.Path + "\n", true
+		case isRefs(a.Path)(joined):
+			return 0, a.StartHead + " refs/heads/main\n", true
+		case isRefs(b.Path)(joined):
+			return 0, b.StartHead + " refs/heads/main\n", true
+		case isBeyond(joined):
+			return 0, "0 refs/heads/main\n", true
+		}
+		return 0, "", false
+	}
+
+	_, err := f.m.Return(context.Background(), id)
+	if err == nil || !errors.Is(err, errOutputCut) || !strings.Contains(err.Error(), "the return can be tried again") {
+		t.Fatalf("first return error = %v, want the retryable error for a cut commit output", err)
+	}
+	got, err := ReadManifest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repos[0].Committed != "" || got.Repos[1].Committed != "" {
+		t.Errorf("committed recorded from a cut commit output: %q, %q", got.Repos[0].Committed, got.Repos[1].Committed)
+	}
+	if n := len(f.docker.find("rm -f -v")); n != 0 {
+		t.Errorf("the container was closed by a return that must be tried again (%d closes)", n)
+	}
+
+	cut = false
+	if _, err := f.m.Return(context.Background(), id); err != nil {
+		t.Fatalf("second return: %v", err)
+	}
+	if n := len(f.docker.find("m_count=$1")); n != 2 {
+		t.Errorf("commit runs = %d, want the second return to run it again (2 in all)", n)
+	}
+}
+
 // TestPackCarriesEveryBranchNameGitTakes moves a's branches under names git
 // takes but the landing charset does not. The bundle must name each of them, and
 // none is dropped.

@@ -177,6 +177,11 @@ func (m *DockerMaker) commit(ctx context.Context, lp *livePlace, dir string, mf 
 	if exit != 0 && exit != 4 {
 		return fmt.Errorf("checkout: the commit script exited %d: the return can be tried again", exit)
 	}
+	// A cut output lists some repositories' lines past the cut, so nothing it
+	// printed is recorded, as for a script that did not finish.
+	if outputCut(out) {
+		return fmt.Errorf("checkout: the commit script's output: %w; the return can be tried again", errOutputCut)
+	}
 	states := commitStates(out, dirs)
 	for k, i := range idx {
 		state := states[k]
@@ -335,7 +340,7 @@ func (m *DockerMaker) listRefs(ctx context.Context, lp *livePlace, repo string) 
 		return nil, nil, fmt.Errorf("checkout: list the refs of %s: the script exited %d: %s", repo, exit, lastLine(string(out)))
 	}
 	refs, err := ParseRefs(out)
-	if errors.Is(err, errRefsCut) {
+	if errors.Is(err, errOutputCut) {
 		return nil, nil, &refsTooLarge{repo: repo}
 	}
 	if err != nil {

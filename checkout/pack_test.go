@@ -721,8 +721,48 @@ func TestParseRefsRefusesACutList(t *testing.T) {
 		"[output cut at 1048512 bytes]\n",
 		full + " refs/heads/main\n[output cut at 1048512 bytes]\n",
 	} {
-		if _, err := ParseRefs([]byte(out)); !errors.Is(err, errRefsCut) {
-			t.Errorf("ParseRefs(%q) error = %v, want errRefsCut", out, err)
+		if _, err := ParseRefs([]byte(out)); !errors.Is(err, errOutputCut) {
+			t.Errorf("ParseRefs(%q) error = %v, want errOutputCut", out, err)
+		}
+	}
+}
+
+// TestParseCommitOutputRefusesACutOutput: a commit output the marker ends is an
+// error, however many lines came before it, so no repository's line is trusted.
+func TestParseCommitOutputRefusesACutOutput(t *testing.T) {
+	for _, out := range []string{
+		"[output cut at 1048512 bytes]\n",
+		"committed /w/a\nclean /w/b\n[output cut at 1048512 bytes]\n",
+	} {
+		if _, err := ParseCommitOutput([]byte(out)); !errors.Is(err, errOutputCut) {
+			t.Errorf("ParseCommitOutput(%q) error = %v, want errOutputCut", out, err)
+		}
+	}
+}
+
+// TestParseBeyondRefusesACutOutput: a beyond output the marker ends is an error,
+// so a ref past the cut is never counted as having nothing to land.
+func TestParseBeyondRefusesACutOutput(t *testing.T) {
+	for _, out := range []string{
+		"[output cut at 1048512 bytes]\n",
+		"0 refs/heads/main\n[output cut at 1048512 bytes]\n",
+	} {
+		if _, err := ParseBeyond([]byte(out)); !errors.Is(err, errOutputCut) {
+			t.Errorf("ParseBeyond(%q) error = %v, want errOutputCut", out, err)
+		}
+	}
+}
+
+// TestParseStatusOutputRefusesACutOutput: a status output the marker ends is an
+// error, so a repository past the cut is never reported with zero values.
+func TestParseStatusOutputRefusesACutOutput(t *testing.T) {
+	dirs := []string{"/w/a"}
+	for _, out := range []string{
+		"[output cut at 1048512 bytes]\n",
+		"status " + strings.Repeat("1", 40) + " main 0 0 /w/a\n[output cut at 1048512 bytes]\n",
+	} {
+		if _, err := ParseStatusOutput([]byte(out), dirs); !errors.Is(err, errOutputCut) {
+			t.Errorf("ParseStatusOutput(%q) error = %v, want errOutputCut", out, err)
 		}
 	}
 }

@@ -528,8 +528,12 @@ type CommitLine struct {
 
 // ParseCommitOutput reads the lines CommitScript printed. A failure's
 // directory ends at the first ": ", so a directory that holds ": " is
-// ambiguous. A line it does not recognise is an error.
+// ambiguous. A line it does not recognise is an error, and so is a cut output
+// (errOutputCut).
 func ParseCommitOutput(out []byte) ([]CommitLine, error) {
+	if outputCut(out) {
+		return nil, errOutputCut
+	}
 	var lines []CommitLine
 	for _, line := range strings.Split(string(out), "\n") {
 		if line == "" {
@@ -639,8 +643,12 @@ func BeyondArgs(dir string, startOids, refs []string) []string {
 }
 
 // ParseBeyond reads the lines BeyondScript printed: each ref's name with its
-// count of commits past the start. A line that is not that form is an error.
+// count of commits past the start. A line that is not that form is an error, and
+// so is a cut output (errOutputCut).
 func ParseBeyond(out []byte) (map[string]int, error) {
+	if outputCut(out) {
+		return nil, errOutputCut
+	}
 	counts := map[string]int{}
 	for _, line := range strings.Split(string(out), "\n") {
 		if line == "" {
@@ -656,22 +664,23 @@ func ParseBeyond(out []byte) (map[string]int, error) {
 	return counts, nil
 }
 
-// errRefsCut is ParseRefs's error for output that container.Exec cut at its
-// limit: the refs past the cut are not in it, so the list would be short.
-var errRefsCut = errors.New("the output was cut")
+// errOutputCut is the error for a script's output that container.Exec cut at its
+// limit: the lines past the cut are not in it, so what it says is short. Every
+// script's parser refuses such output with it.
+var errOutputCut = errors.New("the output was cut")
 
 // ParseRefs reads the lines RefsScript printed: each ref's name with the object
 // it names. A line whose oid is not a full object name is skipped, with no
-// error. A line that has a full oid but no ref name is an error, and so is the
-// marker container.Exec ends a cut stream with (errRefsCut).
+// error. A line that has a full oid but no ref name is an error, and so is a
+// cut output (errOutputCut).
 func ParseRefs(out []byte) (map[string]string, error) {
 	refs := map[string]string{}
+	if outputCut(out) {
+		return nil, errOutputCut
+	}
 	for _, line := range strings.Split(string(out), "\n") {
 		if line == "" {
 			continue
-		}
-		if isCutMarker(line) {
-			return nil, errRefsCut
 		}
 		oid, ref, ok := strings.Cut(line, " ")
 		if !isOID(oid) {
@@ -683,6 +692,18 @@ func ParseRefs(out []byte) (map[string]string, error) {
 		refs[ref] = oid
 	}
 	return refs, nil
+}
+
+// outputCut is whether out holds the marker container.Exec ends a stream with
+// when it cut the stream at its limit: a line of isCutMarker's form. Every
+// script's parser checks it first, so one helper finds the marker for all.
+func outputCut(out []byte) bool {
+	for _, line := range strings.Split(string(out), "\n") {
+		if isCutMarker(line) {
+			return true
+		}
+	}
+	return false
 }
 
 // isCutMarker is whether line is the marker container.Exec ends a stream with
@@ -780,8 +801,12 @@ func StatusArgs(repos []StatusRepo) []string {
 // status nor a failed line, whose head is not an object name or "-", whose
 // branch is not a name, or whose counts are not non-negative integers, is an
 // error, and so is a repository named twice. The dir of a status line is what
-// follows its fifth space, so a dir may hold spaces.
+// follows its fifth space, so a dir may hold spaces. A cut output is an error
+// too (errOutputCut).
 func ParseStatusOutput(out []byte, dirs []string) ([]agentworkspace.RepoStatus, error) {
+	if outputCut(out) {
+		return nil, errOutputCut
+	}
 	rows := make([]agentworkspace.RepoStatus, len(dirs))
 	for i, d := range dirs {
 		rows[i].Path = d

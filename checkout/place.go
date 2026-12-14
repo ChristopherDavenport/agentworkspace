@@ -120,11 +120,12 @@ func (m *DockerMaker) Fetch(ctx context.Context, id string, req agentworkspace.F
 
 // The actions Sweep reports for a place.
 const (
-	sweepUnmade   = "unmade"
-	sweepReturned = "returned"
-	sweepKept     = "kept"
-	sweepBusy     = "busy"
-	sweepFailed   = "failed"
+	sweepUnmade    = "unmade"
+	sweepReturned  = "returned"
+	sweepKept      = "kept"
+	sweepBusy      = "busy"
+	sweepFailed    = "failed"
+	sweepAbandoned = "abandoned"
 )
 
 // Sweep finds the places in the state directory and finishes each one by its
@@ -145,6 +146,8 @@ const (
 //     removed first): its pack is rerun in fresh containers over its volumes,
 //     and it ends as a return does. A rerun that fails is failed, and a later
 //     sweep runs it again.
+//   - abandoned: an Abandon began on it and a crash interrupted it. It is
+//     finished as Abandon finishes: its work is packed, kept, and nothing lands.
 //
 // A returned place carries what its return brought back in Returned, partial when
 // the return failed. Its Err is set when a repository did not land, and names it.
@@ -350,11 +353,7 @@ func (m *DockerMaker) sweepContainer(ctx context.Context, id, dir string) sweepO
 	case err == nil:
 		lp.c = c
 		m.keep(id, lp)
-		out, err := m.returnPlace(ctx, id, lp, mf)
-		if err != nil {
-			return sweepOutcome{action: sweepFailed, err: fmt.Errorf("checkout: sweep %s: return failed: %w; the place stays held by this maker, so Return can try it again", id, err), returned: &out}
-		}
-		return sweepOutcome{action: sweepReturned, returned: &out, refused: unlanded(out)}
+		return m.sweepFinish(ctx, id, dir, lp, mf)
 	case errors.Is(err, container.ErrLocked):
 		return sweepDone(lock, sweepBusy, nil)
 	case errors.Is(err, container.ErrNotRunning):
@@ -383,13 +382,38 @@ func (m *DockerMaker) rerunGone(ctx context.Context, id, dir string, lp *livePla
 		}
 		return sweepDone(lp.lock, sweepFailed, fmt.Errorf("checkout: sweep %s: remove the stopped container, so a later sweep can try again: %w", id, err))
 	}
-	out, err := m.returnPlace(ctx, id, lp, mf)
-	if err != nil {
-		o := sweepDone(lp.lock, sweepFailed, fmt.Errorf("checkout: sweep %s: rerun the pack, so a later sweep can try again: %w", id, err))
+	return m.sweepFinish(ctx, id, dir, lp, mf)
+}
+
+// sweepFinish ends the made place id that a sweep attached (lp holds its container,
+// which the maker keeps) or found gone (lp holds none, so the place is not held).
+// A place whose Abandoning is set is abandoned, and any other is returned. A failure
+// leaves an attached place held by this maker, and a gone one unheld, with its lock
+// given back. The outcome carries the partial result of the return or abandon.
+func (m *DockerMaker) sweepFinish(ctx context.Context, id, dir string, lp *livePlace, mf Manifest) sweepOutcome {
+	action := sweepReturned
+	var out agentworkspace.Returned
+	var err error
+	if mf.Abandoning {
+		action = sweepAbandoned
+		out, err = m.abandonPlace(ctx, id, dir, lp, mf)
+	} else {
+		out, err = m.returnPlace(ctx, id, lp, mf)
+	}
+	if err == nil {
+		o := sweepOutcome{action: action, returned: &out}
+		if action == sweepReturned {
+			o.refused = unlanded(out)
+		}
+		return o
+	}
+	ferr := fmt.Errorf("checkout: sweep %s: %s failed: %w", id, action, err)
+	if lp.c == nil {
+		o := sweepDone(lp.lock, sweepFailed, fmt.Errorf("%w; a later sweep can try again", ferr))
 		o.returned = &out
 		return o
 	}
-	return sweepOutcome{action: sweepReturned, returned: &out, refused: unlanded(out)}
+	return sweepOutcome{action: sweepFailed, err: fmt.Errorf("%w; the place stays held by this maker, so Return or Abandon can try it again", ferr), returned: &out}
 }
 
 // unmakeRecorded removes what a place whose Make did not finish left behind: its
@@ -418,9 +442,12 @@ func (m *DockerMaker) unmakeRecorded(ctx context.Context, id, dir string, mf Man
 
 // Abandon ends the place id without landing anything, and keeps the work. It
 // packs the place first, as Return does, so the agent's commits and uncommitted
-// work are saved where they can be; a pack that fails is noted and Abandon goes
-// on. Then, per repository, a clean one (nothing to keep) is unpinned and its
-// clone removed. A repository with a saved bundle keeps the bundle and its pins,
+// work are saved where they can be, and a container that cannot be stopped or is
+// gone is packed in fresh containers; a pack that fails is noted and Abandon goes
+// on. Abandon records that it began before it packs, so a sweep that finds an
+// abandon a crash interrupted finishes it by abandoning, never by returning it.
+// Then, per repository, a clean one (nothing to keep) is unpinned and its clone
+// removed. A repository with a saved bundle keeps the bundle and its pins,
 // and loses its clone unless its commit failed. A repository with no bundle, or
 // whose commit failed, keeps its clone and its pins. The container is closed and
 // the overlays removed; the state directory is removed when nothing is kept,
@@ -443,8 +470,25 @@ func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Re
 	if err != nil {
 		return agentworkspace.Returned{}, err
 	}
-	var out agentworkspace.Returned
-	if perr := m.pack(ctx, lp, dir, &mf); perr != nil {
+	return m.abandonPlace(ctx, id, dir, lp, mf)
+}
+
+// abandonPlace is Abandon's work on the made place id, which the caller holds with
+// lp and the manifest mf. It records Abandoning before it packs anything, so a crash
+// in the middle leaves a place that a sweep abandons, never returns. Its pack runs as
+// a return's does (stopAndPack), with the same fallback to fresh containers.
+func (m *DockerMaker) abandonPlace(ctx context.Context, id, dir string, lp *livePlace, mf Manifest) (agentworkspace.Returned, error) {
+	if !lp.noContainer() {
+		if err := m.checkEndpoint(ctx); err != nil {
+			return agentworkspace.Returned{}, err
+		}
+	}
+	if err := UpdateManifest(dir, func(d *Manifest) { d.Abandoning = true }); err != nil {
+		return agentworkspace.Returned{}, err
+	}
+	mf.Abandoning = true
+	out, perr := m.stopAndPack(ctx, id, dir, lp, &mf)
+	if perr != nil {
 		out.Notes = append(out.Notes, fmt.Sprintf("checkout: abandon %s: the place's work could not be packed, so only what was already saved is kept: %v", id, perr))
 	}
 	out.Notes = append(out.Notes, dropNotes(&mf)...)
@@ -484,8 +528,11 @@ func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Re
 	// and pins, the scratch directory and the state directory, as Return ends a
 	// place. An error keeps the place held, as Return does.
 	cctx := context.WithoutCancel(ctx)
-	if err := lp.c.Close(cctx); err != nil {
-		return out, fmt.Errorf("checkout: abandon %s: end the container: %w", id, err)
+	if lp.c != nil && !lp.ended {
+		if err := lp.c.Close(cctx); err != nil {
+			return out, fmt.Errorf("checkout: abandon %s: end the container: %w", id, err)
+		}
+		lp.ended = true
 	}
 	var errs []error
 	note, err := m.endOverlays(cctx, id, &mf, dir)

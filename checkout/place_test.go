@@ -186,9 +186,10 @@ func TestAbandonKeepsABundleAndPinsAndRemovesACleanRepo(t *testing.T) {
 	}
 }
 
-// TestAbandonGoesOnPastAFailedPack has the kill fail, so the place cannot be
-// packed. Abandon notes that, still ends the place, and keeps both clones and
-// their pins, since nothing was saved or committed.
+// TestAbandonGoesOnPastAFailedPack has the kill fail, and the pack in the fresh
+// containers that replace it fail too, so the place cannot be packed. Abandon notes
+// that, still ends the place, and keeps both clones and their pins, since nothing
+// was saved or committed.
 func TestAbandonGoesOnPastAFailedPack(t *testing.T) {
 	f, pd, dir, _, mf := packFixture(t)
 	a, b := mf.Repos[0], mf.Repos[1]
@@ -196,6 +197,10 @@ func TestAbandonGoesOnPastAFailedPack(t *testing.T) {
 	pd.answer = func(joined string, _ io.Reader) (int, string, bool) {
 		if isKill(joined) {
 			return killIncomplete, "checkout: processes remain after 100 passes: 77\n", true
+		}
+		// A fresh container's pack fails; its volume wipe does not.
+		if strings.Contains(joined, "run --rm") && !strings.Contains(joined, "rm -rf /s/") {
+			return 1, "checkout: the pack failed in a fresh container\n", true
 		}
 		return 0, "", false
 	}

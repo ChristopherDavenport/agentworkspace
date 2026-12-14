@@ -67,6 +67,11 @@ type Manifest struct {
 	// An abandoned place keeps its state directory only when a repository's
 	// bundle or clone is kept in it.
 	Abandoned bool `json:"abandoned,omitempty"`
+	// Abandoning is whether an Abandon has begun on the place. It is set before the
+	// abandon packs anything, so a crash in the middle leaves a place a sweep
+	// finishes by abandoning it, never by returning it: the work it packed is not
+	// landed. An abandon that finishes sets Abandoned and Ended.
+	Abandoning bool `json:"abandoning,omitempty"`
 	// Returning is whether a return has begun on the place. It is set before
 	// the first kill of a return, and stays set when the return must be tried
 	// again: a place being returned takes no Fetch.

@@ -192,6 +192,14 @@ versions may break the API.
   and a path that is not clean. A model may ask only a `FetchRequest` (an
   ecosystem, a directory and packages to add). The design is
   `docs/checkout.md`.
+- Added: `checkout`'s docker maker runs `Fetch`: an ecosystem's fetch brings
+  the files it changes back into the clone that holds the directory, all or
+  nothing, through its runner (`DockerOptions.FetchRunner`, by default a
+  `container.FetchRunner` over the docker seam, reaching the fetch's hosts
+  through `DockerOptions.FetchProxy`), then runs the ecosystem's after-fetch
+  steps in the place. `DockerOptions.Ecosystems` names the maker's ecosystems,
+  and `Made.FetchHosts` gives each one's hosts. Staged caches are kept for a
+  later step; no cache is brought into the place yet.
 
 ## v0.0.15 - 2026-12-11
 

@@ -252,6 +252,57 @@ repository, #283 `checkout.go:507-554`) uses the same quarantine path.
 the person's repository at the start commit, or through exec in the place,
 never with host git in the clone.
 
+## Fetch
+
+`Fetch` brings files that an ecosystem's dependency step changes into a place,
+as `box_fetch` asks. The model names an ecosystem, a directory and the packages
+to add (`FetchRequest`); it never names commands, hosts, environment or host
+paths. The maker builds the request from its own config:
+`Ecosystem.Dependencies(dir, add)`, where `dir` is the directory relative to
+the top of the repository that holds it.
+
+- **Ecosystems.** `DockerOptions.Ecosystems` holds the maker's ecosystems. Make
+  records the names a request gives in the manifest (`ecosystems`) and refuses
+  a name the config does not hold, or an ecosystem that cannot fetch. Each
+  one's hosts are the hosts of its request with no packages added, and they
+  are `Made.FetchHosts`.
+- **Refusals.** A request that does not `Check` is an error, as is a place
+  that is being returned, abandoned, ended or not made, and an ecosystem the
+  place was not made with. A directory that no clone holds is a result with
+  `Failed` set and no error: one in no repository, in an unclonable repository
+  (the manifest's `unclonable`), or in a directory the repository ignores, which
+  is an overlay. The clone of the longest repository path that holds the
+  directory takes the fetch.
+- **The snapshot.** The preparation reads the clone, its files as the place
+  has them now, through an `os.Root` on the clone, so a link does not lead out.
+  Each file's content at HEAD is read from the person's repository at the
+  repository's start head, with host git (`ls-tree` and `cat-file`); host git
+  never runs in the clone. The request is prepared in a fresh directory under
+  the place's scratch directory, which is removed when the fetch ends, unless the
+  request named caches (see below).
+- **The run.** `DockerOptions.FetchRunner` runs the commands. By default it is a
+  `container.FetchRunner` over the docker seam, in the place's image, runtime,
+  user, limits and temporary filesystems. It reaches the fetch's hosts through
+  `DockerOptions.FetchProxy`, which has no default: without it a fetch that
+  names a host is an error from the runner, not a result.
+- **The bring-back.** The files the fetch changed come back into the clone
+  all or nothing (`fetch.Fetch`). `Files` names each one relative to the
+  location: the repository's path joined with the file's path in it.
+- **After the fetch.** When the fetch landed, the ecosystem's after-fetch steps
+  run in the place, through the live container's `Exec`: `/bin/sh` with the
+  place's fixed `PATH`, running each command as `"$@"`, with the offline
+  variables (`{home}` expanded to the place's home), from the directory. A step
+  that fails sets `Failed` to its command, and `Exit` and `Output` are that
+  step's; `Ran` stays true, since the fetch's commands did run.
+- **Result.** `Ran` is whether the fetch's commands ran. When one exits
+  non-zero, `Failed` names it with its exit status, and nothing is brought back.
+  `Output` is the last `fetch.MaxOutput` bytes.
+- **Caches are not brought in yet.** A request that names caches leaves its
+  staged caches in the place's scratch directory (`scratch/fetch-*`), for the
+  step that brings caches into the place. Until that step exists, a shared
+  cache is not updated and a place's own cache is not filled, so a later
+  fetch does not see what an earlier one staged.
+
 ## Recovery
 
 - The manifest is written first, with fsync, under the state directory, and

@@ -1,8 +1,10 @@
 package fetch
 
 import (
+	"cmp"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -14,10 +16,11 @@ type Diff struct {
 	Path string
 	// Changed is how many lines the difference removes or adds, in all.
 	Changed int
-	// Text is the difference, one line per changed line: "-" for a line HEAD has
-	// and the copy does not, "+" for the reverse, with control characters shown
-	// as escapes (see Show). Text is at most maxDiffLines lines and maxDiffBytes
-	// bytes; empty when the file is unchanged.
+	// Text is the difference as unified hunks: each run of changed lines, "-" for
+	// a line HEAD has and the copy does not, "+" for the reverse, with
+	// diffContext unchanged lines either side and an "@@ -a,b +c,d @@" header,
+	// control characters shown as escapes (see Show). Text is at most
+	// maxDiffLines lines and maxDiffBytes bytes; empty when the file is unchanged.
 	Text string
 	// Truncated is whether the difference is longer than Text, which is then
 	// its first lines only.
@@ -27,22 +30,36 @@ type Diff struct {
 	Full string
 }
 
-// The bounds of a Diff's Text, and of the line table a difference builds.
+// The bounds of a Diff's Text, and of the search a difference makes.
 const (
 	maxDiffLines = 100
 	maxDiffBytes = 8 << 10
-	// maxDiffCells bounds the line table a difference builds for the lines
-	// between a file's common prefix and suffix. Past it, the hunk is listed
-	// as all its old lines removed and all its new lines added: still the whole
-	// difference, though not the shortest.
-	maxDiffCells = 4 << 20
+	// maxDiffEdits is how many lines a difference may remove and add in all
+	// before the shortest-script search gives up. Past it, the middle of the
+	// difference is listed whole: all its old lines removed, then all its new
+	// lines added. That is still the whole difference, though not the shortest.
+	maxDiffEdits = 2000
+	// maxDiffWork bounds the steps the search takes, so that a difference with
+	// many small edits is not searched for long.
+	maxDiffWork = 10 << 20
+	// diffContext is how many unchanged lines a hunk shows on each side of its
+	// changes.
+	diffContext = 3
 )
 
-// lineDiff is the line difference of old and cur, as all of it: each line only
-// old has, marked "-", and each only cur has, marked "+", one per line, with
-// control characters shown as escapes. It returns how many such lines there
-// are. The common prefix and suffix are not compared, so a line appended to a
-// long file is a one-line difference.
+// diffLine is one line of a difference: op is ' ' for a line both files have,
+// '-' for a line only the old file has and '+' for a line only the new one has.
+type diffLine struct {
+	op   byte
+	text string
+}
+
+// lineDiff is the line difference of old and cur as unified hunks, with control
+// characters shown as escapes (see Show). It returns how many lines are removed
+// or added in all, and the text. The common prefix and suffix are compared
+// first, so a line appended to a long file is one short hunk. The shortest edit
+// script is Myers' O(ND) search over the lines between them; past maxDiffEdits
+// or maxDiffWork, the middle is listed whole instead (see maxDiffEdits).
 func lineDiff(old, cur []byte) (int, string) {
 	a := splitLines(old)
 	b := splitLines(cur)
@@ -54,52 +71,181 @@ func lineDiff(old, cur []byte) (int, string) {
 	for suf < len(a)-pre && suf < len(b)-pre && a[len(a)-1-suf] == b[len(b)-1-suf] {
 		suf++
 	}
-	a = a[pre : len(a)-suf]
-	b = b[pre : len(b)-suf]
-	var out strings.Builder
-	changed := 0
-	mark := func(sign byte, line string) {
-		changed++
-		out.WriteByte(sign)
-		out.WriteString(Show(line))
-		out.WriteByte('\n')
+	lines := make([]diffLine, 0, len(a)+len(b))
+	for _, l := range a[:pre] {
+		lines = append(lines, diffLine{' ', l})
 	}
-	if len(a)*len(b) > maxDiffCells {
-		for _, l := range a {
-			mark('-', l)
+	midA, midB := a[pre:len(a)-suf], b[pre:len(b)-suf]
+	if ops, ok := myersScript(midA, midB, maxDiffEdits, maxDiffWork); ok {
+		i, j := 0, 0
+		for _, op := range ops {
+			switch op {
+			case ' ':
+				lines = append(lines, diffLine{' ', midA[i]})
+				i++
+				j++
+			case '-':
+				lines = append(lines, diffLine{'-', midA[i]})
+				i++
+			case '+':
+				lines = append(lines, diffLine{'+', midB[j]})
+				j++
+			}
 		}
-		for _, l := range b {
-			mark('+', l)
+	} else {
+		for _, l := range midA {
+			lines = append(lines, diffLine{'-', l})
 		}
-		return changed, out.String()
+		for _, l := range midB {
+			lines = append(lines, diffLine{'+', l})
+		}
 	}
-	w := len(b) + 1
-	// lcs[i*w+j] is the length of the longest common subsequence of a[i:] and b[j:].
-	lcs := make([]int32, (len(a)+1)*w)
-	for i := len(a) - 1; i >= 0; i-- {
-		for j := len(b) - 1; j >= 0; j-- {
-			if a[i] == b[j] {
-				lcs[i*w+j] = lcs[(i+1)*w+j+1] + 1
+	for _, l := range a[len(a)-suf:] {
+		lines = append(lines, diffLine{' ', l})
+	}
+	return hunks(lines)
+}
+
+// myersScript returns the shortest edit script that turns a into b, one byte per
+// step in order: ' ' for a line both have, '-' for a line only a has, '+' for a
+// line only b has. It is Myers' greedy O(ND) search. It gives up, reporting
+// false, when the script would take more than maxEdits edits or the search more
+// than maxWork steps.
+func myersScript(a, b []string, maxEdits, maxWork int) ([]byte, bool) {
+	n, m := len(a), len(b)
+	off := maxEdits + 1 // v[off+k] is the furthest x reached on diagonal k
+	v := make([]int32, 2*maxEdits+3)
+	// trace[d] is v on diagonals -d-1 to d+1, as it stands before step d.
+	var trace [][]int32
+	work := 0
+	for d := 0; d <= maxEdits; d++ {
+		snap := make([]int32, 2*d+3)
+		copy(snap, v[off-d-1:off+d+2])
+		trace = append(trace, snap)
+		for k := -d; k <= d; k += 2 {
+			var x int
+			if k == -d || (k != d && v[off+k-1] < v[off+k+1]) {
+				x = int(v[off+k+1]) // down: a line only b has
 			} else {
-				lcs[i*w+j] = max(lcs[(i+1)*w+j], lcs[i*w+j+1])
+				x = int(v[off+k-1]) + 1 // right: a line only a has
+			}
+			y := x - k
+			for x < n && y < m && a[x] == b[y] {
+				x++
+				y++
+				work++
+			}
+			work++
+			if work > maxWork {
+				return nil, false
+			}
+			v[off+k] = int32(x)
+			if x >= n && y >= m {
+				return backtrack(trace, n, m), true
 			}
 		}
 	}
-	i, j := 0, 0
-	for i < len(a) || j < len(b) {
-		switch {
-		case i < len(a) && j < len(b) && a[i] == b[j]:
-			i++
-			j++
-		case j < len(b) && (i == len(a) || lcs[i*w+j+1] > lcs[(i+1)*w+j]):
-			mark('+', b[j])
-			j++
-		default:
-			mark('-', a[i])
-			i++
+	return nil, false
+}
+
+// backtrack returns the script that the search's trace leads to from the start
+// to (n, m), in order.
+func backtrack(trace [][]int32, n, m int) []byte {
+	var rev []byte
+	x, y := n, m
+	for d := len(trace) - 1; d >= 0; d-- {
+		snap := trace[d]
+		at := func(k int) int { return int(snap[k+d+1]) }
+		k := x - y
+		prevK := k - 1
+		if k == -d || (k != d && at(k-1) < at(k+1)) {
+			prevK = k + 1
+		}
+		prevX := at(prevK)
+		prevY := prevX - prevK
+		for x > prevX && y > prevY {
+			rev = append(rev, ' ')
+			x--
+			y--
+		}
+		if d > 0 {
+			if x == prevX {
+				rev = append(rev, '+')
+			} else {
+				rev = append(rev, '-')
+			}
+		}
+		x, y = prevX, prevY
+	}
+	slices.Reverse(rev)
+	return rev
+}
+
+// hunks renders lines as unified hunks and returns how many of them are changed
+// and the text. Within a run of changed lines the removed lines come first, as
+// git writes them. Changes separated by no more than twice diffContext unchanged
+// lines share a hunk.
+func hunks(lines []diffLine) (int, string) {
+	for k := 0; k < len(lines); {
+		e := k
+		for e < len(lines) && lines[e].op != ' ' {
+			e++
+		}
+		slices.SortStableFunc(lines[k:e], func(x, y diffLine) int { return cmp.Compare(y.op, x.op) })
+		k = max(e, k+1)
+	}
+	var pos []int // the index of each changed line
+	for k, l := range lines {
+		if l.op != ' ' {
+			pos = append(pos, k)
 		}
 	}
-	return changed, out.String()
+	var out strings.Builder
+	// at is how many lines are counted; oldAt and newAt are the old and the new
+	// lines among them.
+	at, oldAt, newAt := 0, 0, 0
+	advance := func(to int) {
+		for ; at < to; at++ {
+			switch lines[at].op {
+			case ' ':
+				oldAt++
+				newAt++
+			case '-':
+				oldAt++
+			case '+':
+				newAt++
+			}
+		}
+	}
+	for h := 0; h < len(pos); {
+		lo := max(0, pos[h]-diffContext)
+		last := pos[h]
+		h++
+		for h < len(pos) && pos[h]-last-1 <= 2*diffContext {
+			last = pos[h]
+			h++
+		}
+		hi := min(len(lines), last+diffContext+1)
+		advance(lo)
+		oldFrom, newFrom := oldAt, newAt
+		advance(hi)
+		oldN, newN := oldAt-oldFrom, newAt-newFrom
+		// An empty range is named by the line before it, as unified diffs do.
+		oldStart, newStart := oldFrom+1, newFrom+1
+		if oldN == 0 {
+			oldStart = oldFrom
+		}
+		if newN == 0 {
+			newStart = newFrom
+		}
+		fmt.Fprintf(&out, "@@ -%d,%d +%d,%d @@\n", oldStart, oldN, newStart, newN)
+		for _, l := range lines[lo:hi] {
+			out.WriteByte(l.op)
+			out.WriteString(Show(l.text))
+			out.WriteByte('\n')
+		}
+	}
+	return len(pos), out.String()
 }
 
 // splitLines is b's lines, without their line ends. An empty b has none.

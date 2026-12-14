@@ -158,7 +158,7 @@ func TestPrepareDiffsEachCopyAgainstHead(t *testing.T) {
 	if d := p.Diffs[0]; d.Path != "go.mod" || d.Changed != 0 || d.Text != "" {
 		t.Errorf("go.mod diff = %+v, want unchanged", d)
 	}
-	if d := p.Diffs[1]; d.Path != "go.sum" || d.Changed != 2 || d.Text != "-c\n+b\n" {
+	if d := p.Diffs[1]; d.Path != "go.sum" || d.Changed != 2 || d.Text != "@@ -1,2 +1,2 @@\n a\n-c\n+b\n" {
 		t.Errorf("go.sum diff = %+v, want -c and +b", d)
 	}
 	if _, ok := p.Files["go.sum"]; !ok {

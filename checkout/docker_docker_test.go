@@ -21,7 +21,8 @@ import (
 // it checks that each repository's untracked file reads at its host path, that
 // the top file reads through the outside overlay, that each repository's commit
 // shows in git log, and that a file written at the top inside the place does not
-// reach the folder.
+// reach the folder. Last, it writes to /tmp and to the home HOME names, the
+// place's writable memory mounts, since its root filesystem is read-only.
 func TestDockerMake(t *testing.T) {
 	image := os.Getenv("AGENTWORKSPACE_CHECKOUT_IMAGE")
 	if image == "" {
@@ -124,5 +125,12 @@ func TestDockerMake(t *testing.T) {
 	}
 	if got, err := os.ReadFile(filepath.Join(ws, "top.txt")); err != nil || string(got) != "top of the folder\n" {
 		t.Errorf("the folder's top file after the place's writes: %q, %v", got, err)
+	}
+
+	// The root filesystem is read-only; /tmp and the home HOME names are the
+	// place's writable memory mounts.
+	out, exit, stderr = run("sh", "-c", `echo x > /tmp/x && echo x > "$HOME/x" && cat /tmp/x "$HOME/x" && echo "$HOME"`)
+	if exit != 0 || out != "x\nx\n/home/agent\n" {
+		t.Errorf("write to /tmp/x and $HOME/x: exit %d, output %q, stderr %q; want both files and HOME=/home/agent", exit, out, stderr)
 	}
 }

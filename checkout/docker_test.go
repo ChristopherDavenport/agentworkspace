@@ -509,6 +509,59 @@ func TestMakeStoresTheStartTreeWithANestedClonesHead(t *testing.T) {
 	}
 }
 
+// TestMakeGivesThePlaceAWritableTmpAndHome checks that the docker command runs
+// the place with a 1 GiB /tmp and a 512 MiB home, both 1777 and exec, and with
+// HOME set to the home; that the manifest records both mounts; and that a HOME
+// the caller's DockerOptions.Env names is the one the place runs with.
+func TestMakeGivesThePlaceAWritableTmpAndHome(t *testing.T) {
+	f := newDockerFixture(t)
+	if _, err := f.m.Make(context.Background(), makeRequest(f.ws)); err != nil {
+		t.Fatal(err)
+	}
+	run := requireCalls(t, f.docker, "run -d --init", true)[0]
+	for _, want := range []string{
+		"--tmpfs /tmp:exec,mode=1777,size=1073741824 ",
+		"--tmpfs /home/agent:exec,mode=1777,size=536870912 ",
+		"-e HOME=/home/agent ",
+	} {
+		if !strings.Contains(run+" ", want) {
+			t.Errorf("run command lacks %q: %s", want, run)
+		}
+	}
+	mf, err := ReadManifest(onlyPlace(t, f.state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Tmpfs{
+		{Target: "/tmp", Size: 1 << 30, Mode: os.ModeSticky | 0o777},
+		{Target: "/home/agent", Size: 512 << 20, Mode: os.ModeSticky | 0o777},
+	}
+	if !slices.Equal(mf.Tmpfs, want) {
+		t.Errorf("manifest tmpfs = %+v, want %+v", mf.Tmpfs, want)
+	}
+
+	// A HOME the caller names is kept, and no other HOME is added.
+	g := f.g
+	m, err := NewDocker(DockerOptions{
+		StateDir: t.TempDir(), LockDir: t.TempDir(), User: currentUser(),
+		Env: []string{"HOME=/work/home"}, Docker: newFakeDocker(), Git: g,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := placeEnv(m.o.Env); !slices.Equal(got, []string{"HOME=/work/home"}) {
+		t.Errorf("placeEnv with the caller's HOME = %v, want the caller's alone", got)
+	}
+	if got := placeEnv(nil); !slices.Equal(got, []string{"HOME=/home/agent"}) {
+		t.Errorf("placeEnv with no entries = %v, want HOME=/home/agent", got)
+	}
+}
+
+// currentUser is this process's uid:gid, the user a place may run as here.
+func currentUser() string {
+	return fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+}
+
 func TestNewDockerRefusesARelativeDirectory(t *testing.T) {
 	g := testGit(t)
 	if _, err := NewDocker(DockerOptions{StateDir: "state", LockDir: t.TempDir(), Docker: newFakeDocker(), Git: g}); err == nil {

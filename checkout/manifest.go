@@ -60,6 +60,9 @@ type Manifest struct {
 	OutsideUpper string `json:"outside_upper,omitempty"`
 	// Volumes are the overlay volumes the place made, by name.
 	Volumes []string `json:"volumes,omitempty"`
+	// Tmpfs are the writable memory mounts the place was given, so a recovery
+	// run can rebuild them.
+	Tmpfs []Tmpfs `json:"tmpfs,omitempty"`
 	// Version is the format version, which is 1.
 	Version int `json:"version"`
 }
@@ -74,6 +77,18 @@ type Mount struct {
 	ReadOnly bool `json:"read_only,omitempty"`
 	// Kind is the kind of mount, as the container backend names it.
 	Kind string `json:"kind,omitempty"`
+}
+
+// Tmpfs is a writable memory mount the place was given: docker's --tmpfs at
+// Target, capped at Size bytes (0 for docker's default), with Mode's permission
+// bits and sticky bit.
+type Tmpfs struct {
+	// Target is the path the mount has in the container.
+	Target string `json:"target"`
+	// Size caps the mount in bytes; 0 leaves docker's default.
+	Size int64 `json:"size,omitempty"`
+	// Mode is the mount's permission bits, with os.ModeSticky for the sticky bit.
+	Mode os.FileMode `json:"mode"`
 }
 
 // ManifestRepo is one repository of a place, as the manifest records it: where

@@ -58,6 +58,17 @@ const (
 	maxCopyTotal = 64 << 20
 )
 
+// The writable memory mounts every place has, and the home directory HOME
+// names. The root filesystem is read-only, so a place writes only to these,
+// its clones and its overlays. The home directory is 1777, not 0700 owned by
+// the place's user: container.Tmpfs names no owner, so docker makes the mount
+// root's, and a 0700 directory would not be writable by the place's user.
+const (
+	placeHome = "/home/agent"
+	tmpSize   = 1 << 30
+	homeSize  = 512 << 20
+)
+
 // sleepScript prints the pid of the place's keep-alive sleep: the sleep
 // process whose parent is PID 1, which the container runs with --init. It is
 // plain sh, as the place's image need not have awk. Its last statement is an
@@ -318,6 +329,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		}
 		err = errors.Join(err, lock.Unlock())
 	}()
+	tmpfs := placeTmpfs()
 	if err = WriteManifest(dir, Manifest{
 		ID:            id,
 		Location:      location,
@@ -325,6 +337,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		Runtime:       req.Runtime,
 		User:          m.o.User,
 		Limits:        req.Limits,
+		Tmpfs:         tmpfs,
 	}); err != nil {
 		return agentworkspace.Made{}, err
 	}
@@ -593,8 +606,9 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		Name:    name,
 		User:    m.o.User,
 		WorkDir: filepath.Join(location, req.Workdir),
-		Env:     m.o.Env,
+		Env:     placeEnv(m.o.Env),
 		Mounts:  mounts,
+		Tmpfs:   containerTmpfs(tmpfs),
 		Network: m.o.Network,
 		Limits: container.Limits{
 			CPUs:        req.Limits.CPUs,
@@ -766,6 +780,38 @@ func (m *DockerMaker) refreshStartTrees(ctx context.Context, dir, location strin
 		}
 	}
 	return nil
+}
+
+// placeTmpfs are the writable memory mounts every place is given: /tmp and the
+// home directory, each 1777 with its size. The manifest records them, so a
+// recovery run can rebuild them.
+func placeTmpfs() []Tmpfs {
+	mode := os.ModeSticky | 0o777
+	return []Tmpfs{
+		{Target: "/tmp", Size: tmpSize, Mode: mode},
+		{Target: placeHome, Size: homeSize, Mode: mode},
+	}
+}
+
+// containerTmpfs is ts as the container's tmpfs mounts.
+func containerTmpfs(ts []Tmpfs) []container.Tmpfs {
+	out := make([]container.Tmpfs, 0, len(ts))
+	for _, t := range ts {
+		out = append(out, container.Tmpfs{Path: t.Target, SizeBytes: t.Size, Mode: t.Mode})
+	}
+	return out
+}
+
+// placeEnv is the environment a place runs with: env, with HOME set to the
+// place's home directory unless env names HOME itself.
+func placeEnv(env []string) []string {
+	out := slices.Clone(env)
+	for _, kv := range env {
+		if name, _, _ := strings.Cut(kv, "="); name == "HOME" {
+			return out
+		}
+	}
+	return append(out, "HOME="+placeHome)
 }
 
 // recordVolume records in dir's manifest the overlay volume, mounted at target.

@@ -331,23 +331,33 @@ var systemTrees = []string{"/run", "/var/run", "/proc", "/sys", "/dev"}
 //
 // A link is refused, not followed: the box could swap a directory in its
 // project for a link to ~/.config, and a later mount of that path would follow
-// it.
+// it. resolveSource is the check; CheckSource runs it for a path a caller
+// mounts by other means.
 func (m Mount) source() (string, error) {
-	if !path.IsAbs(m.Source) || !dockerSafe(m.Source) {
-		return "", fmt.Errorf("source %q is not an absolute host path without ':', ',' or quotes; docker reads a bare name as a volume", m.Source)
+	return resolveSource(m.Source)
+}
+
+// resolveSource is the resolved host path a bind source src names, or the
+// error that refuses it: the rules of Mount.source, shared with CheckSource so
+// the two cannot drift. src must be absolute and clean of docker's separators,
+// may not be a link nor go through one, and must not be refused by
+// refusedSource.
+func resolveSource(src string) (string, error) {
+	if !path.IsAbs(src) || !dockerSafe(src) {
+		return "", fmt.Errorf("source %q is not an absolute host path without ':', ',' or quotes; docker reads a bare name as a volume", src)
 	}
-	resolved, err := filepath.EvalSymlinks(m.Source)
+	resolved, err := filepath.EvalSymlinks(src)
 	if err != nil {
-		return "", fmt.Errorf("source %q does not exist or cannot be followed: %w", m.Source, err)
+		return "", fmt.Errorf("source %q does not exist or cannot be followed: %w", src, err)
 	}
 	if !dockerSafe(resolved) {
-		return "", fmt.Errorf("source %q resolves to %q, which has ':', ',' or quotes", m.Source, resolved)
+		return "", fmt.Errorf("source %q resolves to %q, which has ':', ',' or quotes", src, resolved)
 	}
 	if why := refusedSource(resolved); why != "" {
-		return "", fmt.Errorf("source %q is refused: %s", m.Source, why)
+		return "", fmt.Errorf("source %q is refused: %s", src, why)
 	}
-	if resolved != path.Clean(m.Source) {
-		return "", fmt.Errorf("source %q goes through a link; give the resolved path %q instead", m.Source, resolved)
+	if resolved != path.Clean(src) {
+		return "", fmt.Errorf("source %q goes through a link; give the resolved path %q instead", src, resolved)
 	}
 	return resolved, nil
 }

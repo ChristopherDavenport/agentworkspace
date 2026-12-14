@@ -3,7 +3,8 @@ package checkout
 // The docker maker. Make turns a location on the computer into a place: a
 // clone of each repository the location holds, an overlay of the rest, and a
 // container that runs them, with the place's work carried back as git objects
-// later. Fetch, Return, Discards, Status, Abandon and Sweep are not here yet.
+// later. Return is in return.go; Fetch, Discards, Status, Abandon and Sweep are
+// not here yet.
 // The design is docs/checkout.md; the mounts and their order are dax's
 // internal/box PrepareClone (#283), ported here over container's Docker seam.
 
@@ -19,9 +20,11 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/ChristopherDavenport/agentworkspace"
 	"github.com/ChristopherDavenport/agentworkspace/container"
@@ -41,8 +44,8 @@ const (
 // offeringPath is where the workspace offering binary is mounted, read-only.
 const offeringPath = "/usr/local/bin/workspace-offer"
 
-// defaultMaxBundle is the largest bundle a return may write, in bytes. It is
-// used by Return, which is not here yet.
+// defaultMaxBundle is the largest bundle a return may write, in bytes. Return
+// enforces it through DockerOptions.MaxBundle.
 const defaultMaxBundle = 2 << 30
 
 // defaultLimits are the limits a request takes for each field it leaves zero,
@@ -125,9 +128,29 @@ type DockerOptions struct {
 
 // DockerMaker makes places with the docker seam in its options. Make calls for
 // different places may run at once: each place has its own state directory
-// and lock.
+// and lock. A made place stays live in the maker, holding its lock and its
+// container, until Return or Abandon ends it.
 type DockerMaker struct {
 	o DockerOptions
+
+	// mu guards live.
+	mu sync.Mutex
+	// live holds the places this maker holds, by id: each made place, and each
+	// one a later call took over from its state directory.
+	live map[string]*livePlace
+}
+
+// placeIDPattern is the form of a place id: the twelve lowercase hex digits
+// newPlaceID makes. A place's directory and its names are built from the id, so
+// one that is not this form is refused before any path is made from it.
+var placeIDPattern = regexp.MustCompile(`^[0-9a-f]{12}$`)
+
+// livePlace is a place a maker holds: its container, which Attach or Make
+// locked, and the lock of its state directory. Both are held until the place
+// ends, when Return or Abandon closes the container and releases the lock.
+type livePlace struct {
+	c    *container.Container
+	lock *Lock
 }
 
 // NewDocker resolves the options' defaults and returns the maker. The
@@ -343,12 +366,18 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	}
 	name := placePrefix + id
 	st := &makeState{id: id, name: name, image: req.Image, dir: dir, overlays: filepath.Join(dir, overlaysDir)}
+	// A made place keeps its lock and its container in the maker, so the
+	// container's lock is not left to the garbage collector. A failed Make
+	// releases both.
+	kept := false
 	defer func() {
 		if err != nil {
 			made = agentworkspace.Made{}
 			err = errors.Join(err, m.unmake(context.WithoutCancel(ctx), st))
 		}
-		err = errors.Join(err, lock.Unlock())
+		if !kept {
+			err = errors.Join(err, lock.Unlock())
+		}
 	}()
 	tmpfs := placeTmpfs()
 	if err = WriteManifest(dir, Manifest{
@@ -730,6 +759,8 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		}
 		repos = append(repos, r)
 	}
+	m.keep(id, &livePlace{c: c, lock: lock})
+	kept = true
 	return agentworkspace.Made{
 		ID:         id,
 		Workdir:    req.Workdir,
@@ -739,6 +770,73 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		DeepDirs:   tree.DeepDirs,
 		Notes:      notes,
 	}, nil
+}
+
+// placeDir is the state directory of the place id, under the resolved state
+// directory, as Make makes it.
+func (m *DockerMaker) placeDir(id string) (string, error) {
+	stateDir, err := resolvedDir(m.o.StateDir)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(stateDir, id), nil
+}
+
+// keep records lp as the live place id, for the calls that end or use it.
+func (m *DockerMaker) keep(id string, lp *livePlace) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.live == nil {
+		m.live = map[string]*livePlace{}
+	}
+	m.live[id] = lp
+}
+
+// place returns the place id this maker holds, and its manifest. A place it
+// does not hold is taken over: its state directory is locked (ErrLocked passes
+// through), its manifest read, and its container attached, which takes the
+// container's lock. The place is then held until its end. A container that is
+// not running is an error that names Sweep, which recovers such a place; the
+// state directory's lock is released then. An id that is not
+// placeIDPattern's form is refused before any path is made from it.
+func (m *DockerMaker) place(ctx context.Context, id string) (*livePlace, Manifest, error) {
+	if !placeIDPattern.MatchString(id) {
+		return nil, Manifest{}, fmt.Errorf("checkout: place id %q is not twelve lowercase hex digits", id)
+	}
+	dir, err := m.placeDir(id)
+	if err != nil {
+		return nil, Manifest{}, err
+	}
+	m.mu.Lock()
+	lp := m.live[id]
+	m.mu.Unlock()
+	if lp != nil {
+		mf, err := ReadManifest(dir)
+		return lp, mf, err
+	}
+	lockDir, err := resolvedDir(m.o.LockDir)
+	if err != nil {
+		return nil, Manifest{}, err
+	}
+	lock, err := LockDir(dir)
+	if err != nil {
+		return nil, Manifest{}, err
+	}
+	mf, err := ReadManifest(dir)
+	if err != nil {
+		return nil, Manifest{}, errors.Join(err, lock.Unlock())
+	}
+	c, err := container.Attach(ctx, mf.ContainerID, container.WithDocker(m.o.Docker), container.WithLockDir(lockDir))
+	if err != nil {
+		uerr := lock.Unlock()
+		if errors.Is(err, container.ErrNotRunning) {
+			err = fmt.Errorf("checkout: place %s has no running container, and Sweep recovers such a place: %w", id, err)
+		}
+		return nil, mf, errors.Join(err, uerr)
+	}
+	lp = &livePlace{c: c, lock: lock}
+	m.keep(id, lp)
+	return lp, mf, nil
 }
 
 // makeState is what a Make has made so far, so that a failure unmakes exactly

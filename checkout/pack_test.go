@@ -1,0 +1,508 @@
+package checkout
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// scriptEnv is the environment a script runs in under test: PATH, and a HOME
+// and XDG_CONFIG_HOME of their own, both empty, so no global or system
+// configuration, and no identity, reaches the script's git calls.
+func scriptEnv(t *testing.T) []string {
+	t.Helper()
+	home := t.TempDir()
+	return []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + home,
+		"XDG_CONFIG_HOME=" + home,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"LC_ALL=C",
+	}
+}
+
+// runSh runs script under sh with args and stdin, in env, and returns its
+// standard output and exit status. It skips the test when sh is not on the
+// PATH.
+func runSh(t *testing.T, env []string, stdin []byte, script string, args ...string) ([]byte, int) {
+	t.Helper()
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skipf("sh is not available: %v", err)
+	}
+	cmd := exec.Command(sh, append([]string{"-c", script, "sh"}, args...)...)
+	cmd.Env = env
+	cmd.Stdin = bytes.NewReader(stdin)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err = cmd.Run()
+	if err == nil {
+		return stdout.Bytes(), 0
+	}
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		t.Fatal(err)
+	}
+	t.Logf("stderr: %s", stderr.String())
+	return stdout.Bytes(), exit.ExitCode()
+}
+
+// commitRepos runs CommitScript over repos, and returns its lines and exit
+// status. It fails the test when the output does not parse.
+func commitRepos(t *testing.T, repos ...CommitRepo) ([]CommitLine, int) {
+	t.Helper()
+	out, status := runSh(t, scriptEnv(t), nil, CommitScript, CommitArgs(repos)...)
+	lines, err := ParseCommitOutput(out)
+	if err != nil {
+		t.Fatalf("%v (output %q)", err, out)
+	}
+	return lines, status
+}
+
+// headSHA is the commit dir's HEAD names.
+func headSHA(t *testing.T, g *Git, dir string) string {
+	t.Helper()
+	return gitRun(t, g, dir, "rev-parse", "HEAD")
+}
+
+// refsOf runs RefsScript over dir and returns the refs it prints, by name.
+func refsOf(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	out, status := runSh(t, scriptEnv(t), nil, RefsScript, RefsArgs(dir)...)
+	if status != 0 {
+		t.Fatalf("RefsScript exit %d", status)
+	}
+	refs := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if line == "" {
+			continue
+		}
+		oid, name, ok := strings.Cut(line, " ")
+		if !ok {
+			t.Fatalf("RefsScript line %q has no refname", line)
+		}
+		refs[name] = oid
+	}
+	return refs
+}
+
+func TestCommitLeavesACleanRepoAlone(t *testing.T) {
+	g := testGit(t)
+	repo := filepath.Join(t.TempDir(), "repo")
+	newRepo(t, g, repo)
+	start, err := TreeOf(context.Background(), g, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := headSHA(t, g, repo)
+	lines, status := commitRepos(t, CommitRepo{Dir: repo, StartTree: start})
+	if status != 0 {
+		t.Fatalf("exit %d", status)
+	}
+	if want := []CommitLine{{State: "clean", Dir: repo}}; !slices.Equal(lines, want) {
+		t.Fatalf("lines = %v, want %v", lines, want)
+	}
+	if after := headSHA(t, g, repo); after != before {
+		t.Fatalf("HEAD moved from %s to %s", before, after)
+	}
+}
+
+func TestCommitCommitsWhatTheAgentLeftWithTheDefaultIdentity(t *testing.T) {
+	g := testGit(t)
+	ctx := context.Background()
+	repo := filepath.Join(t.TempDir(), "repo")
+	mkdir(t, repo)
+	// No local identity: the start commit names its author on the command line.
+	gitRun(t, g, repo, "init", "--quiet", "-b", "main")
+	writeFile(t, filepath.Join(repo, "README"), "x")
+	gitRun(t, g, repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "add", "README")
+	gitRun(t, g, repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--quiet", "-m", "start")
+	start, err := TreeOf(ctx, g, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(repo, "README"), "changed")
+	writeFile(t, filepath.Join(repo, "new.txt"), "new")
+
+	lines, status := commitRepos(t, CommitRepo{Dir: repo, StartTree: start})
+	if status != 0 {
+		t.Fatalf("exit %d", status)
+	}
+	if want := []CommitLine{{State: "committed", Dir: repo}}; !slices.Equal(lines, want) {
+		t.Fatalf("lines = %v, want %v", lines, want)
+	}
+	if n := gitRun(t, g, repo, "rev-list", "--count", "HEAD"); n != "2" {
+		t.Fatalf("commits = %s, want 2", n)
+	}
+	if who := gitRun(t, g, repo, "log", "-1", "--format=%an|%ae"); who != "agentworkspace|agentworkspace@localhost" {
+		t.Fatalf("author = %q", who)
+	}
+	if msg := gitRun(t, g, repo, "log", "-1", "--format=%s"); msg != "agentworkspace: work left uncommitted" {
+		t.Fatalf("subject = %q", msg)
+	}
+	files := strings.Fields(gitRun(t, g, repo, "show", "--name-only", "--format=", "HEAD"))
+	if want := []string{"README", "new.txt"}; !slices.Equal(slices.Sorted(slices.Values(files)), want) {
+		t.Fatalf("committed files = %v, want %v", files, want)
+	}
+}
+
+func TestCommitLeavesOutANestedRepoTheAgentMade(t *testing.T) {
+	g := testGit(t)
+	repo := filepath.Join(t.TempDir(), "repo")
+	newRepo(t, g, repo)
+	start, err := TreeOf(context.Background(), g, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, g, repo, "init", "--quiet", "sub")
+	writeFile(t, filepath.Join(repo, "sub", "f.txt"), "in the nested repo")
+	writeFile(t, filepath.Join(repo, "README"), "changed")
+
+	lines, status := commitRepos(t, CommitRepo{Dir: repo, StartTree: start})
+	if status != 0 {
+		t.Fatalf("exit %d", status)
+	}
+	if want := []CommitLine{{State: "committed", Dir: repo}}; !slices.Equal(lines, want) {
+		t.Fatalf("lines = %v, want %v", lines, want)
+	}
+	for _, line := range strings.Split(gitRun(t, g, repo, "ls-tree", "HEAD"), "\n") {
+		if strings.HasSuffix(line, "\tsub") {
+			t.Fatalf("the commit has a gitlink at sub: %q", line)
+		}
+	}
+	if got := gitRun(t, g, repo, "show", "HEAD:README"); got != "changed" {
+		t.Fatalf("README in the commit = %q, want the agent's change", got)
+	}
+}
+
+func TestCommitPinsADetachedWorktree(t *testing.T) {
+	g := testGit(t)
+	repo := filepath.Join(t.TempDir(), "repo")
+	newRepo(t, g, repo)
+	wt := filepath.Join(t.TempDir(), "wt")
+	gitRun(t, g, repo, "worktree", "add", "--quiet", "--detach", wt, "HEAD")
+	start, err := TreeOf(context.Background(), g, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(wt, "README"), "detached change")
+
+	lines, status := commitRepos(t, CommitRepo{Dir: repo, StartTree: start})
+	if status != 0 {
+		t.Fatalf("exit %d", status)
+	}
+	want := []CommitLine{{State: "clean", Dir: repo}, {State: "committed", Dir: wt}}
+	if !slices.Equal(lines, want) {
+		t.Fatalf("lines = %v, want %v", lines, want)
+	}
+	tip := headSHA(t, g, wt)
+	if tip == headSHA(t, g, repo) {
+		t.Fatal("the worktree's commit did not move its HEAD")
+	}
+	if pinned := gitRun(t, g, repo, "rev-parse", "refs/workspace-detached/0"); pinned != tip {
+		t.Fatalf("refs/workspace-detached/0 = %s, want the detached commit %s", pinned, tip)
+	}
+}
+
+func TestCommitDoesNotRunAHook(t *testing.T) {
+	g := testGit(t)
+	repo := filepath.Join(t.TempDir(), "repo")
+	newRepo(t, g, repo)
+	start, err := TreeOf(context.Background(), g, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(t.TempDir(), "marker")
+	hook := fmt.Sprintf("#!/bin/sh\n: > %s\n", marker)
+	if err := os.WriteFile(filepath.Join(repo, ".git", "hooks", "pre-commit"), []byte(hook), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(repo, "README"), "changed")
+
+	lines, status := commitRepos(t, CommitRepo{Dir: repo, StartTree: start})
+	if status != 0 {
+		t.Fatalf("exit %d", status)
+	}
+	if want := []CommitLine{{State: "committed", Dir: repo}}; !slices.Equal(lines, want) {
+		t.Fatalf("lines = %v, want %v", lines, want)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("the pre-commit hook ran")
+	}
+}
+
+func TestCommitTakesANestedGitlinkAsItsStart(t *testing.T) {
+	g := testGit(t)
+	repo := filepath.Join(t.TempDir(), "repo")
+	newRepo(t, g, repo)
+	nested := filepath.Join(repo, "nested")
+	newRepo(t, g, nested)
+	oid := headSHA(t, g, nested)
+	start, err := TreeOfWith(context.Background(), g, repo, map[string]string{"nested": oid})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lines, status := commitRepos(t, CommitRepo{Dir: repo, StartTree: start, Gitlinks: map[string]string{"nested": oid}})
+	if status != 0 {
+		t.Fatalf("exit %d", status)
+	}
+	if want := []CommitLine{{State: "clean", Dir: repo}}; !slices.Equal(lines, want) {
+		t.Fatalf("lines = %v, want %v", lines, want)
+	}
+}
+
+func TestCommitGoesOnPastAFailedRepo(t *testing.T) {
+	g := testGit(t)
+	missing := filepath.Join(t.TempDir(), "missing")
+	repo := filepath.Join(t.TempDir(), "repo")
+	newRepo(t, g, repo)
+	start, err := TreeOf(context.Background(), g, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lines, status := commitRepos(t, CommitRepo{Dir: missing, StartTree: start}, CommitRepo{Dir: repo, StartTree: start})
+	if status != 4 {
+		t.Fatalf("exit %d, want 4", status)
+	}
+	if len(lines) != 2 || lines[0].State != "failed" || lines[0].Dir != missing || lines[0].Reason == "" {
+		t.Fatalf("first line = %+v, want a failure for %s", lines, missing)
+	}
+	if want := (CommitLine{State: "clean", Dir: repo}); lines[1] != want {
+		t.Fatalf("second line = %+v, want %+v", lines[1], want)
+	}
+}
+
+func TestCommitArgsGroupsEachRepo(t *testing.T) {
+	args := CommitArgs([]CommitRepo{
+		{Dir: "/w/a", StartTree: "t1", Gitlinks: map[string]string{"z": "oz", "m": "om"}},
+		{Dir: "/w/b", StartTree: "t2"},
+	})
+	want := []string{"2", "/w/a", "t1", "2", "m", "om", "z", "oz", "/w/b", "t2", "0"}
+	if !slices.Equal(args, want) {
+		t.Fatalf("args = %q, want %q", args, want)
+	}
+}
+
+func TestParseCommitOutput(t *testing.T) {
+	got, err := ParseCommitOutput([]byte("committed /w/a\nclean /w/b\nfailed /w/c: git could not read\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []CommitLine{
+		{State: "committed", Dir: "/w/a"},
+		{State: "clean", Dir: "/w/b"},
+		{State: "failed", Dir: "/w/c", Reason: "git could not read"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("lines = %+v, want %+v", got, want)
+	}
+	if _, err := ParseCommitOutput([]byte("moved /w/a\n")); err == nil {
+		t.Fatal("an unknown line was accepted")
+	}
+}
+
+// fakeProcs makes a process table under a new temporary directory, with one
+// entry per pid. Each value is the pid's stat line; an empty value is a
+// directory with no stat file, a process gone between two reads.
+func fakeProcs(t *testing.T, procs map[string]string) string {
+	t.Helper()
+	proc := filepath.Join(t.TempDir(), "proc")
+	for pid, stat := range procs {
+		mkdir(t, filepath.Join(proc, pid))
+		if stat != "" {
+			writeFile(t, filepath.Join(proc, pid, "stat"), stat+"\n")
+		}
+	}
+	return proc
+}
+
+// fakeKill is a kill command for a fake process table: it logs each call's
+// signal and pid to $LOG, and under -KILL removes the pid's entry from $PROC,
+// except for the pid $STUCK names, which it never removes.
+const fakeKill = `#!/bin/sh
+echo "$1 $2" >> "$LOG"
+if [ "$1" = -KILL ] && [ "$2" != "$STUCK" ]; then
+	rm -rf "$PROC/$2"
+fi
+`
+
+// killEnv is the environment of a kill run under a fake process table, and
+// the log of the signals sent.
+func killEnv(t *testing.T, procs map[string]string, stuck string) (env []string, proc, logFile string) {
+	t.Helper()
+	proc = fakeProcs(t, procs)
+	dir := t.TempDir()
+	kill := filepath.Join(dir, "kill")
+	if err := os.WriteFile(kill, []byte(fakeKill), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logFile = filepath.Join(dir, "log")
+	env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"PROC=" + proc,
+		"KILL=" + kill,
+		"LOG=" + logFile,
+		"STUCK=" + stuck,
+	}
+	return env, proc, logFile
+}
+
+func TestKillSparesThePinnedAndTheZombies(t *testing.T) {
+	env, proc, logFile := killEnv(t, map[string]string{
+		"1":  "1 (init) S 0 1 1",
+		"50": "50 (sleep) S 1 1 1",
+		"60": "60 (sh) S 50 1 1",
+		"61": "61 (defunct) Z 60 1 1",
+		"62": "62 (a (weird) name) S 1 1 1",
+		"63": "",
+	}, "")
+	out, status := runSh(t, env, nil, KillScript, KillArgs(50)...)
+	if status != 0 {
+		t.Fatalf("exit %d, output %q", status, out)
+	}
+	for pid, alive := range map[string]bool{"1": true, "50": true, "61": true, "60": false, "62": false} {
+		_, err := os.Stat(filepath.Join(proc, pid))
+		if got := err == nil; got != alive {
+			t.Errorf("pid %s exists = %v, want %v", pid, got, alive)
+		}
+	}
+	signalled := map[string]map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSpace(string(mustRead(t, logFile))), "\n") {
+		sig, pid, _ := strings.Cut(line, " ")
+		if signalled[pid] == nil {
+			signalled[pid] = map[string]bool{}
+		}
+		signalled[pid][sig] = true
+	}
+	if want := []string{"60", "62"}; !slices.Equal(slices.Sorted(maps.Keys(signalled)), want) {
+		t.Fatalf("signalled pids = %v, want %v", slices.Sorted(maps.Keys(signalled)), want)
+	}
+	for _, pid := range []string{"60", "62"} {
+		if !signalled[pid]["-STOP"] || !signalled[pid]["-KILL"] {
+			t.Errorf("pid %s got %v, want SIGSTOP then SIGKILL", pid, signalled[pid])
+		}
+	}
+}
+
+func TestKillGivesUpAfterTwentyPasses(t *testing.T) {
+	env, _, logFile := killEnv(t, map[string]string{
+		"1":   "1 (init) S 0 1 1",
+		"777": "777 (stuck) S 1 1 1",
+	}, "777")
+	out, status := runSh(t, env, nil, KillScript, KillArgs(50)...)
+	if status != 3 {
+		t.Fatalf("exit %d, want 3", status)
+	}
+	if !strings.Contains(string(out), "after 20 passes") {
+		t.Fatalf("output %q does not say the passes ran out", out)
+	}
+	kills := strings.Count(string(mustRead(t, logFile)), "-KILL 777\n")
+	if kills != 20 {
+		t.Fatalf("SIGKILL to 777 sent %d times, want 20", kills)
+	}
+}
+
+func TestKillResultMapsTheExitStatus(t *testing.T) {
+	if err := KillResult(0); err != nil {
+		t.Fatalf("KillResult(0) = %v", err)
+	}
+	if err := KillResult(3); !errors.Is(err, ErrKillIncomplete) {
+		t.Fatalf("KillResult(3) = %v, want ErrKillIncomplete", err)
+	}
+	if err := KillResult(2); err == nil || errors.Is(err, ErrKillIncomplete) {
+		t.Fatalf("KillResult(2) = %v, want another error", err)
+	}
+}
+
+// mustRead reads path, failing the test when it cannot.
+func mustRead(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestRefsAndBundleCarryTheMovedRefs(t *testing.T) {
+	g := testGit(t)
+	ctx := context.Background()
+	repo := filepath.Join(t.TempDir(), "repo")
+	newRepo(t, g, repo)
+	c1 := headSHA(t, g, repo)
+	tree := gitRun(t, g, repo, "rev-parse", "HEAD^{tree}")
+	gitRun(t, g, repo, "branch", "b1", c1)
+	gitRun(t, g, repo, "branch", "b2", c1)
+	start := refsOf(t, repo)
+	if start["refs/heads/b1"] != c1 || start["refs/heads/b2"] != c1 {
+		t.Fatalf("start refs = %v", start)
+	}
+
+	for _, b := range []string{"b1", "b2"} {
+		n := gitRun(t, g, repo, "commit-tree", tree, "-p", c1, "-m", b)
+		gitRun(t, g, repo, "update-ref", "refs/heads/"+b, n)
+	}
+	current := refsOf(t, repo)
+	moved := MovedRefs(current, start)
+	if want := []string{"refs/heads/b1", "refs/heads/b2"}; !slices.Equal(moved, want) {
+		t.Fatalf("moved = %v, want %v", moved, want)
+	}
+
+	input := BundleInput(moved, slices.Collect(maps.Values(start)))
+	out, status := runSh(t, scriptEnv(t), input, BundleScript, BundleArgs(repo)...)
+	if status != 0 {
+		t.Fatalf("BundleScript exit %d", status)
+	}
+	file := filepath.Join(t.TempDir(), "work.bundle")
+	if err := os.WriteFile(file, out, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Run(ctx, repo, "bundle", "verify", file); err != nil {
+		t.Fatalf("bundle verify: %v", err)
+	}
+	heads := gitRun(t, g, repo, "bundle", "list-heads", file)
+	for _, b := range []string{"refs/heads/b1", "refs/heads/b2"} {
+		if !strings.Contains(heads, " "+b) {
+			t.Errorf("list-heads = %q, want %s", heads, b)
+		}
+	}
+}
+
+func TestMovedRefs(t *testing.T) {
+	tests := []struct {
+		name           string
+		current, start map[string]string
+		want           []string
+	}{
+		{"nothing moved", map[string]string{"refs/heads/main": "a"}, map[string]string{"refs/heads/main": "a"}, nil},
+		{"a new ref", map[string]string{"refs/heads/main": "a", "refs/heads/b": "b"}, map[string]string{"refs/heads/main": "a"}, []string{"refs/heads/b"}},
+		{"a moved ref", map[string]string{"refs/heads/main": "b"}, map[string]string{"refs/heads/main": "a"}, []string{"refs/heads/main"}},
+		{"a ref gone", map[string]string{"refs/heads/main": "a"}, map[string]string{"refs/heads/main": "a", "refs/heads/old": "a"}, nil},
+		{"sorted", map[string]string{"refs/heads/z": "1", "refs/heads/a": "1"}, map[string]string{}, []string{"refs/heads/a", "refs/heads/z"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := MovedRefs(tt.current, tt.start); !slices.Equal(got, tt.want) {
+				t.Fatalf("MovedRefs = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBundleInput(t *testing.T) {
+	got := string(BundleInput([]string{"refs/heads/a", "refs/heads/b"}, []string{"x", "x", "y"}))
+	if want := "refs/heads/a\nrefs/heads/b\n^x\n^y\n"; got != want {
+		t.Fatalf("BundleInput = %q, want %q", got, want)
+	}
+}

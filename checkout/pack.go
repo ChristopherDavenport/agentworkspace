@@ -1,0 +1,494 @@
+package checkout
+
+// The pack scripts run inside a place, whose image holds sh and git and no
+// other program the scripts need. Each is a POSIX sh script that the caller
+// runs as sh -c <script> sh <args...> through the container's Exec, so each
+// argument reaches the script as a positional parameter, never as text of the
+// script. They are the in-place steps of Return: the kill and the commit of
+// what the agent left (step A), and the bundle of the refs that moved (step B).
+// The design is docs/checkout.md, Return.
+
+import (
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// ErrKillIncomplete is the error for a kill that left processes running after
+// its passes: the place cannot be packed while they can still write.
+var ErrKillIncomplete = errors.New("checkout: processes remain in the place after the kill")
+
+// killIncomplete is the exit status KillScript gives when processes remain
+// after its passes.
+const killIncomplete = 3
+
+// hostGit is the shell function every git call in the scripts goes through,
+// with the same options the host's git runner carries.
+const hostGit = `g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c commit.gpgsign=false -c core.sshCommand= -c protocol.ext.allow=never "$@"; }
+`
+
+// KillScript ends every process in the place except PID 1, the sleep process
+// given as its first argument, and the script itself. It sends SIGSTOP to each
+// remaining process, then SIGKILL, then scans /proc again, and repeats until
+// no other live process remains, at most 20 passes. Zombies and processes that
+// are gone are ignored. It exits 0 when the place is clean and 3 when processes
+// remain after 20 passes. Its arguments are KillArgs. Two environment variables
+// are test hooks and are not set in a place: PROC replaces /proc as the process
+// table, and KILL replaces kill as the command that signals a process.
+const KillScript = hostGit + `spare=$1
+self=$$
+passes=0
+while :; do
+	found=
+	for d in "${PROC:-/proc}"/[0-9]*; do
+		pid=${d##*/}
+		case $pid in
+		1 | "$spare" | "$self") continue ;;
+		esac
+		read -r line 2>/dev/null < "$d/stat" || continue
+		set -- ${line##*)}
+		case ${1-} in
+		Z) continue ;;
+		esac
+		found="$found $pid"
+	done
+	if [ -z "$found" ]; then
+		exit 0
+	fi
+	if [ "$passes" -ge 20 ]; then
+		printf 'checkout: processes remain after 20 passes:%s\n' "$found"
+		exit 3
+	fi
+	passes=$((passes + 1))
+	for pid in $found; do
+		"${KILL:-kill}" -STOP "$pid" 2>/dev/null
+	done
+	for pid in $found; do
+		"${KILL:-kill}" -KILL "$pid" 2>/dev/null
+	done
+done
+`
+
+// KillArgs are the arguments of KillScript: the pid of the place's sleep
+// process, which the script spares.
+func KillArgs(sleepPID int) []string {
+	return []string{strconv.Itoa(sleepPID)}
+}
+
+// KillResult maps the exit status of KillScript to an error: nil for 0,
+// ErrKillIncomplete for 3, and an error naming the status for any other.
+func KillResult(status int) error {
+	switch status {
+	case 0:
+		return nil
+	case killIncomplete:
+		return ErrKillIncomplete
+	}
+	return fmt.Errorf("checkout: the kill script exited %d", status)
+}
+
+// CommitRepo is one repository of a place for CommitScript. Dir is the
+// repository's path in the place. StartTree and Gitlinks are as TreeOfWith
+// used them when the place was made: StartTree is the main worktree's tree at
+// the start, and Gitlinks sets each nested clone's path to the commit it was
+// started at.
+type CommitRepo struct {
+	Dir       string
+	StartTree string
+	Gitlinks  map[string]string
+}
+
+// CommitScript commits what the agent left uncommitted in each repository's
+// worktrees, and gives each detached worktree HEAD a ref. For each repository
+// it lists the worktrees, the main one first, skipping a linked worktree that
+// is missing or marked prunable. A worktree whose status is clean is left as it
+// is. Otherwise its tree, as a commit would record it, is compared with the
+// start tree (the main worktree's StartTree, or a linked worktree's own HEAD
+// tree) through a temporary index under the git directory, with the gitlinks
+// set for the main worktree. A differing tree is staged, a gitlink that is new
+// in the index is unstaged (a nested repository the agent made), and the rest
+// is committed with the repository's identity or agentworkspace's. An untracked
+// nested repository with no commit yet is left out of every add, since git
+// refuses to add it. A detached HEAD is pinned at refs/workspace-detached/<n>,
+// counted from 0 per repository. The script prints a line per worktree,
+// committed <dir> or clean <dir>. A failed repository prints
+// failed <dir>: <reason> and the script goes on to the next; it exits 4 when
+// any repository failed. Its arguments are CommitArgs. Hooks never run.
+const CommitScript = hostGit + `nl='
+'
+failed_at() { printf 'failed %s: %s\n' "$1" "$2"; }
+
+# is_detached DIR: 0 when HEAD is detached, 1 when it names a branch, 2 when git fails.
+is_detached() {
+	i_rc=0
+	g -C "$1" symbolic-ref -q HEAD >/dev/null || i_rc=$?
+	case $i_rc in
+	0) return 1 ;;
+	1) return 0 ;;
+	*) return 2 ;;
+	esac
+}
+
+# unborn_nested DIR: prints each untracked nested repository of DIR that has no
+# commit yet. git add -A refuses such a repository, so add_all leaves it out.
+unborn_nested() {
+	n_list=$(g -C "$1" ls-files --others --exclude-standard) || return 1
+	printf '%s\n' "$n_list" | while IFS= read -r n_p; do
+		case $n_p in
+		*/) ;;
+		*) continue ;;
+		esac
+		n_p=${n_p%/}
+		if ! g -C "$1/$n_p" rev-parse -q --verify HEAD >/dev/null 2>&1; then
+			printf '%s\n' "$n_p"
+		fi
+	done
+}
+
+# add_all DIR: git add -A in DIR, leaving out the unborn nested repositories.
+add_all() {
+	a_dir=$1
+	a_list=$(unborn_nested "$a_dir") || return 1
+	set -- -- .
+	a_rest=$a_list
+	while [ -n "$a_rest" ]; do
+		a_p=${a_rest%%"$nl"*}
+		if [ "$a_p" = "$a_rest" ]; then
+			a_rest=
+		else
+			a_rest=${a_rest#*"$nl"}
+		fi
+		set -- "$@" ":(exclude,literal)$a_p"
+	done
+	g -C "$a_dir" add -A "$@"
+}
+
+# tree_of DIR N PATH OID...: sets t_tree to the tree of DIR's working tree as a
+# commit would record it. The temporary index starts from HEAD, takes add_all,
+# and then sets the N gitlinks. HEAD's start clears any assume-unchanged or
+# skip-worktree flag, so add -A sees every change.
+tree_of() {
+	t_dir=$1 t_n=$2
+	shift 2
+	t_gd=$(g -C "$t_dir" rev-parse --absolute-git-dir) || return 1
+	t_idx=$t_gd/agentworkspace-pack.index
+	rm -f "$t_idx"
+	GIT_INDEX_FILE=$t_idx
+	export GIT_INDEX_FILE
+	t_ok=0
+	if g -C "$t_dir" read-tree HEAD && add_all "$t_dir"; then
+		t_ok=1
+		while [ "$t_n" -gt 0 ]; do
+			if ! g -C "$t_dir" update-index --add --cacheinfo 160000 "$2" "$1"; then
+				t_ok=0
+				break
+			fi
+			shift 2
+			t_n=$((t_n - 1))
+		done
+	fi
+	t_tree=
+	if [ "$t_ok" -eq 1 ]; then
+		t_tree=$(g -C "$t_dir" write-tree) || t_ok=0
+	fi
+	rm -f "$t_idx"
+	unset GIT_INDEX_FILE
+	[ "$t_ok" -eq 1 ]
+}
+
+# unstage_new_nested WT: removes from WT's index each gitlink whose path is not
+# a gitlink in HEAD.
+unstage_new_nested() {
+	u_tab=$(printf '\t')
+	u_lt=$(g -C "$1" ls-tree -r HEAD) || return 1
+	u_ls=$(g -C "$1" ls-files -s) || return 1
+	u_headgl=$(printf '%s\n' "$u_lt" | while IFS= read -r u_line; do
+		case $u_line in
+		'160000 '*) printf '%s\n' "${u_line#*"$u_tab"}" ;;
+		esac
+	done)
+	u_new=$(printf '%s\n' "$u_ls" | while IFS= read -r u_line; do
+		case $u_line in
+		'160000 '*) ;;
+		*) continue ;;
+		esac
+		u_path=${u_line#*"$u_tab"}
+		case $nl$u_headgl$nl in
+		*"$nl$u_path$nl"*) continue ;;
+		esac
+		printf '%s\n' "$u_path"
+	done)
+	u_rest=$u_new
+	while [ -n "$u_rest" ]; do
+		u_path=${u_rest%%"$nl"*}
+		if [ "$u_path" = "$u_rest" ]; then
+			u_rest=
+		else
+			u_rest=${u_rest#*"$nl"}
+		fi
+		g --literal-pathspecs -C "$1" rm --cached -q -- "$u_path" || return 1
+	done
+	return 0
+}
+
+# commit_wt REPO WT START N PATH OID...: commits what WT left uncommitted, when
+# its tree differs from START. It prints committed or clean for WT.
+commit_wt() {
+	w_repo=$1 w_wt=$2 w_start=$3 w_n=$4
+	shift 4
+	if ! w_st=$(g -C "$w_wt" status --porcelain --untracked-files=all); then
+		failed_at "$w_repo" "git could not read the status of $w_wt"
+		return 1
+	fi
+	if [ -z "$w_st" ]; then
+		printf 'clean %s\n' "$w_wt"
+		return 0
+	fi
+	if ! tree_of "$w_wt" "$w_n" "$@"; then
+		failed_at "$w_repo" "git could not write the tree of $w_wt"
+		return 1
+	fi
+	if [ "$t_tree" = "$w_start" ]; then
+		printf 'clean %s\n' "$w_wt"
+		return 0
+	fi
+	if ! add_all "$w_wt"; then
+		failed_at "$w_repo" "git could not stage $w_wt"
+		return 1
+	fi
+	if ! unstage_new_nested "$w_wt"; then
+		failed_at "$w_repo" "git could not unstage a new nested repository in $w_wt"
+		return 1
+	fi
+	w_rc=0
+	g -C "$w_wt" diff --cached --quiet || w_rc=$?
+	case $w_rc in
+	0)
+		printf 'clean %s\n' "$w_wt"
+		return 0
+		;;
+	1) ;;
+	*)
+		failed_at "$w_repo" "git could not compare the index of $w_wt with HEAD"
+		return 1
+		;;
+	esac
+	w_name=$(g -C "$w_wt" config user.name) || w_name=agentworkspace
+	w_mail=$(g -C "$w_wt" config user.email) || w_mail=agentworkspace@localhost
+	if ! g -C "$w_wt" -c "user.name=$w_name" -c "user.email=$w_mail" commit --no-verify -q -m "agentworkspace: work left uncommitted"; then
+		failed_at "$w_repo" "git could not commit $w_wt"
+		return 1
+	fi
+	printf 'committed %s\n' "$w_wt"
+	return 0
+}
+
+# pin_detached WT REPO: when WT's HEAD is detached, points the next
+# refs/workspace-detached/<n> at it.
+pin_detached() {
+	p_rc=0
+	is_detached "$1" || p_rc=$?
+	case $p_rc in
+	0) ;;
+	1) return 0 ;;
+	*)
+		failed_at "$2" "git could not read the HEAD of $1"
+		return 1
+		;;
+	esac
+	if ! p_head=$(g -C "$1" rev-parse HEAD); then
+		failed_at "$2" "git could not read the HEAD of $1"
+		return 1
+	fi
+	if ! g -C "$1" update-ref "refs/workspace-detached/$pin_n" "$p_head"; then
+		failed_at "$2" "git could not pin the detached HEAD of $1"
+		return 1
+	fi
+	pin_n=$((pin_n + 1))
+	return 0
+}
+
+# linked_worktrees DIR: prints the linked worktrees of DIR, one path a line.
+# The main worktree is left out, as is a linked one that is missing or marked
+# prunable.
+linked_worktrees() {
+	l_list=$(g -C "$1" worktree list --porcelain) || return 1
+	printf '%s\n' "$l_list" | {
+		l_n=0 l_cur= l_prune=0
+		l_flush() {
+			if [ -n "$l_cur" ]; then
+				if [ "$l_n" -gt 0 ] && [ "$l_prune" -eq 0 ] && [ -e "$l_cur" ]; then
+					printf '%s\n' "$l_cur"
+				fi
+				l_n=$((l_n + 1))
+			fi
+			l_cur= l_prune=0
+		}
+		while IFS= read -r l_line; do
+			case $l_line in
+			'') l_flush ;;
+			worktree\ *) l_cur=${l_line#worktree } ;;
+			prunable*) l_prune=1 ;;
+			esac
+		done
+		l_flush
+	}
+}
+
+# commit_repo DIR START N PATH OID...: commits the work of the main worktree
+# and of each linked worktree of DIR, then pins their detached heads.
+commit_repo() {
+	r_dir=$1 r_start=$2 r_n=$3
+	shift 3
+	pin_n=0
+	if ! r_wts=$(linked_worktrees "$r_dir"); then
+		failed_at "$r_dir" "git could not list the worktrees"
+		return 1
+	fi
+	commit_wt "$r_dir" "$r_dir" "$r_start" "$r_n" "$@" || return 1
+	pin_detached "$r_dir" "$r_dir" || return 1
+	r_rest=$r_wts
+	while [ -n "$r_rest" ]; do
+		r_wt=${r_rest%%"$nl"*}
+		if [ "$r_wt" = "$r_rest" ]; then
+			r_rest=
+		else
+			r_rest=${r_rest#*"$nl"}
+		fi
+		if ! r_wt_start=$(g -C "$r_wt" rev-parse 'HEAD^{tree}'); then
+			failed_at "$r_dir" "git could not read the HEAD tree of $r_wt"
+			return 1
+		fi
+		commit_wt "$r_dir" "$r_wt" "$r_wt_start" 0 || return 1
+		pin_detached "$r_wt" "$r_dir" || return 1
+	done
+	return 0
+}
+
+m_count=$1
+shift
+m_bad=0
+while [ "$m_count" -gt 0 ]; do
+	m_dir=$1 m_start=$2 m_n=$3
+	shift 3
+	commit_repo "$m_dir" "$m_start" "$m_n" "$@" || m_bad=1
+	shift $((2 * m_n))
+	m_count=$((m_count - 1))
+done
+if [ "$m_bad" -ne 0 ]; then
+	exit 4
+fi
+exit 0
+`
+
+// CommitArgs are the arguments of CommitScript for repos: the count, then for
+// each repository its directory, its start tree, the number of its gitlinks,
+// and each gitlink's path and commit, in path order.
+func CommitArgs(repos []CommitRepo) []string {
+	args := []string{strconv.Itoa(len(repos))}
+	for _, r := range repos {
+		paths := slices.Sorted(maps.Keys(r.Gitlinks))
+		args = append(args, r.Dir, r.StartTree, strconv.Itoa(len(paths)))
+		for _, p := range paths {
+			args = append(args, p, r.Gitlinks[p])
+		}
+	}
+	return args
+}
+
+// CommitLine is one line of CommitScript's output. State is "committed",
+// "clean" or "failed". Dir is the worktree's path, or the repository's for a
+// failure, and Reason says why a repository failed.
+type CommitLine struct {
+	State  string
+	Dir    string
+	Reason string
+}
+
+// ParseCommitOutput reads the lines CommitScript printed. A failure's
+// directory ends at the first ": ", so a directory that holds ": " is
+// ambiguous. A line it does not recognise is an error.
+func ParseCommitOutput(out []byte) ([]CommitLine, error) {
+	var lines []CommitLine
+	for _, line := range strings.Split(string(out), "\n") {
+		if line == "" {
+			continue
+		}
+		state, rest, _ := strings.Cut(line, " ")
+		switch state {
+		case "committed", "clean":
+			if rest == "" {
+				return nil, fmt.Errorf("checkout: commit output line %q names no directory", line)
+			}
+			lines = append(lines, CommitLine{State: state, Dir: rest})
+		case "failed":
+			dir, reason, ok := strings.Cut(rest, ": ")
+			if !ok {
+				return nil, fmt.Errorf("checkout: commit output line %q has no reason", line)
+			}
+			lines = append(lines, CommitLine{State: state, Dir: dir, Reason: reason})
+		default:
+			return nil, fmt.Errorf("checkout: commit output line %q is not a commit line", line)
+		}
+	}
+	return lines, nil
+}
+
+// RefsScript prints each branch and each detached-HEAD ref of the repository
+// its argument names, as <oid> <refname> a line.
+const RefsScript = hostGit + `dir=$1
+g -C "$dir" for-each-ref --format='%(objectname) %(refname)' refs/heads/ refs/workspace-detached/
+`
+
+// RefsArgs are the arguments of RefsScript: the repository's directory.
+func RefsArgs(dir string) []string {
+	return []string{dir}
+}
+
+// MovedRefs is what a repository brings back: the refs in current that are
+// new, or whose oid differs from start, sorted by name. A ref that was in
+// start and is gone from current is not moved.
+func MovedRefs(current map[string]string, start map[string]string) []string {
+	var moved []string
+	for name, oid := range current {
+		if old, ok := start[name]; !ok || old != oid {
+			moved = append(moved, name)
+		}
+	}
+	slices.Sort(moved)
+	return moved
+}
+
+// BundleScript writes a bundle of the refs and ^<oid> lines it reads from its
+// standard input, of the repository its argument names, to its standard
+// output. Its arguments are BundleArgs.
+const BundleScript = hostGit + `dir=$1
+g -C "$dir" bundle create - --stdin
+`
+
+// BundleArgs are the arguments of BundleScript: the repository's directory.
+func BundleArgs(dir string) []string {
+	return []string{dir}
+}
+
+// BundleInput is the standard input of BundleScript: each moved ref's name,
+// then ^<oid> for each start oid, each oid once, in the order given.
+func BundleInput(moved []string, startOids []string) []byte {
+	var b strings.Builder
+	for _, ref := range moved {
+		b.WriteString(ref)
+		b.WriteByte('\n')
+	}
+	seen := map[string]bool{}
+	for _, oid := range startOids {
+		if seen[oid] {
+			continue
+		}
+		seen[oid] = true
+		b.WriteString("^" + oid + "\n")
+	}
+	return []byte(b.String())
+}

@@ -213,6 +213,15 @@ versions may break the API.
   `Diffs` give the diff of each file the fetch brought against its content at
   the start head, each cut at 16 KiB and all at 64 KiB. Staged caches are kept
   for a later step; no cache is brought into the place yet.
+- Added: `checkout`'s rw mode: `Make`, `Return`, `Abandon` and `Sweep` in rw
+  mode. The place mounts the person's own repositories writable, so it is not
+  isolated from them. Return packs the place, checks each git directory's
+  identity before host git runs, disables the git entries the session made by
+  one rename each (named in the notes with the rename that restores them),
+  lands the work as `workspace/<id>/<branch>` and moves HEAD only when that is
+  safe. An rw place whose container cannot be stopped or is gone, with unpacked
+  work, has no rerun recovery: it is not recovered, and everything is kept
+  (`docs/checkout.md`, rw mode). `Fetch` in rw mode is not built yet.
 - Fixed: `checkout`'s round 9: a rerun pins the commits of lost detached
   worktrees and removes an earlier one-shot container first; `LostWorktrees`
   are remembered across returns; a read-only directory is removed with the

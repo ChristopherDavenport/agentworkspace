@@ -409,10 +409,10 @@ refuse its return; a detached worktree's commits come back.
 
 ## rw mode (planned)
 
-rw mode gives the agent the person's own repositories to write. `Make` builds
-it (`rwmake.go`, below); `Return`, `Abandon` and `box_fetch` do not yet (rw
-RW3). Its plan is in `rwplan.go`, over the person's tree before any place
-exists, with no docker:
+rw mode gives the agent the person's own repositories to write. `Make`,
+`Return`, `Abandon` and `Sweep` build it (`rwmake.go` and `rwreturn.go`,
+below); `box_fetch` does not yet (rw RW3). Its plan is in `rwplan.go`, over
+the person's tree before any place exists, with no docker:
 
 - `FindGitDirs(root)` lists every git directory and `.git` entry under
   the root at any depth, ignored folders included, by git's own rule; it
@@ -516,11 +516,54 @@ before anything is written. Then:
 - The place statement says `rw: the person's tree is live and writable; not
   isolated`. `Made.Notes` says `rw mode: no overlays; the tree is live`: a
   `DiscardList` has no note field, so Discards returns an empty list.
-- `Return`, `Abandon` and `Fetch` refuse an rw place with a not-built error.
-  `Sweep` leaves a made rw place as it is, naming the refusal, and unmakes an
-  unmade one: its git directories, pins and container.
+- `Fetch` refuses an rw place with a not-built error. `Sweep` unmakes an
+  unmade one: its git directories, pins and container. A made one is returned
+  (below).
 - A failed `Make` is unmade, as clone mode's is: nothing is left in the state
   directory, and each pin is removed.
+
+**Return in rw mode (`rwreturn.go`, built).** Return runs in this order:
+
+- The place's processes are killed and its work packed in the place, as clone
+  mode packs it. A container that is stopped or gone has nothing to kill, so
+  it is returned only when its pack is done already. Otherwise Return fails
+  with the not-recovered error and keeps everything: there is no rerun for an
+  rw place.
+- The container is closed once the pack is done.
+- Each git directory and `.git` file the plan recorded is checked against its
+  identity (`CheckIdentity`) before host git runs in any repository. A
+  mismatch refuses every repository. Nothing lands, is disabled or is
+  unpinned, and the bundles, the place's git directories and the pins stay.
+- Each git entry the session made, which the plan did not record, is disabled
+  with one rename: a git directory's `HEAD` becomes
+  `HEAD.agentworkspace-disabled-<id>`, and a `.git` file or other entry
+  becomes `.git.agentworkspace-disabled-<id>`. Nothing is moved whole. Each
+  rename is a note that gives the `mv` restoring it. A `.git` directory with
+  no `HEAD` is not renamed, and a note says it is not disabled.
+- The work lands as `workspace/<id>/<branch>`, or `workspace/<id>/HEAD-<short>`
+  for a detached start.
+- HEAD moves to the landed work only when HEAD still names the start, the
+  index has no staged changes, and no merge, cherry-pick, revert or rebase is
+  in progress. Otherwise HEAD stays, and a note gives the commands that move
+  it. A detached start moves the detached HEAD to the landed commit, and the
+  index is reset after a move.
+
+The start trees are taken at Make into each place git directory, with the
+person's object directories as alternates, so the person's object store gains
+nothing. The pins are refs in the person's repositories, as clone mode's are.
+A return keeps only the git entries of the repositories it keeps: each one's
+git directory and generated `.git` file, and the owner's git directory that a
+linked worktree's or submodule's `.git` file names.
+
+Abandon lands nothing and moves no HEAD. A repository that is not clean keeps
+its bundle and pins; a clean one is unpinned and its bundle removed. Its git
+directories stay only for a repository whose work is in no saved bundle, whose
+commit failed, or whose refs were dropped.
+
+Sweep returns a running rw place as above. A stopped or gone container whose
+repositories are all packed is finished with no container. One with unpacked
+work and no container fails with the not-recovered error, and everything is
+kept. Status needs the container.
 
 Not yet tested on docker, gVisor or Kata: the fake docker runs the mounts'
 arguments, not the mounts. `Status` runs the same script in the place at the

@@ -68,6 +68,9 @@ func (m *DockerMaker) oneShotOf(ctx context.Context, id string, mf *Manifest) (p
 	if err != nil {
 		return nil, nil, err
 	}
+	if err := m.removeEarlierOneShots(ctx, id, mf.ContainerID); err != nil {
+		return nil, nil, err
+	}
 	live, err := m.liveVolumes(ctx, id)
 	if err != nil {
 		return nil, nil, fmt.Errorf("checkout: place %s: list its overlay volumes: %w", id, err)
@@ -103,6 +106,30 @@ func (m *DockerMaker) oneShotOf(ctx context.Context, id string, mf *Manifest) (p
 	}
 	ex := oneShot{cfg: cfg, opts: []container.Option{container.WithDocker(m.o.Docker), container.WithLockDir(lockDir)}}
 	return ex, lostWorktrees(mf, gone), nil
+}
+
+// removeEarlierOneShots force-removes every container labelled with the place id
+// except keep, the place's own. An earlier rerun's one-shot can still run when its
+// maker died; the new rerun must not share the volumes with it, so it goes first.
+// Each one is named by its full id, from the label every one-shot carries.
+func (m *DockerMaker) removeEarlierOneShots(ctx context.Context, id, keep string) error {
+	out, err := runDocker(ctx, m.o.Docker, nil, "ps", "-aq", "--no-trunc", "--filter", "label="+checkoutLabel+"="+id)
+	if err != nil {
+		return fmt.Errorf("checkout: place %s: list its containers: %w", id, err)
+	}
+	var ids []string
+	for _, c := range strings.Fields(string(out)) {
+		if c != keep {
+			ids = append(ids, c)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	if _, err := runDocker(ctx, m.o.Docker, nil, append([]string{"rm", "-f"}, ids...)...); err != nil {
+		return fmt.Errorf("checkout: place %s: remove an earlier one-shot: %w", id, err)
+	}
+	return nil
 }
 
 // liveVolumes is the set of the place id's overlay volumes that docker holds, by

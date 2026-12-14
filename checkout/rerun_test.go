@@ -263,6 +263,40 @@ func TestAReturnReportsTheLostWorktreesItRemembers(t *testing.T) {
 	}
 }
 
+// TestARerunFirstRemovesAnEarlierOneShot: a one-shot an earlier rerun left running,
+// labelled with the place, is removed before the rerun packs, and the place's own
+// container is not. The rerun still lands the work.
+func TestARerunFirstRemovesAnEarlierOneShot(t *testing.T) {
+	const stale = "5ca1e5ca1e5ca1e5ca1e5ca1e5ca1e5ca1e5ca1e5ca1e5ca1e5ca1e5ca1e5ca1e"
+	id, mf, f, newA := returnWithAFailedKill(t, killIncomplete, false)
+	f.docker.rules = append([]fakeRule{{has: "--no-trunc --filter label=agentworkspace.checkout=" + id, out: fakeContainerID + "\n" + stale + "\n"}}, f.docker.rules...)
+
+	if _, err := f.m.Return(context.Background(), id); err != nil {
+		t.Fatalf("Return: %v", err)
+	}
+	requireCalls(t, f.docker, "rm -f "+stale, true)
+	requireCalls(t, f.docker, "rm -f "+fakeContainerID, false)
+	runs := oneShotRuns(t, f, mf.ImageID, mf.Repos[0].Path)
+	removed := f.docker.find("rm -f " + stale)
+	if len(removed) == 0 || !slices.Contains(f.docker.calls, removed[0]) {
+		t.Fatalf("the earlier one-shot was not removed")
+	}
+	at := func(text string) int {
+		for i, c := range f.docker.calls {
+			if strings.Contains(c, text) {
+				return i
+			}
+		}
+		return -1
+	}
+	if at("rm -f "+stale) > at(runs[0]) {
+		t.Errorf("the earlier one-shot was removed after the rerun started: calls\n%s", strings.Join(f.docker.calls, "\n"))
+	}
+	if head := gitRun(t, f.g, mf.Repos[0].Path, "rev-parse", "--verify", "workspace/"+id+"/main"); head != newA {
+		t.Errorf("workspace/%s/main = %s, want the agent's commit %s", id, head, newA)
+	}
+}
+
 // TestAReturnRerunLeavesOutAVolumeThatIsGone has the kill exit 3 and the place's
 // overlay volumes gone. The rerun mounts no volume (docker would make each one
 // empty), and the worktrees under the gone location's mount are reported lost.

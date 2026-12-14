@@ -436,7 +436,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 				left[j] = true
 				continue
 			}
-			if err = appendLine(filepath.Join(clone, ".git", "info", "exclude"), excludePattern(filepath.ToSlash(rel))+"/"); err != nil {
+			if err = excludeInClone(clone, rel); err != nil {
 				return agentworkspace.Made{}, err
 			}
 		}
@@ -530,6 +530,10 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 				}
 				overlayNo++
 				ignored++
+				// The mount point is excluded in the clone, as the copies are.
+				if err = excludeInClone(w.clone, rel); err != nil {
+					return agentworkspace.Made{}, err
+				}
 				binds = append(binds, container.Mount{Source: o.Volume, Target: src, Volume: true})
 				if err = recordVolume(dir, o.Volume, src); err != nil {
 					return agentworkspace.Made{}, err
@@ -558,6 +562,11 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 						notes = append(notes, fmt.Sprintf("%s: tracked on the resume branch, not copied", relTo(location, src)))
 						continue
 					}
+					return agentworkspace.Made{}, err
+				}
+				// The copy is excluded in the clone, so the place's add -A never
+				// commits it, whatever ignore rules the start carries.
+				if err = excludeInClone(w.clone, rel); err != nil {
 					return agentworkspace.Made{}, err
 				}
 				copied += size
@@ -966,6 +975,13 @@ func blockedNote(location, src, at, verb string) string {
 // out of the place.
 func blockedWhy(location, at string) string {
 	return fmt.Sprintf("%s is a file or link in the place's start, so the repository is not in the place", relTo(location, at))
+}
+
+// excludeInClone adds the path rel, relative to the top of the clone, to the
+// clone's .git/info/exclude, so git leaves it out of the place's status and
+// add -A. The file is made when it is missing.
+func excludeInClone(clone, rel string) error {
+	return appendLine(filepath.Join(clone, ".git", "info", "exclude"), excludePattern(filepath.ToSlash(rel)))
 }
 
 // excludePattern is the git exclude pattern that matches only the path rel,

@@ -585,6 +585,53 @@ func TestMakeNeverMakesADirectoryThroughALink(t *testing.T) {
 	}
 }
 
+// cloneOf is the clone the place in state made of the repository whose base
+// name is name.
+func cloneOf(t *testing.T, state, name string) string {
+	t.Helper()
+	mf, err := ReadManifest(onlyPlace(t, state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range mf.Repos {
+		if filepath.Base(r.Path) == name {
+			return r.Clone
+		}
+	}
+	t.Fatalf("the manifest has no clone of %s: %+v", name, mf.Repos)
+	return ""
+}
+
+// TestMakeExcludesWhatItCopiesAndOverlaysInTheClone resumes from a branch with
+// no .gitignore, while the person's tree ignores .env and build/. The clone
+// copies .env and makes build/ as a mount point, so both are ignored in the
+// clone through its exclude file alone: git check-ignore names them, and an
+// add -A in the clone stages neither.
+func TestMakeExcludesWhatItCopiesAndOverlaysInTheClone(t *testing.T) {
+	ctx := context.Background()
+	f := newDockerFixture(t)
+	a := filepath.Join(f.ws, "a")
+	gitRun(t, f.g, a, "branch", "feature")
+	commit(t, f.g, a, ".gitignore", ".env\nbuild/\n")
+	writeFile(t, filepath.Join(a, ".env"), "SECRET=1\n")
+	writeFile(t, filepath.Join(a, "build", "out.txt"), "built\n")
+	req := makeRequest(f.ws)
+	req.From = []agentworkspace.ResumeFrom{{Path: "a", Branch: "feature"}}
+	if _, err := f.m.Make(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	clone := cloneOf(t, f.state, "a")
+	for _, p := range []string{".env", "build"} {
+		if _, err := f.g.Run(ctx, clone, "check-ignore", "-q", p); err != nil {
+			t.Errorf("git check-ignore %s in the clone: %v; want it excluded", p, err)
+		}
+	}
+	gitRun(t, f.g, clone, "add", "-A")
+	if staged := gitRun(t, f.g, clone, "diff", "--cached", "--name-only"); strings.Contains(staged, ".env") || strings.Contains(staged, "build/") {
+		t.Errorf("add -A in the clone staged %q; want neither .env nor build/", staged)
+	}
+}
+
 // TestMakeGivesThePlaceAWritableTmpAndHome checks that the docker command runs
 // the place with a 1 GiB /tmp and a 512 MiB home, both 1777 and exec, and with
 // HOME set to the home; that the manifest records both mounts; and that a HOME

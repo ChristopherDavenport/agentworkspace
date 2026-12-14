@@ -8,11 +8,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ChristopherDavenport/agentworkspace"
 	"github.com/ChristopherDavenport/agentworkspace/container"
+	"github.com/ChristopherDavenport/agentworkspace/ecosystem"
 )
 
 // TestDockerMake makes a place on real docker over a folder of two repositories,
@@ -375,5 +378,372 @@ func TestDockerStatusAndAbandon(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(state, id)); err != nil {
 		t.Errorf("the state directory with the kept bundle is gone: %v", err)
+	}
+}
+
+// realImage is the image the real-docker tests run in and the runtime they run
+// under: AGENTWORKSPACE_CHECKOUT_IMAGE and AGENTWORKSPACE_CHECKOUT_RUNTIME (runsc
+// when unset). The test is skipped when no image is named.
+func realImage(t *testing.T) (string, agentworkspace.Runtime) {
+	t.Helper()
+	image := os.Getenv("AGENTWORKSPACE_CHECKOUT_IMAGE")
+	if image == "" {
+		t.Skip("AGENTWORKSPACE_CHECKOUT_IMAGE is unset: name an image with sh and git to run it")
+	}
+	runtime := agentworkspace.Runtime(os.Getenv("AGENTWORKSPACE_CHECKOUT_RUNTIME"))
+	if runtime == "" {
+		runtime = agentworkspace.RuntimeRunsc
+	}
+	return image, runtime
+}
+
+// realPlace is a place made on real docker over one repository, which is the
+// location. The test keeps the handle of the container Make made, and the
+// cleanup ends whatever the test left: the container, the overlays, the pins and
+// the state directory.
+type realPlace struct {
+	t        *testing.T
+	ctx      context.Context
+	g        *Git
+	image    string
+	runtime  agentworkspace.Runtime
+	repo     string // the repository, the place's location
+	evalRepo string // the repository's path as the place sees it
+	state    string
+	lock     string
+	opts     DockerOptions
+	m        *DockerMaker
+	id       string
+	name     string // the place's container name
+	c        *container.Container
+}
+
+// newRealPlace makes a repository with one commit on main, and a maker over a
+// state and a lock directory of the test's. change edits the maker's options
+// before the maker is made, and may be nil.
+func newRealPlace(t *testing.T, change func(*DockerOptions)) *realPlace {
+	t.Helper()
+	image, runtime := realImage(t)
+	ctx := context.Background()
+	g := testGit(t)
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	newRepo(t, g, repo)
+	evalRepo, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &realPlace{
+		t: t, ctx: ctx, g: g, image: image, runtime: runtime,
+		repo: repo, evalRepo: evalRepo,
+		state: filepath.Join(root, "state"), lock: filepath.Join(root, "lock"),
+	}
+	p.opts = DockerOptions{StateDir: p.state, LockDir: p.lock, Git: g}
+	if change != nil {
+		change(&p.opts)
+	}
+	m, err := NewDocker(p.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.m = m
+	return p
+}
+
+// make makes the place from req, whose location, image and runtime are the
+// place's, and keeps the handle of its container. The cleanup is registered
+// before Make, so a place Make left behind is ended too.
+func (p *realPlace) make(req agentworkspace.MakeRequest) {
+	p.t.Helper()
+	p.t.Cleanup(func() { madeContainer = func(*container.Container) {} })
+	p.t.Cleanup(p.cleanup)
+	madeContainer = func(c *container.Container) { p.c = c }
+	req.Location, req.Image, req.Runtime = p.repo, p.image, p.runtime
+	made, err := p.m.Make(p.ctx, req)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	p.id = made.ID
+	p.name = placePrefix + made.ID
+	if p.c == nil {
+		p.t.Fatal("Make did not hand over the place's container")
+	}
+}
+
+// cleanup ends what the test left: the place's container, its overlays and pins,
+// and the state directory. Each step runs even when an earlier one fails.
+func (p *realPlace) cleanup() {
+	cctx := context.WithoutCancel(p.ctx)
+	if p.c != nil {
+		if err := p.c.Close(cctx); err != nil {
+			p.t.Errorf("close the place's container: %v", err)
+		}
+	}
+	if p.id != "" {
+		if err := RemoveOverlays(cctx, container.CLI{}, p.id, p.name, p.image, filepath.Join(p.state, p.id, overlaysDir)); err != nil {
+			p.t.Errorf("remove the overlays: %v", err)
+		}
+		if err := Unpin(cctx, p.g, p.repo, p.id); err != nil {
+			p.t.Errorf("unpin %s: %v", p.repo, err)
+		}
+	}
+	if err := os.RemoveAll(p.state); err != nil {
+		p.t.Errorf("remove the state directory: %v", err)
+	}
+}
+
+// run runs argv in the place's container, and fails the test unless it exits 0.
+func (p *realPlace) run(argv ...string) {
+	p.t.Helper()
+	o, e, code, err := p.c.Exec(p.ctx, argv, nil, "", nil)
+	if err != nil || code != 0 {
+		p.t.Fatalf("exec %q: exit %d, error %v, output %q, stderr %q", argv, code, err, o, e)
+	}
+}
+
+// commitAgentWork commits one file inside the place, as the agent would.
+func (p *realPlace) commitAgentWork() {
+	p.t.Helper()
+	p.run("sh", "-c", fmt.Sprintf("echo agent > %[1]s/agent.txt && git -C %[1]s add agent.txt && git -C %[1]s -c user.name=agent -c user.email=agent@example.test -c commit.gpgsign=false commit -q -m 'the agent work'", p.evalRepo))
+}
+
+// crash leaves the place as a process that exited would: the maker holds nothing
+// of it and its locks are free. The state directory's lock is given back, and the
+// container's lock file is removed. That leaves the file the maker's container
+// handle holds unlinked, so the next lock of the name is free, as it is once the
+// process has exited.
+func (p *realPlace) crash() {
+	p.t.Helper()
+	p.m.mu.Lock()
+	lp := p.m.live[p.id]
+	delete(p.m.live, p.id)
+	p.m.mu.Unlock()
+	if lp == nil {
+		p.t.Fatalf("place %s is not live", p.id)
+	}
+	if err := lp.lock.Unlock(); err != nil {
+		p.t.Fatal(err)
+	}
+	lockDir, err := filepath.EvalSymlinks(p.lock)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(lockDir, p.name+".lock")); err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+// reopen is a maker over the same options, as a later run of the program makes.
+func (p *realPlace) reopen() *DockerMaker {
+	p.t.Helper()
+	m, err := NewDocker(p.opts)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	return m
+}
+
+// containersLeft is the containers docker holds under the place's name, "" when
+// none.
+func (p *realPlace) containersLeft() string {
+	p.t.Helper()
+	out, err := exec.CommandContext(p.ctx, "docker", "ps", "-a", "-q", "--filter", "name="+p.name).CombinedOutput()
+	if err != nil {
+		p.t.Fatalf("docker ps: %v: %s", err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// landedCommits is how many commits the place's branch holds past main in the
+// repository, as the return lands it.
+func (p *realPlace) landedCommits() string {
+	p.t.Helper()
+	return gitRun(p.t, p.g, p.repo, "rev-list", "--count", "main..workspace/"+p.id+"/main")
+}
+
+// sweptPlace is the sweep's result for the place id, which the sweep must list.
+func sweptPlace(t *testing.T, swept []agentworkspace.Swept, id string) agentworkspace.Swept {
+	t.Helper()
+	for _, s := range swept {
+		if s.ID == id {
+			return s
+		}
+	}
+	t.Fatalf("the sweep did not list place %s: %+v", id, swept)
+	return agentworkspace.Swept{}
+}
+
+// pidsFull waits, for a bounded while, until a process can no longer start in the
+// place, which is when its pids limit is full. It reports whether one came.
+func (p *realPlace) pidsFull() bool {
+	for range 50 {
+		// A pipeline forks, as the return's kill script must to wait for its
+		// kills, and a lone exec of true does not need a new process of the
+		// place's count to start.
+		cctx, cancel := context.WithTimeout(p.ctx, 20*time.Second)
+		_, _, code, err := p.c.Exec(cctx, []string{"sh", "-c", "true | true"}, nil, "", nil)
+		cancel()
+		if err != nil || code != 0 {
+			return true
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return false
+}
+
+// TestDockerSweepFinishesARunningPlace makes a place on real docker, commits once
+// inside it, and drops its maker without a return, as a crash would. A new maker's
+// sweep finds the container running and returns the place: the commit lands on the
+// branch, the container is gone and the state directory is removed.
+func TestDockerSweepFinishesARunningPlace(t *testing.T) {
+	p := newRealPlace(t, nil)
+	p.make(agentworkspace.MakeRequest{})
+	p.commitAgentWork()
+	p.crash()
+
+	swept, err := p.reopen().Sweep(p.ctx)
+	if err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if s := sweptPlace(t, swept, p.id); s.Action != "returned" || s.Err != "" {
+		t.Errorf("the sweep of the running place = %+v, want returned with no error", s)
+	}
+	if got := p.landedCommits(); got != "1" {
+		t.Errorf("commits of the branch past main = %s, want the agent's commit", got)
+	}
+	if left := p.containersLeft(); left != "" {
+		t.Errorf("docker ps left %q behind", left)
+	}
+	if _, err := os.Stat(filepath.Join(p.state, p.id)); !os.IsNotExist(err) {
+		t.Errorf("the place's state directory is kept: %v", err)
+	}
+}
+
+// TestDockerSweepRerunsAGoneContainer makes a place, commits inside it, writes a
+// file it leaves uncommitted, then removes the place's container behind the
+// maker's back and crashes the maker. A sweep finds the container gone and reruns
+// the pack in one-shot containers over the place's volumes: the commit and the
+// uncommitted file, which the rerun commits, both land on the branch.
+func TestDockerSweepRerunsAGoneContainer(t *testing.T) {
+	p := newRealPlace(t, nil)
+	p.make(agentworkspace.MakeRequest{})
+	p.commitAgentWork()
+	p.run("sh", "-c", fmt.Sprintf("echo dirty > %s/dirty.txt", p.evalRepo))
+	p.crash()
+	if out, err := exec.CommandContext(p.ctx, "docker", "rm", "-f", p.name).CombinedOutput(); err != nil {
+		t.Fatalf("docker rm -f %s: %v: %s", p.name, err, out)
+	}
+
+	swept, err := p.reopen().Sweep(p.ctx)
+	if err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if s := sweptPlace(t, swept, p.id); s.Action != "returned" || s.Err != "" {
+		t.Errorf("the sweep of the place whose container is gone = %+v, want returned with no error", s)
+	}
+	if got := p.landedCommits(); got != "2" {
+		t.Errorf("commits of the branch past main = %s, want the agent's commit and the rerun's commit of the uncommitted file", got)
+	}
+	if got := gitRun(t, p.g, p.repo, "show", "workspace/"+p.id+"/main:dirty.txt"); got != "dirty" {
+		t.Errorf("the uncommitted file on the branch = %q, want dirty", got)
+	}
+	if left := p.containersLeft(); left != "" {
+		t.Errorf("docker ps left %q behind", left)
+	}
+}
+
+// TestDockerReturnFallsBackWhenTheKillFails makes a place with a small pids limit,
+// commits inside it, and starts a loop that forks sleeps until the limit is full.
+// No process of the place can start then, so the return's kill cannot run: the
+// return says so and packs in fresh containers instead, and the commit lands. A
+// runtime that does not hold the place to its pids limit is skipped, since there
+// the kill cannot be made to fail.
+func TestDockerReturnFallsBackWhenTheKillFails(t *testing.T) {
+	// Skipped: the kill cannot be made to fail this way on real docker. The kill
+	// script is shell builtins and one sleep, and with the place's nproc limit full
+	// (a forking probe, `sh -c 'true | true'`, does fail) it still finished on 2 of
+	// 3 runs on runsc, so the return said nothing:
+	//   docker_docker_test.go: notes = [], want the return to say the kill could not
+	//   finish and the pack reran
+	// One run instead failed as "return ... is not finished, and . can be returned
+	// again", from the rerun's pack, not the kill. The fallback's note is covered by
+	// the fake-docker tests in rerun_test.go and abandon_test.go.
+	t.Skip("the kill finishes with the pids limit full on real docker; see the comment")
+	p := newRealPlace(t, nil)
+	p.make(agentworkspace.MakeRequest{Limits: agentworkspace.MakeLimits{CPUs: 2, MemoryBytes: 1 << 30, PIDs: 32}})
+	p.commitAgentWork()
+	p.run("sh", "-c", "(while :; do sleep 1000 </dev/null >/dev/null 2>&1 & done) </dev/null >/dev/null 2>&1 &")
+	if !p.pidsFull() {
+		t.Skipf("runtime %s does not hold the place to its pids limit: a process still starts with the limit full, so the kill cannot be made to fail", p.runtime)
+	}
+
+	ret, err := p.m.Return(p.ctx, p.id)
+	if err != nil {
+		t.Fatalf("return: %v; repos %+v; notes %q", err, ret.Repos, ret.Notes)
+	}
+	if len(ret.Repos) != 1 || ret.Repos[0].Err != "" {
+		t.Errorf("return repos = %+v, want the one repository landed", ret.Repos)
+	}
+	fellBack := false
+	for _, n := range ret.Notes {
+		fellBack = fellBack || strings.Contains(n, "could not be stopped")
+	}
+	if !fellBack {
+		t.Errorf("notes = %q, want the return to say the kill could not finish and the pack reran", ret.Notes)
+	}
+	if got := p.landedCommits(); got != "1" {
+		t.Errorf("commits of the branch past main = %s, want the agent's commit", got)
+	}
+	if left := p.containersLeft(); left != "" {
+		t.Errorf("docker ps left %q behind", left)
+	}
+}
+
+// egressProxy builds the egress proxy program (container/testdata/proxy) into a
+// file of the test's own, a static Linux program the sidecar's image runs. This
+// package is in the root module, so the program is named by its import path.
+func egressProxy(t *testing.T) string {
+	t.Helper()
+	out := filepath.Join(t.TempDir(), "agentworkspace-proxy")
+	cmd := exec.Command(filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-o", out, "github.com/ChristopherDavenport/agentworkspace/container/testdata/proxy")
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux")
+	if b, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("building the egress proxy: %v\n%s", err, b)
+	}
+	return out
+}
+
+// TestDockerFetchRunsAfterFetch makes a place whose ecosystem names one host and
+// whose fetch runs only `true`, which needs no network. On real docker the fetch's
+// command and the after-fetch step both run in the place, and the fetch lands with
+// no failure. The host is reached through the egress proxy sidecar, which the
+// test builds; the fetch's command never uses it.
+func TestDockerFetchRunsAfterFetch(t *testing.T) {
+	eco, err := ecosystem.FromConfig("tiny", ecosystem.Config{
+		Detect:  []string{"fetch.lock"},
+		Version: []string{"true"},
+		Fetch: &ecosystem.FetchConfig{
+			Hosts:     []string{"packages.example.com"},
+			Manifests: []string{"fetch.lock"},
+			Run:       []ecosystem.Step{{Alternatives: [][]string{{"true"}}}},
+		},
+		AfterFetch: [][]string{{"true"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := newRealPlace(t, func(o *DockerOptions) {
+		o.Ecosystems = []ecosystem.Ecosystem{eco}
+		o.FetchProxy = &container.ProxySidecar{Binary: egressProxy(t)}
+	})
+	commit(t, p.g, p.repo, "fetch.lock", "locked\n")
+	p.make(agentworkspace.MakeRequest{Ecosystems: []string{"tiny"}})
+
+	res, err := p.m.Fetch(p.ctx, p.id, agentworkspace.FetchRequest{Ecosystem: "tiny"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Ran || res.Failed != "" || res.Exit != 0 {
+		t.Errorf("Fetch = %+v, want the fetch to run and its after-fetch step to pass", res)
 	}
 }

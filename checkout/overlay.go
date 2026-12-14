@@ -206,8 +206,10 @@ func RemoveOverlays(ctx context.Context, d container.Docker, id, name, image, di
 }
 
 // wipeOverlayDir empties dir through a container of image, then removes it.
-// A dir that does not exist is nothing to do. A failed wipe returns its error
-// and leaves dir for a later call.
+// The container runs the image's sh as root with no network, a read-only root
+// filesystem, no new privileges and only the capabilities that let root remove
+// files it does not own (DAC_OVERRIDE and FOWNER). A dir that does not exist is
+// nothing to do. A failed wipe returns its error and leaves dir for a later call.
 func wipeOverlayDir(ctx context.Context, d container.Docker, image, dir string) error {
 	_, err := os.Stat(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -216,7 +218,10 @@ func wipeOverlayDir(ctx context.Context, d container.Docker, image, dir string) 
 	if err != nil {
 		return fmt.Errorf("checkout: overlay directory %s: %w", dir, err)
 	}
-	if _, err := runDocker(ctx, d, nil, "run", "--rm", "--user", "0:0", "--network", "none", "-v", dir+":/s", image, "sh", "-c", "rm -rf /s/* /s/.[!.]*"); err != nil {
+	if _, err := runDocker(ctx, d, nil, "run", "--rm", "--user", "0:0", "--network", "none",
+		"--entrypoint", "sh", "--read-only", "--security-opt", "no-new-privileges",
+		"--cap-drop", "ALL", "--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER",
+		"-v", dir+":/s", image, "-c", "rm -rf /s/* /s/.[!.]* /s/..?*"); err != nil {
 		return fmt.Errorf("checkout: empty overlay directory %s: %w", dir, err)
 	}
 	if err := os.RemoveAll(dir); err != nil {

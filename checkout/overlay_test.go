@@ -119,7 +119,7 @@ func TestRemoveOverlaysWipesAndRemovesItsDirectory(t *testing.T) {
 	if err := RemoveOverlays(ctx, f, "aaa", "agentworkspace-checkout-aaa", "img", dir); err != nil {
 		t.Fatal(err)
 	}
-	requireCalls(t, f, "run --rm --user 0:0 --network none -v "+dir+":/s img sh -c", true)
+	requireCalls(t, f, "run --rm --user 0:0 --network none --entrypoint sh --read-only --security-opt no-new-privileges --cap-drop ALL --cap-add DAC_OVERRIDE --cap-add FOWNER -v "+dir+":/s img -c rm -rf /s/* /s/.[!.]* /s/..?*", true)
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Errorf("overlay directory still there: %v", err)
 	}

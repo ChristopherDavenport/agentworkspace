@@ -167,7 +167,7 @@ func TestPackRunsItsStepsInOrder(t *testing.T) {
 	// The commit gets each repository's start tree, and the beyond count gets
 	// the start head as its prerequisite.
 	commit := calls[callAt(calls, 0, isCommit)]
-	if !strings.Contains(commit, " "+a.Path+" "+a.StartTree+" 0 ") || !strings.Contains(commit, " "+b.Path+" "+b.StartTree+" 0") {
+	if !strings.Contains(commit, " "+a.Path+" "+a.StartTree+" "+a.StartHead+" 0 ") || !strings.Contains(commit, " "+b.Path+" "+b.StartTree+" "+b.StartHead+" 0") {
 		t.Errorf("commit args do not carry each repository's start tree: %s", commit)
 	}
 	beyond := calls[callAt(calls, 0, isBeyond)]

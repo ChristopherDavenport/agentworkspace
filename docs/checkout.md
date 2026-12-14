@@ -188,11 +188,13 @@ identity and `safe.directory` come from there), and sets:
    waiting 0.1 s for the kill to land, rescanning until clean (zombies
    ignored), at most 100 passes. Then, per
    repository, with `-c core.hooksPath=/dev/null -c core.fsmonitor=false
-   -c commit.gpgsign=false`: compare the main worktree with its start tree
-   and each added worktree with its own HEAD (assume-unchanged handled as
-   `TreeOf` does); where one differs, leave new nested repositories out of the
+   -c commit.gpgsign=false`: compare the main worktree with HEAD's tree, and
+   with its start tree while HEAD is still the start head; compare each added
+   worktree with its own HEAD (assume-unchanged handled as `TreeOf` does).
+   Where a tree differs from both, leave new nested repositories out of the
    index and commit what is left with the repository's identity or
-   `agentworkspace`. A detached worktree's HEAD gets a temporary ref
+   `agentworkspace`, so an agent's commit undone in the files is committed as
+   the undo. A detached worktree's HEAD gets a temporary ref
    (`refs/workspace-detached/<n>`) so step B bundles it.
    If the kill cannot finish (pids limit full, 100 passes), the container is
    removed and the pack reruns under `container.Run` with no network over the

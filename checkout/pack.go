@@ -198,13 +198,14 @@ func KillResult(status int) error {
 }
 
 // CommitRepo is one repository of a place for CommitScript. Dir is the
-// repository's path in the place. StartTree and Gitlinks are as TreeOfWith
-// used them when the place was made: StartTree is the main worktree's tree at
-// the start, and Gitlinks sets each nested clone's path to the commit it was
-// started at.
+// repository's path in the place. StartTree, StartHead and Gitlinks are as
+// TreeOfWith and the place's start used them: StartTree is the main worktree's
+// tree at the start, StartHead is the commit its HEAD named at the start, and
+// Gitlinks sets each nested clone's path to the commit it was started at.
 type CommitRepo struct {
 	Dir       string
 	StartTree string
+	StartHead string
 	Gitlinks  map[string]string
 }
 
@@ -212,17 +213,20 @@ type CommitRepo struct {
 // worktrees, and gives each detached worktree HEAD a ref. For each repository
 // it lists the worktrees, the main one first, skipping a linked worktree that
 // is missing or marked prunable. Each worktree's stale locks are cleared first.
-// Its tree, as a commit would record it, is compared with the start tree (the
-// main worktree's StartTree, or a linked worktree's own HEAD tree) through a
-// temporary index under the git directory, with the gitlinks set for the main
-// worktree, so no flag such as assume-unchanged hides an edit from the
-// comparison. A differing tree is staged, a gitlink that is new
-// in the index is unstaged (a nested repository the agent made), and the rest
-// is committed with the repository's identity or agentworkspace's. An untracked
-// nested repository with no commit yet is left out of every add, since git
-// refuses to add it. A detached HEAD is pinned at refs/workspace-detached/<n>,
-// counted from 0 per repository. The script prints a line per worktree,
-// committed <dir> or clean <dir>. A failed repository prints
+// Its tree, as a commit would record it, is compared through a temporary index
+// under the git directory, with the gitlinks set for the main worktree, so no
+// flag such as assume-unchanged hides an edit from the comparison. It is clean
+// when it equals HEAD's tree, or when HEAD is still the start head and it
+// equals the start tree (the main worktree's StartTree; a linked worktree has
+// no start head, and its start tree is its HEAD tree). Otherwise a differing
+// tree is staged, a gitlink that is new in the index is unstaged (a nested
+// repository the agent made), and the rest is committed with the repository's
+// identity or agentworkspace's. So a commit the agent made and then undone in
+// the files is committed as the undo. An untracked nested repository with no
+// commit yet is left out of every add, since git refuses to add it. A detached
+// HEAD is pinned at the lowest refs/workspace-detached/<n>, counted from 0 per
+// repository, that is free or already names its commit. The script prints a
+// line per worktree, committed <dir> or clean <dir>. A failed repository prints
 // failed <dir>: <reason> and the script goes on to the next; it exits 4 when
 // any repository failed. Its arguments are CommitArgs. Hooks never run.
 const CommitScript = hostGit + `nl='
@@ -342,16 +346,30 @@ unstage_new_nested() {
 	return 0
 }
 
-# commit_wt REPO WT START N PATH OID...: commits what WT left uncommitted, when
-# its tree differs from START. It prints committed or clean for WT.
+# commit_wt REPO WT START HEAD N PATH OID...: commits what WT left uncommitted.
+# WT is clean when its tree is HEAD's tree, or when HEAD is still HEAD (the start
+# head) and its tree is START; HEAD is "" for a linked worktree, which has no
+# start head. It prints committed or clean for WT.
 commit_wt() {
-	w_repo=$1 w_wt=$2 w_start=$3 w_n=$4
-	shift 4
+	w_repo=$1 w_wt=$2 w_start=$3 w_head=$4 w_n=$5
+	shift 5
 	if ! tree_of "$w_wt" "$w_n" "$@"; then
 		failed_at "$w_repo" "git could not write the tree of $w_wt"
 		return 1
 	fi
-	if [ "$t_tree" = "$w_start" ]; then
+	if ! w_cur=$(g -C "$w_wt" rev-parse --verify -q HEAD); then
+		failed_at "$w_repo" "git could not read the HEAD of $w_wt"
+		return 1
+	fi
+	if ! w_htree=$(g -C "$w_wt" rev-parse 'HEAD^{tree}'); then
+		failed_at "$w_repo" "git could not read the HEAD tree of $w_wt"
+		return 1
+	fi
+	if [ "$t_tree" = "$w_htree" ]; then
+		printf 'clean %s\n' "$w_wt"
+		return 0
+	fi
+	if [ "$t_tree" = "$w_start" ] && [ -n "$w_head" ] && [ "$w_cur" = "$w_head" ]; then
 		printf 'clean %s\n' "$w_wt"
 		return 0
 	fi
@@ -488,37 +506,37 @@ clear_locks() {
 	return 0
 }
 
-# commit_one REPO WT START N PATH OID...: clears the stale locks of worktree WT,
-# commits its work and pins its detached HEAD. The locks go first, since the
+# commit_one REPO WT START HEAD N PATH OID...: clears the stale locks of worktree
+# WT, commits its work and pins its detached HEAD. The locks go first, since the
 # kill that ran before this script left no process that holds them. A failure
 # is recorded for REPO and returns 1, so the caller goes on with the next
 # worktree.
 commit_one() {
-	o_repo=$1 o_wt=$2 o_start=$3 o_n=$4
-	shift 4
+	o_repo=$1 o_wt=$2 o_start=$3 o_head=$4 o_n=$5
+	shift 5
 	if ! clear_locks "$o_wt"; then
 		failed_at "$o_repo" "git could not read the git directory of $o_wt"
 		return 1
 	fi
-	commit_wt "$o_repo" "$o_wt" "$o_start" "$o_n" "$@" || return 1
+	commit_wt "$o_repo" "$o_wt" "$o_start" "$o_head" "$o_n" "$@" || return 1
 	pin_detached "$o_wt" "$o_repo"
 }
 
-# commit_repo DIR START N PATH OID...: commits the work of the main worktree
+# commit_repo DIR START HEAD N PATH OID...: commits the work of the main worktree
 # and of each linked worktree of DIR, then pins their detached heads. A failed
 # worktree is recorded and the others still go on, so one broken worktree does
 # not keep the rest of the work from being committed. It returns 1 when any
 # worktree failed.
 commit_repo() {
-	r_dir=$1 r_start=$2 r_n=$3
-	shift 3
+	r_dir=$1 r_start=$2 r_head=$3 r_n=$4
+	shift 4
 	pin_n=0
 	r_bad=0
 	if ! r_wts=$(linked_worktrees "$r_dir"); then
 		failed_at "$r_dir" "git could not list the worktrees"
 		return 1
 	fi
-	commit_one "$r_dir" "$r_dir" "$r_start" "$r_n" "$@" || r_bad=1
+	commit_one "$r_dir" "$r_dir" "$r_start" "$r_head" "$r_n" "$@" || r_bad=1
 	r_rest=$r_wts
 	while [ -n "$r_rest" ]; do
 		r_wt=${r_rest%%"$nl"*}
@@ -532,7 +550,7 @@ commit_repo() {
 			r_bad=1
 			continue
 		fi
-		commit_one "$r_dir" "$r_wt" "$r_wt_start" 0 || r_bad=1
+		commit_one "$r_dir" "$r_wt" "$r_wt_start" "" 0 || r_bad=1
 	done
 	return "$r_bad"
 }
@@ -541,9 +559,9 @@ m_count=$1
 shift
 m_bad=0
 while [ "$m_count" -gt 0 ]; do
-	m_dir=$1 m_start=$2 m_n=$3
-	shift 3
-	commit_repo "$m_dir" "$m_start" "$m_n" "$@" || m_bad=1
+	m_dir=$1 m_start=$2 m_head=$3 m_n=$4
+	shift 4
+	commit_repo "$m_dir" "$m_start" "$m_head" "$m_n" "$@" || m_bad=1
 	shift $((2 * m_n))
 	m_count=$((m_count - 1))
 done
@@ -554,13 +572,14 @@ exit 0
 `
 
 // CommitArgs are the arguments of CommitScript for repos: the count, then for
-// each repository its directory, its start tree, the number of its gitlinks,
-// and each gitlink's path and commit, in path order.
+// each repository its directory, its start tree, its start head (empty when it
+// had none), the number of its gitlinks, and each gitlink's path and commit, in
+// path order.
 func CommitArgs(repos []CommitRepo) []string {
 	args := []string{strconv.Itoa(len(repos))}
 	for _, r := range repos {
 		paths := slices.Sorted(maps.Keys(r.Gitlinks))
-		args = append(args, r.Dir, r.StartTree, strconv.Itoa(len(paths)))
+		args = append(args, r.Dir, r.StartTree, r.StartHead, strconv.Itoa(len(paths)))
 		for _, p := range paths {
 			args = append(args, p, r.Gitlinks[p])
 		}

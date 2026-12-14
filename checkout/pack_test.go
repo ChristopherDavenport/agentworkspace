@@ -288,12 +288,71 @@ func TestCommitTakesANestedGitlinkAsItsStart(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	lines, status := commitRepos(t, CommitRepo{Dir: repo, StartTree: start, Gitlinks: map[string]string{"nested": oid}})
+	// The start tree names the nested gitlink, which HEAD's tree does not, so
+	// the repository is clean only as HEAD still at its start head.
+	lines, status := commitRepos(t, CommitRepo{Dir: repo, StartTree: start, StartHead: headSHA(t, g, repo), Gitlinks: map[string]string{"nested": oid}})
 	if status != 0 {
 		t.Fatalf("exit %d", status)
 	}
 	if want := []CommitLine{{State: "clean", Dir: repo}}; !slices.Equal(lines, want) {
 		t.Fatalf("lines = %v, want %v", lines, want)
+	}
+}
+
+// TestCommitCommitsAnUncommittedRevertToTheStart: the agent commits a change,
+// then restores the files to their start content without committing. The tree
+// is the start tree again, but HEAD has moved past the start, so the revert is
+// committed: HEAD's tree gets the start content back.
+func TestCommitCommitsAnUncommittedRevertToTheStart(t *testing.T) {
+	g := testGit(t)
+	repo := filepath.Join(t.TempDir(), "repo")
+	newRepo(t, g, repo)
+	start, err := TreeOf(context.Background(), g, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	startHead := headSHA(t, g, repo)
+	commit(t, g, repo, "README", "the agent's change")
+	writeFile(t, filepath.Join(repo, "README"), "x")
+
+	lines, status := commitRepos(t, CommitRepo{Dir: repo, StartTree: start, StartHead: startHead})
+	if status != 0 {
+		t.Fatalf("exit %d", status)
+	}
+	if want := []CommitLine{{State: "committed", Dir: repo}}; !slices.Equal(lines, want) {
+		t.Fatalf("lines = %v, want %v", lines, want)
+	}
+	if got := gitRun(t, g, repo, "show", "HEAD:README"); got != "x" {
+		t.Fatalf("README in HEAD = %q, want the start content", got)
+	}
+	if n := gitRun(t, g, repo, "rev-list", "--count", "HEAD"); n != "3" {
+		t.Fatalf("commits = %s, want 3: the start, the agent's, and the revert", n)
+	}
+}
+
+// TestCommitLeavesADirtyStartAloneWhileHeadIsTheStart: a repository that was
+// dirty when the place started, and whose HEAD has not moved, has a tree that
+// equals its start tree and no commit for it.
+func TestCommitLeavesADirtyStartAloneWhileHeadIsTheStart(t *testing.T) {
+	g := testGit(t)
+	repo := filepath.Join(t.TempDir(), "repo")
+	newRepo(t, g, repo)
+	writeFile(t, filepath.Join(repo, "README"), "dirty at the start")
+	start, err := TreeOf(context.Background(), g, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := headSHA(t, g, repo)
+
+	lines, status := commitRepos(t, CommitRepo{Dir: repo, StartTree: start, StartHead: before})
+	if status != 0 {
+		t.Fatalf("exit %d", status)
+	}
+	if want := []CommitLine{{State: "clean", Dir: repo}}; !slices.Equal(lines, want) {
+		t.Fatalf("lines = %v, want %v", lines, want)
+	}
+	if after := headSHA(t, g, repo); after != before {
+		t.Fatalf("HEAD moved from %s to %s", before, after)
 	}
 }
 
@@ -407,10 +466,10 @@ func TestCommitCommitsAnEditOfAnAssumeUnchangedFile(t *testing.T) {
 
 func TestCommitArgsGroupsEachRepo(t *testing.T) {
 	args := CommitArgs([]CommitRepo{
-		{Dir: "/w/a", StartTree: "t1", Gitlinks: map[string]string{"z": "oz", "m": "om"}},
-		{Dir: "/w/b", StartTree: "t2"},
+		{Dir: "/w/a", StartTree: "t1", StartHead: "h1", Gitlinks: map[string]string{"z": "oz", "m": "om"}},
+		{Dir: "/w/b", StartTree: "t2", StartHead: "h2"},
 	})
-	want := []string{"2", "/w/a", "t1", "2", "m", "om", "z", "oz", "/w/b", "t2", "0"}
+	want := []string{"2", "/w/a", "t1", "h1", "2", "m", "om", "z", "oz", "/w/b", "t2", "h2", "0"}
 	if !slices.Equal(args, want) {
 		t.Fatalf("args = %q, want %q", args, want)
 	}

@@ -149,7 +149,7 @@ func (m *DockerMaker) commit(ctx context.Context, lp *livePlace, dir string, mf 
 		if mr.ReadOnly || mr.Committed != "" {
 			continue
 		}
-		repos = append(repos, CommitRepo{Dir: mr.Path, StartTree: mr.StartTree, Gitlinks: mr.Gitlinks})
+		repos = append(repos, CommitRepo{Dir: mr.Path, StartTree: mr.StartTree, StartHead: mr.StartHead, Gitlinks: mr.Gitlinks})
 		idx = append(idx, i)
 	}
 	if len(repos) == 0 {

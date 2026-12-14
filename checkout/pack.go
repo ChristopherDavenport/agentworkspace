@@ -655,7 +655,8 @@ func ParseBeyond(out []byte) (map[string]int, error) {
 }
 
 // ParseRefs reads the lines RefsScript printed: each ref's name with the object
-// it names. A line that is not that form is an error.
+// it names. A line whose oid is not a full object name is skipped, with no
+// error. A line that has a full oid but no ref name is an error.
 func ParseRefs(out []byte) (map[string]string, error) {
 	refs := map[string]string{}
 	for _, line := range strings.Split(string(out), "\n") {
@@ -663,10 +664,18 @@ func ParseRefs(out []byte) (map[string]string, error) {
 			continue
 		}
 		oid, ref, ok := strings.Cut(line, " ")
-		if !ok || oid == "" || ref == "" {
+		if !isOID(oid) {
+			continue
+		}
+		if !ok || ref == "" {
 			return nil, fmt.Errorf("checkout: refs output line %q is not an oid and a ref", line)
 		}
 		refs[ref] = oid
 	}
 	return refs, nil
+}
+
+// isOID is whether s is a full object name: exactly 40 lowercase hex digits.
+func isOID(s string) bool {
+	return len(s) == 40 && strings.Trim(s, "0123456789abcdef") == ""
 }

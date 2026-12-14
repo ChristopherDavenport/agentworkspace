@@ -696,6 +696,20 @@ func TestMovedRefs(t *testing.T) {
 	}
 }
 
+func TestParseRefsDropsAShortOID(t *testing.T) {
+	full := strings.Repeat("1", 40)
+	refs, err := ParseRefs([]byte("abc123 refs/heads/short\n" + full + " refs/heads/main\n"))
+	if err != nil {
+		t.Fatalf("ParseRefs: %v", err)
+	}
+	if want := map[string]string{"refs/heads/main": full}; !maps.Equal(refs, want) {
+		t.Fatalf("refs = %v, want %v", refs, want)
+	}
+	if _, err := ParseRefs([]byte(full + " \n")); err == nil {
+		t.Fatal("a full oid with no ref name was accepted")
+	}
+}
+
 func TestBundleInput(t *testing.T) {
 	got := string(BundleInput([]string{"refs/heads/a", "refs/heads/b"}, []string{"x", "x", "y"}))
 	if want := "refs/heads/a\nrefs/heads/b\n^x\n^y\n"; got != want {

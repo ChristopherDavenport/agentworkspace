@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -25,17 +26,26 @@ const (
 	// directories its landings quarantine in.
 	bundlesDir = "bundles"
 	scratchDir = "scratch"
-	// killTimeout ends the kill of the place's processes, and commitTimeout the
-	// commit of every repository's work in the place.
+	// killTimeout ends the kill of the place's processes. commitTimeout,
+	// refsTimeout, beyondTimeout and bundleTimeout end the commit of every
+	// repository's work, the listing of a repository's refs, the count of its
+	// commits past the start, and the bundle of its moved refs.
 	killTimeout   = 60 * time.Second
 	commitTimeout = 10 * time.Minute
-	// commitFailed is the exit status CommitScript gives when a repository failed.
-	commitFailed = 4
+	refsTimeout   = 10 * time.Minute
+	beyondTimeout = 10 * time.Minute
+	bundleTimeout = 10 * time.Minute
+	// unparsedCommit is the Committed state of a repository whose line in the
+	// commit script's output is missing or does not parse: the script's exit
+	// status is all that is trusted, so its clone is kept.
+	unparsedCommit = "failed: unparsed output"
 	// maxBundleStderr caps the standard error a bundle keeps for its message.
 	maxBundleStderr = 64 << 10
 	// discardsMax is how many discards a return lists; Returned.Discards says
 	// how many there are in all.
 	discardsMax = 200
+	// maxRefName is the longest ref name validRef accepts, in bytes.
+	maxRefName = 255
 )
 
 // errTooLarge is a bundle that passed DockerOptions.MaxBundle. It is terminal
@@ -50,23 +60,27 @@ var errTooLarge = errors.New("checkout: bundle larger than MaxBundle")
 // marks the repository landed when none did. A repository that cannot be packed
 // is recorded with its error, and the others go on. pack returns an error only
 // when step A cannot finish. Nothing is packed then, since the place may still
-// be writing, and a later return tries again.
-func (m *DockerMaker) pack(ctx context.Context, lp *livePlace, dir string, mf *Manifest) error {
+// be writing, and a later return tries again. The notes are what pack dropped
+// from the script output it read, each with its reason.
+func (m *DockerMaker) pack(ctx context.Context, lp *livePlace, dir string, mf *Manifest) ([]string, error) {
 	if err := m.kill(ctx, lp, mf.SleepPID); err != nil {
-		return err
+		return nil, err
 	}
 	if err := m.commit(ctx, lp, dir, mf); err != nil {
-		return err
+		return nil, err
 	}
+	var notes []string
 	for i := range mf.Repos {
 		if bundled(mf.Repos[i]) {
 			continue
 		}
-		if err := m.packRepo(ctx, lp, dir, mf, i); err != nil {
-			return err
+		n, err := m.packRepo(ctx, lp, dir, mf, i)
+		notes = append(notes, n...)
+		if err != nil {
+			return notes, err
 		}
 	}
-	return nil
+	return notes, nil
 }
 
 // bundled is whether a repository needs no pack: it is read-only, it has landed,
@@ -135,21 +149,21 @@ func (m *DockerMaker) commit(ctx context.Context, lp *livePlace, dir string, mf 
 	cctx, cancel := context.WithTimeout(ctx, commitTimeout)
 	defer cancel()
 	argv := append([]string{"sh", "-c", CommitScript, "sh"}, CommitArgs(repos)...)
-	out, _, exit, err := lp.c.Exec(cctx, argv, nil, "", nil)
+	out, _, _, err := lp.c.Exec(cctx, argv, nil, "", nil)
+	if terr := timedOut(ctx, cctx, "the commit of the place's work", commitTimeout); terr != nil {
+		return terr
+	}
 	if err != nil {
 		return fmt.Errorf("checkout: commit the place's work: %w", err)
 	}
-	if exit != 0 && exit != commitFailed {
-		return fmt.Errorf("checkout: commit the place's work: the script exited %d: %s", exit, lastLine(string(out)))
-	}
+	// Each repository's state comes from its own line. A repository whose line
+	// is missing or does not parse keeps its clone, since the exit status alone
+	// does not say what was committed.
 	dirs := make([]string, len(repos))
 	for k, r := range repos {
 		dirs[k] = r.Dir
 	}
-	states, err := commitStates(out, dirs)
-	if err != nil {
-		return err
-	}
+	states := commitStates(out, dirs)
 	for k, i := range idx {
 		state := states[k]
 		if err := recordRepo(dir, mf, i, func(r *ManifestRepo) { r.Committed = state }); err != nil {
@@ -159,51 +173,56 @@ func (m *DockerMaker) commit(ctx context.Context, lp *livePlace, dir string, mf 
 	return nil
 }
 
-// commitStates reads what CommitScript printed for the repositories dirs, and
-// returns each one's state, in order: "failed: <reason>" when its failure line
-// came, else "committed" when one of its worktrees committed, else "clean". A
-// failure line names its repository, followed by ": " and a reason that may
-// hold ": " too, so the repository is the longest of dirs the line's text starts
-// with that way. A worktree's line belongs to the longest repository its path
-// lies in.
-func commitStates(out []byte, dirs []string) ([]string, error) {
+// commitStates returns each repository's Committed state in dirs' order, from
+// the output CommitScript printed. A failure line names its repository exactly,
+// and gives "failed: <reason>". A worktree's committed or clean line belongs to
+// the longest repository its path lies in, and a repository is "committed" when
+// one of its worktrees committed, else "clean". Only the lines ParseCommitOutput
+// reads count, and a line that names no repository of the return is ignored. A
+// repository with no such line is unparsedCommit. When the whole output does not
+// parse, every repository is unparsedCommit.
+func commitStates(out []byte, dirs []string) []string {
+	states := make([]string, len(dirs))
+	lines, err := ParseCommitOutput(out)
+	if err != nil {
+		for k := range states {
+			states[k] = unparsedCommit
+		}
+		return states
+	}
+	seen := make([]bool, len(dirs))
 	committed := make([]bool, len(dirs))
 	failed := make([]bool, len(dirs))
 	reasons := make([]string, len(dirs))
-	for _, line := range strings.Split(string(out), "\n") {
-		state, rest, _ := strings.Cut(line, " ")
-		switch state {
-		case "":
+	for _, line := range lines {
+		if line.State == "failed" {
+			for k, d := range dirs {
+				if line.Dir == d {
+					failed[k], seen[k], reasons[k] = true, true, line.Reason
+				}
+			}
 			continue
-		case "committed", "clean":
-			k := longestDir(dirs, func(d string) bool { return rest == d || strings.HasPrefix(rest, d+"/") })
-			if k < 0 {
-				return nil, fmt.Errorf("checkout: commit output names %q, which is no repository of the return", rest)
-			}
-			committed[k] = committed[k] || state == "committed"
-		case "failed":
-			k := longestDir(dirs, func(d string) bool { return strings.HasPrefix(rest, d+": ") })
-			if k < 0 {
-				return nil, fmt.Errorf("checkout: commit output names a failure of %q, which is no repository of the return", rest)
-			}
-			failed[k] = true
-			reasons[k] = strings.TrimPrefix(rest, dirs[k]+": ")
-		default:
-			return nil, fmt.Errorf("checkout: commit output line %q is not a commit line", line)
 		}
+		k := longestDir(dirs, func(d string) bool { return line.Dir == d || strings.HasPrefix(line.Dir, d+"/") })
+		if k < 0 {
+			continue
+		}
+		seen[k] = true
+		committed[k] = committed[k] || line.State == "committed"
 	}
-	states := make([]string, len(dirs))
 	for k := range dirs {
 		switch {
 		case failed[k]:
 			states[k] = "failed: " + reasons[k]
+		case !seen[k]:
+			states[k] = unparsedCommit
 		case committed[k]:
 			states[k] = "committed"
 		default:
 			states[k] = "clean"
 		}
 	}
-	return states, nil
+	return states
 }
 
 // longestDir is the index of the longest of dirs that ok accepts, or -1 when
@@ -222,78 +241,135 @@ func longestDir(dirs []string, ok func(dir string) bool) int {
 // moved since the start, or marks the repository landed when no commit lies
 // beyond the start. A failure is recorded in the repository's entry: a bundle
 // over MaxBundle is terminal, and anything else retryable.
-func (m *DockerMaker) packRepo(ctx context.Context, lp *livePlace, dir string, mf *Manifest, i int) error {
+func (m *DockerMaker) packRepo(ctx context.Context, lp *livePlace, dir string, mf *Manifest, i int) ([]string, error) {
 	mr := mf.Repos[i]
 	starts := startOIDs(mr.StartRefs, mr.StartHead)
-	current, err := m.listRefs(ctx, lp, mr.Path)
+	current, notes, err := m.listRefs(ctx, lp, mr.Path)
 	if err != nil {
-		return failRepo(dir, mf, i, err, true)
+		return notes, failRepo(dir, mf, i, err, true)
 	}
-	moved, err := m.beyond(ctx, lp, mr.Path, starts, MovedRefs(current, mr.StartRefs))
+	moved, bnotes, err := m.beyond(ctx, lp, mr.Path, starts, MovedRefs(current, mr.StartRefs))
+	notes = append(notes, bnotes...)
 	if err != nil {
-		return failRepo(dir, mf, i, err, true)
+		return notes, failRepo(dir, mf, i, err, true)
 	}
 	if len(moved) == 0 {
-		return recordRepo(dir, mf, i, func(r *ManifestRepo) {
+		return notes, recordRepo(dir, mf, i, func(r *ManifestRepo) {
 			r.Landed, r.Bundle, r.Err, r.Retryable = true, "", "", false
 		})
 	}
 	bundle, err := m.bundle(ctx, lp, dir, mr, moved, starts)
 	if err != nil {
-		return failRepo(dir, mf, i, err, !errors.Is(err, errTooLarge))
+		return notes, failRepo(dir, mf, i, err, !errors.Is(err, errTooLarge))
 	}
-	return recordRepo(dir, mf, i, func(r *ManifestRepo) {
+	return notes, recordRepo(dir, mf, i, func(r *ManifestRepo) {
 		r.Bundle, r.Err, r.Retryable = bundle, "", false
 	})
 }
 
 // listRefs lists the branches and detached-HEAD refs of the repository at repo
-// in the place, each with the object it names.
-func (m *DockerMaker) listRefs(ctx context.Context, lp *livePlace, repo string) (map[string]string, error) {
+// in the place, each with the object it names. A ref whose name validRef
+// refuses is dropped, and the note says so.
+func (m *DockerMaker) listRefs(ctx context.Context, lp *livePlace, repo string) (map[string]string, []string, error) {
+	rctx, cancel := context.WithTimeout(ctx, refsTimeout)
+	defer cancel()
 	argv := append([]string{"sh", "-c", RefsScript, "sh"}, RefsArgs(repo)...)
-	out, _, exit, err := lp.c.Exec(ctx, argv, nil, "", nil)
+	out, _, exit, err := lp.c.Exec(rctx, argv, nil, "", nil)
+	if terr := timedOut(ctx, rctx, "listing the refs of "+repo, refsTimeout); terr != nil {
+		return nil, nil, terr
+	}
 	if err != nil {
-		return nil, fmt.Errorf("checkout: list the refs of %s: %w", repo, err)
+		return nil, nil, fmt.Errorf("checkout: list the refs of %s: %w", repo, err)
 	}
 	if exit != 0 {
-		return nil, fmt.Errorf("checkout: list the refs of %s: the script exited %d: %s", repo, exit, lastLine(string(out)))
+		return nil, nil, fmt.Errorf("checkout: list the refs of %s: the script exited %d: %s", repo, exit, lastLine(string(out)))
 	}
 	refs, err := ParseRefs(out)
 	if err != nil {
-		return nil, fmt.Errorf("checkout: list the refs of %s: %w", repo, err)
+		return nil, nil, fmt.Errorf("checkout: list the refs of %s: %w", repo, err)
 	}
-	return refs, nil
+	notes := dropInvalidRefs(refs, repo)
+	return refs, notes, nil
+}
+
+// dropInvalidRefs removes from refs each name validRef refuses, in name order,
+// and returns a note for each one removed.
+func dropInvalidRefs[V any](refs map[string]V, repo string) []string {
+	var notes []string
+	for _, name := range slices.Sorted(maps.Keys(refs)) {
+		if validRef(name) {
+			continue
+		}
+		delete(refs, name)
+		notes = append(notes, fmt.Sprintf("checkout: a ref %q of %s is not a name a return carries: dropped", name, repo))
+	}
+	return notes
+}
+
+// validRef is whether name is a ref a return carries: a branch under refs/heads/
+// or a pin under refs/workspace-detached/ named by its digits. The whole name
+// must use only the characters A-Z, a-z, 0-9, ".", "_", "/" and "-", and be at
+// most maxRefName bytes. It may not hold "..", "//", a segment that begins with
+// "-" or ".", or end in "/" or ".lock".
+func validRef(name string) bool {
+	if len(name) > maxRefName || strings.ContainsFunc(name, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '/' || r == '-')
+	}) {
+		return false
+	}
+	if strings.Contains(name, "..") || strings.Contains(name, "//") || strings.HasSuffix(name, "/") || strings.HasSuffix(name, ".lock") {
+		return false
+	}
+	if digits, ok := strings.CutPrefix(name, "refs/workspace-detached/"); ok {
+		return isDigits(digits)
+	}
+	rest, ok := strings.CutPrefix(name, "refs/heads/")
+	if !ok || rest == "" {
+		return false
+	}
+	for _, seg := range strings.Split(rest, "/") {
+		if seg == "" || seg[0] == '-' || seg[0] == '.' {
+			return false
+		}
+	}
+	return true
 }
 
 // beyond keeps the refs, in the order given, that have commits past the start
 // oids in the repository at repo, by BeyondScript.
-func (m *DockerMaker) beyond(ctx context.Context, lp *livePlace, repo string, starts, refs []string) ([]string, error) {
+func (m *DockerMaker) beyond(ctx context.Context, lp *livePlace, repo string, starts, refs []string) ([]string, []string, error) {
 	if len(refs) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
+	bctx, cancel := context.WithTimeout(ctx, beyondTimeout)
+	defer cancel()
 	argv := append([]string{"sh", "-c", BeyondScript, "sh"}, BeyondArgs(repo, starts, refs)...)
-	out, _, exit, err := lp.c.Exec(ctx, argv, nil, "", nil)
+	out, _, exit, err := lp.c.Exec(bctx, argv, nil, "", nil)
+	if terr := timedOut(ctx, bctx, "counting the commits of "+repo, beyondTimeout); terr != nil {
+		return nil, nil, terr
+	}
 	if err != nil {
-		return nil, fmt.Errorf("checkout: count the commits of %s: %w", repo, err)
+		return nil, nil, fmt.Errorf("checkout: count the commits of %s: %w", repo, err)
 	}
 	if exit != 0 {
-		return nil, fmt.Errorf("checkout: count the commits of %s: the script exited %d: %s", repo, exit, lastLine(string(out)))
+		return nil, nil, fmt.Errorf("checkout: count the commits of %s: the script exited %d: %s", repo, exit, lastLine(string(out)))
 	}
 	counts, err := ParseBeyond(out)
 	if err != nil {
-		return nil, fmt.Errorf("checkout: count the commits of %s: %w", repo, err)
+		return nil, nil, fmt.Errorf("checkout: count the commits of %s: %w", repo, err)
 	}
+	notes := dropInvalidRefs(counts, repo)
 	var keep []string
 	for _, ref := range refs {
 		n, ok := counts[ref]
 		if !ok {
-			return nil, fmt.Errorf("checkout: count the commits of %s: no count for %s", repo, ref)
+			return nil, notes, fmt.Errorf("checkout: count the commits of %s: no count for %s", repo, ref)
 		}
 		if n > 0 {
 			keep = append(keep, ref)
 		}
 	}
-	return keep, nil
+	return keep, notes, nil
 }
 
 // bundle writes the bundle of the moved refs of mr's repository, with the start
@@ -312,13 +388,18 @@ func (m *DockerMaker) bundle(ctx context.Context, lp *livePlace, dir string, mr 
 	if err != nil {
 		return "", fmt.Errorf("checkout: bundle %s: %w", mr.Path, err)
 	}
-	bctx, cancel := context.WithCancel(ctx)
+	bctx, cancel := context.WithTimeout(ctx, bundleTimeout)
 	defer cancel()
 	sink := &bundleSink{w: f, max: m.o.MaxBundle, cancel: cancel}
 	var stderr boundedBuf
 	stderr.max = maxBundleStderr
 	argv := append([]string{"sh", "-c", BundleScript, "sh"}, BundleArgs(mr.Path)...)
 	exit, err := lp.c.ExecStream(bctx, argv, nil, "", bytes.NewReader(BundleInput(moved, starts)), sink, &stderr)
+	if terr := timedOut(ctx, bctx, "the bundle of "+mr.Path, bundleTimeout); terr != nil {
+		f.Close()
+		os.Remove(tmp)
+		return "", terr
+	}
 	if err == nil && exit != 0 {
 		err = fmt.Errorf("checkout: bundle %s: the script exited %d: %s", mr.Path, exit, lastLine(string(stderr.buf)))
 	}
@@ -411,15 +492,19 @@ func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Ret
 	if err != nil {
 		return agentworkspace.Returned{}, err
 	}
+	var packNotes []string
 	if slices.ContainsFunc(mf.Repos, func(mr ManifestRepo) bool { return !bundled(mr) }) {
-		if err := m.pack(ctx, lp, dir, &mf); err != nil {
+		notes, err := m.pack(ctx, lp, dir, &mf)
+		if err != nil {
 			return agentworkspace.Returned{}, fmt.Errorf("checkout: return %s: %w", id, err)
 		}
+		packNotes = notes
 	}
 
 	// Each saved bundle lands, in manifest order. A refusal from an earlier
 	// return stays a refusal, so it is not landed again.
 	var out agentworkspace.Returned
+	out.Notes = append(out.Notes, packNotes...)
 	lands := make([]Landed, len(mf.Repos))
 	for i, mr := range mf.Repos {
 		if mr.Landed || mr.Bundle == "" || (mr.Err != "" && !mr.Retryable) {

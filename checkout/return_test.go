@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
+	"time"
 )
 
 // packDocker is a container.Docker that answers the commands its answer
@@ -126,7 +126,7 @@ func TestPackRunsItsStepsInOrder(t *testing.T) {
 	answerScripts(t, pd, a, b, "BUNDLE OF A", &stdin, b.StartHead)
 
 	before := len(f.docker.find(""))
-	if err := f.m.pack(context.Background(), lp, dir, &mf); err != nil {
+	if _, err := f.m.pack(context.Background(), lp, dir, &mf); err != nil {
 		t.Fatal(err)
 	}
 	calls := f.docker.find("")[before:]
@@ -197,7 +197,7 @@ func TestPackRecordsAnOverflowAndGoesOn(t *testing.T) {
 	f.m.o.MaxBundle = 4
 	pd.answer = withBundleFor(pd.answer, b.Path, "tiny")
 
-	if err := f.m.pack(context.Background(), lp, dir, &mf); err != nil {
+	if _, err := f.m.pack(context.Background(), lp, dir, &mf); err != nil {
 		t.Fatalf("pack returned an error for one repository's overflow: %v", err)
 	}
 	got, err := ReadManifest(dir)
@@ -232,7 +232,7 @@ func TestPackSkipsWhatAnEarlierPackBundled(t *testing.T) {
 	f, pd, dir, lp, mf := packFixture(t)
 	a, b := mf.Repos[0], mf.Repos[1]
 	answerScripts(t, pd, a, b, "BUNDLE OF A", nil, b.StartHead)
-	if err := f.m.pack(context.Background(), lp, dir, &mf); err != nil {
+	if _, err := f.m.pack(context.Background(), lp, dir, &mf); err != nil {
 		t.Fatal(err)
 	}
 
@@ -241,7 +241,7 @@ func TestPackSkipsWhatAnEarlierPackBundled(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := len(f.docker.find(""))
-	if err := f.m.pack(context.Background(), lp, dir, &again); err != nil {
+	if _, err := f.m.pack(context.Background(), lp, dir, &again); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range f.docker.find("")[before:] {
@@ -259,7 +259,7 @@ func TestPackStopsWhenTheKillCannotFinish(t *testing.T) {
 		}
 		return 0, "", false
 	}
-	err := f.m.pack(context.Background(), lp, dir, &mf)
+	_, err := f.m.pack(context.Background(), lp, dir, &mf)
 	if !errors.Is(err, ErrKillIncomplete) {
 		t.Fatalf("pack error = %v, want ErrKillIncomplete", err)
 	}
@@ -283,7 +283,6 @@ func TestPlaceRefusesAnIDThatIsNotTwelveHex(t *testing.T) {
 		}
 	}
 }
-
 
 // TestReturnLandsWhatItCanAndKeepsTheRest makes a place over a and b. The
 // agent commits in a, so a's bundle is real and lands. b's refs cannot be read
@@ -370,5 +369,121 @@ func TestReturnLandsWhatItCanAndKeepsTheRest(t *testing.T) {
 		if pins := gitRun(t, g, r.Path, "for-each-ref", "refs/workspace-pin/"); pins != "" {
 			t.Errorf("pins left in %s: %s", r.Path, pins)
 		}
+	}
+}
+
+func TestValidRefAcceptsOnlyTheNamesAReturnCarries(t *testing.T) {
+	tests := []struct {
+		name string
+		want bool
+	}{
+		{"refs/heads/main", true},
+		{"refs/heads/feature/x-1.2_3", true},
+		{"refs/workspace-detached/0", true},
+		{"refs/workspace-detached/12", true},
+		{"refs/heads/../../x", false},
+		{"refs/heads/-x", false},
+		{"refs/heads/a//b", false},
+		{"refs/heads/a/", false},
+		{"refs/heads/a/.hidden", false},
+		{"refs/heads/a.lock", false},
+		{"refs/heads/", false},
+		{"refs/heads/a b", false},
+		{"refs/heads/\u00e9", false},
+		{"refs/heads/a\nb", false},
+		{"refs/tags/x", false},
+		{"refs/workspace-detached/x", false},
+		{"refs/workspace-detached/", false},
+		{"refs/workspace-detached/1.0", false},
+		{"refs/heads/" + strings.Repeat("a", 255-len("refs/heads/")), true},
+		{"refs/heads/" + strings.Repeat("a", 256-len("refs/heads/")), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := validRef(tt.name); got != tt.want {
+				t.Fatalf("validRef(%q) = %v, want %v", tt.name, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestTimedOutNamesOnlyAStepThatRanOut(t *testing.T) {
+	past := func(parent context.Context) context.Context {
+		ctx, cancel := context.WithDeadline(parent, time.Now().Add(-time.Second))
+		t.Cleanup(cancel)
+		return ctx
+	}
+	live, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	callerEnded := past(context.Background())
+	ended, stop := context.WithCancel(context.Background())
+	stop()
+	tests := []struct {
+		name      string
+		ctx, step context.Context
+		timeout   bool
+	}{
+		{"a step past its own deadline", live, past(live), true},
+		{"a step still running", live, live, false},
+		{"the caller's deadline ended as well", callerEnded, past(callerEnded), false},
+		{"the caller cancelled", ended, ended, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := timedOut(tt.ctx, tt.step, "the test step", time.Minute)
+			if (err != nil) != tt.timeout {
+				t.Fatalf("timedOut = %v, want a timeout %v", err, tt.timeout)
+			}
+			if err != nil && !strings.Contains(err.Error(), "the test step timed out after 1m0s") {
+				t.Fatalf("timedOut = %q, want it to name the step and the limit", err)
+			}
+		})
+	}
+}
+
+// TestReturnDropsABadRefAndKeepsTheCloneOfAMissingCommitLine has the refs script
+// print a ref whose name holds "..", and the commit script name an unknown
+// directory and omit a's line. a's commit state is then unparsed, so its clone
+// is kept, and the bad ref is dropped with a note.
+func TestReturnDropsABadRefAndKeepsTheCloneOfAMissingCommitLine(t *testing.T) {
+	f, pd, dir, _, mf := packFixture(t)
+	a, b := mf.Repos[0], mf.Repos[1]
+	id := filepath.Base(dir)
+	pd.answer = func(joined string, _ io.Reader) (int, string, bool) {
+		switch {
+		case isKill(joined):
+			return 0, "", true
+		case isCommit(joined):
+			return 0, "committed /elsewhere/unknown\nclean " + b.Path + "\n", true
+		case isRefs(a.Path)(joined):
+			return 0, a.StartHead + " refs/heads/main\n" + strings.Repeat("3", 40) + " refs/heads/../../x\n", true
+		case isRefs(b.Path)(joined):
+			return 0, b.StartHead + " refs/heads/main\n", true
+		case isBeyond(joined):
+			return 0, "0 refs/heads/main\n", true
+		}
+		return 0, "", false
+	}
+
+	out, err := f.m.Return(context.Background(), id)
+	if err != nil {
+		t.Fatalf("Return: %v", err)
+	}
+	dropped := false
+	for _, n := range out.Notes {
+		dropped = dropped || (strings.Contains(n, "refs/heads/../../x") && strings.Contains(n, "dropped"))
+	}
+	if !dropped {
+		t.Errorf("notes = %q, want a note that refs/heads/../../x was dropped", out.Notes)
+	}
+	if _, err := os.Stat(a.Clone); err != nil {
+		t.Errorf("a's clone is gone although its commit state is unparsed: %v", err)
+	}
+	got, err := ReadManifest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repos[0].Committed != unparsedCommit {
+		t.Errorf("a's committed = %q, want %q", got.Repos[0].Committed, unparsedCommit)
 	}
 }

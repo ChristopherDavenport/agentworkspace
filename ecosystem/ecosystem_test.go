@@ -298,6 +298,123 @@ func TestFromConfigRefuses(t *testing.T) {
 	}
 }
 
+// TestExpandHome holds the placeholder to its rule: a leading {home} is replaced
+// by the home, alone or followed by /, and anywhere else it is an error, as is an
+// empty or relative home.
+func TestExpandHome(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string
+		home    string
+		want    string
+		wantErr bool
+	}{
+		{"no placeholder", "/var/cache/x", "/home/dax", "/var/cache/x", false},
+		{"empty value", "", "/home/dax", "", false},
+		{"home alone", "{home}", "/home/dax", "/home/dax", false},
+		{"home then a path", "{home}/.cargo", "/home/dax", "/home/dax/.cargo", false},
+		{"home with a trailing slash", "{home}/.cargo", "/home/dax/", "/home/dax/.cargo", false},
+		{"root as the home", "{home}/.cargo", "/", "/.cargo", false},
+		{"root as the home, alone", "{home}", "/", "/", false},
+		{"empty home, no placeholder", "/var/cache/x", "", "", true},
+		{"empty home", "{home}/.cargo", "", "", true},
+		{"relative home", "{home}/.cargo", "dax", "", true},
+		{"placeholder not leading", "/x/{home}", "/home/dax", "", true},
+		{"placeholder in the middle", "a{home}/x", "/home/dax", "", true},
+		{"placeholder followed by a letter", "{home}x", "/home/dax", "", true},
+		{"placeholder twice", "{home}/{home}", "/home/dax", "", true},
+		{"placeholder with a relative value", "{home}x/y", "/home/dax", "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ecosystem.ExpandHome(tt.value, tt.home)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ExpandHome(%q, %q) error = %v, want error %v", tt.value, tt.home, err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("ExpandHome(%q, %q) = %q, want %q", tt.value, tt.home, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestHomePlaceholderInConfig holds a config's use of {home} to the rule: it may
+// lead an offline variable, a literal cache directory and an under home, and
+// nothing else.
+func TestHomePlaceholderInConfig(t *testing.T) {
+	tests := []struct {
+		name    string
+		edit    func(*ecosystem.Config)
+		wantErr bool
+	}{
+		{"an offline variable leads with home", func(c *ecosystem.Config) { c.Env["TOOL_OFFLINE"] = "{home}/tool" }, false},
+		{"a literal dir leads with home", func(c *ecosystem.Config) { c.Caches[0].Dir.Path = "{home}/store" }, false},
+		{"an under home leads with home", func(c *ecosystem.Config) {
+			c.Env["TOOL_STORE"] = "{home}/tool"
+			c.Caches[0].Under = "store"
+		}, false},
+		{"an offline variable with home in the middle", func(c *ecosystem.Config) { c.Env["TOOL_OFFLINE"] = "x{home}" }, true},
+		{"an offline variable with home twice", func(c *ecosystem.Config) { c.Env["TOOL_OFFLINE"] = "{home}/{home}" }, true},
+		{"an offline variable with home not followed by a slash", func(c *ecosystem.Config) { c.Env["TOOL_OFFLINE"] = "{home}tool" }, true},
+		{"a literal dir with home not leading", func(c *ecosystem.Config) { c.Caches[0].Dir.Path = "/x/{home}/store" }, true},
+		{"a literal dir with home followed by a letter", func(c *ecosystem.Config) { c.Caches[0].Dir.Path = "{home}store" }, true},
+		{"a literal dir with home twice", func(c *ecosystem.Config) { c.Caches[0].Dir.Path = "{home}/a/{home}" }, true},
+		{"a literal dir with home and a relative path", func(c *ecosystem.Config) { c.Caches[0].Dir.Path = "{home}/../store" }, true},
+		{"an under home with home not leading", func(c *ecosystem.Config) {
+			c.Env["TOOL_STORE"] = "x{home}/tool"
+			c.Caches[0].Under = "store"
+		}, true},
+		{"an under home that is not clean", func(c *ecosystem.Config) {
+			c.Env["TOOL_STORE"] = "{home}//tool"
+			c.Caches[0].Under = "store"
+		}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := base()
+			tt.edit(&c)
+			_, err := ecosystem.FromConfig("tool", c)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("FromConfig error = %v, want error %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// homeLike reports whether a value names a real home directory: under /home or
+// /Users, or /root.
+func homeLike(v string) bool {
+	for _, p := range []string{"/home/", "/Users/", "/root/"} {
+		if strings.HasPrefix(v, p) {
+			return true
+		}
+	}
+	return v == "/root"
+}
+
+// TestShippedEntriesHoldNoAbsoluteHome holds the shipped entries to the rule that
+// no value in the place names a home directory: each offline variable and each
+// literal cache directory is {home}-led or not a home, and the maker gives the
+// home.
+func TestShippedEntriesHoldNoAbsoluteHome(t *testing.T) {
+	cfgs, err := ecosystem.Shipped()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range cfgs {
+		for k, v := range c.Env {
+			if homeLike(v) {
+				t.Errorf("%s: offline variable %s=%s names an absolute home; use {home}", name, k, v)
+			}
+		}
+		for _, cache := range c.Caches {
+			if homeLike(cache.Dir.Path) {
+				t.Errorf("%s: cache %q dir %s names an absolute home; use {home}", name, cache.Name, cache.Dir.Path)
+			}
+		}
+	}
+}
+
 func TestParseConfigIsStrict(t *testing.T) {
 	tests := []struct {
 		name string
@@ -549,8 +666,8 @@ func TestNpmAndPnpmFetchesTurnScriptsOff(t *testing.T) {
 func TestCargoCachesHoldNoCredentials(t *testing.T) {
 	e := shipped(t)["cargo"]
 	home := e.Offline()["CARGO_HOME"]
-	if home != "/home/dax/.cargo" {
-		t.Fatalf("CARGO_HOME in the place = %q", home)
+	if home != "{home}/.cargo" {
+		t.Fatalf("CARGO_HOME in the place = %q, want {home}/.cargo: the maker gives the home", home)
 	}
 	var names []string
 	for _, c := range e.Caches() {
@@ -572,13 +689,10 @@ func TestCargoCachesHoldNoCredentials(t *testing.T) {
 	if !reflect.DeepEqual(req.Caches, names) {
 		t.Errorf("fetch caches = %v, want %v", req.Caches, names)
 	}
-	m := ecosystem.Member(e)
-	var paths []string
-	for _, c := range m.Caches {
-		paths = append(paths, c.Path)
-	}
-	if want := []string{home + "/registry", home + "/git"}; !reflect.DeepEqual(paths, want) {
-		t.Errorf("cargo places = %v, want %v: the home itself is never mounted", paths, want)
+	// Member states no cargo cache from the entry alone: its places are under a
+	// home the maker gives.
+	if m := ecosystem.Member(e); len(m.Caches) != 0 {
+		t.Errorf("cargo places without a resolved home = %+v, want none", m.Caches)
 	}
 }
 

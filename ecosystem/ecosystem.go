@@ -22,6 +22,11 @@
 //     offline.
 //   - Context: notes for the model.
 //
+// A place's home directory is the maker's to give, so no shipped value names
+// one. An offline variable's value, and a cache's literal directory, may start
+// with the placeholder {home}, which stands for the home directory the maker
+// gives; the maker expands it with ExpandHome before it uses the value.
+//
 // The insulation rule holds in every implementation. A language reaches the
 // outside only through its implementation of this contract: anything that
 // needs the network runs outside, through fetch, and reaches only the hosts
@@ -51,6 +56,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"regexp"
 	"strings"
 
@@ -72,7 +78,8 @@ type Ecosystem interface {
 	// Caches are the directories the language needs in the place.
 	Caches() []Cache
 	// Offline are the variables, NAME to value, that keep the toolchain offline
-	// inside the place. They hold no credential.
+	// inside the place. They hold no credential. A value may start with {home};
+	// the maker expands it with ExpandHome.
 	Offline() map[string]string
 	// Dependencies is the fetch request that adds the packages named in add to
 	// the project's directory dir, relative to the project's root ("." for the
@@ -117,12 +124,13 @@ type Cache struct {
 	// Env, when given, is the variable set in the place to the cache's path. With
 	// Under, it names the variable that holds the home directory the cache is
 	// mounted under, which the language's Offline variables must set to an
-	// absolute, clean path.
+	// absolute, clean path, or to one that starts with {home}.
 	Env string `json:"env,omitempty"`
 	// Access is Shared or PerPlace.
 	Access Access `json:"access"`
-	// Dir is where the cache lives on the host, a literal path or a command
-	// that prints one. The maker resolves it.
+	// Dir is where the cache lives on the host: a literal path, which is absolute
+	// and clean or starts with {home}, or a command that prints one. The maker
+	// resolves it.
 	Dir CacheDir `json:"dir"`
 	// Under, when given, mounts the cache inside the place at Under below the home
 	// directory Env names, so the cache is one directory under the home and not
@@ -227,6 +235,40 @@ func readProject(root *os.Root, rel string, limit int64) (b []byte, ok bool, err
 		return nil, false, fmt.Errorf("%s: %w", rel, err)
 	}
 	return b, true, nil
+}
+
+// homePlaceholder stands for the home directory the maker gives, at the start of
+// an offline variable's value or a cache's literal directory.
+const homePlaceholder = "{home}"
+
+// ExpandHome returns value with its leading {home} replaced by home, the home
+// directory the maker gives. A value with no {home} is returned as it is. {home}
+// is replaced only at the start of value and only when the value is {home}
+// alone or {home} followed by /; anywhere else, and more than once, it is an
+// error. home must be absolute; an empty or relative home is an error, whatever
+// value is.
+func ExpandHome(value, home string) (string, error) {
+	if home == "" || !path.IsAbs(home) {
+		return "", fmt.Errorf("home %q: want an absolute path", home)
+	}
+	if strings.Count(value, homePlaceholder) == 0 {
+		return value, nil
+	}
+	if !leadingHome(value) || strings.Count(value, homePlaceholder) > 1 {
+		return "", fmt.Errorf("%q: %s is only the leading element, followed by / or the end", value, homePlaceholder)
+	}
+	h := path.Clean(home)
+	rest := value[len(homePlaceholder):]
+	if rest == "" {
+		return h, nil
+	}
+	return strings.TrimSuffix(h, "/") + rest, nil
+}
+
+// leadingHome reports whether p is {home} alone or {home} followed by /, the
+// only form in which the placeholder may stand in a value.
+func leadingHome(p string) bool {
+	return p == homePlaceholder || strings.HasPrefix(p, homePlaceholder+"/")
 }
 
 // credentialName reports whether a variable name holds a credential: a token,

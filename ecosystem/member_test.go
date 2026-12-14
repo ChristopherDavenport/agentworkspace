@@ -31,9 +31,10 @@ func TestMembersValidate(t *testing.T) {
 	}
 }
 
-// TestMemberOfCargo holds the cargo member to what the entry states: its two
-// caches in the place under its CARGO_HOME, both overlays, the variables it sets,
-// its offline flag and its after-fetch step, and no warm flag, which is observed.
+// TestMemberOfCargo holds the cargo member to what the entry states without a
+// home: the variables it sets, its offline flag and its after-fetch step. Its
+// two caches are under CARGO_HOME, which is {home}/.cargo, a home the maker
+// gives, so the member states none from the entry alone.
 func TestMemberOfCargo(t *testing.T) {
 	got := ecosystem.Member(shipped(t)["cargo"])
 	want := workspace.Ecosystem{
@@ -42,10 +43,6 @@ func TestMemberOfCargo(t *testing.T) {
 		Env:        []string{"CARGO_HOME", "CARGO_NET_OFFLINE"},
 		Offline:    true,
 		AfterFetch: "cargo fetch --offline",
-		Caches: []workspace.Cache{
-			{Path: "/home/dax/.cargo/registry", Access: workspace.AccessOverlay},
-			{Path: "/home/dax/.cargo/git", Access: workspace.AccessOverlay},
-		},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("Member(cargo) =\n %+v\nwant\n %+v", got, want)

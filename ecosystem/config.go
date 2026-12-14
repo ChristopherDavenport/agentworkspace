@@ -26,7 +26,9 @@ type Config struct {
 	// Caches are the directories the place needs.
 	Caches []Cache `json:"caches"`
 	// Env are the offline variables set inside the place. They hold no
-	// credential.
+	// credential. A value may start with {home}, the home directory the maker
+	// gives, which the maker expands with ExpandHome; {home} is only the leading
+	// element of a value.
 	Env map[string]string `json:"env,omitempty"`
 	// Version is the command that prints the toolchain's version, run inside.
 	Version []string `json:"version"`
@@ -394,6 +396,9 @@ func checkConfig(name string, c Config) error {
 		if v := c.Env[k]; strings.Contains(v, "://") && strings.Contains(v, "@") {
 			return fmt.Errorf("%s env %q: a URL with user information is a credential; it is not set in the place", field, k)
 		}
+		if err := checkHome(fmt.Sprintf("%s env %q", field, k), c.Env[k]); err != nil {
+			return err
+		}
 	}
 	mounted := map[string]string{}
 	for _, cache := range c.Caches {
@@ -404,8 +409,8 @@ func checkConfig(name string, c Config) error {
 		if !ok {
 			return fmt.Errorf("%s cache %q: under %q: the offline variable %q, the home it is mounted under, is not set", field, cache.Name, cache.Under, cache.Env)
 		}
-		if !path.IsAbs(home) || path.Clean(home) != home {
-			return fmt.Errorf("%s cache %q: under %q: the home %s=%q is not an absolute, clean path", field, cache.Name, cache.Under, cache.Env, home)
+		if !homeAbsolute(home) || path.Clean(home) != home {
+			return fmt.Errorf("%s cache %q: under %q: the home %s=%q is not an absolute, clean path or one starting with {home}", field, cache.Name, cache.Under, cache.Env, home)
 		}
 		where := path.Join(home, cache.Under)
 		if other, dup := mounted[where]; dup {
@@ -457,6 +462,9 @@ func checkCache(entry string, c Cache) error {
 	if c.Access != Shared && c.Access != PerPlace {
 		return fmt.Errorf("%s access: want shared or place", field)
 	}
+	if err := checkHome(field+" dir", c.Dir.Path); err != nil {
+		return err
+	}
 	switch {
 	case c.Dir.Path != "" && c.Dir.Command != nil:
 		return fmt.Errorf("%s dir: give a path or a command, not both", field)
@@ -466,8 +474,8 @@ func checkCache(entry string, c Cache) error {
 		if err := checkArgv(field+" dir", c.Dir.Command); err != nil {
 			return err
 		}
-	case !path.IsAbs(c.Dir.Path) || path.Clean(c.Dir.Path) != c.Dir.Path:
-		return fmt.Errorf("%s dir %q: want an absolute, clean path", field, c.Dir.Path)
+	case !homeAbsolute(c.Dir.Path) || path.Clean(c.Dir.Path) != c.Dir.Path:
+		return fmt.Errorf("%s dir %q: want an absolute, clean path or one starting with {home}", field, c.Dir.Path)
 	case credentialDir(c.Dir.Path):
 		return fmt.Errorf("%s dir %q: it is a credential or a whole home directory, which a place never mounts; mount the one cache under it with under", field, c.Dir.Path)
 	}
@@ -507,6 +515,27 @@ var credentialHomes = []string{"credentials.toml", "credentials", ".ssh", ".gnup
 // since its output is not known here.
 func credentialDir(p string) bool {
 	return slices.Contains(credentialHomes, path.Base(p))
+}
+
+// checkHome refuses a value in which {home} stands anywhere but at its start, or
+// more than once: the placeholder is only the leading element, followed by /
+// or the end. An empty value and a value with no placeholder are fine. field
+// names the value in the error.
+func checkHome(field, v string) error {
+	if !strings.Contains(v, homePlaceholder) {
+		return nil
+	}
+	if !leadingHome(v) || strings.Count(v, homePlaceholder) > 1 {
+		return fmt.Errorf("%s %q: %s is only the leading element, followed by / or the end", field, v, homePlaceholder)
+	}
+	return nil
+}
+
+// homeAbsolute reports whether p is an absolute path, or one that starts with
+// {home}: a path the maker expands with ExpandHome before it is used. Whether p
+// is clean is the caller's check.
+func homeAbsolute(p string) bool {
+	return path.IsAbs(p) || leadingHome(p)
 }
 
 // relativePattern is a relative pattern with no .. element.

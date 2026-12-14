@@ -132,7 +132,7 @@
         "overlay": true
       }
     ],
-    "env": { "CARGO_HOME": "/home/dax/.cargo", "CARGO_NET_OFFLINE": "true" },
+    "env": { "CARGO_HOME": "{home}/.cargo", "CARGO_NET_OFFLINE": "true" },
     "version": ["rustc", "--version"],
     "pins": [
       { "file": "rust-toolchain.toml", "match": "channel\\s*=\\s*\"([^\"]+)\"" },

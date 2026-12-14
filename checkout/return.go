@@ -350,8 +350,9 @@ func dropInvalidRefs[V any](refs map[string]V) []string {
 // anywhere; no "//"; not ending in "/" or "."; none of "~ ^ : ? * [ \" and no
 // space; no byte below 0x20 and no 0x7f. Bytes at 0x80 and above are allowed, as
 // git allows them. A name holds a "/", does not begin with one and is not "@",
-// since it begins with one of the two prefixes. The name is at most maxRefName
-// bytes.
+// since it begins with one of the two prefixes. No segment of the name starts
+// with "-", since a host git command would read a branch named so as an option.
+// The name is at most maxRefName bytes.
 func validRef(name string) bool {
 	if len(name) > maxRefName {
 		return false
@@ -376,7 +377,7 @@ func validRef(name string) bool {
 		return false
 	}
 	for _, seg := range strings.Split(name, "/") {
-		if strings.HasPrefix(seg, ".") || strings.HasSuffix(seg, ".lock") {
+		if strings.HasPrefix(seg, ".") || strings.HasPrefix(seg, "-") || strings.HasSuffix(seg, ".lock") {
 			return false
 		}
 	}

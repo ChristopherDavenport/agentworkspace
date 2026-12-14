@@ -689,10 +689,22 @@ func TestCargoCachesHoldNoCredentials(t *testing.T) {
 	if !reflect.DeepEqual(req.Caches, names) {
 		t.Errorf("fetch caches = %v, want %v", req.Caches, names)
 	}
-	// Member states no cargo cache from the entry alone: its places are under a
-	// home the maker gives.
-	if m := ecosystem.Member(e); len(m.Caches) != 0 {
-		t.Errorf("cargo places without a resolved home = %+v, want none", m.Caches)
+	// The maker gives the home and resolves the two caches under it. The member
+	// mounts the registry and git there, never the cargo home itself.
+	cargoHome, err := ecosystem.ExpandHome(home, "/home/dax")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cargoHome != "/home/dax/.cargo" {
+		t.Fatalf("CARGO_HOME expanded = %q", cargoHome)
+	}
+	m := ecosystem.Member(e, map[string]string{"registry": cargoHome + "/registry", "git": cargoHome + "/git"})
+	var paths []string
+	for _, c := range m.Caches {
+		paths = append(paths, c.Path)
+	}
+	if want := []string{cargoHome + "/registry", cargoHome + "/git"}; !reflect.DeepEqual(paths, want) {
+		t.Errorf("cargo places = %v, want %v: the home itself is never mounted", paths, want)
 	}
 }
 

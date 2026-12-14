@@ -12,21 +12,26 @@ import (
 // true, and its after-fetch step. A made member carries no warm flag, since warm
 // is observed, so every cache is cold here; ObservedWarm states the warm ones.
 //
-// A cache is stated only where its place is known from the ecosystem: one mounted
-// under a home (Cache.Under) is the home's path joined with Under, and a cache
-// with a literal Dir is at that same path inside. A cache whose Dir is a command
-// is resolved by the maker, which states its place itself, so it is left out
-// here. Member's result validates against workspace.Place.Validate.
-func Member(e Ecosystem) workspace.Ecosystem {
-	return build(e, workspace.SourceMade, nil)
+// resolved maps a cache's name to its directory in the place, as the maker
+// resolved it: for a cache whose Dir is a command, the command's output; for one
+// mounted under a home, the home the maker gives joined with Under. A cache in
+// resolved is at that place. A cache not in resolved is stated from the entry
+// when the entry knows its place: a literal Dir that is absolute, or a cache
+// under a home that is absolute (a home starting with {home} is not known here).
+// A cache with a command Dir and no entry in resolved is left out. A place that
+// is not absolute and clean is left out too, so Member's result validates
+// against workspace.Place.Validate.
+func Member(e Ecosystem, resolved map[string]string) workspace.Ecosystem {
+	return build(e, resolved, workspace.SourceMade, nil)
 }
 
 // ObservedWarm is e as an observed member of a place statement, carrying the warm
 // flag of each cache, keyed by cache name, that the place was seen to hold. It
-// names the caches Member does, with the same places; MergePlace takes the warm
-// flags onto the made member of the same name and place.
-func ObservedWarm(e Ecosystem, warm map[string]bool) workspace.Ecosystem {
-	return build(e, workspace.SourceObserved, warm)
+// names the caches Member does, with the same places, resolved as Member takes
+// them; MergePlace takes the warm flags onto the made member of the same name and
+// place.
+func ObservedWarm(e Ecosystem, resolved map[string]string, warm map[string]bool) workspace.Ecosystem {
+	return build(e, resolved, workspace.SourceObserved, warm)
 }
 
 // MemberNotes is e's notes for the model as made notes of a place statement, in
@@ -43,12 +48,12 @@ func MemberNotes(e Ecosystem) []workspace.Note {
 
 // build is e as a member of source src. Made members state the variables, offline
 // and the after-fetch step; observed ones state only their caches, with warm.
-func build(e Ecosystem, src workspace.Source, warm map[string]bool) workspace.Ecosystem {
+func build(e Ecosystem, resolved map[string]string, src workspace.Source, warm map[string]bool) workspace.Ecosystem {
 	out := workspace.Ecosystem{Name: e.Name(), Source: src}
 	off := e.Offline()
 	caches := e.Caches()
 	for _, c := range caches {
-		p, ok := placeOf(c, off)
+		p, ok := placeOf(c, off, resolved)
 		if !ok {
 			continue
 		}
@@ -80,17 +85,24 @@ func build(e Ecosystem, src workspace.Source, warm map[string]bool) workspace.Ec
 	return out
 }
 
-// placeOf is where a cache is in the place, when the ecosystem states it: under
-// its home, or at its literal directory. ok is false otherwise.
-func placeOf(c Cache, off map[string]string) (string, bool) {
-	var p string
-	switch {
-	case c.Under != "":
-		p = path.Join(off[c.Env], c.Under)
-	case c.Dir.Command == nil:
-		p = c.Dir.Path
-	default:
-		return "", false
+// placeOf is where a cache is in the place: resolved's place when it names the
+// cache, else the place the entry states, under its absolute home or at its
+// literal directory. ok is false when neither gives an absolute, clean place.
+func placeOf(c Cache, off, resolved map[string]string) (string, bool) {
+	p, ok := resolved[c.Name]
+	if !ok {
+		switch {
+		case c.Under != "":
+			home := off[c.Env]
+			if !path.IsAbs(home) || path.Clean(home) != home {
+				return "", false
+			}
+			p = path.Join(home, c.Under)
+		case c.Dir.Command != nil:
+			return "", false
+		default:
+			p = c.Dir.Path
+		}
 	}
 	if !path.IsAbs(p) || path.Clean(p) != p {
 		return "", false

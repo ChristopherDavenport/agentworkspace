@@ -12,9 +12,12 @@ versions may break the API.
   (image, runtime and its docker name, user, name, work directory,
   environment, mounts, tmpfs paths with size and mode, network, limits,
   labels) with `Validate`, which refuses a configuration this package will
-  not make: a uid 0 user, an environment entry that is not `NAME=value`
-  (one with no `=` copies the host's variable), a bind of the root, the
-  home directory or a docker socket, a path with `:`, `,` or a quote, two
+  not make: a uid or gid 0 user, an environment entry that is not
+  `NAME=value` (one with no `=` copies the host's variable), a bind source
+  that, resolved through its links, is the root, the home directory or one
+  holding it, `/run`, `/var/run`, `/proc`, `/sys`, `/dev` or under them, or
+  is or holds a docker socket (the resolved path is what is mounted), a
+  path with `:`, `,` or a quote, two
   mounts or tmpfs paths at one target, a runtime name of another runtime's
   family, a name or volume name of one character, and any network but
   `none`. `RunArgs`, `OneShotArgs` and `ExecArgv` are the docker command
@@ -31,17 +34,22 @@ versions may break the API.
   runsc and kata. `Place` is the
   made part of its place statement; `Docker` is the seam that runs the CLI,
   which streams a command's output and returns its exit code. The lifecycle:
-  `New` takes a container's lock and makes it, or reuses it (`WithReuse`),
-  and waits until it runs; `Container` has `Exec` and `ExecStream` (the exit
-  code is not an error), `Close` (idempotent, `rm -f -v`, releases the lock),
-  `ID`, `Name`, `Config` and `ExecArgv`; `Run` and `RunStream` run a command
-  once in a fresh container, which a cancelled context removes by name with
-  `rm -f -v` on a context of its own (5 seconds); `List`, `Remove` and
-  `Sweep` find, remove (`rm -f -v`) and clear this package's containers. `Exec` and `Run`
+  `New` takes a container's lock, makes it (never reusing one), removes it
+  again when it does not start, and waits until it runs; every container
+  carries `OwnerLabel` (this machine and the lock directory); `Container`
+  has `Exec` and `ExecStream` (the exit code is not an error; cancelling
+  ends the docker client only), `Close` (idempotent, `rm -f -v` by id,
+  releases the lock), `ID`, `Name`, `Config` (a copy), `ExecArgv` (by id)
+  and `Descriptor` (kind `container`, ref the image's content id, instance
+  the container's id); `Run` and `RunStream` run a command once in a fresh
+  container under a lock of their own, and a cancelled context removes it by
+  name after docker returns; `List(ctx, opts...)` reports owner and whether
+  the lock is held, `Remove(ctx, name, opts...)` takes the lock first, and
+  `Sweep(ctx, labels, recover, opts...)` removes only containers carrying
+  the labels, of this owner, with a free lock here, after `recover` returns
+  nil; `DefaultLockDir`; `ImageEnv` and `ImageDigest`. `Exec` and `Run`
   keep at most `MaxOutput` (1 MiB) of each stream, ending a cut stream with
-  `[output cut at N bytes]`. The containers carry a config label, the hash of
-  their configuration, so a changed configuration is detected. Only network
-  `none` exists so far, and no proxy comes with it yet.
+  `[output cut at N bytes]`. Only network `none` exists so far.
 - Added: the egress proxy in `container`, ported from dax's box proxy: `ProxyRules`
   is an allow list of host names (exact, `*.domain` for names below it, or `*` for any)
   plus `Deny` address prefixes the proxy never dials, with `HostAddresses` returning this

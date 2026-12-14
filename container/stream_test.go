@@ -62,7 +62,7 @@ func TestCapture(t *testing.T) {
 func TestExecBoundsItsOutput(t *testing.T) {
 	big := strings.Repeat("x", MaxOutput+1000)
 	f := &fakeDocker{rules: []*rule{{prefix: "exec -i", outs: []string{big}}}}
-	c := &Container{cfg: testConfig(), docker: f}
+	c := &Container{cfg: testConfig(), docker: f, id: "abc123"}
 	out, _, exit, err := c.Exec(context.Background(), []string{"yes"}, nil, "", nil)
 	if err != nil || exit != 0 {
 		t.Fatalf("exit %d, err %v", exit, err)
@@ -77,7 +77,7 @@ func TestExecBoundsItsOutput(t *testing.T) {
 // before docker runs.
 func TestExecStreamWritesThrough(t *testing.T) {
 	f := &fakeDocker{rules: []*rule{{prefix: "exec -i", outs: []string{"streamed\n"}, stderr: "warned\n", err: exitStatus(4)}}}
-	c := &Container{cfg: testConfig(), docker: f}
+	c := &Container{cfg: testConfig(), docker: f, id: "abc123"}
 	var out, errOut bytes.Buffer
 	exit, err := c.ExecStream(context.Background(), []string{"sh"}, []string{"A=1"}, "", strings.NewReader("in"), &out, &errOut)
 	if err != nil || exit != 4 {

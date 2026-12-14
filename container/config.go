@@ -263,8 +263,6 @@ func (c Config) Validate() error {
 			bad("label key %q holds '='", k)
 		case k == label:
 			bad("label key %q is reserved for the containers this package makes", k)
-		case k == configLabel:
-			bad("label key %q is reserved for the containers this package makes", k)
 		}
 	}
 

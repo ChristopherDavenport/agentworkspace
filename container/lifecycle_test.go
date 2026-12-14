@@ -15,6 +15,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	workspace "github.com/ChristopherDavenport/agentworkspace"
 )
 
 // rule answers a docker call whose arguments, joined by spaces, start with
@@ -186,8 +188,12 @@ func startRules() []*rule {
 		{prefix: "ps -a --no-trunc --filter name=", outs: []string{""}},
 		{prefix: "run -d", outs: []string{"abc123\n"}},
 		{prefix: "inspect -f", outs: []string{"false created", "true running"}},
+		{prefix: "inspect --format {{.Image}} abc123", outs: []string{testImageID + "\n"}},
 	}
 }
+
+// testImageID is the content id the fake says a started container runs.
+const testImageID = "sha256:" + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 func TestNewMakesAndWaits(t *testing.T) {
 	fastPolls(t)
@@ -199,6 +205,15 @@ func TestNewMakesAndWaits(t *testing.T) {
 	}
 	if c.ID() != "abc123" || c.Name() != "aw-test" {
 		t.Fatalf("ID %q, Name %q", c.ID(), c.Name())
+	}
+	t.Setenv("DOCKER_HOST", "ssh://me@build.example:22")
+	want := workspace.Descriptor{Kind: workspace.KindContainer, Ref: testImageID, Instance: "abc123", Root: testConfig().WorkDir, Host: "build.example"}
+	if d := c.Descriptor(); d != want {
+		t.Fatalf("Descriptor() = %+v, want %+v", d, want)
+	}
+	t.Setenv("DOCKER_HOST", "unix:///var/run/docker.sock")
+	if d := c.Descriptor(); d.Host != "" {
+		t.Fatalf("a local socket gave host %q", d.Host)
 	}
 	if n := len(f.callsWith("inspect -f")); n != 2 {
 		t.Fatalf("waited with %d inspections, want 2", n)

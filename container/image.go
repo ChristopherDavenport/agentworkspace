@@ -59,6 +59,16 @@ func ImageDigest(ctx context.Context, d Docker, image string) (string, error) {
 	return id, nil
 }
 
+// contentID is docker's output naming an image's content id, checked as
+// sha256: and 64 lowercase hex digits.
+func contentID(out []byte) (string, error) {
+	id := strings.TrimSpace(string(out))
+	if !imageID.MatchString(id) {
+		return "", fmt.Errorf("image id %q is not sha256: and 64 lowercase hex digits", id)
+	}
+	return id, nil
+}
+
 // checkImage refuses an image reference docker would take as an option, or
 // as nothing, so the inspect command never names an option.
 func checkImage(image string) error {

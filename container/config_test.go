@@ -207,7 +207,6 @@ func TestValidate(t *testing.T) {
 		{name: "label with no key", change: func(c *Config) { c.Labels = map[string]string{"": "x"} }, want: "label key is empty"},
 		{name: "label key with an equals sign", change: func(c *Config) { c.Labels = map[string]string{"a=b": "x"} }, want: `label key "a=b" holds '='`},
 		{name: "label key that is the container label", change: func(c *Config) { c.Labels = map[string]string{label: "0"} }, want: "is reserved"},
-		{name: "label key that is the config label", change: func(c *Config) { c.Labels = map[string]string{configLabel: "0"} }, want: "is reserved"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

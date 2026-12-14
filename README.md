@@ -445,14 +445,20 @@ configuration first, and `OneShotArgs` and `ExecArgv` refuse an empty argv.
 
 `Validate` refuses a configuration this package will not make. It refuses a
 name or volume name of one character, a runtime name of another runtime's
-family, a user whose uid is 0, and a network mode other than `none` or any
-network host. It refuses an environment entry that is not `NAME=value` with a
+family, a user whose uid or gid is 0, and a network mode other than `none` or
+any network host. It refuses an environment entry that is not `NAME=value` with a
 valid name: an entry with no `=` would make docker copy the host's variable of
 that name into the container. It refuses a path with a `:`, a `,` or a double
 quote in it, where docker reads those as separators. It refuses two mounts or
-tmpfs paths at one target. It refuses a bind source that is not an absolute
-path, and a bind of the root, of the user's home directory or of a docker
-socket (any path ending in `docker.sock`).
+tmpfs paths at one target. A bind source must be an absolute path that
+exists; it is resolved through its links, and the resolved path is both what
+is checked and what is mounted. It is refused when it is the root, the user's
+home directory or a directory holding it (every bind is refused when the home
+directory cannot be found), `/run`, `/var/run`, `/proc`, `/sys`, `/dev` or a
+path under one of them, or when it is or holds a docker socket: the usual
+ones, the one `DOCKER_HOST` names and the one under `XDG_RUNTIME_DIR`. A
+directory under the home directory, such as a project, may be bound.
+`ExecArgv` checks its name and user the same way.
 
 What the arguments set, for every container:
 
@@ -480,24 +486,46 @@ What the arguments set, for every container:
 - `--network none`: the container has no route out.
 
 These are the docker arguments this package passes, and the docker tests check
-that they run under runc and runsc. The package makes no claim beyond them.
+that they run under runc, runsc and kata. The package makes no claim beyond them.
 
 The lifecycle runs docker through the `Docker` seam; its default is `CLI`,
 the docker command on PATH. The seam's `Run` writes the command's output to
 the writers it is given and returns its exit code, which is not an error; it
 returns an error only when docker could not run or the context ended.
 
-`New` takes the container's lock (a file in
+Every container ends with its maker: there are no kept containers. `New`
+takes the container's lock (a file in `DefaultLockDir()`, which is
 `os.UserCacheDir()/agentworkspace/containers`, or `WithLockDir`) and makes
-the container, or reuses it with `WithReuse` when it runs and was made from
-the same configuration. It refuses a container of its name it did not make,
-and a second `New` of a name that is held, with `ErrLocked`. `Exec` runs a
-command in it and returns its exit code, which is not an error; `Close`
-ends it with `docker rm -f -v` and releases the lock. `Run` runs a command
-once in a fresh container. When its context ends, the container is removed by
-its name, with `docker rm -f -v` on a context of its own, so a cancelled run
-leaves nothing behind. `List`, `Remove` and `Sweep` find the containers this
-package made, remove one by name, and remove the ones whose owner has gone.
+the container; a container of its name already there, made by this package
+or not, is refused, and so is a second `New` of a held name, with
+`ErrLocked`. A container that does not start is removed again, unless docker
+says another container holds the name. Each container carries `OwnerLabel`,
+naming this machine and the lock directory, so one owner's calls never touch
+another's containers. `Exec` runs a command in it and returns its exit code,
+which is not an error; cancelling its context ends the docker client only,
+and the command runs on until `Close`. `Close` ends the container with
+`docker rm -f -v`, by its id, and releases the lock. `Descriptor` is what a
+session records: kind `container`, ref the content id of the image the
+container runs, instance its id, root its work directory, and host the
+docker host's name when `DOCKER_HOST` names a remote one.
+
+`Run` runs a command once in a fresh container, holding a lock of its own for
+the run. A run that ends removes its lock file. When its context ends, `Run`
+waits for docker to return and then removes the container by its name, with
+`docker rm -f -v` on a context of its own. A run whose program crashed
+leaves its lock file and perhaps its container, which `Sweep` finds.
+
+`List` reports the containers this package made, with their owner and whether
+their lock is held now; a container gone while it lists is left out.
+`Remove` takes a container's lock and removes it, refusing one whose lock is
+held (`ErrLocked`) or that another owner made. `Sweep` takes labels, which it
+refuses empty, and a `recover` function: it considers only containers carrying
+those labels, of this owner, with a lock file here whose lock it can take, and
+removes each only after `recover` returned nil for it under the lock, so
+the work in a crashed session's container is taken back before it goes.
+
+`ImageEnv` reads an image's own environment, which `Config.Env` never adds
+behind the caller's back, and `ImageDigest` an image's content id.
 
 Output: `Exec` and `Run` return each of a command's standard output and
 standard error bounded at `MaxOutput` (1 MiB). A stream longer than that keeps
@@ -506,7 +534,8 @@ number of bytes kept. `ExecStream` and `RunStream` write the output to the
 writers they are given as it comes, keeping none of it.
 
 The docker tests run real containers under `go test -tags docker
-./container/ -run Docker`, on each runtime docker lists (runc and runsc).
+./container/ -run Docker`, on each of runc, runsc and kata that docker
+lists.
 
 The package also holds the egress proxy a container's network `allow` will
 go through, ported from dax's box proxy. A `ProxyRules` has `Allow`, host

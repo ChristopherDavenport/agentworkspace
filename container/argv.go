@@ -1,8 +1,6 @@
 package container
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -10,17 +8,11 @@ import (
 	"os"
 	"slices"
 	"strconv"
-	"strings"
 )
 
 // label is the label every container this package makes carries, so a
 // listing can tell one from any other.
 const label = "io.github.christopherdavenport.agentworkspace.container"
-
-// configLabel carries the hash of the configuration a container was made
-// from (Config.configHash), so New can tell a container it may reuse from
-// one made from another configuration.
-const configLabel = "io.github.christopherdavenport.agentworkspace.config"
 
 // RunArgs are docker's arguments that make the container and keep it up: a
 // detached run of the image whose process is sleep, under the hardening,
@@ -31,7 +23,7 @@ func (c Config) RunArgs() ([]string, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	shared, err := c.sharedArgs()
+	shared, err := c.specArgs()
 	if err != nil {
 		return nil, err
 	}
@@ -93,7 +85,7 @@ func (c Config) OneShotArgs(argv []string) ([]string, error) {
 	if len(argv) == 0 || argv[0] == "" {
 		return nil, errors.New("container: a command needs an argv, and its first word is empty or missing")
 	}
-	shared, err := c.sharedArgs()
+	shared, err := c.specArgs()
 	if err != nil {
 		return nil, err
 	}
@@ -101,39 +93,6 @@ func (c Config) OneShotArgs(argv []string) ([]string, error) {
 	args = append(args, shared...)
 	args = append(args, "--entrypoint", argv[0], c.Image)
 	return append(args, argv[1:]...), nil
-}
-
-// configHash is the hash of the configuration's docker arguments, the
-// value of the config label. Name is not in it: a container is found by
-// its name, and this says whether it was made from the same configuration.
-// A configuration whose bind mounts cannot be resolved has no arguments, so
-// it makes no container and its hash is ""; no container this package made
-// carries that, so none is reused for it.
-func (c Config) configHash() string {
-	args, err := c.specArgs()
-	if err != nil {
-		return ""
-	}
-	return hashArgs(args)
-}
-
-// hashArgs is the hash of a list of docker arguments. The arguments are
-// joined with NUL, which no argument holds, so two different argument lists
-// never join to the same text.
-func hashArgs(args []string) string {
-	sum := sha256.Sum256([]byte(strings.Join(args, "\x00")))
-	return hex.EncodeToString(sum[:])
-}
-
-// sharedArgs are the arguments RunArgs and OneShotArgs have in common: the
-// configuration's own arguments (specArgs), then the config label, which
-// is the hash of those arguments and so cannot be one of them.
-func (c Config) sharedArgs() ([]string, error) {
-	args, err := c.specArgs()
-	if err != nil {
-		return nil, err
-	}
-	return append(args, "--label", configLabel+"="+hashArgs(args)), nil
 }
 
 // specArgs are the arguments RunArgs and OneShotArgs have in common: the

@@ -11,12 +11,15 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	workspace "github.com/ChristopherDavenport/agentworkspace"
 )
 
 // ErrLocked is what New and Remove return when another open file holds the
@@ -147,6 +150,7 @@ type Container struct {
 	cfg    Config
 	docker Docker
 	id     string
+	image  string // the content id of the image the container runs
 
 	mu     sync.Mutex
 	lock   *os.File // nil once released
@@ -229,7 +233,42 @@ func (c *Container) start(ctx context.Context, owner string) error {
 		_ = removeNamed(c.docker, name)
 		return err
 	}
+	// The image the container runs, by its content id: a tag can move on
+	// after the container was made from it.
+	img, err := dockerOutput(ctx, c.docker, []string{"inspect", "--format", "{{.Image}}", c.id}, nil)
+	if err == nil {
+		c.image, err = contentID(img)
+	}
+	if err != nil {
+		_ = removeNamed(c.docker, name)
+		return fmt.Errorf("container: the image of %q: %w", name, err)
+	}
 	return nil
+}
+
+// Descriptor says what the session records of the container: kind
+// container, ref the content id of the image it runs, instance the
+// container's id, new with every New, root its WorkDir, and host the docker
+// host when DOCKER_HOST names one that is not a local socket (its host name
+// alone, never its user or path).
+func (c *Container) Descriptor() workspace.Descriptor {
+	return workspace.Descriptor{
+		Kind:     workspace.KindContainer,
+		Ref:      c.image,
+		Instance: c.id,
+		Root:     c.cfg.WorkDir,
+		Host:     dockerHostName(os.Getenv("DOCKER_HOST")),
+	}
+}
+
+// dockerHostName is the host name of a DOCKER_HOST that names a remote
+// docker (tcp, ssh, http, https), or "" for a local socket or none.
+func dockerHostName(v string) string {
+	u, err := url.Parse(v)
+	if err != nil || u.Scheme == "" || u.Scheme == "unix" || u.Scheme == "npipe" {
+		return ""
+	}
+	return u.Hostname()
 }
 
 // removeNamed removes the container of name with docker rm -f -v, on a context

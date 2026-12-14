@@ -36,6 +36,11 @@ type Manifest struct {
 	ContainerID string `json:"container_id,omitempty"`
 	// ImageID is the content id of the image the place runs.
 	ImageID string `json:"image_id,omitempty"`
+	// ImagePath is the PATH the image sets for its processes, read at Make. The
+	// after-fetch steps run with it, so a tool the image installs off the fixed
+	// PATH (a rust image's cargo, say) is found. It is fixedPATH when the image
+	// sets none.
+	ImagePath string `json:"image_path,omitempty"`
 	// Runtime is the isolation runtime the place runs with.
 	Runtime agentworkspace.Runtime `json:"runtime,omitempty"`
 	// User is the user the place's processes run as.
@@ -58,6 +63,11 @@ type Manifest struct {
 	// Ecosystems are the names of the ecosystems the place was made with, from
 	// the maker's config. A fetch names one of them.
 	Ecosystems []string `json:"ecosystems,omitempty"`
+	// FetchHosts maps each ecosystem to the hosts its fetch may reach, as Make
+	// read them from the maker's config. A fetch reaches only these: the hosts a
+	// request names are cut to the ones recorded for its ecosystem, so a config
+	// change after Make cannot widen the place.
+	FetchHosts map[string][]string `json:"fetch_hosts,omitempty"`
 	// SleepPID is the place's keep-alive process: the real sleep, recorded at
 	// Make before anything else runs in the place. Zero when none was recorded.
 	SleepPID int `json:"sleep_pid,omitempty"`
@@ -88,6 +98,11 @@ type Manifest struct {
 	// before the place's container is removed, so a crash after that resumes with
 	// the rerun.
 	Rerun bool `json:"rerun,omitempty"`
+	// LostWorktrees are the worktrees of the place's clones that a return could
+	// not keep: those a fresh container lacks, under a memory mount or a gone
+	// volume, and those the place's own pack found missing. Each is named once,
+	// and every return reports them, so a return tried again still does.
+	LostWorktrees []string `json:"lost_worktrees,omitempty"`
 	// Ended is whether the place is over: its container and overlays are
 	// ended, and nothing is left for a return to do. A return or an abandon
 	// sets it when it keeps the state directory for the work kept in it, so a

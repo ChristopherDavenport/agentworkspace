@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/ChristopherDavenport/agentworkspace"
 	"github.com/ChristopherDavenport/agentworkspace/container"
@@ -56,6 +57,19 @@ func (m *DockerMaker) fetchHostsFor(names []string) (map[string][]string, error)
 		hosts[n] = slices.Clone(req.Hosts)
 	}
 	return hosts, nil
+}
+
+// recordedHosts is the requested hosts that Make recorded for the ecosystem, in
+// the request's order, each once. A host the request names and Make did not
+// record is dropped, so a fetch reaches only what the place was made with.
+func recordedHosts(requested, recorded []string) []string {
+	var out []string
+	for _, h := range requested {
+		if slices.Contains(recorded, h) && !slices.Contains(out, h) {
+			out = append(out, h)
+		}
+	}
+	return out
 }
 
 // fetchSite resolves dir, relative to the location, to the cloned repository
@@ -122,6 +136,24 @@ func fetchHead(ctx context.Context, g *Git, repo ManifestRepo) fetch.Head {
 	}
 }
 
+// fetchTracked is the fetch's Tracked for repo: whether the repository's start
+// head tracks a file under a directory, asked with host git (ls-tree in the
+// person's repository, never in the clone). A walk enters a directory such as
+// vendor or build only when that answer is yes, so a project's own files under
+// one of those names are fetched.
+func fetchTracked(ctx context.Context, g *Git, repo ManifestRepo) func(dir string) (bool, error) {
+	return func(dir string) (bool, error) {
+		if repo.StartHead == "" {
+			return false, nil
+		}
+		listed, err := g.Run(ctx, repo.Path, "ls-tree", "-r", "-z", "--name-only", repo.StartHead, "--", dir)
+		if err != nil {
+			return false, err
+		}
+		return len(listed) > 0, nil
+	}
+}
+
 // fetchRunner is the runner a fetch's commands run in: the maker's FetchRunner,
 // or, when it names none, a container runner over the docker seam in the place's
 // image, runtime, user, limits and temporary filesystems, reaching the fetch's
@@ -163,6 +195,107 @@ func offlineEnv(eco ecosystem.Ecosystem) ([]string, error) {
 	return env, nil
 }
 
+// imagePATH is the PATH the image sets for its processes, as Make recorded it in
+// the manifest, or fixedPATH when the image sets none (docker's default). An
+// image whose PATH is empty is the same case.
+func (mf Manifest) imagePATH() string {
+	if mf.ImagePath == "" {
+		return fixedPATH
+	}
+	return mf.ImagePath
+}
+
+// imagePATH reads the PATH the image sets from the image's environment, which
+// ImageEnv reads without pulling it, and returns fixedPATH when it sets none.
+func imagePATH(ctx context.Context, d container.Docker, image string) (string, error) {
+	env, err := container.ImageEnv(ctx, d, image)
+	if err != nil {
+		return "", err
+	}
+	for _, e := range env {
+		if v, ok := strings.CutPrefix(e, "PATH="); ok && v != "" {
+			return v, nil
+		}
+	}
+	return fixedPATH, nil
+}
+
+// The caps on a fetch's diffs: each at most diffCap bytes, and those of a fetch
+// together at most diffTotal. A diff cut at diffCap ends with a marker line that
+// fits within it.
+const (
+	diffCap   = 16 << 10
+	diffTotal = 64 << 10
+)
+
+// fetchDiffs returns the diffs of the files a fetch brought, in the order it
+// brought them. Each is the file's content in root, the clone, after the
+// bring-back, against its content at the start head, and its path is relative to
+// the location: rp is the repository's path relative to the location. A file
+// whose content is unchanged from the start head has none. Past diffTotal, the
+// diffs not shown are counted by a last entry with an empty path.
+func fetchDiffs(root *os.Root, head fetch.Head, rp string, brought []fetch.Brought) []agentworkspace.FileDiff {
+	var diffs []agentworkspace.FileDiff
+	for _, b := range brought {
+		text := headDiff(root, head, b.Path)
+		if text == "" {
+			continue
+		}
+		diffs = append(diffs, agentworkspace.FileDiff{
+			Path: filepath.Join(rp, filepath.FromSlash(b.Path)),
+			Diff: capDiff(text),
+		})
+	}
+	var out []agentworkspace.FileDiff
+	total := 0
+	for i, d := range diffs {
+		if total+len(d.Diff) > diffTotal {
+			return append(out, agentworkspace.FileDiff{Diff: fmt.Sprintf("[more diffs not shown: %d files]", len(diffs)-i)})
+		}
+		total += len(d.Diff)
+		out = append(out, d)
+	}
+	return out
+}
+
+// headDiff is the unified diff of the file rel of root against its content at
+// head, "" when the two are the same. A file it cannot read, or whose start
+// content it cannot read, gives a diff that says so, so a fetch's result is never
+// missing a file it brought without a word.
+func headDiff(root *os.Root, head fetch.Head, rel string) string {
+	cur, err := root.ReadFile(rel)
+	if err != nil {
+		return "[diff not shown: " + err.Error() + "]"
+	}
+	old, ok, err := head(rel)
+	if err != nil {
+		return "[diff not shown: " + err.Error() + "]"
+	}
+	if !ok {
+		old = nil // a file the start head does not hold is empty there
+	}
+	return fetch.DiffText(old, cur)
+}
+
+// capDiff returns text, cut to leave room for its marker when it is longer than
+// diffCap. A cut text ends, after a newline, with "[diff cut at N bytes]", N
+// being the bytes of text shown. The cut is made on a rune boundary.
+func capDiff(text string) string {
+	if len(text) <= diffCap {
+		return text
+	}
+	const room = 32 // the newline and the marker line, which is at most 26 bytes
+	n := diffCap - room
+	for n > 0 && !utf8.RuneStart(text[n]) {
+		n--
+	}
+	kept := text[:n]
+	if !strings.HasSuffix(kept, "\n") {
+		kept += "\n"
+	}
+	return kept + fmt.Sprintf("[diff cut at %d bytes]\n", n)
+}
+
 // tailBytes is the last fetch.MaxOutput bytes of s.
 func tailBytes(s string) string {
 	if len(s) > fetch.MaxOutput {
@@ -189,6 +322,11 @@ func (m *DockerMaker) fetchInto(ctx context.Context, id string, lp *livePlace, m
 	if err != nil {
 		return agentworkspace.FetchResult{Failed: err.Error()}, nil
 	}
+	recorded, ok := mf.FetchHosts[eco.Name()]
+	if !ok {
+		return agentworkspace.FetchResult{Failed: fmt.Sprintf("ecosystem %q has no fetch hosts recorded for this place", eco.Name())}, nil
+	}
+	fr.Hosts = recordedHosts(fr.Hosts, recorded)
 	lockDir, err := resolvedDir(m.o.LockDir)
 	if err != nil {
 		return agentworkspace.FetchResult{}, err
@@ -217,7 +355,7 @@ func (m *DockerMaker) fetchInto(ctx context.Context, id string, lp *livePlace, m
 		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: fetch in place %s: the clone: %w", id, err)
 	}
 	defer root.Close()
-	p, err := fetch.Prepare(root, fr, fetchHead(ctx, m.o.Git, repo), work, fetch.Options{})
+	p, err := fetch.Prepare(root, fr, fetchHead(ctx, m.o.Git, repo), work, fetch.Options{Tracked: fetchTracked(ctx, m.o.Git, repo)})
 	if err != nil {
 		return agentworkspace.FetchResult{Failed: "the fetch is refused: " + err.Error()}, nil
 	}
@@ -250,6 +388,7 @@ func (m *DockerMaker) fetchInto(ctx context.Context, id string, lp *livePlace, m
 	for _, b := range out.Brought {
 		res.Files = append(res.Files, filepath.Join(rp, filepath.FromSlash(b.Path)))
 	}
+	res.Diffs = fetchDiffs(root, fetchHead(ctx, m.o.Git, repo), rp, out.Brought)
 
 	steps := eco.AfterFetch()
 	if len(steps) == 0 {
@@ -260,12 +399,15 @@ func (m *DockerMaker) fetchInto(ctx context.Context, id string, lp *livePlace, m
 		res.Failed = "after-fetch: " + err.Error()
 		return res, nil
 	}
+	// The steps run with the image's PATH, recorded at Make, which is where the
+	// image's tools are; the fixed PATH misses e.g. /usr/local/cargo/bin.
+	env = append([]string{"PATH=" + mf.imagePATH()}, env...)
 	for _, cmd := range steps {
 		if len(cmd) == 0 {
 			res.Failed = "after-fetch: an empty command"
 			return res, nil
 		}
-		argv := append([]string{"/bin/sh", "-c", placePath + `exec "$@"`, "sh"}, cmd...)
+		argv := append([]string{"/bin/sh", "-c", `exec "$@"`, "sh"}, cmd...)
 		so, se, exit, xerr := lp.c.Exec(ctx, argv, env, filepath.Join(repo.Path, rel), nil)
 		if xerr != nil || exit != 0 {
 			detail := fmt.Sprintf("exited %d", exit)

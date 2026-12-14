@@ -215,6 +215,41 @@ func TestCommitPinsADetachedWorktree(t *testing.T) {
 	}
 }
 
+// TestCommitPinsADetachedWorktreeThatIsGone: a detached worktree whose directory
+// is gone (a /tmp the fresh container of a rerun lacks) is not committed, since
+// nothing is there to commit, but its recorded HEAD is pinned so step B bundles
+// the commits it had. It is reported lost.
+func TestCommitPinsADetachedWorktreeThatIsGone(t *testing.T) {
+	ctx := context.Background()
+	g := testGit(t)
+	repo := filepath.Join(t.TempDir(), "repo")
+	newRepo(t, g, repo)
+	wt := filepath.Join(t.TempDir(), "wt")
+	gitRun(t, g, repo, "worktree", "add", "--quiet", "--detach", wt, "HEAD")
+	gitRun(t, g, wt, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--quiet", "--allow-empty", "-m", "detached work")
+	tip := headSHA(t, g, wt)
+	writeFile(t, filepath.Join(wt, "README"), "uncommitted, lost with the directory")
+	if err := os.RemoveAll(wt); err != nil {
+		t.Fatal(err)
+	}
+	start, err := TreeOf(ctx, g, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lines, status := commitRepos(t, CommitRepo{Dir: repo, StartTree: start})
+	if status != 0 {
+		t.Fatalf("exit %d", status)
+	}
+	want := []CommitLine{{State: "clean", Dir: repo}, {State: "lost", Dir: wt}}
+	if !slices.Equal(lines, want) {
+		t.Fatalf("lines = %v, want %v", lines, want)
+	}
+	if pinned := gitRun(t, g, repo, "rev-parse", "refs/workspace-detached/0"); pinned != tip {
+		t.Fatalf("refs/workspace-detached/0 = %s, want the lost worktree's HEAD %s", pinned, tip)
+	}
+}
+
 // TestCommitNeverOverwritesAPin: refs/workspace-detached/0 already names another
 // commit, so the detached worktree is pinned at 1 and the pin at 0 is kept.
 func TestCommitNeverOverwritesAPin(t *testing.T) {

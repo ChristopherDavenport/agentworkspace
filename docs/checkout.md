@@ -62,7 +62,7 @@ type Made struct {
     Place      Place
     Repos      []Repo
     DeepDirs   int                  // directories past the walk depth, counted, not walked
-    FetchHosts map[string][]string  // ecosystem -> hosts, from the maker's config only
+    FetchHosts map[string][]string  // ecosystem -> hosts, from the maker's config at Make (manifest fetch_hosts)
     Notes      []string             // overlays left out, files not copied, a resume branch gone
 }
 type Repo struct {
@@ -88,6 +88,11 @@ type FetchResult struct {
     Exit   int
     Output string   // the last fetch.MaxOutput bytes
     Files  []string // brought files, relative to Location; no staging path
+    Diffs  []FileDiff // unified diff of each brought file against its start-head content; each cut at 16 KiB, all at 64 KiB
+}
+type FileDiff struct {
+    Path string // relative to Location; "" on the line "[more diffs not shown: K files]"
+    Diff string
 }
 
 type Returned struct {
@@ -285,7 +290,10 @@ the top of the repository that holds it.
   records the names a request gives in the manifest (`ecosystems`) and refuses
   a name the config does not hold, or an ecosystem that cannot fetch. Each
   one's hosts are the hosts of its request with no packages added, and they
-  are `Made.FetchHosts`.
+  are `Made.FetchHosts` and the manifest's `fetch_hosts`. A fetch reaches only
+  the hosts recorded for its ecosystem: a request's hosts are cut to them, so a
+  config change after Make cannot widen the place, and an ecosystem with none
+  recorded is refused.
 - **Refusals.** A request that does not `Check` is an error, as is a place
   that is being returned, abandoned, ended or not made, and an ecosystem the
   place was not made with. A directory that no clone holds is a result with
@@ -310,7 +318,8 @@ the top of the repository that holds it.
   location: the repository's path joined with the file's path in it.
 - **After the fetch.** When the fetch landed, the ecosystem's after-fetch steps
   run in the place, through the live container's `Exec`: `/bin/sh` with the
-  place's fixed `PATH`, running each command as `"$@"`, with the offline
+  `PATH` the image sets (read at `Make`, recorded as `image_path`; the fixed
+  system `PATH` when the image sets none), running each command as `"$@"`, with the offline
   variables (`{home}` expanded to the place's home), from the directory. A step
   that fails sets `Failed` to its command, and `Exit` and `Output` are that
   step's; `Ran` stays true, since the fetch's commands did run.

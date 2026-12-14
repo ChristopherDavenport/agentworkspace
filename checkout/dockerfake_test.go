@@ -44,6 +44,8 @@ func newFakeDocker() *fakeDocker {
 		{has: "ps -a", out: ""},
 		{has: "run -d --init", out: fakeContainerID + "\n"},
 		{has: "inspect -f", out: "true running\n"},
+		// The image sets no environment unless a test gives it one (ImageEnv).
+		{has: "{{json .Config.Env}}", out: "null\n"},
 		{has: "inspect --format", out: "sha256:" + strings.Repeat("a", 64) + "\n"},
 		{has: "for p in /proc", out: "4242\n"},
 	}}

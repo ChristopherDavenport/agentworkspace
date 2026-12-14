@@ -431,17 +431,23 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 			err = errors.Join(err, lock.Unlock())
 		}
 	}()
+	imagePath, err := imagePATH(ctx, m.o.Docker, req.Image)
+	if err != nil {
+		return agentworkspace.Made{}, fmt.Errorf("checkout: the image %s: %w", req.Image, err)
+	}
 	tmpfs := placeTmpfs()
 	if err = WriteManifest(dir, Manifest{
 		ID:            id,
 		Location:      location,
 		ContainerName: name,
 		ImageID:       imageID,
+		ImagePath:     imagePath,
 		Runtime:       req.Runtime,
 		User:          m.o.User,
 		Limits:        req.Limits,
 		Tmpfs:         tmpfs,
 		Ecosystems:    slices.Clone(req.Ecosystems),
+		FetchHosts:    hosts,
 	}); err != nil {
 		return agentworkspace.Made{}, err
 	}

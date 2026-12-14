@@ -423,9 +423,36 @@ commit_wt() {
 	return 0
 }
 
-# pin_detached WT REPO: when WT's HEAD is detached, points the lowest
-# refs/workspace-detached/<n> that is free or already names HEAD at it. A pin
-# that names another commit is never overwritten.
+# pin_oid DIR OID REPO: points the lowest refs/workspace-detached/<n> that is free
+# or already names OID at OID. A pin that names another commit is never
+# overwritten. A failure is recorded for REPO.
+pin_oid() {
+	p_n=0
+	while :; do
+		p_rc=0
+		p_cur=$(g -C "$1" rev-parse -q --verify "refs/workspace-detached/$p_n") || p_rc=$?
+		case $p_rc in
+		0)
+			if [ "$p_cur" = "$2" ]; then
+				break
+			fi
+			p_n=$((p_n + 1))
+			;;
+		1) break ;;
+		*)
+			failed_at "$3" "git could not read refs/workspace-detached/$p_n of $1"
+			return 1
+			;;
+		esac
+	done
+	if ! g -C "$1" update-ref "refs/workspace-detached/$p_n" "$2"; then
+		failed_at "$3" "git could not pin the detached HEAD of $1"
+		return 1
+	fi
+	return 0
+}
+
+# pin_detached WT REPO: when WT's HEAD is detached, pins it with pin_oid.
 pin_detached() {
 	p_rc=0
 	is_detached "$1" || p_rc=$?
@@ -441,34 +468,49 @@ pin_detached() {
 		failed_at "$2" "git could not read the HEAD of $1"
 		return 1
 	fi
-	p_n=0
-	while :; do
-		p_rc=0
-		p_cur=$(g -C "$1" rev-parse -q --verify "refs/workspace-detached/$p_n") || p_rc=$?
-		case $p_rc in
-		0)
-			if [ "$p_cur" = "$p_head" ]; then
-				break
-			fi
-			p_n=$((p_n + 1))
-			;;
-		1) break ;;
-		*)
-			failed_at "$2" "git could not read refs/workspace-detached/$p_n of $1"
-			return 1
-			;;
-		esac
-	done
-	if ! g -C "$1" update-ref "refs/workspace-detached/$p_n" "$p_head"; then
-		failed_at "$2" "git could not pin the detached HEAD of $1"
+	pin_oid "$1" "$p_head" "$2"
+}
+
+# lost_worktrees DIR: for each linked worktree of DIR that is missing or marked
+# prunable, prints lost <path>. A detached one's recorded HEAD is pinned with
+# pin_oid first, so step B bundles the commits it had; its uncommitted work is
+# lost. It returns 1 when git cannot list the worktrees or a pin fails.
+lost_worktrees() {
+	k_repo=$1 k_bad=0 k_n=0 k_cur= k_head= k_det=0 k_prune=0
+	if ! k_list=$(g -C "$k_repo" worktree list --porcelain); then
+		failed_at "$k_repo" "git could not list the worktrees"
 		return 1
 	fi
-	return 0
+	k_flush() {
+		if [ -n "$k_cur" ] && [ "$k_n" -gt 0 ] && { [ "$k_prune" -eq 1 ] || [ ! -e "$k_cur" ]; }; then
+			printf 'lost %s\n' "$k_cur"
+			if [ "$k_det" -eq 1 ] && ! pin_oid "$k_repo" "$k_head" "$k_repo"; then
+				k_bad=1
+			fi
+		fi
+		if [ -n "$k_cur" ]; then
+			k_n=$((k_n + 1))
+		fi
+		k_cur= k_head= k_det=0 k_prune=0
+	}
+	while IFS= read -r k_line || [ -n "$k_line" ]; do
+		case $k_line in
+		'') k_flush ;;
+		worktree\ *) k_cur=${k_line#worktree } ;;
+		HEAD\ *) k_head=${k_line#HEAD } ;;
+		detached) k_det=1 ;;
+		prunable*) k_prune=1 ;;
+		esac
+	done <<K_LIST
+$k_list
+K_LIST
+	k_flush
+	return "$k_bad"
 }
 
 # linked_worktrees DIR: prints the linked worktrees of DIR, one path a line.
 # The main worktree is left out, as is a linked one that is missing or marked
-# prunable.
+# prunable (lost_worktrees names those).
 linked_worktrees() {
 	l_list=$(g -C "$1" worktree list --porcelain) || return 1
 	printf '%s\n' "$l_list" | {
@@ -585,6 +627,7 @@ commit_repo() {
 		fi
 		commit_one "$r_dir" "$r_wt" "$r_wt_start" "" 0 || r_bad=1
 	done
+	lost_worktrees "$r_dir" || r_bad=1
 	return "$r_bad"
 }
 
@@ -621,8 +664,9 @@ func CommitArgs(repos []CommitRepo) []string {
 }
 
 // CommitLine is one line of CommitScript's output. State is "committed",
-// "clean" or "failed". Dir is the worktree's path, or the repository's for a
-// failure, and Reason says why a repository failed.
+// "clean", "lost" (a linked worktree that is gone; Dir is its path) or "failed".
+// Dir is the worktree's path, or the repository's for a failure, and Reason says
+// why a repository failed.
 type CommitLine struct {
 	State  string
 	Dir    string
@@ -644,7 +688,7 @@ func ParseCommitOutput(out []byte) ([]CommitLine, error) {
 		}
 		state, rest, _ := strings.Cut(line, " ")
 		switch state {
-		case "committed", "clean":
+		case "committed", "clean", "lost":
 			if rest == "" {
 				return nil, fmt.Errorf("checkout: commit output line %q names no directory", line)
 			}

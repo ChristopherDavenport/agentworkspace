@@ -440,7 +440,11 @@ func (m *DockerMaker) sweepFinish(ctx context.Context, id, dir string, lp *liveP
 		o.returned = &out
 		return o
 	}
-	return sweepOutcome{action: sweepFailed, err: fmt.Errorf("%w; the place stays held by this maker, so Return or Abandon can try it again", ferr), returned: &out}
+	retry := "Return or Abandon can try it again"
+	if mf.Abandoning {
+		retry = "Abandon can try it again"
+	}
+	return sweepOutcome{action: sweepFailed, err: fmt.Errorf("%w; the place stays held by this maker, so %s", ferr, retry), returned: &out}
 }
 
 // unmakeRecorded removes what a place whose Make did not finish left behind: its
@@ -515,6 +519,7 @@ func (m *DockerMaker) abandonPlace(ctx context.Context, id, dir string, lp *live
 	}
 	mf.Abandoning = true
 	out, perr := m.stopAndPack(ctx, id, dir, lp, &mf)
+	out.LostWorktrees = slices.Clone(mf.LostWorktrees)
 	if perr != nil {
 		out.Notes = append(out.Notes, fmt.Sprintf("checkout: abandon %s: the place's work could not be packed, so only what was already saved is kept: %v", id, perr))
 	}

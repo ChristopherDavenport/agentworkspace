@@ -221,16 +221,25 @@ type FetchRequest struct {
 
 // Check reports every way r breaks the fetch request rules, joined. It
 // returns nil for a valid request. The ecosystem must be named. Dir must be
-// local to the location, and "" or "." is the location itself. Each Add
-// entry must be non-empty, must not start with "-", and must hold no
-// control character and no whitespace.
+// local to the location and clean, as filepath.Clean leaves it (no "." or ".."
+// element, no trailing separator), with no control character; "" and "." are
+// the location itself, so "./secret", "x/../secret" and "secret/" are refused
+// though they name a directory. Each Add entry must be non-empty, must not
+// start with "-", and must hold no control character and no whitespace.
 func (r FetchRequest) Check() error {
 	var errs []error
 	if r.Ecosystem == "" {
 		errs = append(errs, errors.New("agentworkspace: a fetch names no ecosystem"))
 	}
-	if r.Dir != "" && r.Dir != "." && !filepath.IsLocal(r.Dir) {
-		errs = append(errs, fmt.Errorf("agentworkspace: fetch directory %q is not local to the location", r.Dir))
+	if r.Dir != "" && r.Dir != "." {
+		switch {
+		case !filepath.IsLocal(r.Dir):
+			errs = append(errs, fmt.Errorf("agentworkspace: fetch directory %q is not local to the location", r.Dir))
+		case filepath.Clean(r.Dir) != r.Dir:
+			errs = append(errs, fmt.Errorf("agentworkspace: fetch directory %q is not clean", r.Dir))
+		case strings.IndexFunc(r.Dir, unicode.IsControl) >= 0:
+			errs = append(errs, fmt.Errorf("agentworkspace: fetch directory %q holds a control character", r.Dir))
+		}
 	}
 	for _, a := range r.Add {
 		switch {

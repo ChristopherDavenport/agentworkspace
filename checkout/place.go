@@ -461,14 +461,15 @@ func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Re
 	errs = append(errs, removeTree(filepath.Join(dir, scratchDir)))
 	// The bundles directory goes only when every bundle in it was removed.
 	os.Remove(filepath.Join(dir, bundlesDir))
-	if kept {
-		if err := UpdateManifest(dir, func(d *Manifest) { d.Abandoned, d.Ended = true, true }); err != nil {
-			errs = append(errs, err)
-		}
-	} else {
-		errs = append(errs, removeTree(dir))
-	}
+	// As Return does, the place ends only when its cleanup had no error.
 	if err := errors.Join(errs...); err != nil {
+		return out, fmt.Errorf("checkout: abandon %s: %w", id, err)
+	}
+	if !kept {
+		if err := removeTree(dir); err != nil {
+			return out, fmt.Errorf("checkout: abandon %s: %w", id, err)
+		}
+	} else if err := UpdateManifest(dir, func(d *Manifest) { d.Abandoned, d.Ended = true, true }); err != nil {
 		return out, fmt.Errorf("checkout: abandon %s: %w", id, err)
 	}
 	m.mu.Lock()

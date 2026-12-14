@@ -785,12 +785,18 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 	errs = append(errs, removeTree(filepath.Join(dir, scratchDir)))
 	// The bundles directory goes only when every bundle in it was landed.
 	os.Remove(filepath.Join(dir, bundlesDir))
-	if !kept {
-		errs = append(errs, removeTree(dir))
-	} else if err := UpdateManifest(dir, func(d *Manifest) { d.Ended = true }); err != nil {
-		errs = append(errs, err)
-	}
+	// The place ends only when its cleanup had no error. With one, the manifest
+	// stays, so the next return or sweep finishes the cleanup from it.
 	if err := errors.Join(errs...); err != nil {
+		return out, fmt.Errorf("checkout: return %s: %w", id, err)
+	}
+	if !kept {
+		if err := removeTree(dir); err != nil {
+			return out, fmt.Errorf("checkout: return %s: %w", id, err)
+		}
+		return out, nil
+	}
+	if err := UpdateManifest(dir, func(d *Manifest) { d.Ended = true }); err != nil {
 		return out, fmt.Errorf("checkout: return %s: %w", id, err)
 	}
 	return out, nil

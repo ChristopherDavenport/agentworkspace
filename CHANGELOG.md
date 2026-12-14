@@ -40,6 +40,13 @@ versions may break the API.
   run no package code: npm and pnpm install with `--ignore-scripts`,
   uv builds no source distribution (`--no-build`, `UV_NO_BUILD`), and no
   recipe has an ingest.
+- Added: `ecosystemtest`, the conformance table every `ecosystem`
+  implementation holds to, in a place with no network: `Run(t, eco,
+  place, fetchRunner, Case)` checks that a warm cache builds, a cold one
+  fails fast, a fetch and its after-fetch step build, and that no run
+  reaches the network or writes a shared cache. `Place` and `Command`
+  are the place's contract, and `FakePlace` and `FakeFetch` are the
+  offline fakes the table ships with. The shipped languages pass it.
 
 ## v0.0.15 - 2026-12-11
 

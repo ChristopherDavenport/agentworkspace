@@ -1,0 +1,236 @@
+// Package ecosystemtest is the conformance table every ecosystem.Ecosystem
+// holds to, like workspacetest for a Workspace. It takes the isolated place and
+// the fetch runner as parameters, so it holds no kind of place either: a
+// container is one Place, a fake is another. The table runs offline with the
+// fakes in this package; real containers run it under the docker build tag in a
+// later stage.
+//
+// The rules it checks, in a place with no network:
+//   - with a warm cache, the build succeeds;
+//   - with a cold cache, the build fails fast: it does not hang and does not
+//     reach the network;
+//   - after a fetch and the after-fetch step, the build succeeds;
+//   - nothing writes a shared cache, and no run reaches the network.
+package ecosystemtest
+
+import (
+	"context"
+	"fmt"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/ChristopherDavenport/agentworkspace/ecosystem"
+	"github.com/ChristopherDavenport/agentworkspace/fetch"
+)
+
+// Place is an isolated place with no network that the table runs commands in.
+// Run runs c in it and reports how the command ended. An error means the command
+// could not run at all, which the table reports as a failure.
+type Place interface {
+	Run(ctx context.Context, c Command) (Outcome, error)
+}
+
+// Command is one run in a place.
+type Command struct {
+	// Argv is the command, run without a shell.
+	Argv []string
+	// Dir is the directory of the project the command runs in, "." for the root.
+	Dir string
+	// Env are the ecosystem's offline variables, as NAME=value. Nothing else of
+	// the host reaches the place.
+	Env []string
+	// Project is the project as the place holds it.
+	Project fs.FS
+	// Caches are the ecosystem's caches, each in the state the run needs.
+	Caches []Mounted
+}
+
+// Mounted is one of an ecosystem's caches as a place holds it.
+type Mounted struct {
+	// Name is the cache's name.
+	Name string
+	// Env is the variable the cache's path is set to, "" when none.
+	Env string
+	// Access is how the place may use it: a Shared cache is mounted read-only.
+	Access ecosystem.Access
+	// Warm reports whether the cache holds what a build needs.
+	Warm bool
+}
+
+// Outcome is how a command in a place ended.
+type Outcome struct {
+	// Exit is the command's exit status.
+	Exit int
+	// Output is the command's output, for a failure's message.
+	Output string
+	// Network reports that the command reached the network.
+	Network bool
+	// Wrote names the shared caches the command wrote. It must be empty.
+	Wrote []string
+}
+
+// Case is what a project and its build are for one table run.
+type Case struct {
+	// Project is a project the ecosystem recognises, with the manifests its
+	// fetch starts from.
+	Project fs.FS
+	// Build is the command that builds the project, run in the place.
+	Build []string
+	// Add are the packages the fetch adds, or none to resolve.
+	Add []string
+	// Head gives the project's content at HEAD for the fetch's diff. Nil means
+	// none is committed.
+	Head fetch.Head
+	// ColdLimit bounds a cold build. It is one minute when zero.
+	ColdLimit time.Duration
+}
+
+// Run runs the conformance table for eco in place, with fetchRunner for its
+// fetch. Each rule is a subtest, named after it.
+func Run(t *testing.T, eco ecosystem.Ecosystem, place Place, fetchRunner fetch.Runner, c Case) {
+	t.Helper()
+	if len(c.Build) == 0 {
+		t.Fatal("ecosystemtest: the case has no build command")
+	}
+	if c.ColdLimit == 0 {
+		c.ColdLimit = time.Minute
+	}
+	offline := envList(eco.Offline())
+	caches := mounts(eco, false)
+
+	t.Run("warm cache builds", func(t *testing.T) {
+		out := runIn(context.Background(), t, place, Command{
+			Argv:    c.Build,
+			Dir:     ".",
+			Env:     offline,
+			Project: c.Project,
+			Caches:  mounts(eco, true),
+		})
+		if out.Exit != 0 {
+			t.Fatalf("the build with a warm cache exited %d:\n%s", out.Exit, out.Output)
+		}
+	})
+
+	t.Run("cold cache fails fast", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), c.ColdLimit)
+		defer cancel()
+		start := time.Now()
+		out := runIn(ctx, t, place, Command{
+			Argv:    c.Build,
+			Dir:     ".",
+			Env:     offline,
+			Project: c.Project,
+			Caches:  caches,
+		})
+		if err := ctx.Err(); err != nil {
+			t.Fatalf("the build with a cold cache did not end within %s: %v", c.ColdLimit, err)
+		}
+		if out.Exit == 0 {
+			t.Fatalf("the build with a cold cache succeeded; a cold place must not build")
+		}
+		if d := time.Since(start); d > c.ColdLimit {
+			t.Fatalf("the build with a cold cache took %s", d)
+		}
+	})
+
+	t.Run("fetch then after-fetch builds", func(t *testing.T) {
+		req, err := eco.Dependencies(".", c.Add)
+		if err != nil {
+			t.Fatalf("Dependencies: %v", err)
+		}
+		work := filepath.Join(t.TempDir(), "work")
+		if err := os.Mkdir(work, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		prep, err := fetch.Prepare(c.Project, req, c.Head, work, fetch.Options{})
+		if err != nil {
+			t.Fatalf("Prepare: %v", err)
+		}
+		dst := t.TempDir()
+		if err := copyFS(c.Project, dst); err != nil {
+			t.Fatal(err)
+		}
+		out, err := fetch.Fetch(context.Background(), prep, fetchRunner, dst)
+		if err != nil {
+			t.Fatalf("Fetch: %v", err)
+		}
+		if out.Run.Failed != "" {
+			t.Fatalf("the fetch's command %q exited %d:\n%s", out.Run.Failed, out.Run.Exit, out.Run.Output)
+		}
+		// The fetch's caches are the ones the place is given warm, as the maker
+		// brings them in.
+		placed := fs.FS(os.DirFS(dst))
+		for _, cmd := range eco.AfterFetch() {
+			r := runIn(context.Background(), t, place, Command{Argv: cmd, Dir: ".", Env: offline, Project: placed, Caches: mounts(eco, true)})
+			if r.Exit != 0 {
+				t.Fatalf("after-fetch %v exited %d:\n%s", cmd, r.Exit, r.Output)
+			}
+		}
+		r := runIn(context.Background(), t, place, Command{Argv: c.Build, Dir: ".", Env: offline, Project: placed, Caches: mounts(eco, true)})
+		if r.Exit != 0 {
+			t.Fatalf("the build after the fetch exited %d:\n%s", r.Exit, r.Output)
+		}
+	})
+}
+
+// runIn runs c in place under ctx, and holds the run to the rules every run
+// keeps: no network, and no write to a shared cache.
+func runIn(ctx context.Context, t *testing.T, place Place, c Command) Outcome {
+	t.Helper()
+	out, err := place.Run(ctx, c)
+	if err != nil {
+		t.Fatalf("the place could not run %v: %v", c.Argv, err)
+	}
+	if out.Network {
+		t.Errorf("%v reached the network from the place", c.Argv)
+	}
+	if len(out.Wrote) > 0 {
+		t.Errorf("%v wrote the shared cache(s) %v", c.Argv, out.Wrote)
+	}
+	return out
+}
+
+// mounts is eco's caches in the state a run needs: warm or cold.
+func mounts(eco ecosystem.Ecosystem, warm bool) []Mounted {
+	var out []Mounted
+	for _, c := range eco.Caches() {
+		out = append(out, Mounted{Name: c.Name, Env: c.Env, Access: c.Access, Warm: warm})
+	}
+	return out
+}
+
+// envList is a variables map as NAME=value, sorted by name.
+func envList(env map[string]string) []string {
+	var out []string
+	for _, k := range slices.Sorted(maps.Keys(env)) {
+		out = append(out, k+"="+env[k])
+	}
+	return out
+}
+
+// copyFS writes the regular files of fsys under dst, a host directory that
+// exists, keeping their relative paths. Links and other files are skipped.
+func copyFS(fsys fs.FS, dst string) error {
+	return fs.WalkDir(fsys, ".", func(name string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, filepath.FromSlash(name))
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		b, err := fs.ReadFile(fsys, name)
+		if err != nil {
+			return fmt.Errorf("copy %s: %w", name, err)
+		}
+		return os.WriteFile(target, b, 0o644)
+	})
+}

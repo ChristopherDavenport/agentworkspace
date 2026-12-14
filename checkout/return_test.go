@@ -925,6 +925,72 @@ func TestReturnReportsAFailedCommit(t *testing.T) {
 	}
 }
 
+// TestCommitRetriesAFailedRepoOnce has the commit script exit 4 on its first run,
+// with a's line failed, as git gives when it cannot start a child under a full
+// pids limit. a alone is run once more. When that run commits it, a is no
+// failure; when that run fails it too, the second failure is a's error, and the
+// first is not reported.
+func TestCommitRetriesAFailedRepoOnce(t *testing.T) {
+	tests := []struct {
+		name    string
+		second  func(a ManifestRepo) (int, string)
+		wantErr string
+	}{
+		{
+			name:   "the second run commits it",
+			second: func(a ManifestRepo) (int, string) { return 0, "committed " + a.Path + "\n" },
+		},
+		{
+			name:    "the second run fails it too",
+			second:  func(a ManifestRepo) (int, string) { return 4, "failed " + a.Path + ": disk full\n" },
+			wantErr: "commit failed: disk full",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f, pd, dir, _, mf := packFixture(t)
+			a, b := mf.Repos[0], mf.Repos[1]
+			id := filepath.Base(dir)
+			runs := 0
+			pd.answer = func(joined string, _ io.Reader) (int, string, bool) {
+				switch {
+				case isKill(joined):
+					return 0, "", true
+				case isCommit(joined):
+					runs++
+					if runs == 1 {
+						return 4, "failed " + a.Path + ": git could not start a thread\nclean " + b.Path + "\n", true
+					}
+					status, out := tt.second(a)
+					return status, out, true
+				case isRefs(a.Path)(joined):
+					return 0, a.StartHead + " refs/heads/main\n", true
+				case isRefs(b.Path)(joined):
+					return 0, b.StartHead + " refs/heads/main\n", true
+				case isBeyond(joined):
+					return 0, "0 refs/heads/main\n", true
+				}
+				return 0, "", false
+			}
+
+			out, err := f.m.Return(context.Background(), id)
+			if err != nil {
+				t.Fatalf("Return: %v", err)
+			}
+			if runs != 2 {
+				t.Fatalf("commit runs = %d, want 2: the first run and one retry of a", runs)
+			}
+			got := out.Repos[0].Err
+			if got != tt.wantErr {
+				t.Errorf("a's err = %q, want %q", got, tt.wantErr)
+			}
+			if strings.Contains(got, "git could not start a thread") {
+				t.Errorf("a's err = %q names the first failure, which the retry replaced", got)
+			}
+		})
+	}
+}
+
 // TestReturnKeepsOverlaysWhenAPackIsRefusedForGood has a's bundle pass MaxBundle,
 // so a is refused for good with no bundle, and its overlay holds the work. The
 // clone and the overlays stay, and the return is not retryable.

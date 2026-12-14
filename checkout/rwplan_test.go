@@ -246,3 +246,264 @@ func TestEffectiveConfigPaths(t *testing.T) {
 		})
 	}
 }
+
+// planCase is one PlanRW case: the tree it builds, the clones it is given and
+// what the plan must hold. refuse is "" when the plan must refuse nothing;
+// otherwise one reason must contain it.
+type planCase struct {
+	name     string
+	build    func(t *testing.T, g *Git, root string)
+	cloned   []string
+	covered  []string
+	gitFiles []string
+	readOnly []string
+	mounts   []string
+	refuse   string
+}
+
+// allowFile is the -c option that lets a submodule be added from a local path.
+var allowFile = []string{"-c", "protocol.file.allow=always"}
+
+func TestPlanRW(t *testing.T) {
+	for _, tc := range []planCase{
+		{
+			name: "a dependency repository deep in node_modules is read-only, and its folders are mount points",
+			build: func(t *testing.T, g *Git, root string) {
+				newRepo(t, g, root)
+				commit(t, g, root, ".gitignore", "node_modules/\n")
+				newRepo(t, g, filepath.Join(root, "node_modules", "a", "b", "dep"))
+			},
+			cloned:   []string{"."},
+			covered:  []string{".git"},
+			readOnly: []string{"node_modules/a/b/dep/.git"},
+			mounts:   []string{"node_modules", "node_modules/a", "node_modules/a/b", "node_modules/a/b/dep"},
+		},
+		{
+			name: "a bare repository in a subfolder is read-only",
+			build: func(t *testing.T, g *Git, root string) {
+				newRepo(t, g, root)
+				mkdir(t, filepath.Join(root, "tools"))
+				gitRun(t, g, root, "init", "--quiet", "--bare", "tools/bare.git")
+			},
+			cloned:   []string{"."},
+			covered:  []string{".git"},
+			readOnly: []string{"tools/bare.git"},
+			mounts:   []string{"tools"},
+		},
+		{
+			name: "a linked worktree's .git file is a generated file's place, inside the clone",
+			build: func(t *testing.T, g *Git, root string) {
+				newRepo(t, g, root)
+				gitRun(t, g, root, "worktree", "add", "--quiet", "-b", "wt", filepath.Join(root, "wt"))
+			},
+			cloned:   []string{"."},
+			covered:  []string{".git"},
+			gitFiles: []string{"wt/.git"},
+			mounts:   []string{"wt"},
+		},
+		{
+			name: "a checked-out submodule is a .git file; one not checked out is an empty folder, read-only",
+			build: func(t *testing.T, g *Git, root string) {
+				sub := upstream(t, g)
+				gone := upstream(t, g)
+				newRepo(t, g, root)
+				gitRun(t, g, root, append(allowFile, "submodule", "add", "--quiet", sub, "sub")...)
+				gitRun(t, g, root, append(allowFile, "submodule", "add", "--quiet", gone, "gone")...)
+				if err := os.RemoveAll(filepath.Join(root, "gone")); err != nil {
+					t.Fatal(err)
+				}
+				mkdir(t, filepath.Join(root, "gone"))
+			},
+			cloned:   []string{".", "sub"},
+			covered:  []string{".git"},
+			gitFiles: []string{"sub/.git"},
+			readOnly: []string{"gone"},
+			mounts:   []string{"sub"},
+		},
+		{
+			name: "a symbolic link named .git is refused",
+			build: func(t *testing.T, g *Git, root string) {
+				newRepo(t, g, root)
+				other := filepath.Join(t.TempDir(), "other")
+				newRepo(t, g, other)
+				mkdir(t, filepath.Join(root, "linked"))
+				symlink(t, filepath.Join(other, ".git"), filepath.Join(root, "linked", ".git"))
+			},
+			cloned:  []string{"."},
+			covered: []string{".git"},
+			refuse:  "symbolic link",
+		},
+		{
+			name: "a core.hooksPath naming an existing folder is read-only",
+			build: func(t *testing.T, g *Git, root string) {
+				newRepo(t, g, root)
+				gitRun(t, g, root, "config", "core.hooksPath", ".husky")
+				writeFile(t, filepath.Join(root, ".husky", "pre-commit"), "exit 0\n")
+			},
+			cloned:   []string{"."},
+			covered:  []string{".git"},
+			readOnly: []string{".husky"},
+			mounts:   nil,
+		},
+		{
+			name: "a core.hooksPath naming a missing folder is refused",
+			build: func(t *testing.T, g *Git, root string) {
+				newRepo(t, g, root)
+				gitRun(t, g, root, "config", "core.hooksPath", ".husky")
+			},
+			cloned:  []string{"."},
+			covered: []string{".git"},
+			refuse:  "does not exist yet",
+		},
+		{
+			name: "a core.hooksPath naming a symbolic link is refused",
+			build: func(t *testing.T, g *Git, root string) {
+				newRepo(t, g, root)
+				mkdir(t, filepath.Join(root, "real"))
+				symlink(t, "real", filepath.Join(root, ".husky"))
+				gitRun(t, g, root, "config", "core.hooksPath", ".husky")
+			},
+			cloned:  []string{"."},
+			covered: []string{".git"},
+			refuse:  "crosses a symbolic link",
+		},
+		{
+			name: "an include.path into the tree is read-only",
+			build: func(t *testing.T, g *Git, root string) {
+				newRepo(t, g, root)
+				gitRun(t, g, root, "config", "include.path", "../extra.cfg")
+				writeFile(t, filepath.Join(root, "extra.cfg"), "[core]\n\tfoo = bar\n")
+			},
+			cloned:   []string{"."},
+			covered:  []string{".git"},
+			readOnly: []string{"extra.cfg"},
+		},
+		{
+			name: "a hooksPath outside the root is ignored",
+			build: func(t *testing.T, g *Git, root string) {
+				newRepo(t, g, root)
+				outside := filepath.Join(t.TempDir(), "hooks")
+				mkdir(t, outside)
+				gitRun(t, g, root, "config", "core.hooksPath", outside)
+			},
+			cloned:  []string{"."},
+			covered: []string{".git"},
+		},
+		{
+			name: "a .git file over 4 KiB is refused",
+			build: func(t *testing.T, g *Git, root string) {
+				newRepo(t, g, root)
+				writeFile(t, filepath.Join(root, "sub", ".git"), strings.Repeat("x", 5000))
+			},
+			cloned:  []string{"."},
+			covered: []string{".git"},
+			refuse:  "over 4096",
+		},
+		{
+			name: "a cloned repository with no .git entry is refused",
+			build: func(t *testing.T, g *Git, root string) {
+				writeFile(t, filepath.Join(root, "x.txt"), "x")
+			},
+			cloned: []string{"."},
+			refuse: "has no .git entry",
+		},
+		{
+			name: "a git directory the configuration names inside a covered one is read-only as well",
+			build: func(t *testing.T, g *Git, root string) {
+				newRepo(t, g, root)
+				gitRun(t, g, root, "config", "core.hooksPath", ".git/hooks")
+			},
+			cloned:   []string{"."},
+			covered:  []string{".git"},
+			readOnly: []string{".git/hooks"},
+			mounts:   []string{".git"},
+		},
+		{
+			name: "an unborn repository deep in a folder no clone holds is read-only",
+			build: func(t *testing.T, g *Git, root string) {
+				newRepo(t, g, root)
+				newUnborn(t, g, filepath.Join(root, "vendor", "x"))
+			},
+			cloned:   []string{"."},
+			covered:  []string{".git"},
+			readOnly: []string{"vendor/x/.git"},
+			mounts:   []string{"vendor", "vendor/x"},
+		},
+		{
+			name: "a default hook that links into the tree is read-only",
+			build: func(t *testing.T, g *Git, root string) {
+				newRepo(t, g, root)
+				writeFile(t, filepath.Join(root, "scripts", "check.sh"), "#!/bin/sh\n")
+				symlink(t, "../../scripts/check.sh", filepath.Join(root, ".git", "hooks", "pre-commit"))
+			},
+			cloned:   []string{"."},
+			covered:  []string{".git"},
+			readOnly: []string{"scripts/check.sh"},
+			mounts:   []string{"scripts"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := rwGit(t)
+			root := resolvedTemp(t)
+			tc.build(t, g, root)
+			plan, err := PlanRW(context.Background(), g, root, tc.cloned)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(plan.Covered, tc.covered) {
+				t.Errorf("Covered = %q, want %q", plan.Covered, tc.covered)
+			}
+			if got := gitFilePaths(plan.GitFiles); !slices.Equal(got, tc.gitFiles) {
+				t.Errorf("GitFiles = %q, want %q", got, tc.gitFiles)
+			}
+			if !slices.Equal(plan.ReadOnly, tc.readOnly) {
+				t.Errorf("ReadOnly = %q, want %q", plan.ReadOnly, tc.readOnly)
+			}
+			if !slices.Equal(plan.MountPoints, tc.mounts) {
+				t.Errorf("MountPoints = %q, want %q", plan.MountPoints, tc.mounts)
+			}
+			switch {
+			case tc.refuse == "" && len(plan.Refuse) > 0:
+				t.Errorf("Refuse = %q, want none", plan.Refuse)
+			case tc.refuse != "" && !slices.ContainsFunc(plan.Refuse, func(r string) bool { return strings.Contains(r, tc.refuse) }):
+				t.Errorf("Refuse = %q, want a reason containing %q", plan.Refuse, tc.refuse)
+			}
+		})
+	}
+}
+
+func TestCheckIdentity(t *testing.T) {
+	g := rwGit(t)
+	ctx := context.Background()
+	root := resolvedTemp(t)
+	newRepo(t, g, root)
+	newRepo(t, g, filepath.Join(root, "sub"))
+	gitRun(t, g, root, "worktree", "add", "--quiet", "-b", "wt", filepath.Join(root, "wt"))
+	plan, err := PlanRW(ctx, g, root, []string{".", "sub", "wt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Refuse) > 0 {
+		t.Fatalf("Refuse = %q, want none", plan.Refuse)
+	}
+	if err := CheckIdentity(root, plan.Identity); err != nil {
+		t.Fatalf("CheckIdentity on the tree the plan saw: %v", err)
+	}
+
+	// mv sub sub2 && git init sub: the box's rename, which the identity catches.
+	if err := os.Rename(filepath.Join(root, "sub"), filepath.Join(root, "sub2")); err != nil {
+		t.Fatal(err)
+	}
+	newRepo(t, g, filepath.Join(root, "sub"))
+	err = CheckIdentity(root, plan.Identity)
+	if err == nil || !strings.Contains(err.Error(), "sub/.git") {
+		t.Fatalf("CheckIdentity after mv sub sub2 && git init sub: %v, want an error naming sub/.git", err)
+	}
+
+	// A linked worktree's .git file that now names another directory.
+	writeFile(t, filepath.Join(root, "wt", ".git"), "gitdir: /elsewhere\n")
+	err = CheckIdentity(root, plan.Identity)
+	if err == nil || !strings.Contains(err.Error(), "wt/.git") {
+		t.Fatalf("CheckIdentity after wt/.git changed: %v, want an error naming wt/.git", err)
+	}
+}

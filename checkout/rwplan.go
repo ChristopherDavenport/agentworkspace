@@ -14,6 +14,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -152,20 +153,26 @@ func dotGitAt(full, p string) (GitEntry, error) {
 	case fi.Mode().IsRegular():
 		g.Kind = DotGitFile
 		g.Size = fi.Size()
-		f, err := os.Open(full)
+		content, err := readCapped(full, maxGitFile)
 		if err != nil {
 			return GitEntry{}, fmt.Errorf("checkout: rw walk: %s: %w", p, err)
 		}
-		b, err := io.ReadAll(io.LimitReader(f, maxGitFile))
-		f.Close()
-		if err != nil {
-			return GitEntry{}, fmt.Errorf("checkout: rw walk: %s: %w", p, err)
-		}
-		g.Content = string(b)
+		g.Content = content
 	default:
 		g.Kind = DotGitOther
 	}
 	return g, nil
+}
+
+// readCapped returns the first limit bytes of the regular file at file.
+func readCapped(file string, limit int64) (string, error) {
+	f, err := os.Open(file)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, limit))
+	return string(b), err
 }
 
 // isGitDir reports whether dir is a git directory by git's rule, for a
@@ -355,4 +362,339 @@ func EffectiveConfigPaths(ctx context.Context, g *Git, repo string) ([]string, e
 	}
 	slices.Sort(rel)
 	return slices.Compact(rel), nil
+}
+
+// GitIdentity is what CheckIdentity re-checks: a git directory's device and
+// inode, or a .git file's content, as the plan found them.
+type GitIdentity struct {
+	Path     string // relative to the root
+	Kind     GitKind
+	Dev, Ino uint64 // a git directory's device and inode
+	Content  string // a .git file's content
+}
+
+// RWPlan is what a place in rw mode covers, what it makes read-only, and what
+// it refuses. Every list is sorted, slash-separated and relative to the root.
+type RWPlan struct {
+	// Covered are the .git directories of the cloned repositories: the place's
+	// own git directory covers each one.
+	Covered []string
+	// GitFiles are the .git files of a cloned repository or inside one, a
+	// linked worktree's or a submodule's: a generated file is mounted over each.
+	GitFiles []GitEntry
+	// ReadOnly are the other git entries (a repository deep in a dependency
+	// folder, an unborn, conflicted or bare one, a .git file no clone holds),
+	// the paths the configuration names, and the empty directories of the
+	// submodules a clone holds but has not checked out. Each is mounted
+	// read-only over itself.
+	ReadOnly []string
+	// MountPoints are the directories from the root down to each path above,
+	// the root excluded, parent first. Each must be a mount point of its own,
+	// so that a rename cannot move a covered or read-only path.
+	MountPoints []string
+	// Identity is what CheckIdentity re-checks before host git runs in a
+	// repository, at the return or after.
+	Identity []GitIdentity
+	// Refuse are the reasons rw cannot be made safe for this tree. A plan with
+	// any reason is not used.
+	Refuse []string
+}
+
+// PlanRW plans rw mode over the tree at root. cloned are the repositories the
+// clone plan would clone, relative to root ("." or "" for the root itself).
+// It finds the git entries with FindGitDirs, the paths the configuration of
+// each clone names with EffectiveConfigPaths, and the gitlinks of each clone
+// that are not checked out. What it cannot make safe goes into Refuse rather
+// than into an error: a symbolic link named .git, a .git file over 4 KiB, a
+// cloned repository with no .git, a configured path that does not exist yet
+// or crosses a symbolic link, a path both covered and read-only, and any walk
+// or git call that fails. Only a cancelled context is an error. Host git runs
+// in the clones only, never in a place.
+func PlanRW(ctx context.Context, g *Git, root string, cloned []string) (RWPlan, error) {
+	var plan RWPlan
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return plan, fmt.Errorf("checkout: rw plan of %s: %w", root, err)
+	}
+	refuse := func(format string, args ...any) {
+		plan.Refuse = append(plan.Refuse, fmt.Sprintf(format, args...))
+	}
+	entries, err := FindGitDirs(abs)
+	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return RWPlan{}, cerr
+		}
+		refuse("%v", err)
+		return plan, nil
+	}
+	var clones []string
+	for _, c := range cloned {
+		clones = append(clones, cleanRel(c))
+	}
+	slices.Sort(clones)
+	clones = slices.Compact(clones)
+
+	covered := map[string]bool{}
+	gitFiles := map[string]GitEntry{}
+	ro := map[string]bool{}
+	byPath := map[string]GitEntry{}
+	for _, e := range entries {
+		byPath[e.Path] = e
+	}
+	for _, e := range entries {
+		switch e.Kind {
+		case DotGitSymlink:
+			refuse("the .git at %s is a symbolic link: rw does not follow one", e.Path)
+		case DotGitOther:
+			refuse("the .git at %s is neither a file nor a directory", e.Path)
+		}
+	}
+	for _, c := range clones {
+		gp := path.Join(c, ".git")
+		e, ok := byPath[gp]
+		if !ok {
+			refuse("cloned repository %s has no .git entry", c)
+			continue
+		}
+		if e.Kind == DotGitDir {
+			covered[gp] = true
+		}
+	}
+	for _, e := range entries {
+		switch e.Kind {
+		case DotGitFile:
+			if e.Size > maxGitFile {
+				refuse("the .git file at %s is %d bytes, over %d: not a git pointer", e.Path, e.Size, maxGitFile)
+				continue
+			}
+			if insideClone(path.Dir(e.Path), clones) {
+				gitFiles[e.Path] = e
+			} else {
+				ro[e.Path] = true
+			}
+		case DotGitDir, BareDir:
+			if !covered[e.Path] {
+				ro[e.Path] = true
+			}
+		}
+	}
+
+	// The paths the configuration names, and the gitlinks not checked out.
+	for _, c := range clones {
+		repo := filepath.Join(abs, filepath.FromSlash(c))
+		named, err := EffectiveConfigPaths(ctx, g, repo)
+		if err != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return RWPlan{}, cerr
+			}
+			refuse("%v", err)
+			continue
+		}
+		for _, p := range named {
+			full := path.Join(c, p)
+			if full == ".." || strings.HasPrefix(full, "../") {
+				continue // outside the root: not in the tree
+			}
+			if full == "." || slices.Contains(clones, full) {
+				refuse("the git configuration of %s names the top of a repository, which rw cannot make read-only alone", c)
+				continue
+			}
+			if err := checkTreePath(abs, full); err != nil {
+				refuse("the git configuration of %s names %s: %v", c, full, err)
+				continue
+			}
+			ro[full] = true
+		}
+		links, err := gitlinks(ctx, g, repo)
+		if err != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return RWPlan{}, cerr
+			}
+			refuse("the submodules of %s: %v", c, err)
+			continue
+		}
+		for _, l := range links {
+			full := path.Join(c, l)
+			if err := checkTreePath(abs, full); err != nil {
+				refuse("the submodule %s: %v", full, err)
+				continue
+			}
+			if _, err := os.Lstat(filepath.Join(abs, filepath.FromSlash(full), ".git")); err == nil {
+				continue // checked out: its .git is an entry the walk found
+			}
+			if !rwIsDir(filepath.Join(abs, filepath.FromSlash(full))) {
+				refuse("the submodule %s is neither checked out nor an empty folder", full)
+				continue
+			}
+			ro[full] = true
+		}
+	}
+
+	for p := range ro {
+		if covered[p] {
+			refuse("%s is both covered and read-only", p)
+		}
+		if _, ok := gitFiles[p]; ok {
+			refuse("%s is both a generated .git file and read-only", p)
+		}
+	}
+	plan.Covered = sortedKeys(covered)
+	plan.ReadOnly = sortedKeys(ro)
+	for _, e := range gitFiles {
+		plan.GitFiles = append(plan.GitFiles, e)
+	}
+	slices.SortFunc(plan.GitFiles, func(a, b GitEntry) int { return strings.Compare(a.Path, b.Path) })
+
+	mounts := map[string]bool{}
+	for _, p := range slices.Concat(plan.Covered, plan.ReadOnly, gitFilePaths(plan.GitFiles)) {
+		for d := path.Dir(p); d != "." && d != "/"; d = path.Dir(d) {
+			mounts[d] = true
+		}
+	}
+	plan.MountPoints = sortedKeys(mounts)
+
+	for _, e := range entries {
+		switch e.Kind {
+		case DotGitDir, BareDir:
+			fi, err := os.Lstat(filepath.Join(abs, filepath.FromSlash(e.Path)))
+			if err != nil {
+				refuse("%s cannot be checked: %v", e.Path, err)
+				continue
+			}
+			dev, ino, err := identityOf(fi)
+			if err != nil {
+				refuse("%s cannot be checked: %v", e.Path, err)
+				continue
+			}
+			plan.Identity = append(plan.Identity, GitIdentity{Path: e.Path, Kind: e.Kind, Dev: dev, Ino: ino})
+		case DotGitFile:
+			if e.Size <= maxGitFile {
+				plan.Identity = append(plan.Identity, GitIdentity{Path: e.Path, Kind: e.Kind, Content: e.Content})
+			}
+		}
+	}
+	slices.SortFunc(plan.Identity, func(a, b GitIdentity) int { return strings.Compare(a.Path, b.Path) })
+
+	slices.Sort(plan.Refuse)
+	plan.Refuse = slices.Compact(plan.Refuse)
+	return plan, nil
+}
+
+// CheckIdentity re-checks the identities a plan made under root: each git
+// directory must still be the directory of the same device and inode, and
+// each .git file must still hold the content the plan read. A mismatch, or an
+// entry that is gone, is an error that names it; the errors are joined. RW3
+// runs it before host git runs in a repository, at the return or after, so a
+// rename that moves a covered repository is caught.
+func CheckIdentity(root string, ids []GitIdentity) error {
+	var errs []error
+	for _, id := range ids {
+		full := filepath.Join(root, filepath.FromSlash(id.Path))
+		fi, err := os.Lstat(full)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("checkout: %s is gone: %w", id.Path, err))
+			continue
+		}
+		switch id.Kind {
+		case DotGitDir, BareDir:
+			dev, ino, err := identityOf(fi)
+			switch {
+			case err != nil:
+				errs = append(errs, fmt.Errorf("checkout: %s: %w", id.Path, err))
+			case !fi.IsDir():
+				errs = append(errs, fmt.Errorf("checkout: %s is no longer a directory", id.Path))
+			case dev != id.Dev || ino != id.Ino:
+				errs = append(errs, fmt.Errorf("checkout: %s is not the directory the plan found: its device or inode changed", id.Path))
+			}
+		case DotGitFile:
+			content, err := readCapped(full, maxGitFile+1)
+			if err != nil || !fi.Mode().IsRegular() || content != id.Content {
+				errs = append(errs, fmt.Errorf("checkout: %s changed: its content is not the one the plan read", id.Path))
+			}
+		default:
+			errs = append(errs, fmt.Errorf("checkout: %s: a %s has no identity to check", id.Path, id.Kind))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// gitlinks are the paths, relative to the repository at dir, of the gitlinks
+// its index holds (mode 160000): its submodules, checked out or not, from
+// git's -z listing, cut at the first tab of each record.
+func gitlinks(ctx context.Context, g *Git, dir string) ([]string, error) {
+	out, err := g.Run(ctx, dir, "ls-files", "-s", "-z")
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, rec := range strings.Split(string(out), "\x00") {
+		meta, p, ok := strings.Cut(rec, "\t")
+		if !ok {
+			continue
+		}
+		if mode, _, _ := strings.Cut(meta, " "); mode == "160000" {
+			paths = append(paths, p)
+		}
+	}
+	return paths, nil
+}
+
+// checkTreePath is nil when rel, a slash-separated path under root, exists and
+// crosses no symbolic link: each of its components is looked at with Lstat.
+// A missing component is reported as such.
+func checkTreePath(root, rel string) error {
+	cur := root
+	for _, part := range strings.Split(rel, "/") {
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return fmt.Errorf("%s does not exist yet: rw refuses a path the agent could make", rel)
+			}
+			return err
+		}
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("%s crosses a symbolic link: rw does not follow one", rel)
+		}
+	}
+	return nil
+}
+
+// insideClone reports whether dir, slash-separated and relative to the root,
+// is one of the clones or lies inside one. The clone "." holds everything.
+func insideClone(dir string, clones []string) bool {
+	for _, c := range clones {
+		if c == "." || dir == c || strings.HasPrefix(dir, c+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// cleanRel is a path relative to the root, slash-separated and cleaned, with
+// "" as the root "."
+func cleanRel(p string) string {
+	if p == "" {
+		return "."
+	}
+	return path.Clean(filepath.ToSlash(p))
+}
+
+// sortedKeys is the keys of set, sorted.
+func sortedKeys(set map[string]bool) []string {
+	var out []string
+	for k := range set {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// gitFilePaths are the paths of entries, in their order.
+func gitFilePaths(es []GitEntry) []string {
+	var out []string
+	for _, e := range es {
+		out = append(out, e.Path)
+	}
+	return out
 }

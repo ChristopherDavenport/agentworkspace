@@ -397,3 +397,32 @@ lands; resume from a `From` branch fast-forwards and an agent-made
 `workspace/other/x` does not move `other`'s branch; landing refuses a branch
 that moved meanwhile. P4: the agent's `git init` inside a repo does not
 refuse its return; a detached worktree's commits come back.
+
+## rw mode (planned)
+
+rw mode gives the agent the person's own repositories to write, and is
+not built yet: `Make` still refuses `ModeRW`. Its plan is in `rwplan.go`,
+over the person's tree before any place exists, with no docker:
+
+- `FindGitDirs(root)` lists every git directory and `.git` entry under
+  the root at any depth, ignored folders included, by git's own rule; it
+  never follows a symbolic link, does not enter a git directory, and fails
+  past 200000 directory entries of the tree.
+- `EffectiveConfigPaths(ctx, g, repo)` names the tree paths the person's
+  effective git configuration points at (`core.hooksPath`, `include.path`
+  and `includeIf` targets, the default hook links that lead into the tree),
+  read with host git through the safe runner.
+- `PlanRW(ctx, g, root, cloned)` returns an `RWPlan`: `Covered` (the cloned
+  repositories' `.git` directories), `GitFiles` (the `.git` files of a
+  clone or inside one, a generated file goes over each), `ReadOnly` (every
+  other git entry, each configured path, and the empty folders of
+  submodules not checked out), `MountPoints` (each ancestor, parent first,
+  so a rename cannot move a covered path), `Identity` and `Refuse`. A
+  symlinked `.git`, a configured path that is missing or a link, a `.git`
+  file over 4 KiB and any failed walk or git call are refusals, not errors.
+- `CheckIdentity(root, ids)` re-checks each git directory's device and
+  inode and each `.git` file's content before host git runs in a
+  repository again; any change or missing entry is an error that names it.
+
+Host git runs in the person's clones only, in this plan. Making the place
+from the plan, the generated files and the return are later stages.

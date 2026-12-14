@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/ChristopherDavenport/agentworkspace"
+	"github.com/ChristopherDavenport/agentworkspace/container"
 )
 
 // rwDisabledTag is what a disabled git entry is renamed with, followed by the
@@ -47,32 +48,34 @@ func rwNotRecovered(dir string, cause error) error {
 // killed and its work is packed, as clone mode packs it. The commit and the
 // bundles run over the person's paths, which are the place's own git
 // directories. A place whose container runs is killed and packed; a place whose
-// container is gone, or cannot be killed, has nothing run, so that is an error
-// unless its pack is done already. A pack step's error is returned, and the
-// container keeps running for the next call to kill and pack again.
-func (m *DockerMaker) rwCollect(ctx context.Context, dir string, lp *livePlace, mf *Manifest) error {
+// container is gone has nothing run, so that is an error unless its pack is done
+// already. A kill that fails is returned as killErr, not as err: the processes
+// may still run, so a return fails on it (retryably) and an abandon removes the
+// container instead. A pack step's error is err, and the container keeps running
+// for the next call to kill and pack again.
+func (m *DockerMaker) rwCollect(ctx context.Context, dir string, lp *livePlace, mf *Manifest) (error, error) {
 	if err := m.beginReturn(dir, mf); err != nil {
-		return err
+		return nil, err
 	}
 	if !lp.noContainer() {
 		running, err := m.containerRunning(ctx, lp.c.ID())
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if running {
 			if err := m.kill(ctx, lp, mf.SleepPID); err != nil {
 				if ctx.Err() != nil {
-					return err
+					return nil, err
 				}
-				return rwNotRecovered(dir, err)
+				return err, nil
 			}
-			return m.packRepos(ctx, lp, dir, mf)
+			return nil, m.packRepos(ctx, lp, dir, mf)
 		}
 	}
 	if packed(mf) {
-		return nil
+		return nil, nil
 	}
-	return rwNotRecovered(dir, nil)
+	return nil, rwNotRecovered(dir, nil)
 }
 
 // rwCloseContainer ends the container of lp, unless this maker ended it already.
@@ -86,6 +89,77 @@ func rwCloseContainer(ctx context.Context, lp *livePlace) error {
 	}
 	lp.ended = true
 	return nil
+}
+
+// rwEndContainer ends the place's container once its pack is done. A container
+// held is closed by container.Close: docker rm -f -v, then its egress sidecar and
+// network. A place found stopped or gone with its work packed holds none, and its
+// container is removed by name, as Sweep's rerun removes a stopped one: the
+// endpoint is checked first, since a container docker does not hold is gone only
+// on this machine, and container.Remove then removes the container and its egress.
+func (m *DockerMaker) rwEndContainer(ctx context.Context, lp *livePlace, mf Manifest) error {
+	cctx := context.WithoutCancel(ctx)
+	if lp.c != nil || lp.ended || mf.ContainerName == "" {
+		return rwCloseContainer(cctx, lp)
+	}
+	if err := m.checkEndpoint(cctx); err != nil {
+		return err
+	}
+	lockDir, err := resolvedDir(m.o.LockDir)
+	if err != nil {
+		return err
+	}
+	if err := container.Remove(cctx, mf.ContainerName, container.WithDocker(m.o.Docker), container.WithLockDir(lockDir)); err != nil {
+		return fmt.Errorf("remove the stopped container: %w", err)
+	}
+	lp.ended = true
+	return nil
+}
+
+// rwPending names the repositories whose pack failed retryably, for a return
+// that cannot land because its pack is not done.
+func rwPending(mf Manifest) string {
+	var why []string
+	for _, mr := range mf.Repos {
+		if mr.Err != "" && mr.Retryable {
+			why = append(why, mr.Path+": "+mr.Err)
+		}
+	}
+	if len(why) == 0 {
+		return "a repository's pack is not done"
+	}
+	return strings.Join(why, "; ")
+}
+
+// keptGitDirs are the place's git directories a return or abandon keeps: the git
+// directory and the owner's git directory of each repository keep selects, each
+// as a path under dir, once, in manifest order.
+func keptGitDirs(dir string, mf Manifest, keep func(ManifestRepo) bool) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, mr := range mf.Repos {
+		if !keep(mr) {
+			continue
+		}
+		for _, p := range []string{mr.GitDir, mr.GitOwner} {
+			if p == "" || seen[p] {
+				continue
+			}
+			seen[p] = true
+			out = append(out, filepath.Join(dir, filepath.FromSlash(p)))
+		}
+	}
+	return out
+}
+
+// rwGitDirNotes is one note per kept git directory, each naming it, with the
+// warning that git must not be run in it: its config and hooks are the session's.
+func rwGitDirNotes(id string, dirs []string) []string {
+	notes := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		notes = append(notes, fmt.Sprintf("checkout: %s: the place's git directory %s is kept; do not run git with this directory: its config and hooks are written by the session", id, shellQuote(d)))
+	}
+	return notes
 }
 
 // rwPrepare is steps C and D. Before host git runs in any of the person's
@@ -407,16 +481,25 @@ func exitStatus(err error) int {
 // refreshes (E, F), and the end (G). It is held until it ends, as clone mode's
 // return is, and a return tried again runs from its first step.
 func (m *DockerMaker) rwReturnPlace(ctx context.Context, id, dir string, lp *livePlace, mf Manifest) (agentworkspace.Returned, error) {
-	if err := m.rwCollect(ctx, dir, lp, &mf); err != nil {
+	killErr, err := m.rwCollect(ctx, dir, lp, &mf)
+	if killErr != nil {
+		return agentworkspace.Returned{}, fmt.Errorf("checkout: return %s: %w", id, rwNotRecovered(dir, killErr))
+	}
+	if err != nil {
 		return agentworkspace.Returned{}, fmt.Errorf("checkout: return %s: %w", id, err)
 	}
-	if packed(&mf) {
-		if err := rwCloseContainer(context.WithoutCancel(ctx), lp); err != nil {
-			return agentworkspace.Returned{}, fmt.Errorf("checkout: return %s: %w", id, err)
-		}
+	// A pack that a repository's retryable failure left unfinished does no host
+	// work: nothing is disabled, landed or moved, and the container keeps running.
+	if !packed(&mf) {
+		return agentworkspace.Returned{}, fmt.Errorf("checkout: return %s: the pack is not done (%s), so nothing is landed and the place's container keeps running; a return tried again packs again", id, rwPending(mf))
+	}
+	// The pack is done, so the container ends before any host work.
+	if err := m.rwEndContainer(ctx, lp, mf); err != nil {
+		return agentworkspace.Returned{}, fmt.Errorf("checkout: return %s: %w", id, err)
 	}
 	if err := m.rwPrepare(id, dir, &mf); err != nil {
-		return agentworkspace.Returned{Repos: rwRefused(mf, err), Notes: slices.Clone(mf.Disabled)}, fmt.Errorf("checkout: return %s: %w", id, err)
+		notes := append(slices.Clone(mf.Disabled), rwGitDirNotes(id, keptGitDirs(dir, mf, func(ManifestRepo) bool { return true }))...)
+		return agentworkspace.Returned{Repos: rwRefused(mf, err), Notes: notes}, fmt.Errorf("checkout: return %s: %w", id, err)
 	}
 	out, err := m.finishReturn(ctx, id, dir, mf, lp, agentworkspace.Returned{Notes: slices.Clone(mf.Disabled)})
 	if err != nil {
@@ -434,12 +517,14 @@ func (m *DockerMaker) rwReturnPlace(ctx context.Context, id, dir string, lp *liv
 // saved bundle removed; the others keep their bundles and pins. When every
 // repository is clean the state directory goes, git directories included.
 // Otherwise it stays with its manifest, marked ended. Of the git entries, only
-// those of the repositories that are kept stay (rwPruneGitDirs).
+// those of the repositories that are kept stay (rwPruneGitDirs), and each kept
+// git directory is named in a note.
 func (m *DockerMaker) rwEnd(ctx context.Context, id, dir string, lp *livePlace, mf Manifest, out agentworkspace.Returned) (agentworkspace.Returned, error) {
 	cctx := context.WithoutCancel(ctx)
 	if err := rwCloseContainer(cctx, lp); err != nil {
 		return out, fmt.Errorf("checkout: return %s: %w", id, err)
 	}
+	out.Notes = append(out.Notes, rwGitDirNotes(id, keptGitDirs(dir, mf, keepsClone))...)
 	var errs []error
 	kept := false
 	for _, mr := range mf.Repos {
@@ -546,6 +631,53 @@ func rwStashAbandonNote(id, dir string, mr ManifestRepo) string {
 	return fmt.Sprintf("checkout: abandon %s: the place stashed the person's uncommitted changes in %s, and no bundle of them was saved; the stashes are in the kept git directory %s, whose config is agent-written: copy the objects out with care, and do not run git in it", id, q, gd)
 }
 
+// stashKey is the place git directory a repository's refs/stash is in: its own
+// git directory, or for a linked worktree, its owner's (GitOwner). "" when it has
+// none.
+func stashKey(mr ManifestRepo) string {
+	if mr.GitDir != "" {
+		return mr.GitDir
+	}
+	return mr.GitOwner
+}
+
+// stashOwned is whether repository i of an rw place owns the stashes of its place
+// git directory: it packs them and lands them. Linked worktrees share one
+// refs/stash per git directory, so one repository owns it, the main worktree
+// (whose own git directory it is) or else the first that names it, and read-only
+// repositories never do. A repository with no git directory owns its own stashes.
+func stashOwned(repos []ManifestRepo, i int) bool {
+	key := stashKey(repos[i])
+	if key == "" {
+		return true
+	}
+	owner := -1
+	for j, mr := range repos {
+		if mr.ReadOnly || stashKey(mr) != key {
+			continue
+		}
+		if mr.GitDir == key {
+			owner = j
+			break
+		}
+		if owner < 0 {
+			owner = j
+		}
+	}
+	return owner == i
+}
+
+// withoutStashRefs is current without the temporary stash refs (stashRefPrefix).
+func withoutStashRefs(current map[string]string) map[string]string {
+	out := make(map[string]string, len(current))
+	for name, oid := range current {
+		if !strings.HasPrefix(name, stashRefPrefix) {
+			out[name] = oid
+		}
+	}
+	return out
+}
+
 // rwCountStashes counts the stashes of each rw repository that no pack counted
 // (its Stashes unset), as data: the stash reflog's lines in its place git
 // directory. The counts are recorded in the manifest, so a later call does not
@@ -645,6 +777,31 @@ func rwPruneGitDirs(dir string, mf Manifest) error {
 	return errors.Join(errs...)
 }
 
+// rwAbandonRefused ends an abandon whose repositories changed since the place was
+// made. Nothing is unpinned, removed or pruned: the pins, the bundles and the
+// place's git directories all stay, and the place is marked abandoned and ended.
+// The notes say why, and where each is kept. The disabling already ran (it only
+// renames), and its failure is noted too.
+func (m *DockerMaker) rwAbandonRefused(id, dir string, lp *livePlace, mf Manifest, notes []string, idErr, disErr error) (agentworkspace.Returned, error) {
+	refusal := fmt.Errorf("refused: the identity changed since the place was made: %w", idErr)
+	out := agentworkspace.Returned{Repos: rwRefused(mf, refusal), Notes: append(slices.Clone(mf.Disabled), notes...)}
+	out.Notes = append(out.Notes, fmt.Sprintf("checkout: abandon %s: the identity changed since the place was made (%v), so nothing is unpinned or removed: the place's pins stay in each repository, its bundles stay in %s, and its git directories stay in %s", id, idErr, shellQuote(filepath.Join(dir, bundlesDir)), shellQuote(filepath.Join(dir, rwGitDirsDir))))
+	if disErr != nil {
+		out.Notes = append(out.Notes, fmt.Sprintf("checkout: abandon %s: the session's git entries could not all be disabled: %v", id, disErr))
+	}
+	out.Notes = append(out.Notes, rwGitDirNotes(id, keptGitDirs(dir, mf, func(ManifestRepo) bool { return true }))...)
+	if err := UpdateManifest(dir, func(d *Manifest) { d.Abandoned, d.Ended = true, true }); err != nil {
+		return out, fmt.Errorf("checkout: abandon %s: %w", id, err)
+	}
+	m.mu.Lock()
+	delete(m.live, id)
+	m.mu.Unlock()
+	if err := lp.lock.Unlock(); err != nil {
+		return out, fmt.Errorf("checkout: abandon %s: %w", id, err)
+	}
+	return out, nil
+}
+
 // rwAbandonPlace is Abandon's work on the rw place id, which the caller holds as
 // lp with the manifest mf. The abandon is recorded before anything runs, as clone
 // mode records it. Then the pack (step A), the container ended (B), the checks
@@ -664,20 +821,35 @@ func (m *DockerMaker) rwAbandonPlace(ctx context.Context, id, dir string, lp *li
 	}
 	mf.Abandoning = true
 	cctx := context.WithoutCancel(ctx)
-	if err := m.rwCollect(ctx, dir, lp, &mf); err != nil {
+	killErr, err := m.rwCollect(ctx, dir, lp, &mf)
+	if err != nil {
 		return agentworkspace.Returned{}, fmt.Errorf("checkout: abandon %s: %w", id, err)
 	}
-	if err := rwCloseContainer(cctx, lp); err != nil {
+	// The container ends whether or not its processes were stopped: when the kill
+	// failed, the container's removal stops them, and nothing was packed.
+	if err := m.rwEndContainer(cctx, lp, mf); err != nil {
 		return agentworkspace.Returned{}, fmt.Errorf("checkout: abandon %s: %w", id, err)
 	}
-	if err := m.rwPrepare(id, dir, &mf); err != nil {
-		return agentworkspace.Returned{Repos: rwRefused(mf, err), Notes: slices.Clone(mf.Disabled)}, fmt.Errorf("checkout: abandon %s: %w", id, err)
+	var notes []string
+	if killErr != nil {
+		notes = append(notes, fmt.Sprintf("checkout: abandon %s: the place's processes could not be stopped (%v), so its container was removed without a pack; the place's git directories, pins and any saved bundles are kept", id, killErr))
+	}
+	if mf.RW == nil {
+		return agentworkspace.Returned{}, fmt.Errorf("checkout: abandon %s: the rw place holds no plan to check its repositories against", id)
+	}
+	idErr := CheckIdentity(mf.Location, mf.RW.Identity)
+	disErr := m.rwDisable(id, dir, &mf)
+	if idErr != nil {
+		return m.rwAbandonRefused(id, dir, lp, mf, notes, idErr, disErr)
+	}
+	if disErr != nil {
+		return agentworkspace.Returned{Repos: rwRefused(mf, disErr), Notes: append(slices.Clone(mf.Disabled), notes...)}, fmt.Errorf("checkout: abandon %s: %w", id, disErr)
 	}
 
 	if err := rwCountStashes(dir, &mf); err != nil {
 		return agentworkspace.Returned{Notes: slices.Clone(mf.Disabled)}, fmt.Errorf("checkout: abandon %s: %w", id, err)
 	}
-	out := agentworkspace.Returned{Notes: slices.Clone(mf.Disabled)}
+	out := agentworkspace.Returned{Notes: append(slices.Clone(mf.Disabled), notes...)}
 	out.Notes = append(out.Notes, dropNotes(&mf)...)
 	out.Repos = make([]agentworkspace.ReturnedRepo, len(mf.Repos))
 	kept := false
@@ -703,6 +875,7 @@ func (m *DockerMaker) rwAbandonPlace(ctx context.Context, id, dir string, lp *li
 	if len(keptRepos) > 0 {
 		out.Notes = append(out.Notes, fmt.Sprintf("checkout: abandon %s: the git directories of the place are kept in %s, since %s has work in no saved bundle", id, filepath.Join(dir, rwGitDirsDir), strings.Join(keptRepos, ", ")))
 	}
+	out.Notes = append(out.Notes, rwGitDirNotes(id, keptGitDirs(dir, mf, keepsClone))...)
 
 	var errs []error
 	for _, mr := range mf.Repos {

@@ -534,14 +534,23 @@ before anything is written. Then:
 
 - The place's processes are killed and its work packed in the place, as clone
   mode packs it. A container that is stopped or gone has nothing to kill, so
-  it is returned only when its pack is done already. Otherwise Return fails
-  with the not-recovered error and keeps everything: there is no rerun for an
-  rw place.
-- The container is closed once the pack is done.
+  it is returned only when its pack is done already; its container is then
+  removed by name, after the endpoint check, as Sweep removes a stopped one.
+  Otherwise Return fails with the not-recovered error and keeps everything: there
+  is no rerun for an rw place. A kill that fails fails the return again, with
+  the container running and the place held.
+- A pack that fails does no host work: nothing is disabled, landed or moved,
+  and the container keeps running for a return tried again.
+- Once the pack is done, the container is closed (`rm -f -v`, then its egress
+  sidecar and network) before any host work, so the disable scan never runs
+  while the container runs.
 - Each git directory and `.git` file the plan recorded is checked against its
   identity (`CheckIdentity`) before host git runs in any repository. A
   mismatch refuses every repository: nothing lands or is unpinned, and the
   bundles, the place's git directories and the pins stay.
+- Each git directory the return keeps is named in a note, with the warning
+  that git must not be run in it: its config and hooks are written by the
+  session. Paths in the notes are shell-quoted.
 - The disable scan runs whether or not that check passes, since it only
   renames. It walks every directory under the tree (no entry limit; links to
   directories are not followed; a directory that cannot be read is a note),
@@ -590,7 +599,19 @@ names the command that applies the newest, `git -C <repo> stash apply
 workspace/<id>/stash/0`, and where the older ones are. A repository with new
 stashes is not clean: its place git directory and its bundle are kept, even
 when no branch moved. The count of new stashes is recorded per repository
-(`stashes`), and the count the pack gives is only a check on it.
+(`stashes`), and the count the pack gives is only a check on it. A linked
+worktree shares its owner's `refs/stash`, so only the owner, the main worktree
+(or the first repository naming that git directory), packs and lands them; the
+linked worktrees count none. One note names the owner's path.
+
+**Abandon in rw mode** ends the place once its container is ended, and keeps
+the state (a pack that fails retryably still fails the abandon). A kill that
+fails removes the container without a pack (`rm -f -v` stops its processes);
+the note says the kill failed and what is kept. A changed identity
+refuses the landings and the unpinning, keeps every pin, bundle and git
+directory, and marks the place abandoned and ended; the note says the identity
+changed and where each thing is kept. Otherwise an abandon is as clone mode's:
+a clean repository is unpinned and its bundle removed, and the rest are kept.
 
 The start trees are taken at Make into each place git directory, with the
 person's object directories as alternates, so the person's object store gains

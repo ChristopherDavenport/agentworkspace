@@ -390,14 +390,21 @@ func longestDir(dirs []string, ok func(dir string) bool) int {
 func (m *DockerMaker) packRepo(ctx context.Context, ex placeExec, dir string, mf *Manifest, i int) error {
 	// An rw repository's stashes are pointed at temporary refs first, so they are
 	// listed and bundled with the moved refs (StashScript). The stashes the place
-	// held at its start are the person's already, and are left out below.
+	// held at its start are the person's already, and are left out below. A linked
+	// worktree shares its owner's refs/stash, so only the owner packs and lands
+	// them (stashOwned); the others count none.
 	stashes := -1
+	shared := mf.Mode == rwModeName && !stashOwned(mf.Repos, i)
 	if mf.Mode == rwModeName {
-		n, err := m.packStashes(ctx, ex, mf.Repos[i].Path)
-		if err != nil {
-			return failRepo(dir, mf, i, err, true)
+		if shared {
+			stashes = 0
+		} else {
+			n, err := m.packStashes(ctx, ex, mf.Repos[i].Path)
+			if err != nil {
+				return failRepo(dir, mf, i, err, true)
+			}
+			stashes = n
 		}
-		stashes = n
 	}
 	mr := mf.Repos[i]
 	starts := startOIDs(mr.StartRefs, mr.StartHead)
@@ -408,6 +415,9 @@ func (m *DockerMaker) packRepo(ctx context.Context, ex placeExec, dir string, mf
 	}
 	if mf.Mode == rwModeName {
 		current = withoutStartStashes(current, mr.StartStashes)
+		if shared {
+			current = withoutStashRefs(current)
+		}
 	}
 	// Only the refs that moved are carried back, so only their names are checked:
 	// an old branch of the person's with an odd name, unchanged, is not dropped.

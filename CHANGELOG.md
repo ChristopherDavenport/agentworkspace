@@ -67,7 +67,9 @@ versions may break the API.
   the shipped languages (Go, npm, pnpm, cargo, uv), whose fetch recipes
   run no package code: npm and pnpm install with `--ignore-scripts` and
   `npm_config_ignore_scripts`, uv builds no source distribution
-  (`--no-build`, `UV_NO_BUILD`), and no recipe has an ingest. A cache may
+  (`--no-build`, `UV_NO_BUILD`), and no recipe has an ingest. npm's and
+  pnpm's offline variables include `COREPACK_ENABLE_NETWORK=0`, so a
+  corepack shim in the place does not download a package manager. A cache may
   sit under a variable's directory (`Cache.Under`, as cargo's `registry`
   and `git` under `CARGO_HOME`, which keeps its credentials out; an
   offline variable may start with `{home}`, the place's home, which

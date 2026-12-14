@@ -794,8 +794,9 @@ and version, is a separate rule, and this MUST does not decide it.
 The place statement is a JSON object describing the place where a
 workspace's tools act. An offering carries it as the MCP resource
 `workspace:///place` (`PlaceURI` in the Go binding), and a client renders
-it for the model, so the same place reads the same to every model. No
-binding serves the resource yet.
+it for the model, so the same place reads the same to every model. This
+module's own bindings (`remote`, `mcpworkspace`) do not serve it; an MCP
+offering of a workspace's tools serves it beside its tools.
 
 Every member is optional. An absent member says nothing: a reader MUST
 NOT take it as a statement that the place has none of that. A member is

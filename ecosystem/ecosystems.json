@@ -32,7 +32,7 @@
     "caches": [
       { "name": "cache", "dir": ["npm", "config", "get", "cache"], "env": "npm_config_cache", "access": "shared", "overlay": true }
     ],
-    "env": { "npm_config_offline": "true", "npm_config_update_notifier": "false" },
+    "env": { "npm_config_offline": "true", "npm_config_update_notifier": "false", "COREPACK_ENABLE_NETWORK": "0" },
     "version": ["node", "--version"],
     "pins": [
       { "file": ".nvmrc", "match": "^\\s*v?(\\S+)" },
@@ -70,7 +70,7 @@
     "caches": [
       { "name": "store", "dir": ["sh", "-c", "dirname \"$(pnpm store path)\""], "env": "npm_config_store_dir", "access": "shared", "overlay": true }
     ],
-    "env": { "npm_config_offline": "true" },
+    "env": { "npm_config_offline": "true", "COREPACK_ENABLE_NETWORK": "0" },
     "version": ["pnpm", "--version"],
     "pins": [
       { "file": "package.json", "match": "\"packageManager\"\\s*:\\s*\"pnpm@([^\"+]+)" }

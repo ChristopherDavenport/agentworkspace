@@ -1295,3 +1295,59 @@ func TestSweepRefusesNoLabels(t *testing.T) {
 		t.Fatalf("docker was called: %q", f.calls)
 	}
 }
+
+// TestCheckEndpointRefusesItsSocket: a local endpoint whose socket is a bind
+// source, or lies inside one, is refused; a socket elsewhere is not.
+func TestCheckEndpointRefusesItsSocket(t *testing.T) {
+	cfg := typical()
+	src := cfg.Mounts[0].Source
+	tests := []struct {
+		name     string
+		endpoint string
+		refused  bool
+	}{
+		{"socket inside a bind", "unix://" + src + "/docker.sock", true},
+		{"socket is the bind", "unix://" + src, true},
+		{"socket elsewhere", "unix:///var/run/docker.sock", false},
+		{"a named pipe", "npipe:////./pipe/docker_engine", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := checkEndpoint(cfg, tt.endpoint)
+			if (err != nil) != tt.refused {
+				t.Fatalf("checkEndpoint(%q) = %v, want refused %v", tt.endpoint, err, tt.refused)
+			}
+		})
+	}
+}
+
+// TestOwnerOfConcurrently: processes making a lock directory's owner file at
+// once all read one ID, never a half-written file.
+func TestOwnerOfConcurrently(t *testing.T) {
+	for range 20 {
+		dir := filepath.Join(t.TempDir(), "locks")
+		var wg sync.WaitGroup
+		ids := make([]string, 8)
+		errs := make([]error, 8)
+		for i := range ids {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ids[i], errs[i] = ownerOf(dir)
+			}()
+		}
+		wg.Wait()
+		for i := range ids {
+			if errs[i] != nil {
+				t.Fatalf("ownerOf: %v", errs[i])
+			}
+			if ids[i] != ids[0] {
+				t.Fatalf("owners %q and %q for one directory", ids[0], ids[i])
+			}
+		}
+		left, _ := filepath.Glob(filepath.Join(dir, ownerFile+".*"))
+		if len(left) != 0 {
+			t.Fatalf("temporary owner files left: %v", left)
+		}
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"maps"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -114,40 +115,54 @@ func (o options) scope() (dir, owner string, err error) {
 // dir. The owner is a random ID, made the first time and kept in the
 // directory's owner file, so it does not depend on the host's name: a renamed
 // machine keeps its containers. The directory is made when it is missing. A
-// file that is not an owner ID is an error, not overwritten.
+// file that is not an owner ID is an error, not overwritten. The file is
+// written whole under another name and linked into place, so a process that
+// finds it never reads it half written, and of two processes making it at
+// once, one link wins and both use its ID.
 func ownerOf(dir string) (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", fmt.Errorf("container: lock directory: %w", err)
 	}
 	file := filepath.Join(dir, ownerFile)
-	f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	switch {
-	case err == nil:
-		id, err := newOwnerID()
-		if err == nil {
-			_, err = f.WriteString(id + "\n")
+	if _, err := os.Lstat(file); errors.Is(err, fs.ErrNotExist) {
+		if err := makeOwnerFile(dir, file); err != nil {
+			return "", err
 		}
-		if cerr := f.Close(); err == nil {
-			err = cerr
-		}
-		if err != nil {
-			os.Remove(file)
-			return "", fmt.Errorf("container: owner file: %w", err)
-		}
-		return id, nil
-	case errors.Is(err, fs.ErrExist):
-		b, err := os.ReadFile(file)
-		if err != nil {
-			return "", fmt.Errorf("container: owner file: %w", err)
-		}
-		id := strings.TrimSpace(string(b))
-		if !ownerIDPattern.MatchString(id) {
-			return "", fmt.Errorf("container: owner file %s does not hold an owner ID of 16 lowercase hex digits", file)
-		}
-		return id, nil
-	default:
+	}
+	b, err := os.ReadFile(file)
+	if err != nil {
 		return "", fmt.Errorf("container: owner file: %w", err)
 	}
+	id := strings.TrimSpace(string(b))
+	if !ownerIDPattern.MatchString(id) {
+		return "", fmt.Errorf("container: owner file %s does not hold an owner ID of 16 lowercase hex digits", file)
+	}
+	return id, nil
+}
+
+// makeOwnerFile writes a new owner ID to a temporary file in dir and links it
+// to file. A file already there, another process's, is left as it is.
+func makeOwnerFile(dir, file string) error {
+	id, err := newOwnerID()
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ownerFile+".*")
+	if err != nil {
+		return fmt.Errorf("container: owner file: %w", err)
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.WriteString(id + "\n")
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Link(tmp.Name(), file)
+	}
+	if err != nil && !errors.Is(err, fs.ErrExist) {
+		return fmt.Errorf("container: owner file: %w", err)
+	}
+	return nil
 }
 
 // newOwnerID is a random owner ID: 16 lowercase hex digits.
@@ -210,8 +225,29 @@ func dockerEndpoint(ctx context.Context, d Docker) (string, error) {
 // checkEndpoint refuses a configuration with a bind mount when the endpoint is
 // not this machine's socket: a bind's source is checked on this machine, and a
 // remote docker would mount its own paths. Volumes are fine on any endpoint.
+//
+// A local endpoint's socket is refused as a bind source, or inside one, as the
+// usual sockets are: a docker context may name a socket of its own, such as
+// one under ~/.docker, which Validate does not know of.
 func checkEndpoint(cfg Config, endpoint string) error {
-	if strings.HasPrefix(endpoint, "unix://") || strings.HasPrefix(endpoint, "npipe://") {
+	if sock, ok := strings.CutPrefix(endpoint, "unix://"); ok {
+		socks := []string{path.Clean(sock)}
+		if r, err := filepath.EvalSymlinks(sock); err == nil {
+			socks = append(socks, r)
+		}
+		for _, m := range cfg.Mounts {
+			if m.Volume {
+				continue
+			}
+			for _, s := range socks {
+				if within(s, m.Source) {
+					return fmt.Errorf("container: bind source %s holds the docker endpoint's socket %s", m.Source, s)
+				}
+			}
+		}
+		return nil
+	}
+	if strings.HasPrefix(endpoint, "npipe://") {
 		return nil
 	}
 	for _, m := range cfg.Mounts {

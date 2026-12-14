@@ -68,7 +68,7 @@ func (c *capture) text() string {
 }
 
 // dockerFailure is a docker command that exited with a non-zero code: its
-// subcommand, the code, and the first lines of its standard error. The text
+// subcommand, the code, and the last lines of its standard error. The text
 // is what the lifecycle matches, such as "No such container".
 type dockerFailure struct {
 	sub  string

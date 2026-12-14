@@ -215,6 +215,66 @@ func TestCommitPinsADetachedWorktree(t *testing.T) {
 	}
 }
 
+// TestCommitNeverOverwritesAPin: refs/workspace-detached/0 already names another
+// commit, so the detached worktree is pinned at 1 and the pin at 0 is kept.
+func TestCommitNeverOverwritesAPin(t *testing.T) {
+	g := testGit(t)
+	repo := filepath.Join(t.TempDir(), "repo")
+	newRepo(t, g, repo)
+	first := headSHA(t, g, repo)
+	commit(t, g, repo, "more", "y")
+	gitRun(t, g, repo, "update-ref", "refs/workspace-detached/0", first)
+	wt := filepath.Join(t.TempDir(), "wt")
+	gitRun(t, g, repo, "worktree", "add", "--quiet", "--detach", wt, "HEAD")
+	start, err := TreeOf(context.Background(), g, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(wt, "README"), "detached change")
+
+	lines, status := commitRepos(t, CommitRepo{Dir: repo, StartTree: start})
+	if status != 0 {
+		t.Fatalf("exit %d", status)
+	}
+	want := []CommitLine{{State: "clean", Dir: repo}, {State: "committed", Dir: wt}}
+	if !slices.Equal(lines, want) {
+		t.Fatalf("lines = %v, want %v", lines, want)
+	}
+	if got := gitRun(t, g, repo, "rev-parse", "refs/workspace-detached/0"); got != first {
+		t.Fatalf("refs/workspace-detached/0 = %s, want the pin it had, %s", got, first)
+	}
+	if got, tip := gitRun(t, g, repo, "rev-parse", "refs/workspace-detached/1"), headSHA(t, g, wt); got != tip {
+		t.Fatalf("refs/workspace-detached/1 = %s, want the detached commit %s", got, tip)
+	}
+}
+
+// TestCommitReusesAPinThatNamesItsCommit: refs/workspace-detached/0 already names
+// the worktree's HEAD, which the worktree still has, so no new pin is made.
+func TestCommitReusesAPinThatNamesItsCommit(t *testing.T) {
+	g := testGit(t)
+	repo := filepath.Join(t.TempDir(), "repo")
+	newRepo(t, g, repo)
+	wt := filepath.Join(t.TempDir(), "wt")
+	gitRun(t, g, repo, "worktree", "add", "--quiet", "--detach", wt, "HEAD")
+	start, err := TreeOf(context.Background(), g, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, g, repo, "update-ref", "refs/workspace-detached/0", headSHA(t, g, wt))
+
+	lines, status := commitRepos(t, CommitRepo{Dir: repo, StartTree: start})
+	if status != 0 {
+		t.Fatalf("exit %d", status)
+	}
+	want := []CommitLine{{State: "clean", Dir: repo}, {State: "clean", Dir: wt}}
+	if !slices.Equal(lines, want) {
+		t.Fatalf("lines = %v, want %v", lines, want)
+	}
+	if pins := gitRun(t, g, repo, "for-each-ref", "--format=%(refname)", "refs/workspace-detached/"); pins != "refs/workspace-detached/0" {
+		t.Fatalf("pins = %q, want only refs/workspace-detached/0", pins)
+	}
+}
+
 func TestCommitDoesNotRunAHook(t *testing.T) {
 	g := testGit(t)
 	repo := filepath.Join(t.TempDir(), "repo")

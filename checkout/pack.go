@@ -239,8 +239,9 @@ type CommitRepo struct {
 // identity or agentworkspace's. So a commit the agent made and then undone in
 // the files is committed as the undo. An untracked nested repository with no
 // commit yet is left out of every add, since git refuses to add it. A detached
-// HEAD is pinned at the lowest refs/workspace-detached/<n>, counted from 0 per
-// repository, that is free or already names its commit. The script prints a
+// HEAD is pinned at the lowest refs/workspace-detached/<n> from 0 that is free
+// or already names its commit, so a pin that names another commit is never
+// overwritten. The script prints a
 // line per worktree, committed <dir> or clean <dir>. A failed repository prints
 // failed <dir>: <reason> and the script goes on to the next; it exits 4 when
 // any repository failed. Its arguments are CommitArgs. Hooks never run.
@@ -422,8 +423,9 @@ commit_wt() {
 	return 0
 }
 
-# pin_detached WT REPO: when WT's HEAD is detached, points the next
-# refs/workspace-detached/<n> at it.
+# pin_detached WT REPO: when WT's HEAD is detached, points the lowest
+# refs/workspace-detached/<n> that is free or already names HEAD at it. A pin
+# that names another commit is never overwritten.
 pin_detached() {
 	p_rc=0
 	is_detached "$1" || p_rc=$?
@@ -439,11 +441,28 @@ pin_detached() {
 		failed_at "$2" "git could not read the HEAD of $1"
 		return 1
 	fi
-	if ! g -C "$1" update-ref "refs/workspace-detached/$pin_n" "$p_head"; then
+	p_n=0
+	while :; do
+		p_rc=0
+		p_cur=$(g -C "$1" rev-parse -q --verify "refs/workspace-detached/$p_n") || p_rc=$?
+		case $p_rc in
+		0)
+			if [ "$p_cur" = "$p_head" ]; then
+				break
+			fi
+			p_n=$((p_n + 1))
+			;;
+		1) break ;;
+		*)
+			failed_at "$2" "git could not read refs/workspace-detached/$p_n of $1"
+			return 1
+			;;
+		esac
+	done
+	if ! g -C "$1" update-ref "refs/workspace-detached/$p_n" "$p_head"; then
 		failed_at "$2" "git could not pin the detached HEAD of $1"
 		return 1
 	fi
-	pin_n=$((pin_n + 1))
 	return 0
 }
 
@@ -545,7 +564,6 @@ commit_one() {
 commit_repo() {
 	r_dir=$1 r_start=$2 r_head=$3 r_n=$4
 	shift 4
-	pin_n=0
 	r_bad=0
 	if ! r_wts=$(linked_worktrees "$r_dir"); then
 		failed_at "$r_dir" "git could not list the worktrees"

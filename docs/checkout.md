@@ -204,9 +204,15 @@ returned`).
    `agentworkspace`, so an agent's commit undone in the files is committed as
    the undo. A detached worktree's HEAD gets a temporary ref
    (`refs/workspace-detached/<n>`) so step B bundles it.
-   If the kill cannot finish (pids limit full, 100 passes), the container is
-   removed and the pack reruns under `container.Run` with no network over the
-   same volumes; worktrees under `/tmp` are reported lost.
+   If the kill cannot finish (pids limit full, 100 passes), cannot start, or
+   does not exit 0, `Rerun` is recorded in the manifest, the container is closed
+   (removed, with its egress sidecar), and the pack reruns in one-shot containers
+   (`container.Run` and `RunStream`) of the recorded image, with the place's
+   mounts, no network and no sleep process, over the same volumes. A volume
+   docker no longer holds is not mounted (docker would make it empty), and the
+   worktrees under it are reported lost, as are the worktrees under `/tmp`,
+   which a fresh container lacks. The manifest does not list worktrees, so they
+   are read from each clone's `.git/worktrees`, never through git.
 2. **Step B** (per repository with a ref that moved, decided per ref as
    `branchback.go:246-316` does; timed out): `git bundle create - --stdin`
    with the moved refs and a `^<oid>` line for every start ref's target, streamed into a temporary
@@ -256,9 +262,11 @@ never with host git in the clone.
 
 - The manifest is written first, with fsync, under the state directory, and
   updated before each pin, clone and volume. It records the container name
-  before `New` and the id after, the image content id, runtime, user, limits,
-  every mount (object directories included), and per repository its start
-  refs, start tree, stash and pins, and whether `Make` finished.
+  before `New` and the id after, the image content id (before the first
+  overlay volume is made, so a wipe after a crash can run through it), runtime,
+  user, limits, every mount (object directories included), `Rerun` once a return
+  could not stop the place, and per repository its start refs, start tree, stash
+  and pins, and whether `Make` finished.
 - An unfinished `Make` is unmade (pins, clones, volumes, container removed),
   never packed. A container that exists but is stopped is removed and
   treated as gone.
@@ -276,13 +284,17 @@ never with host git in the clone.
     errors joined.
   - `unmade`: the Make did not finish. The container is removed by name, whether
     it runs or is stopped, then the overlays, each clone's pins and clones, and
-    the state directory.
+    the state directory. A state directory with no manifest that holds only its
+    lock (a Make that stopped before its manifest was written) is removed and
+    reported unmade; one holding any other file is `failed`.
   - `kept`: the place is ended or abandoned. Nothing is done, so its bundles and
     clones stay for the person.
   - `returned`: the container runs. The place's return runs as `Return` does:
     take its turn, attach the container, pack, land, end.
-  - `failed`, for a container that is gone or stopped (a stopped one is removed
-    first): the pack is rerun, which is not built yet (`errRerunNotBuilt`).
+  - `returned`, for a container that is gone or stopped (a stopped one is removed
+    first): the pack is rerun in one-shot containers, as Step A describes, and the
+    place ends as a return does. A rerun that fails is `failed` with its error,
+    and a later sweep runs it again.
   `container.Sweep` never handles checkout places.
 - Container running: resume at step A. Container gone: use the saved bundles,
   per repository, and rerun the pack under `container.Run` for the rest.

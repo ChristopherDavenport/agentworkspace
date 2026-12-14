@@ -60,7 +60,7 @@ func dockerConfig(t *testing.T, rt Runtime) Config {
 
 func TestDockerLifecycle(t *testing.T) {
 	have := dockerRuntimes(t)
-	for _, rt := range []Runtime{RuntimeRunc, RuntimeRunsc} {
+	for _, rt := range []Runtime{RuntimeRunc, RuntimeRunsc, RuntimeKata} {
 		t.Run(string(rt), func(t *testing.T) {
 			if !have[string(rt)] {
 				t.Skipf("docker does not list the %s runtime", rt)
@@ -96,6 +96,12 @@ func TestDockerLifecycle(t *testing.T) {
 			}
 			if _, exit := exec("sh", "-c", "echo x > /tmp/x"); exit != 0 {
 				t.Error("a write to the /tmp tmpfs failed")
+			}
+			if rt == RuntimeKata {
+				// The VM is sized by the annotations: one vCPU for one CPU.
+				if out, exit := exec("nproc"); exit != 0 || strings.TrimSpace(string(out)) != "1" {
+					t.Errorf("nproc under kata = %q (exit %d), want 1", out, exit)
+				}
 			}
 			if err := c.Close(ctx); err != nil {
 				t.Fatal(err)

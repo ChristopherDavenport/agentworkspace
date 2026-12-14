@@ -125,25 +125,30 @@ func (c Config) specArgs() []string {
 	for _, e := range c.Env {
 		args = append(args, "-e", e)
 	}
-	memory := strconv.FormatInt(c.Limits.MemoryBytes, 10)
-	args = append(args,
-		"--memory", memory, "--memory-swap", memory,
-		"--cpus", strconv.FormatFloat(c.Limits.CPUs, 'f', -1, 64),
-		"--pids-limit", strconv.FormatInt(c.Limits.PIDs, 10),
-		"--network", string(c.Network.Mode),
-	)
 	if c.Runtime == RuntimeKata {
 		// Kata sizes the virtual machine by these annotations, which it
 		// reads when the machine starts: the vCPUs are the limit's CPUs
 		// rounded up, at least one, and the memory is the limit in MiB, at
-		// least one.
+		// least one. --cpus and --memory are not passed: with them Kata
+		// resizes the machine by hotplug, which fails under nested
+		// virtualization such as WSL2 and drops the vCPUs back to one.
 		vcpus := max(1, int(math.Ceil(c.Limits.CPUs)))
 		mib := max(1, c.Limits.MemoryBytes>>20)
 		args = append(args,
 			"--annotation", "io.katacontainers.config.hypervisor.default_vcpus="+strconv.Itoa(vcpus),
 			"--annotation", "io.katacontainers.config.hypervisor.default_memory="+strconv.FormatInt(mib, 10),
 		)
+	} else {
+		memory := strconv.FormatInt(c.Limits.MemoryBytes, 10)
+		args = append(args,
+			"--memory", memory, "--memory-swap", memory,
+			"--cpus", strconv.FormatFloat(c.Limits.CPUs, 'f', -1, 64),
+		)
 	}
+	args = append(args,
+		"--pids-limit", strconv.FormatInt(c.Limits.PIDs, 10),
+		"--network", string(c.Network.Mode),
+	)
 	for _, m := range c.Mounts {
 		args = append(args, m.flags()...)
 	}

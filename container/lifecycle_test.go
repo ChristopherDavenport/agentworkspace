@@ -518,7 +518,7 @@ func TestListRemoveAndSweep(t *testing.T) {
 		if err := Remove(context.Background(), f, "aw-a"); err != nil {
 			t.Fatal(err)
 		}
-		if got := f.callsWith("rm -f id1"); len(got) != 1 {
+		if got := f.callsWith("rm -f -v id1"); len(got) != 1 {
 			t.Fatalf("rm calls %q", got)
 		}
 		if err := Remove(context.Background(), f, "aw-u"); err == nil {
@@ -555,7 +555,7 @@ func TestListRemoveAndSweep(t *testing.T) {
 		if !slices.Equal(removed, []string{"aw-free"}) {
 			t.Fatalf("removed %q, want only aw-free", removed)
 		}
-		if got := f.callsWith("rm -f"); !slices.Equal(got, []string{"rm -f idf"}) {
+		if got := f.callsWith("rm -f"); !slices.Equal(got, []string{"rm -f -v idf"}) {
 			t.Fatalf("rm calls %q", got)
 		}
 	})

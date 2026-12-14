@@ -390,7 +390,7 @@ func Remove(ctx context.Context, d Docker, name string) error {
 	if !have.labelled {
 		return fmt.Errorf("container: %q is a container this package did not make; not removed", name)
 	}
-	_, err = dockerOutput(ctx, d, []string{"rm", "-f", have.id}, nil)
+	_, err = dockerOutput(ctx, d, []string{"rm", "-f", "-v", have.id}, nil)
 	return err
 }
 
@@ -418,7 +418,7 @@ func Sweep(ctx context.Context, d Docker, lockDir string) ([]string, error) {
 			continue
 		}
 		// By id, the one listed: a container of the name made since is not it.
-		_, err = dockerOutput(ctx, d, []string{"rm", "-f", in.ID}, nil)
+		_, err = dockerOutput(ctx, d, []string{"rm", "-f", "-v", in.ID}, nil)
 		if uerr := unlock(f); err == nil {
 			err = uerr
 		}

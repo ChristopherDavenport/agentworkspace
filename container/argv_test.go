@@ -278,6 +278,14 @@ func TestKataAnnotations(t *testing.T) {
 					t.Errorf("annotation %s = %q, want %q", prefix, got, want)
 				}
 			}
+			// Kata is sized by the annotations alone: --cpus and --memory
+			// would resize its machine by hotplug.
+			kata := tt.runtime == RuntimeKata
+			for _, flag := range []string{"--cpus", "--memory", "--memory-swap"} {
+				if slices.Contains(args, flag) == kata {
+					t.Errorf("%s passed = %v under %s", flag, !kata, tt.runtime)
+				}
+			}
 		})
 	}
 }

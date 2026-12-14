@@ -467,13 +467,15 @@ What the arguments set, for every container:
   volume is `type=volume` with `volume-nocopy`, so the image's files are not
   copied into it.
 - The environment is what the configuration gives, and nothing from the host.
-- Memory with no swap beyond it, CPUs and a pid limit. A runtime that gives
+- Memory with no swap beyond it, CPUs (both under runc and runsc) and a
+  pid limit. A runtime that gives
   the container processes its own kernel (runsc and kata) also gets a
   `nproc` ulimit, since the pid limit counts this machine's processes, not
   the sandbox's.
 - Under `kata`, the VM's `default_vcpus` annotation (the CPUs rounded up, at
-  least one) and `default_memory` (the memory limit in MiB, at least one).
-  `--cpus` and `--memory` are passed as well.
+  least one) and `default_memory` (the memory limit in MiB, at least one),
+  in place of `--cpus` and `--memory`: with those, Kata resizes the VM by
+  hotplug, which fails under nested virtualization such as WSL2.
 - `--log-driver none`: docker keeps no log of the container's output.
 - `--network none`: the container has no route out.
 

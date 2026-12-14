@@ -26,8 +26,9 @@ versions may break the API.
   none`, `--network none`, binds as `--mount type=bind` (a missing source
   fails rather than being created), volumes with `volume-nocopy`, tmpfs
   paths with exec and a mode (1777 by default), memory with no swap beyond
-  it, CPUs, a pid limit, a `nproc` ulimit under runsc and kata, and under
-  kata the `default_vcpus` and `default_memory` annotations. `Place` is the
+  it and CPUs (under kata the `default_vcpus` and `default_memory`
+  annotations in their place), a pid limit, and a `nproc` ulimit under
+  runsc and kata. `Place` is the
   made part of its place statement; `Docker` is the seam that runs the CLI,
   which streams a command's output and returns its exit code. The lifecycle:
   `New` takes a container's lock and makes it, or reuses it (`WithReuse`),
@@ -36,7 +37,7 @@ versions may break the API.
   `ID`, `Name`, `Config` and `ExecArgv`; `Run` and `RunStream` run a command
   once in a fresh container, which a cancelled context removes by name with
   `rm -f -v` on a context of its own (5 seconds); `List`, `Remove` and
-  `Sweep` find, remove and clear this package's containers. `Exec` and `Run`
+  `Sweep` find, remove (`rm -f -v`) and clear this package's containers. `Exec` and `Run`
   keep at most `MaxOutput` (1 MiB) of each stream, ending a cut stream with
   `[output cut at N bytes]`. The containers carry a config label, the hash of
   their configuration, so a changed configuration is detected. Only network

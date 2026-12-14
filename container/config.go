@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -100,8 +101,8 @@ type Config struct {
 	// such as a Kata runtime configured as "kata-qemu". It must name the
 	// same runtime as Runtime. Empty means Runtime.
 	RuntimeName string
-	// User is the uid:gid the container's processes run as. The uid may not
-	// be 0.
+	// User is the uid:gid the container's processes run as. Neither the uid
+	// nor the gid may be 0.
 	User string
 	// Name is the container's name, which docker's exec names it by.
 	Name string
@@ -128,7 +129,7 @@ var (
 	// starting with a dash, and with no white space.
 	token = regexp.MustCompile(`^[^-\s]\S*$`)
 	// userPattern is uid:gid, in decimal; the uid is the first group.
-	userPattern = regexp.MustCompile(`^(\d+):\d+$`)
+	userPattern = regexp.MustCompile(`^(\d+):(\d+)$`)
 	// envName is an environment variable name.
 	envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	// containerName is a name docker accepts for a container: at least two
@@ -144,11 +145,11 @@ var (
 // malformed image, name, user, work directory, network or limit, a runtime
 // that is not one of the three or a runtime name of another one's family, an
 // environment entry that is not NAME=value, a path that is not absolute and
-// clean, a mount without a usable source, a bind source no container may
-// take (the root, the user's home directory, a docker socket), a user that is
-// uid 0, two mounts or tmpfs paths at one target, a label without a key, and
-// a mount role no mount may carry. It returns nil for a valid configuration,
-// and it reports all the problems it finds, joined.
+// clean, a mount without a usable source, a bind source that does not exist
+// or that no container may take (see source), a user whose uid or gid is 0,
+// two mounts or tmpfs paths at one target, a label without a key, and a mount
+// role no mount may carry. It returns nil for a valid configuration, and it
+// reports all the problems it finds, joined.
 func (c Config) Validate() error {
 	var errs []error
 	bad := func(format string, args ...any) {
@@ -162,12 +163,7 @@ func (c Config) Validate() error {
 		bad("image %q is not an image reference", c.Image)
 	}
 
-	switch {
-	case c.Name == "":
-		bad("name is required")
-	case !containerName.MatchString(c.Name):
-		bad("name %q is not a container name: letters, digits, '.', '_' and '-', at least two characters, starting with a letter or a digit", c.Name)
-	}
+	errs = append(errs, nameError(c.Name))
 
 	switch c.Runtime {
 	case RuntimeRunsc, RuntimeKata, RuntimeRunc:
@@ -183,12 +179,7 @@ func (c Config) Validate() error {
 		}
 	}
 
-	switch m := userPattern.FindStringSubmatch(c.User); {
-	case m == nil:
-		bad("user %q is not uid:gid, in decimal", c.User)
-	case strings.Trim(m[1], "0") == "":
-		bad("user %q is uid 0, root, which a container may not run as", c.User)
-	}
+	errs = append(errs, userError(c.User))
 
 	if !containerPath(c.WorkDir) {
 		bad("workdir %q is not an absolute, clean path without ':', ',' or quotes", c.WorkDir)
@@ -227,13 +218,13 @@ func (c Config) Validate() error {
 		switch {
 		case m.Source == "":
 			bad("mount %q has no source", m.Target)
-		case m.Volume && !volumeName.MatchString(m.Source):
-			bad("mount %q: volume source %q is not a volume name", m.Target, m.Source)
-		case !m.Volume && (!path.IsAbs(m.Source) || !dockerSafe(m.Source)):
-			bad("mount %q: source %q is not an absolute host path without ':', ',' or quotes; docker reads a bare name as a volume", m.Target, m.Source)
-		case !m.Volume:
-			if why := refusedBind(m.Source); why != "" {
-				bad("mount %q: source %q is refused: %s", m.Target, m.Source, why)
+		case m.Volume:
+			if !volumeName.MatchString(m.Source) {
+				bad("mount %q: volume source %q is not a volume name", m.Target, m.Source)
+			}
+		default:
+			if _, err := m.source(); err != nil {
+				bad("mount %q: %v", m.Target, err)
 			}
 		}
 		if !containerPath(m.Target) {
@@ -280,26 +271,147 @@ func (c Config) Validate() error {
 	return errors.Join(errs...)
 }
 
-// refusedBind says why a bind mount of the host path src is refused, or is
-// empty when it is allowed. A bind of the root, of the user's home directory,
-// or of a docker socket gives the container the host, or the docker daemon,
-// so none is taken. src is absolute and has no ':', ',' or quotes.
-func refusedBind(src string) string {
-	clean := path.Clean(src)
-	switch {
-	case clean == "/":
-		return "the root directory"
-	case strings.HasSuffix(clean, "docker.sock"):
-		return "a docker socket gives the container the docker daemon"
+// hostEnv is what a bind mount's check reads from the host: the home
+// directory, the docker sockets the usual paths name, and the environment.
+// Tests replace it; nothing else does.
+type hostEnv struct {
+	home    func() (string, error)
+	sockets []string
+	lookup  func(key string) (string, bool)
+}
+
+// host is the real host's view.
+var host = hostEnv{
+	home:    os.UserHomeDir,
+	sockets: []string{"/var/run/docker.sock", "/run/docker.sock"},
+	lookup:  os.LookupEnv,
+}
+
+// systemTrees are the host's trees a container may not mount, nor anything
+// in: the runtime and kernel directories.
+var systemTrees = []string{"/run", "/var/run", "/proc", "/sys", "/dev"}
+
+// source is the resolved host path of the bind mount m: its Source with every
+// symbolic link followed, which is the path docker mounts and the one the
+// refusal is decided on. It refuses a Source that is not absolute or has
+// docker's separators in it, one that does not exist, one whose resolved path
+// has them, and one refusedSource refuses. A Source docker would read as a
+// volume name is refused, not mounted.
+func (m Mount) source() (string, error) {
+	if !path.IsAbs(m.Source) || !dockerSafe(m.Source) {
+		return "", fmt.Errorf("source %q is not an absolute host path without ':', ',' or quotes; docker reads a bare name as a volume", m.Source)
 	}
-	home, err := os.UserHomeDir()
+	resolved, err := filepath.EvalSymlinks(m.Source)
+	if err != nil {
+		return "", fmt.Errorf("source %q does not exist or cannot be followed: %w", m.Source, err)
+	}
+	if !dockerSafe(resolved) {
+		return "", fmt.Errorf("source %q resolves to %q, which has ':', ',' or quotes", m.Source, resolved)
+	}
+	if why := refusedSource(resolved); why != "" {
+		return "", fmt.Errorf("source %q is refused: %s", m.Source, why)
+	}
+	return resolved, nil
+}
+
+// refusedSource says why a bind mount of src is refused, or is "" when it is
+// allowed. src is a resolved, clean absolute path. A bind of the root gives
+// the container the host; of the user's home directory, or of a directory
+// that holds it, the user's files; of a system tree (/run, /var/run, /proc,
+// /sys, /dev, or anything under one), the kernel and the runtime; and of a
+// directory that is or holds a docker socket, the docker daemon. A path under
+// the home directory is allowed. When the home directory cannot be found or
+// resolved, every bind is refused, as none can be checked.
+func refusedSource(src string) string {
+	if src == "/" {
+		return "the root directory"
+	}
+	home, err := host.home()
 	if err != nil {
 		return "the home directory is unknown, so it cannot be checked"
 	}
-	if clean == path.Clean(home) {
-		return "the user's home directory"
+	if home, err = filepath.EvalSymlinks(home); err != nil {
+		return "the home directory cannot be resolved, so it cannot be checked"
+	}
+	if within(home, src) {
+		return "the user's home directory, or a directory holding it"
+	}
+	for _, tree := range systemTrees {
+		if within(src, tree) {
+			return "a system directory: " + tree
+		}
+	}
+	for _, sock := range dockerSockets() {
+		if within(sock, src) {
+			return "a docker socket gives the container the docker daemon"
+		}
 	}
 	return ""
+}
+
+// dockerSockets are the paths a docker socket may be at: the host's usual
+// ones, DOCKER_HOST's path when it is a unix:// address, and
+// $XDG_RUNTIME_DIR/docker.sock when that is set. Each is listed as named, and
+// again resolved when it exists, so a link to a socket is refused as the
+// socket is.
+func dockerSockets() []string {
+	cands := slices.Clone(host.sockets)
+	if v, ok := host.lookup("DOCKER_HOST"); ok && strings.HasPrefix(v, "unix://") && v != "unix://" {
+		cands = append(cands, strings.TrimPrefix(v, "unix://"))
+	}
+	if dir, ok := host.lookup("XDG_RUNTIME_DIR"); ok && dir != "" {
+		cands = append(cands, dir+"/docker.sock")
+	}
+	var out []string
+	for _, c := range cands {
+		c = path.Clean(c)
+		out = append(out, c)
+		if r, err := filepath.EvalSymlinks(c); err == nil {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// within reports whether p is dir or lies under it. Both are cleaned and the
+// test is at a separator, so /srv/project is not within /srv/proj.
+func within(p, dir string) bool {
+	p, dir = path.Clean(p), path.Clean(dir)
+	return p == dir || strings.HasPrefix(p, strings.TrimSuffix(dir, "/")+"/")
+}
+
+// nameError is the error for a name docker does not take as a container's
+// name, or nil. Validate and ExecArgv share it.
+func nameError(name string) error {
+	switch {
+	case name == "":
+		return errors.New("container: name is required")
+	case !containerName.MatchString(name):
+		return fmt.Errorf("container: name %q is not a container name: letters, digits, '.', '_' and '-', at least two characters, starting with a letter or a digit", name)
+	}
+	return nil
+}
+
+// userError is the error for a user that is not uid:gid in decimal, or whose
+// uid or gid is 0, or nil. Validate and ExecArgv share it. The gid is refused
+// as the uid is: a box could leave a setgid file owned by group root in a
+// read-write bind, which a process of the group root would then run.
+func userError(user string) error {
+	m := userPattern.FindStringSubmatch(user)
+	switch {
+	case m == nil:
+		return fmt.Errorf("container: user %q is not uid:gid, in decimal", user)
+	case isZeroID(m[1]):
+		return fmt.Errorf("container: user %q is uid 0, root, which a container may not run as", user)
+	case isZeroID(m[2]):
+		return fmt.Errorf("container: user %q is gid 0, root's group, which a container may not run as: a box could leave a setgid file owned by group root in a read-write bind", user)
+	}
+	return nil
+}
+
+// isZeroID reports whether a decimal id is 0, with or without leading zeros.
+func isZeroID(id string) bool {
+	return strings.Trim(id, "0") == ""
 }
 
 // runtimeFamily is the runtime a docker runtime name belongs to, by its

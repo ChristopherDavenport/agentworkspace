@@ -842,16 +842,44 @@ members, and any made member that arrives over the place's own wire. The
 place resource is written inside the place, so its source labels are the
 place's own word.
 
+A program that combines the maker's statement with the place's own
+statement, the merge it acts on, takes every made member from the
+maker's statement alone. The place's observed and declared items go
+beside them: an ecosystem of the same name as a made one stands next to
+it with its own fields and warm flags, and never fills the made entry.
+Of the place's items, one that is invalid on its own is dropped, and a
+made item of the place's is dropped, so no item of the place makes the
+merged statement invalid or changes what the maker's statement says.
+
 #### Validity and unknown members
 
-A statement is invalid when a value is outside its member's
-enumeration, when a member or item carries a source it may not have
-(`isolation`, `network`, `files`, `secrets` and `limits` are made;
-`toolchains` are observed; `notes` are made or declared; `ecosystems`
-may be any of the three), when a mount path is not absolute and clean,
-or when a name in `secrets` or `env` is not an environment variable name
-(`^[A-Za-z_][A-Za-z0-9_]*$`). A reader MUST NOT rely on an invalid
-statement.
+A statement is invalid when any of these holds:
+
+- a value is outside its member's enumeration: `runtime` is `runsc`,
+  `kata`, `runc` or `none`; `reach`, where present, is `group`,
+  `descendants` or `all`; `mode` is `none`, `allow` or `host`; a mount's
+  or a cache's `access` is `rw`, `ro` or `overlay`; a mount's `role` is
+  `project`, `cache`, `state` or `tmp`;
+- a member or item carries a source it may not have (`isolation`,
+  `network`, `files`, `secrets` and `limits` are made; `toolchains` are
+  observed; `notes` are made or declared; `ecosystems` may be any of the
+  three);
+- a `network` of mode `none` or `host` names hosts, or mode `allow`
+  names none, or a host name is empty;
+- a mount path, or an ecosystem cache's `path`, is not absolute and
+  clean (`path.Clean` returns it unchanged);
+- a name in `secrets`, or in an ecosystem's `env`, is not an environment
+  variable name (`^[A-Za-z_][A-Za-z0-9_]*$`);
+- a `limits` value is negative: `cpus`, `memory_bytes` or `pids`;
+- a cache is `warm` in a made ecosystem (see [Sources](#sources));
+- two `ecosystems` have the same name and source, or two `toolchains`
+  have the same name and source (a made ecosystem and an observed or
+  declared one of the same name are not duplicates, and may stand
+  together);
+- an ecosystem has no `name`, a toolchain has no `name` or no
+  `version`, or a note has no `text`.
+
+A reader MUST NOT rely on an invalid statement.
 
 A reader MUST ignore a member, or a key within a member, that it does
 not know, and MUST NOT refuse the statement for it. A later draft may add

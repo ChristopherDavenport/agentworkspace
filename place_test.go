@@ -126,6 +126,10 @@ func TestPlaceValidate(t *testing.T) {
 		{"limits observed", func(p *Place) { p.Limits.Source = SourceObserved }, "limits: source"},
 		{"an ecosystem with no name", func(p *Place) { p.Ecosystems[0].Name = "" }, "has no name"},
 		{"an ecosystem listed twice", func(p *Place) { p.Ecosystems = append(p.Ecosystems, p.Ecosystems[0]) }, "listed twice"},
+		{"a made ecosystem beside a declared one of its name", func(p *Place) {
+			p.Ecosystems = append(p.Ecosystems, Ecosystem{Name: "go", Source: SourceMade, Caches: []Cache{{Path: "/m", Access: AccessRO}}})
+		}, ""},
+		{"a toolchain listed twice", func(p *Place) { p.Toolchains = append(p.Toolchains, p.Toolchains[0]) }, "listed twice"},
 		{"an ecosystem with an unknown source", func(p *Place) { p.Ecosystems[0].Source = "guess" }, "ecosystems: source"},
 		{"a cache with a relative path", func(p *Place) { p.Ecosystems[0].Caches[0].Path = "pkg/mod" }, "cache path"},
 		{"a cache with an unknown access", func(p *Place) { p.Ecosystems[0].Caches[0].Access = "x" }, "access"},
@@ -218,19 +222,58 @@ func TestMergePlace(t *testing.T) {
 			},
 		},
 		{
-			name: "an ecosystem both name is one entry: made's fields win and other's warm flags mark its caches",
+			name: "an observed warm cache of a made ecosystem's name stands beside it, and the made entry is not filled",
 			made: Place{Ecosystems: []Ecosystem{{
 				Name: "go", Source: SourceMade, Env: []string{"GOFLAGS"}, AfterFetch: "go mod download",
 				Caches: []Cache{{Path: "/m", Access: AccessRO}},
 			}}},
 			other: Place{Ecosystems: []Ecosystem{{
-				Name: "go", Source: SourceDeclared, Detected: "go.mod", Env: []string{"GOMODCACHE"}, AfterFetch: "other",
-				Caches: []Cache{{Path: "/m", Access: AccessRO, Warm: true}, {Path: "/n", Access: AccessRW, Warm: true}},
-			}}},
-			want: Place{Ecosystems: []Ecosystem{{
-				Name: "go", Source: SourceMade, Detected: "go.mod", Env: []string{"GOFLAGS"}, AfterFetch: "go mod download",
+				Name: "go", Source: SourceObserved, Env: []string{"GOMODCACHE"}, AfterFetch: "other",
 				Caches: []Cache{{Path: "/m", Access: AccessRO, Warm: true}},
 			}}},
+			want: Place{Ecosystems: []Ecosystem{
+				{Name: "go", Source: SourceMade, Env: []string{"GOFLAGS"}, AfterFetch: "go mod download", Caches: []Cache{{Path: "/m", Access: AccessRO}}},
+				{Name: "go", Source: SourceObserved, Env: []string{"GOMODCACHE"}, AfterFetch: "other", Caches: []Cache{{Path: "/m", Access: AccessRO, Warm: true}}},
+			}},
+		},
+		{
+			name: "a declared ecosystem of a made one's name stands beside it, and the made entry is not filled",
+			made: Place{Ecosystems: []Ecosystem{{Name: "go", Source: SourceMade, Caches: []Cache{{Path: "/m", Access: AccessRO}}}}},
+			other: Place{Ecosystems: []Ecosystem{{
+				Name: "go", Source: SourceDeclared, Detected: "go.mod", Caches: []Cache{{Path: "/m", Access: AccessRO, Warm: true}},
+			}}},
+			want: Place{Ecosystems: []Ecosystem{
+				{Name: "go", Source: SourceMade, Caches: []Cache{{Path: "/m", Access: AccessRO}}},
+				{Name: "go", Source: SourceDeclared, Detected: "go.mod", Caches: []Cache{{Path: "/m", Access: AccessRO, Warm: true}}},
+			}},
+		},
+		{
+			name: "other's invalid items are dropped, its duplicates once kept, and its made items left out",
+			made: Place{Notes: []Note{{Source: SourceMade, Text: "a"}}},
+			other: Place{
+				Ecosystems: []Ecosystem{
+					{Name: "bad", Source: SourceDeclared, Caches: []Cache{{Path: "rel", Access: AccessRO}}},
+					{Name: "node", Source: SourceObserved, Detected: "package.json"},
+					{Name: "node", Source: SourceObserved, Detected: "package.json"},
+					{Name: "rust", Source: SourceMade},
+				},
+				Toolchains: []Toolchain{
+					{Source: SourceObserved, Name: "go", Version: "1.26.12"},
+					{Source: SourceObserved, Name: "go", Version: "1.26.12"},
+					{Source: SourceObserved, Name: "", Version: "1"},
+				},
+				Notes: []Note{
+					{Source: "trusted", Text: "x"},
+					{Source: SourceDeclared, Text: "ok"},
+					{Source: SourceMade, Text: "wire"},
+					{Source: SourceDeclared, Text: ""},
+				},
+			},
+			want: Place{
+				Ecosystems: []Ecosystem{{Name: "node", Source: SourceObserved, Detected: "package.json"}},
+				Toolchains: []Toolchain{{Source: SourceObserved, Name: "go", Version: "1.26.12"}},
+				Notes:      []Note{{Source: SourceMade, Text: "a"}, {Source: SourceDeclared, Text: "ok"}},
+			},
 		},
 		{
 			name: "an ecosystem only other names is kept, and other's made one is not",
@@ -244,8 +287,15 @@ func TestMergePlace(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := MergePlace(tc.made, tc.other); !reflect.DeepEqual(got, tc.want) {
+			got := MergePlace(tc.made, tc.other)
+			if !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("MergePlace = %+v, want %+v", got, tc.want)
+			}
+			if err := got.Validate(); err != nil {
+				t.Errorf("MergePlace does not validate: %v", err)
+			}
+			if !reflect.DeepEqual(got.Made(), tc.made.Made()) {
+				t.Errorf("Made of the merge = %+v, want made.Made() = %+v", got.Made(), tc.made.Made())
 			}
 		})
 	}

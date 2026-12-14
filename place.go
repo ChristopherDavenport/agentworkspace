@@ -191,12 +191,13 @@ type Note struct {
 // a value that does not look like a name is refused.
 var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-// Validate reports every way p breaks RFC 0001 §13's place statement: a
+// Validate reports every way p breaks RFC 0001 §13's validity rules: a
 // value outside its enumeration, a source its member may not carry, a
-// mount or cache path that is not absolute and clean, a name that is not
-// an environment variable name, a negative limit, a warm cache in a made
-// ecosystem, and a missing name, version or text. It returns nil for a
-// valid statement, and it reports all the problems it finds, joined.
+// network mode whose hosts do not fit it, a mount or cache path that is
+// not absolute and clean, a name that is not an environment variable name,
+// a negative limit, a warm cache in a made ecosystem, two list items with
+// one name and source, and a missing name, version or text. It returns nil
+// for a valid statement, and it reports all the problems it finds, joined.
 func (p Place) Validate() error {
 	var errs []error
 	bad := func(format string, args ...any) {
@@ -276,15 +277,16 @@ func (p Place) Validate() error {
 		}
 	}
 
-	names := map[string]bool{}
+	listed := map[nameSource]bool{}
 	for _, e := range p.Ecosystems {
 		source("ecosystems", e.Source, SourceMade, SourceObserved, SourceDeclared)
+		k := nameSource{e.Name, e.Source}
 		if e.Name == "" {
 			bad("ecosystems: an ecosystem has no name")
-		} else if names[e.Name] {
-			bad("ecosystems: %q is listed twice", e.Name)
+		} else if listed[k] {
+			bad("ecosystems: %q from %q is listed twice", e.Name, e.Source)
 		}
-		names[e.Name] = true
+		listed[k] = true
 		for _, v := range e.Env {
 			if !envName.MatchString(v) {
 				bad("ecosystems: %q sets %q, which is not an environment variable name", e.Name, v)
@@ -303,11 +305,17 @@ func (p Place) Validate() error {
 		}
 	}
 
+	toolchains := map[nameSource]bool{}
 	for _, t := range p.Toolchains {
 		source("toolchains", t.Source, SourceObserved)
 		if t.Name == "" || t.Version == "" {
 			bad("toolchains: %q version %q needs a name and a version", t.Name, t.Version)
 		}
+		k := nameSource{t.Name, t.Source}
+		if toolchains[k] {
+			bad("toolchains: %q from %q is listed twice", t.Name, t.Source)
+		}
+		toolchains[k] = true
 	}
 
 	for _, n := range p.Notes {
@@ -373,90 +381,66 @@ func (p Place) Made() Place {
 	return m
 }
 
-// MergePlace returns the place statement a program acts on. Its made
-// members are made.Made(), since only a made statement from the party
-// that built the place may relax policy. other's observed and declared
-// members are added to them. other's made members are the place's own
-// word, so they only inform the model, and MergePlace leaves them out.
-// An ecosystem both name is one entry: made's fields win, a field made
-// leaves empty is taken from other's, and other's warm flags, which are
-// observed, mark the caches made's entry names by path. Neither argument
-// is changed.
+// MergePlace returns the place statement a program acts on: made.Made(),
+// the maker's word, with other's observed and declared items beside it.
+//
+// Only a made statement from the party that built the place may relax
+// policy, so every made member comes from made alone, and a made item of
+// other is the place's own word and is left out. Of other's singleton
+// members there are none to take: the RFC's member table makes each of
+// them made. Each list item of other is kept only when it is observed or
+// declared, valid on its own, and no item already in the result has its
+// name and source. So a made ecosystem and an observed or declared one of
+// the same name stand side by side, each with its own fields and warm
+// flags; other never fills a made entry, and warm, which is observed,
+// sits on other's entries alone. An item of other can therefore make the
+// result invalid no more than it can make made.Made() invalid, and the
+// result's Made() is made.Made(). Neither argument is changed.
 func MergePlace(made, other Place) Place {
 	m := made.Made()
-	o := other.unmade()
-	return Place{
-		Isolation:  m.Isolation,
-		Network:    m.Network,
-		Files:      m.Files,
-		Secrets:    m.Secrets,
-		Limits:     m.Limits,
-		Ecosystems: mergeEcosystems(m.Ecosystems, o.Ecosystems),
-		Toolchains: slices.Concat(m.Toolchains, o.Toolchains),
-		Notes:      slices.Concat(m.Notes, o.Notes),
+	o := other.kept()
+	for _, e := range o.Ecosystems {
+		if !slices.ContainsFunc(m.Ecosystems, func(x Ecosystem) bool { return x.Name == e.Name && x.Source == e.Source }) {
+			m.Ecosystems = append(m.Ecosystems, e)
+		}
 	}
+	for _, t := range o.Toolchains {
+		if !slices.ContainsFunc(m.Toolchains, func(x Toolchain) bool { return x.Name == t.Name && x.Source == t.Source }) {
+			m.Toolchains = append(m.Toolchains, t)
+		}
+	}
+	m.Notes = append(m.Notes, o.Notes...)
+	return m
 }
 
-// unmade returns p's observed and declared list items, with none of its
-// made members. Its singleton members are made, so none of them is
-// kept.
-func (p Place) unmade() Place {
+// kept returns p's observed and declared list items that are valid on
+// their own, as a statement with no singleton members and no made items.
+// Each item is copied, so the result shares no slice with p.
+func (p Place) kept() Place {
 	var o Place
 	for _, e := range p.Ecosystems {
-		if e.Source != SourceMade {
+		if e.Source != SourceMade && (Place{Ecosystems: []Ecosystem{e}}).Validate() == nil {
 			o.Ecosystems = append(o.Ecosystems, cloneEcosystem(e))
 		}
 	}
 	for _, t := range p.Toolchains {
-		if t.Source != SourceMade {
+		if (Place{Toolchains: []Toolchain{t}}).Validate() == nil {
 			o.Toolchains = append(o.Toolchains, t)
 		}
 	}
 	for _, n := range p.Notes {
-		if n.Source != SourceMade {
+		if n.Source != SourceMade && (Place{Notes: []Note{n}}).Validate() == nil {
 			o.Notes = append(o.Notes, n)
 		}
 	}
 	return o
 }
 
-// mergeEcosystems merges made's ecosystems, all made, with other's, all
-// observed or declared, by name: made's entry wins, with the fields it
-// leaves empty taken from other's entry of the same name. An ecosystem
-// only one names is kept as it is.
-func mergeEcosystems(made, other []Ecosystem) []Ecosystem {
-	out := slices.Clone(made)
-	for _, o := range other {
-		i := slices.IndexFunc(out, func(e Ecosystem) bool { return e.Name == o.Name })
-		if i < 0 {
-			out = append(out, o)
-			continue
-		}
-		out[i] = fillEcosystem(out[i], o)
-	}
-	return out
-}
-
-// fillEcosystem is made's entry with the fields it leaves empty taken
-// from other's entry of the same name. Its caches stay made's, and
-// other's warm flag is taken for each cache of the same path. Offline is
-// always made's, since a bool has no empty value to fill.
-func fillEcosystem(made, other Ecosystem) Ecosystem {
-	if made.Detected == "" {
-		made.Detected = other.Detected
-	}
-	if len(made.Env) == 0 {
-		made.Env = slices.Clone(other.Env)
-	}
-	if made.AfterFetch == "" {
-		made.AfterFetch = other.AfterFetch
-	}
-	for _, oc := range other.Caches {
-		if i := slices.IndexFunc(made.Caches, func(c Cache) bool { return c.Path == oc.Path }); i >= 0 {
-			made.Caches[i].Warm = oc.Warm
-		}
-	}
-	return made
+// nameSource is a list item's name and source: the key a list's items
+// are unique by.
+type nameSource struct {
+	name   string
+	source Source
 }
 
 // cloneEcosystem is e with its own caches and variable names, so the

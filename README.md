@@ -623,6 +623,21 @@ each box it removes, and also for a box with no container and a free lock whose
 sidecar or network is left. A sidecar is found by its label, the box's name as
 its value, never by its name, and `List` reports boxes only.
 
+`FetchRunner` is a `fetch.Runner` over a container: `Config` is its template
+(image, runtime, user, limits, labels, tmpfs, environment and `Proxy`), and each
+job makes a fresh container from it, named `agentworkspace-fetch-` and random
+digits, mounts the job's input read-write at `/fetch/input` and its staging at
+`/fetch/staging`, starts the commands in `/fetch/input` joined with the job's
+directory, and removes the container when the job ends. A job with no hosts
+runs with no network and no proxy; one with hosts runs on an allow network
+through the template's `Proxy`, which is then required. The commands run with
+no shell, as the template's user, in a container whose root is read-only; HOME
+comes from the template's environment and should be a tmpfs path, and the
+image's own environment (`ImageEnv`) is passed in there, not added. The first
+command that exits non-zero ends the job and is named in its result. A
+template that sets mounts, a name, a work directory or a network is refused.
+`TestDockerFetchNoHosts` and `TestDockerFetchHosts` run it on runc.
+
 ## Planned
 
 - `Container`: a remote workspace whose server runs in a container.

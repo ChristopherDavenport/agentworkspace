@@ -101,22 +101,31 @@ func setEnv(env []string, kv string) []string {
 // terminal escapes and control characters removed. Output past 64 MiB is an
 // error too.
 func (g *Git) Run(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	return g.run(ctx, dir, nil, args...)
+	return g.run(ctx, dir, nil, nil, args...)
 }
 
 // RunInput is Run with stdin as the command's standard input, for the
 // commands that read their arguments from it, such as --stdin.
 func (g *Git) RunInput(ctx context.Context, dir string, stdin io.Reader, args ...string) ([]byte, error) {
-	return g.run(ctx, dir, stdin, args...)
+	return g.run(ctx, dir, stdin, nil, args...)
+}
+
+// RunWith is Run with env added to the call's environment, for this call
+// alone. Each entry is "NAME=value", and it overrides any value the Git's
+// environment holds under the same name. It is for a call that needs a
+// variable of its own, such as a temporary index file.
+func (g *Git) RunWith(ctx context.Context, dir string, env []string, args ...string) ([]byte, error) {
+	return g.run(ctx, dir, nil, env, args...)
 }
 
 // run is the one place a host git call is made.
-func (g *Git) run(ctx context.Context, dir string, stdin io.Reader, args ...string) ([]byte, error) {
+func (g *Git) run(ctx context.Context, dir string, stdin io.Reader, env []string, args ...string) ([]byte, error) {
 	verb := subcommand(args)
 	full := append(append([]string{}, hostFlags...), args...)
 	cmd := exec.CommandContext(ctx, g.Path, full...)
 	cmd.Dir = dir
-	cmd.Env = append([]string{}, g.Env...)
+	// Go keeps the last value of a name that appears twice, so env overrides g.Env.
+	cmd.Env = append(append([]string{}, g.Env...), env...)
 	cmd.Stdin = stdin
 	out := &capture{max: maxStdout}
 	stderr := &capture{max: maxStderr, quiet: true}

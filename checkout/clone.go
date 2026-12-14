@@ -326,6 +326,30 @@ func Clone(ctx context.Context, g *Git, id, repo, cloneDir string, slots *Object
 	return rc, nil
 }
 
+// WithHostObjects runs fn with cloneDir's alternates naming the host object
+// directories objects (the Objects a Clone returned), and then puts back the
+// place's paths, also when fn fails. After Clone the alternates name
+// ObjectsMount paths that exist only inside the place, so a host git that reads
+// an object the clone does not hold fails with "unable to normalize alternate
+// object path", and only on the runs where it needs one. Host git in a clone
+// after Clone runs inside fn. The place must not be running while fn runs.
+func WithHostObjects(cloneDir string, objects []string, fn func() error) (err error) {
+	alt := filepath.Join(cloneDir, ".git", "objects", "info", "alternates")
+	placed, err := os.ReadFile(alt)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if rerr := os.WriteFile(alt, placed, 0o600); rerr != nil {
+			err = errors.Join(err, rerr)
+		}
+	}()
+	if err := os.WriteFile(alt, []byte(strings.Join(objects, "\n")+"\n"), 0o600); err != nil {
+		return err
+	}
+	return fn()
+}
+
 // CloneDirName is the base name of the clone directory for the repository at
 // repoPath, unique among the names in taken, which it marks as taken. The name
 // is the repository's base name with each character outside [A-Za-z0-9._-]

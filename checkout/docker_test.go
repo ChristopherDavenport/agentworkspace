@@ -484,10 +484,11 @@ func TestMakeStoresTheStartTreeWithANestedClonesHead(t *testing.T) {
 		t.Fatal(err)
 	}
 	var clone, stored, libStart string
+	var objects []string
 	for _, r := range mf.Repos {
 		switch filepath.Base(r.Path) {
 		case "a":
-			clone, stored = r.Clone, r.StartTree
+			clone, stored, objects = r.Clone, r.StartTree, r.Objects
 		case "lib":
 			libStart = r.StartHead
 		}
@@ -498,15 +499,22 @@ func TestMakeStoresTheStartTreeWithANestedClonesHead(t *testing.T) {
 	if libStart != libHead {
 		t.Errorf("lib starts at %s, want its checkout's head %s", libStart, libHead)
 	}
-	want, err := TreeOfWith(ctx, f.g, clone, map[string]string{"lib": libHead})
-	if err != nil {
+	// Host git in the clone reads the host's objects, not the place's paths.
+	var want, plain string
+	if err := WithHostObjects(clone, objects, func() (err error) {
+		if want, err = TreeOfWith(ctx, f.g, clone, map[string]string{"lib": libHead}); err != nil {
+			return err
+		}
+		plain, err = TreeOf(ctx, f.g, clone)
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if stored != want {
 		t.Errorf("start tree of a = %s, want %s: the nested clone's head at lib", stored, want)
 	}
-	if plain, err := TreeOf(ctx, f.g, clone); err != nil || plain == stored {
-		t.Errorf("plain TreeOf = %s, %v: the test needs it to differ from the stored start tree", plain, err)
+	if plain == stored {
+		t.Errorf("plain TreeOf = %s: the test needs it to differ from the stored start tree", plain)
 	}
 }
 
@@ -791,13 +799,25 @@ func TestMakeMatchesANestedRepoLiterally(t *testing.T) {
 	if _, err := f.m.Make(ctx, makeRequest(f.ws)); err != nil {
 		t.Fatal(err)
 	}
-	clone := cloneOf(t, f.state, "a")
-	want, err := TreeOf(ctx, f.g, clone)
+	mf, err := ReadManifest(onlyPlace(t, f.state))
 	if err != nil {
 		t.Fatal(err)
 	}
-	mf, err := ReadManifest(onlyPlace(t, f.state))
-	if err != nil {
+	var ar ManifestRepo
+	for _, r := range mf.Repos {
+		if filepath.Base(r.Path) == "a" {
+			ar = r
+		}
+	}
+	if ar.Clone == "" {
+		t.Fatalf("manifest repos %+v: want a", mf.Repos)
+	}
+	// Host git in the clone reads the host's objects, not the place's paths.
+	var want string
+	if err := WithHostObjects(ar.Clone, ar.Objects, func() (err error) {
+		want, err = TreeOf(ctx, f.g, ar.Clone)
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
 	for _, r := range mf.Repos {

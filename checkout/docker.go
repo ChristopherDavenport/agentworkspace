@@ -924,8 +924,11 @@ func (m *DockerMaker) refreshStartTrees(ctx context.Context, dir, location strin
 		if len(links) == 0 {
 			continue
 		}
-		tree, err := TreeOfWith(ctx, m.o.Git, works[i].clone, links)
-		if err != nil {
+		var tree string
+		if err := WithHostObjects(works[i].clone, rcs[i].Objects, func() (err error) {
+			tree, err = TreeOfWith(ctx, m.o.Git, works[i].clone, links)
+			return err
+		}); err != nil {
 			return err
 		}
 		rcs[i].StartTree = tree

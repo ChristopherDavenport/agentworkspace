@@ -645,6 +645,55 @@ func TestAnAheadSubmoduleCloneHasTheStartTree(t *testing.T) {
 	}
 }
 
+// TestWithHostObjectsReadsTheHostAndPutsThePlaceBack checks WithHostObjects, the
+// one host git runs in a clone after Clone under: the clone's own git cannot
+// read its start tree through the place's alternates, inside WithHostObjects
+// TreeOf reads it, and the place's paths are back when fn returns or fails.
+func TestWithHostObjectsReadsTheHostAndPutsThePlaceBack(t *testing.T) {
+	g := isolatedGit(t)
+	ctx := context.Background()
+	root := t.TempDir()
+	repo := filepath.Join(root, "app")
+	newRepo(t, g, repo)
+	commit(t, g, repo, "a.txt", "one")
+	cloneDir := filepath.Join(root, "clone")
+	rc, err := Clone(ctx, g, "p-h", repo, cloneDir, slotsAt(2), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	alt := filepath.Join(cloneDir, ".git", "objects", "info", "alternates")
+	placed := ObjectsMount + "/2\n"
+	if got, err := os.ReadFile(alt); err != nil || string(got) != placed {
+		t.Fatalf("alternates = %q, %v; want %q", got, err, placed)
+	}
+	if _, err := gitText(ctx, g, cloneDir, "cat-file", "-e", rc.StartTree); err == nil {
+		t.Fatal("the clone reads its start tree through the place's alternates: the test shows nothing")
+	}
+	err = WithHostObjects(cloneDir, rc.Objects, func() error {
+		got, err := TreeOf(ctx, g, cloneDir)
+		if err != nil {
+			return err
+		}
+		if got != rc.StartTree {
+			t.Errorf("TreeOf inside WithHostObjects = %s, want the start tree %s", got, rc.StartTree)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(alt); err != nil || string(got) != placed {
+		t.Errorf("alternates after WithHostObjects = %q, %v; want the place's %q", got, err, placed)
+	}
+	boom := errors.New("boom")
+	if err := WithHostObjects(cloneDir, rc.Objects, func() error { return boom }); !errors.Is(err, boom) {
+		t.Errorf("WithHostObjects of a failing fn = %v, want %v", err, boom)
+	}
+	if got, err := os.ReadFile(alt); err != nil || string(got) != placed {
+		t.Errorf("alternates after a failing fn = %q, %v; want the place's %q", got, err, placed)
+	}
+}
+
 // TestTreeOfWithSeesANestedClonesHead checks the start tree of a superproject
 // whose submodule's checkout is one commit ahead of the commit the superproject
 // records. A place mounts the submodule's own clone at its path, so the

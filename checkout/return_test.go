@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ChristopherDavenport/agentworkspace"
 )
 
 // packDocker is a container.Docker that answers the commands its answer
@@ -44,7 +46,13 @@ func (p *packDocker) Run(ctx context.Context, args []string, stdin io.Reader, st
 // place's directory, its live place and its manifest.
 func packFixture(t *testing.T) (*dockerFixture, *packDocker, string, *livePlace, Manifest) {
 	t.Helper()
-	f := newDockerFixture(t)
+	return packFixtureOver(t, "a", "b")
+}
+
+// packFixtureOver is packFixture over the two repositories named.
+func packFixtureOver(t *testing.T, names ...string) (*dockerFixture, *packDocker, string, *livePlace, Manifest) {
+	t.Helper()
+	f := newDockerFixtureOver(t, names...)
 	pd := &packDocker{fakeDocker: f.docker}
 	f.m.o.Docker = pd
 	made, err := f.m.Make(context.Background(), makeRequest(f.ws))
@@ -434,6 +442,77 @@ func TestAnEarlierLandingIsReportedAgain(t *testing.T) {
 	}
 	if !slices.Equal(second.Review, first.Review) {
 		t.Errorf("second return review = %+v, want the first return's %+v", second.Review, first.Review)
+	}
+}
+
+// TestALandedReviewIsRelativeToTheLocation makes a nested repository sub, under
+// the location, land a commit of a hook manager's config. Its review item names
+// sub/lefthook.yml, in the return and in the manifest, not lefthook.yml, which
+// is relative to the repository.
+func TestALandedReviewIsRelativeToTheLocation(t *testing.T) {
+	f, pd, dir, _, mf := packFixtureOver(t, "b", "sub")
+	var sub, b ManifestRepo
+	for _, r := range mf.Repos {
+		if filepath.Base(r.Path) == "sub" {
+			sub = r
+		} else {
+			b = r
+		}
+	}
+	id := filepath.Base(dir)
+	g := f.g
+	hostAlternates(t, sub)
+	gitRun(t, g, sub.Clone, "config", "commit.gpgsign", "false")
+	commit(t, g, sub.Clone, "agent.txt", "the agent's work\n")
+	commit(t, g, sub.Clone, "lefthook.yml", "pre-commit:\n  commands: {}\n")
+	newSub := gitRun(t, g, sub.Clone, "rev-parse", "HEAD")
+	bundleBytes, err := os.ReadFile(bundleOf(t, g, sub, "refs/heads/main"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pd.answer = func(joined string, _ io.Reader) (int, string, bool) {
+		switch {
+		case isKill(joined):
+			return 0, "", true
+		case isCommit(joined):
+			return 0, "clean " + sub.Path + "\nclean " + b.Path + "\n", true
+		case isRefs(sub.Path)(joined):
+			return 0, newSub + " refs/heads/main\n", true
+		case isRefs(b.Path)(joined):
+			return 1, "", true
+		case isBeyond(joined):
+			if strings.Contains(joined, sub.Path) {
+				return 0, "2 refs/heads/main\n", true
+			}
+			return 0, "0 refs/heads/main\n", true
+		case isBundle(sub.Path)(joined):
+			return 0, string(bundleBytes), true
+		}
+		return 0, "", false
+	}
+
+	// b's list fails, so the return is retryable and keeps the manifest, which
+	// holds sub's landed review.
+	const want = "sub/lefthook.yml"
+	got, err := f.m.Return(context.Background(), id)
+	if err == nil {
+		t.Fatal("return: want the retryable error for b")
+	}
+	if !slices.ContainsFunc(got.Review, func(r agentworkspace.ReviewItem) bool { return r.Path == want && r.Reason != "" }) {
+		t.Errorf("return review = %+v, want an item for %s", got.Review, want)
+	}
+	stored, err := ReadManifest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range stored.Repos {
+		if r.Path != sub.Path {
+			continue
+		}
+		if !slices.ContainsFunc(r.LandedReview, func(item agentworkspace.ReviewItem) bool { return item.Path == want }) {
+			t.Errorf("the manifest's landed review = %+v, want an item for %s", r.LandedReview, want)
+		}
 	}
 }
 

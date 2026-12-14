@@ -28,12 +28,20 @@ type dockerFixture struct {
 
 func newDockerFixture(t *testing.T) *dockerFixture {
 	t.Helper()
+	return newDockerFixtureOver(t, "a", "b")
+}
+
+// newDockerFixtureOver is newDockerFixture over a folder of the repositories
+// named, each directly under the location.
+func newDockerFixtureOver(t *testing.T, names ...string) *dockerFixture {
+	t.Helper()
 	g := testGit(t)
 	root := t.TempDir()
 	ws := filepath.Join(root, "ws")
 	mkdir(t, ws)
-	newRepo(t, g, filepath.Join(ws, "a"))
-	newRepo(t, g, filepath.Join(ws, "b"))
+	for _, n := range names {
+		newRepo(t, g, filepath.Join(ws, n))
+	}
 	f := &dockerFixture{g: g, ws: ws, state: filepath.Join(root, "state"), docker: newFakeDocker()}
 	m, err := NewDocker(DockerOptions{
 		StateDir: f.state,

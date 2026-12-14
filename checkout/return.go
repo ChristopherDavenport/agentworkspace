@@ -12,6 +12,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -738,6 +739,7 @@ func (m *DockerMaker) land(ctx context.Context, dir, id string, mf *Manifest, i 
 	if err != nil {
 		return Landed{}, err
 	}
+	landed.Review = locationReview(mf.Location, mr.Path, landed.Review)
 	if err := recordRepo(dir, mf, i, func(r *ManifestRepo) {
 		r.Landed = landed.Repo.Err == ""
 		r.Err, r.Retryable = landed.Repo.Err, landed.Repo.Retryable
@@ -747,6 +749,23 @@ func (m *DockerMaker) land(ctx context.Context, dir, id string, mf *Manifest, i 
 		return landed, err
 	}
 	return landed, nil
+}
+
+// locationReview makes the review items of the repository at repo relative to
+// the location, as ReviewItem.Path says. Land names them relative to the
+// repository, so a repository at sub under the location names its item x as
+// sub/x; the repository at the location itself keeps them as they are.
+func locationReview(location, repo string, items []agentworkspace.ReviewItem) []agentworkspace.ReviewItem {
+	rel := relTo(location, repo)
+	if rel == "." || len(items) == 0 {
+		return items
+	}
+	out := make([]agentworkspace.ReviewItem, len(items))
+	for k, item := range items {
+		item.Path = path.Join(rel, item.Path)
+		out[k] = item
+	}
+	return out
 }
 
 // isClean is whether a repository is done: it landed without an error, its

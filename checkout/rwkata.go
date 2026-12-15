@@ -22,12 +22,21 @@ import (
 	"github.com/ChristopherDavenport/agentworkspace/container"
 )
 
-// isKataRuntime says whether a runtime is Kata Containers: kata, a name that
-// begins with kata (kata-qemu), or io.containerd.kata.* (the containerd name).
-// It is container's runtimeFamily's rule.
+// isKataRuntime says whether a runtime is Kata Containers: its docker name's
+// RuntimeFamily is kata (kata, kata-qemu, io.containerd.kata.v2, and so on).
 func isKataRuntime(rt agentworkspace.Runtime) bool {
-	s := string(rt)
-	return strings.HasPrefix(s, string(container.RuntimeKata)) || strings.HasPrefix(s, "io.containerd.kata")
+	return agentworkspace.RuntimeFamily(string(rt)) == agentworkspace.RuntimeKata
+}
+
+// containerRuntime is the runtime a place's runtime name runs with: the family
+// container takes, and the docker name the container is run under, which is ""
+// when the name is the family itself.
+func containerRuntime(rt agentworkspace.Runtime) (container.Runtime, string) {
+	family := container.Runtime(agentworkspace.RuntimeFamily(string(rt)))
+	if string(rt) == string(family) {
+		return family, ""
+	}
+	return family, string(rt)
 }
 
 // kataFileOverFile is the first mount, in mounts order, that would empty a host

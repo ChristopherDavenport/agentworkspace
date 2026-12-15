@@ -6,9 +6,35 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"unicode"
 )
+
+// runtimeNamePattern is the form of a docker runtime name: letters, digits, dots,
+// underscores and hyphens.
+var runtimeNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+// RuntimeFamily is the runtime a docker runtime name belongs to, by its prefix:
+// runc for "runc" and "io.containerd.runc.*", runsc for "runsc*" and
+// "io.containerd.runsc*", kata for "kata*" and "io.containerd.kata*". It is ""
+// for a name of none of the three, and for a name with a character outside
+// [A-Za-z0-9._-]. A place's runtime is named as docker names it, and the family
+// is what the place statement and the isolation rules say.
+func RuntimeFamily(name string) Runtime {
+	if !runtimeNamePattern.MatchString(name) {
+		return ""
+	}
+	switch {
+	case name == "runc" || strings.HasPrefix(name, "io.containerd.runc."):
+		return RuntimeRunc
+	case strings.HasPrefix(name, "runsc") || strings.HasPrefix(name, "io.containerd.runsc"):
+		return RuntimeRunsc
+	case strings.HasPrefix(name, "kata") || strings.HasPrefix(name, "io.containerd.kata"):
+		return RuntimeKata
+	}
+	return ""
+}
 
 // MakeMode is how a location on the computer is given to the agent: as
 // clones of its repositories, or, reserved for later, as the repositories
@@ -98,7 +124,8 @@ type ResumeFrom struct {
 // nil for a valid request. The location must be an absolute, clean path.
 // The mode must be a known one, clone or rw; whether a Maker supports the
 // mode is the Maker's to say, with ErrModeUnsupported. The runtime must
-// be empty, runc, runsc or kata. The limits must not be negative, and CPUs
+// be empty or a docker runtime name whose RuntimeFamily is runc, runsc or
+// kata. The limits must not be negative, and CPUs
 // must be a finite number. The workdir must be a local, clean path, and so
 // must a resume path, which may also be "."; a resume branch must be named.
 // An ecosystem name must be non-empty and listed once.
@@ -110,10 +137,8 @@ func (r MakeRequest) Check() error {
 	if !r.Mode.Valid() {
 		errs = append(errs, fmt.Errorf("agentworkspace: mode %q is not clone or rw", string(r.Mode)))
 	}
-	switch r.Runtime {
-	case "", RuntimeRunc, RuntimeRunsc, RuntimeKata:
-	default:
-		errs = append(errs, fmt.Errorf("agentworkspace: runtime %q is not runc, runsc or kata", string(r.Runtime)))
+	if r.Runtime != "" && RuntimeFamily(string(r.Runtime)) == "" {
+		errs = append(errs, fmt.Errorf("agentworkspace: runtime %q is not a runc, runsc or kata runtime name", string(r.Runtime)))
 	}
 	switch {
 	case math.IsNaN(r.Limits.CPUs) || math.IsInf(r.Limits.CPUs, 0):

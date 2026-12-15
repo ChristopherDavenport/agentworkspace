@@ -64,6 +64,47 @@ func TestKataFileOverFile(t *testing.T) {
 	}
 }
 
+// TestIsKataRuntimeByFamily is the table of runtime names the kata rules apply
+// to: any name whose RuntimeFamily is kata, and no other.
+func TestIsKataRuntimeByFamily(t *testing.T) {
+	for name, want := range map[string]bool{
+		"kata":                  true,
+		"kata-qemu":             true,
+		"kata-fc":               true,
+		"io.containerd.kata.v2": true,
+		"runsc":                 false,
+		"runsc-kvm":             false,
+		"io.containerd.runc.v2": false,
+		"docker":                false,
+		"":                      false,
+	} {
+		if got := isKataRuntime(agentworkspace.Runtime(name)); got != want {
+			t.Errorf("isKataRuntime(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
+// TestMakeInRWModeRefusesAFileOverAFileOnKataByDockerName is the refusal of
+// TestMakeInRWModeRefusesAFileOverAFileOnKata for a runtime named as docker names
+// it: the family decides, so io.containerd.kata.v2 is kata.
+func TestMakeInRWModeRefusesAFileOverAFileOnKataByDockerName(t *testing.T) {
+	g := testGit(t)
+	root := t.TempDir()
+	app, _ := rwFixtureRepo(t, g, root)
+	d := newFakeDocker()
+	m := makerIn(t, g, root, d)
+	req := makeRequest(app)
+	req.Mode = agentworkspace.ModeRW
+	req.Runtime = agentworkspace.Runtime("io.containerd.kata.v2")
+	if _, err := m.Make(context.Background(), req); err == nil || !strings.Contains(err.Error(), "rw mode on kata would empty") {
+		t.Fatalf("Make on io.containerd.kata.v2 = %v, want the kata refusal", err)
+	}
+	if entries, err := stateEntries(filepath.Join(root, "state")); err != nil || len(entries) != 0 {
+		t.Errorf("the state directory holds %v (%v), want nothing", entries, err)
+	}
+	requireCalls(t, d, "run -d --init", false)
+}
+
 // TestMakeInRWModeRefusesAFileOverAFileOnKata makes the rw fixture, which has a
 // linked worktree whose .git file the place mounts over, on kata. Make is refused
 // before anything is started or written: the state directory stays empty, no

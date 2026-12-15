@@ -465,18 +465,10 @@ func isZeroID(id string) bool {
 	return strings.Trim(id, "0") == ""
 }
 
-// runtimeFamily is the runtime a docker runtime name belongs to, by its
-// prefix: runc's, runsc's or Kata's. It is "" for a name of none of the three.
+// runtimeFamily is the runtime a docker runtime name belongs to: the root's
+// RuntimeFamily, so the rule is one. It is "" for a name of none of the three.
 func runtimeFamily(name string) Runtime {
-	switch {
-	case name == "runc" || strings.HasPrefix(name, "io.containerd.runc."):
-		return RuntimeRunc
-	case strings.HasPrefix(name, "runsc") || strings.HasPrefix(name, "io.containerd.runsc"):
-		return RuntimeRunsc
-	case strings.HasPrefix(name, "kata") || strings.HasPrefix(name, "io.containerd.kata"):
-		return RuntimeKata
-	}
-	return ""
+	return Runtime(workspace.RuntimeFamily(name))
 }
 
 // envEntryValid reports whether e is NAME=value with a valid name. An entry

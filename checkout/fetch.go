@@ -170,13 +170,15 @@ func (m *DockerMaker) fetchRunner(mf Manifest, lockDir string) fetch.Runner {
 	if m.o.FetchRunner != nil {
 		return m.o.FetchRunner
 	}
+	crt, crtName := containerRuntime(mf.Runtime)
 	return container.FetchRunner{
 		Config: container.Config{
-			Image:   mf.ImageID,
-			Runtime: container.Runtime(mf.Runtime),
-			User:    mf.User,
-			Env:     placeEnv(m.o.Env),
-			Tmpfs:   containerTmpfs(mf.Tmpfs),
+			Image:       mf.ImageID,
+			Runtime:     crt,
+			RuntimeName: crtName,
+			User:        mf.User,
+			Env:         placeEnv(m.o.Env),
+			Tmpfs:       containerTmpfs(mf.Tmpfs),
 			Limits: container.Limits{
 				CPUs:        mf.Limits.CPUs,
 				MemoryBytes: mf.Limits.MemoryBytes,

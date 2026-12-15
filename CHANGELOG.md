@@ -7,6 +7,11 @@ versions may break the API.
 
 ## Unreleased
 
+- Added: persistent places. `MakeRequest.Persistent` makes a place that lives
+  across sessions (`Made.Persistent`, and the manifest's `persistent`): `Sweep`
+  leaves a running one `kept`, and `DockerMaker.Persistent(location)` finds it
+  again by its location. A place over a location a live persistent place holds
+  is refused, persistent or not.
 - Added: `ecosystem.ResolveCacheDir`, which resolves a cache's host
   directory for the maker. A literal directory is cleaned; a command's
   directory runs in a fresh empty directory, with a minimal environment

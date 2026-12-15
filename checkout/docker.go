@@ -473,7 +473,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	defer func() { err = errors.Join(err, stateLock.Unlock()) }()
 	// One rw place per tree: an rw location may not overlap any un-ended place, and
 	// no location may overlap an un-ended rw place (rwOverlap).
-	if err := rwOverlap(stateDir, location, req.Mode == agentworkspace.ModeRW); err != nil {
+	if err := rwOverlap(stateDir, location, req.Mode == agentworkspace.ModeRW, req.Persistent); err != nil {
 		return agentworkspace.Made{}, err
 	}
 	if err := container.CheckLocalEndpoint(ctx, m.o.Docker); err != nil {
@@ -548,6 +548,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	if err = WriteManifest(dir, Manifest{
 		ID:            id,
 		Location:      location,
+		Persistent:    req.Persistent,
 		ContainerName: name,
 		ImageID:       imageID,
 		ImagePath:     imagePath,
@@ -969,6 +970,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		DeepDirs:   tree.DeepDirs,
 		FetchHosts: hosts,
 		Notes:      notes,
+		Persistent: req.Persistent,
 	}, nil
 }
 

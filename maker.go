@@ -98,6 +98,11 @@ type MakeRequest struct {
 	// Network is the network the place runs on. Nil takes the maker's
 	// default, which is none. A maker refuses a mode it does not allow.
 	Network *PlaceNetwork `json:"network,omitempty"`
+	// Persistent makes the place one that lives across sessions: Sweep leaves it
+	// running while its container runs, and DockerMaker.Persistent finds it again
+	// by its location. Until it is returned or abandoned, a place over the same
+	// location is refused, persistent or not.
+	Persistent bool `json:"persistent,omitempty"`
 }
 
 // MakeLimits are the resource limits a request asks a place for. A zero
@@ -210,6 +215,8 @@ type Made struct {
 	// Notes say what was left out of the place: overlays, files not
 	// copied, and a resume branch that is gone.
 	Notes []string `json:"notes,omitempty"`
+	// Persistent is whether the place is a persistent one (MakeRequest.Persistent).
+	Persistent bool `json:"persistent,omitempty"`
 }
 
 // Repo is one repository a place holds.
@@ -447,7 +454,8 @@ type Swept struct {
 	// so it was removed), "returned" (its container ran, or was gone and the
 	// pack was rerun, so its work was returned), "abandoned" (an abandon began
 	// and did not finish, so it was finished by abandoning), "kept" (it ended or
-	// was abandoned with work kept, so nothing was done), "busy" (another holder
+	// was abandoned with work kept, or it is a persistent place whose container
+	// runs; nothing was done), "busy" (another holder
 	// has its lock, or another process holds its container's lock, so nothing
 	// was done) or "failed" (Err says why). A place the maker holds is not
 	// listed. A returned place whose Err is set did not land every repository:

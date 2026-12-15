@@ -143,6 +143,10 @@ type Manifest struct {
 	// sets it when it keeps the state directory for the work kept in it, so a
 	// later Sweep leaves that work alone. An abandoned place is ended too.
 	Ended bool `json:"ended,omitempty"`
+	// Persistent is whether the place outlives its session. Sweep leaves a
+	// persistent place whose container runs alone, and DockerMaker.Persistent finds
+	// it by its location.
+	Persistent bool `json:"persistent,omitempty"`
 	// Version is the format version, which is 1.
 	Version int `json:"version"`
 }

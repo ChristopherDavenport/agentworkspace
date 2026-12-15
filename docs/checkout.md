@@ -500,6 +500,26 @@ returns the `docker exec` argv, which the harness starts itself.
   process and never offers it over a wire. The caller owns the process it
   starts: `Return` and `Abandon` end it with the container.
 
+## Persistent places
+
+A place made with `MakeRequest.Persistent` lives across sessions, where the
+default place is made per session and swept at the next start. Its manifest
+records `persistent`, and `Made.Persistent` reports it. `Sweep` leaves a
+persistent place whose container runs alone: it is listed `kept` with no
+error, and nothing is attached, ended or packed. A persistent place whose
+container is stopped or gone is finished as any place is: rerun when its
+container is gone, returned or abandoned when its own call was. `Return`,
+`Abandon`, `Status` and `Fetch` work on it as on any place.
+`DockerMaker.Persistent(ctx, location)` finds the running persistent place
+over a location, through a symlink to it too, and takes it into the maker, as
+`Make` does. It returns false, with no error, when none runs, and an error
+naming both places when two do. Until it is returned or abandoned, `Make`
+refuses a place over its location, persistent or not, and a persistent `Make`
+is refused over a place that is not persistent: the overlap is
+`rwOverlap`'s, which names the place to clear. A persistent place's Made is
+read from its container's attachment: the tmpfs mounts and environment are
+not read back (see `container`'s `attachedConfig`).
+
 ## Recovery
 
 - The manifest is written first, with fsync, under the state directory, and

@@ -127,13 +127,14 @@ func readAlternates(dst string) ([]string, error) {
 // rwOverlap refuses a place over a location that overlaps the location of a place
 // that is not ended, when either of the two is rw: one rw place per tree, and no
 // place over a tree an rw place works in. Two clone-mode places may overlap, as
-// they always could. An ended place is not counted, since nothing of it is left in
+// they always could, unless one of them is persistent: a persistent place takes
+// its tree alone. An ended place is not counted, since nothing of it is left in
 // a tree. The places are read from the state directory, as Sweep lists them. A
 // place whose Make wrote no manifest yet made nothing, and one whose manifest
 // cannot be read is not counted: Sweep reports it failed and leaves it, and one
 // unreadable file must not stop every Make. The overlap of such a place is not
 // checked.
-func rwOverlap(stateDir, location string, rw bool) error {
+func rwOverlap(stateDir, location string, rw, persistent bool) error {
 	entries, err := os.ReadDir(stateDir)
 	if err != nil {
 		return fmt.Errorf("checkout: read the state directory: %w", err)
@@ -148,13 +149,18 @@ func rwOverlap(stateDir, location string, rw bool) error {
 			continue
 		}
 		other := mf.Mode == rwModeName
-		if mf.Ended || (!rw && !other) || !overlaps(location, mf.Location) {
+		if mf.Ended || !overlaps(location, mf.Location) || (!rw && !other && !persistent && !mf.Persistent) {
 			continue
 		}
-		if other {
+		switch {
+		case mf.Persistent:
+			return fmt.Errorf("checkout: %s overlaps persistent place %s at %s; a persistent place takes its tree alone; Return or Abandon place %s to clear it", strconv.Quote(location), id, strconv.Quote(mf.Location), id)
+		case other:
 			return fmt.Errorf("checkout: %s overlaps rw place %s at %s; one rw place per tree; Return, Abandon or Sweep place %s to clear it", strconv.Quote(location), id, strconv.Quote(mf.Location), id)
+		case rw:
+			return fmt.Errorf("checkout: %s overlaps place %s at %s; an rw place takes its tree alone; Return, Abandon or Sweep place %s to clear it", strconv.Quote(location), id, strconv.Quote(mf.Location), id)
 		}
-		return fmt.Errorf("checkout: %s overlaps place %s at %s; an rw place takes its tree alone; Return, Abandon or Sweep place %s to clear it", strconv.Quote(location), id, strconv.Quote(mf.Location), id)
+		return fmt.Errorf("checkout: %s overlaps place %s at %s; a persistent place takes its tree alone; Return, Abandon or Sweep place %s to clear it", strconv.Quote(location), id, strconv.Quote(mf.Location), id)
 	}
 	return nil
 }
@@ -252,6 +258,7 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 	if err = WriteManifest(dir, Manifest{
 		ID:             id,
 		Location:       location,
+		Persistent:     req.Persistent,
 		Mode:           rwModeName,
 		ContainerName:  name,
 		ImageID:        imageID,
@@ -624,6 +631,7 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 		DeepDirs:   tree.DeepDirs,
 		FetchHosts: hosts,
 		Notes:      notes,
+		Persistent: req.Persistent,
 	}, nil
 }
 

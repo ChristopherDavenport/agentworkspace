@@ -1,6 +1,6 @@
 # RFC 0001: Workspace Contract
 
-Status: draft 0.4
+Status: draft 0.5
 Author: Christopher Davenport
 Discussion: to be opened against this repository. The Go module at its
 root is the reference binding; `Local` is the reference backend, and
@@ -779,10 +779,166 @@ a workspace runs is not confined by it, and `Local`'s processes reach
 whatever the user can.
 
 The consumers of an isolation statement are agenttool RFC 0001's
-*confined* property and agentpolicy RFC 0001 §Confinement. Open: #9
-will define what a host says about an offered server's isolation
-(files, network, secrets, runtime); it waits for a second product, and
-until then no listing carries one.
+*confined* property and agentpolicy RFC 0001 §Confinement. The
+[place statement](#place-statement) below says what a host says about
+the place where a workspace's tools act, an offered server's isolation
+included (#9). No listing carries an isolation statement.
+
+The MUST above covers statements about the place: its isolation,
+network, files, secrets, limits, ecosystems, toolchains and notes. A
+tool fact the person chose to trust, such as a tool set's own identity
+and version, is a separate rule, and this MUST does not decide it.
+
+### Place statement
+
+The place statement is a JSON object describing the place where a
+workspace's tools act. An offering carries it as the MCP resource
+`workspace:///place` (`PlaceURI` in the Go binding), and a client renders
+it for the model, so the same place reads the same to every model. This
+module's own bindings (`remote`, `mcpworkspace`) do not serve it; an MCP
+offering of a workspace's tools serves it beside its tools.
+
+Every member is optional. An absent member says nothing: a reader MUST
+NOT take it as a statement that the place has none of that. A member is
+an object carrying its `source`; a list member carries a `source` on
+each item.
+
+#### Members
+
+| Member | Source | Holds |
+| --- | --- | --- |
+| `isolation` | made | `runtime`, one of `runsc`, `kata`, `runc` or `none`; `user`; `reach`, how far the place's process ends reach ([section 8](#8-ending-a-process)), absent when none is stated |
+| `network` | made | `mode`, one of `none`, `allow` with `hosts` (a list of host names), or `host` (the user's own network) |
+| `files` | made | `mounts`, each with `path` (absolute and clean), `access` (`rw`, `ro` or `overlay`) and `role` (`project`, `cache`, `state` or `tmp`) |
+| `secrets` | made | `names`: variable names only, never values |
+| `limits` | made | `cpus`, `memory_bytes` and `pids` |
+| `ecosystems` | made, observed or declared | a list; each entry has `name`, `detected` (how it was detected), `caches` (each with `path`, `access` and `warm`), `env` (the variable names it sets), `offline` and `after_fetch` (the step to take after a fetch) |
+| `toolchains` | observed | a list; each entry has `name` and `version` |
+| `notes` | made or declared | a list; each entry has `text`, a short note from the maker's or the project's config |
+
+#### Sources
+
+Each fact has one source, which says who knows it:
+
+- **made**: whoever built the place knows it, from what it built the
+  place with: the runtime, the mounts, the network mode, the secret
+  names, the limits, and the ecosystem variables and caches given.
+- **observed**: the offering knows it by looking from inside the place
+  at start: the toolchains on its path and their versions, and whether
+  each cache is warm.
+- **declared**: the project declares it: the ecosystems detected from
+  its manifests, and the notes in its config.
+
+A cache's `warm` flag is observed, whatever the source of its ecosystem,
+so a made statement MUST NOT carry it.
+
+#### Trust
+
+Only a made statement from the party that built the place may relax a
+program's policy. That party is either the harness that built the place,
+which writes the made part from what it built, or a maker the person
+configured, which sends its made statement from outside the place. Every
+other statement only informs the model: the observed and declared
+members, and any made member that arrives over the place's own wire. The
+place resource is written inside the place, so its source labels are the
+place's own word.
+
+A program that combines the maker's statement with the place's own
+statement, the merge it acts on, takes every made member from the
+maker's statement alone. The place's observed and declared items go
+beside them: an ecosystem of the same name as a made one stands next to
+it with its own fields and warm flags, and never fills the made entry.
+Of the place's items, one that is invalid on its own is dropped, and a
+made item of the place's is dropped, so no item of the place makes the
+merged statement invalid or changes what the maker's statement says.
+
+#### Validity and unknown members
+
+A statement is invalid when any of these holds:
+
+- a value is outside its member's enumeration: `runtime` is `runsc`,
+  `kata`, `runc` or `none`; `reach`, where present, is `group`,
+  `descendants` or `all`; `mode` is `none`, `allow` or `host`; a mount's
+  or a cache's `access` is `rw`, `ro` or `overlay`; a mount's `role` is
+  `project`, `cache`, `state` or `tmp`;
+- a member or item carries a source it may not have (`isolation`,
+  `network`, `files`, `secrets` and `limits` are made; `toolchains` are
+  observed; `notes` are made or declared; `ecosystems` may be any of the
+  three);
+- a `network` of mode `none` or `host` names hosts, or mode `allow`
+  names none, or a host name is empty;
+- a mount path, or an ecosystem cache's `path`, is not absolute and
+  clean (`path.Clean` returns it unchanged);
+- a name in `secrets`, or in an ecosystem's `env`, is not an environment
+  variable name (`^[A-Za-z_][A-Za-z0-9_]*$`);
+- a `limits` value is negative: `cpus`, `memory_bytes` or `pids`;
+- a cache is `warm` in a made ecosystem (see [Sources](#sources));
+- two `ecosystems` have the same name and source, or two `toolchains`
+  have the same name and source (a made ecosystem and an observed or
+  declared one of the same name are not duplicates, and may stand
+  together);
+- an ecosystem has no `name`, a toolchain has no `name` or no
+  `version`, or a note has no `text`.
+
+A reader MUST NOT rely on an invalid statement.
+
+A reader MUST ignore a member, or a key within a member, that it does
+not know, and MUST NOT refuse the statement for it. A later draft may add
+members this way.
+
+#### Example
+
+```json
+{
+  "isolation": {
+    "source": "made",
+    "runtime": "runsc",
+    "user": "1000:1000",
+    "reach": "descendants"
+  },
+  "network": {
+    "source": "made",
+    "mode": "allow",
+    "hosts": ["proxy.golang.org", "registry.npmjs.org"]
+  },
+  "files": {
+    "source": "made",
+    "mounts": [
+      {"path": "/work", "access": "rw", "role": "project"},
+      {"path": "/home/dev/.cache/go-build", "access": "rw", "role": "cache"},
+      {"path": "/tmp", "access": "rw", "role": "tmp"}
+    ]
+  },
+  "secrets": {
+    "source": "made",
+    "names": ["NPM_TOKEN"]
+  },
+  "limits": {
+    "source": "made",
+    "cpus": 2,
+    "memory_bytes": 4294967296,
+    "pids": 512
+  },
+  "ecosystems": [
+    {
+      "name": "go",
+      "source": "declared",
+      "detected": "go.mod",
+      "caches": [
+        {"path": "/home/dev/go/pkg/mod", "access": "ro", "warm": true}
+      ],
+      "env": ["GOFLAGS", "GOMODCACHE"],
+      "after_fetch": "go mod download"
+    }
+  ],
+  "toolchains": [
+    {"source": "observed", "name": "go", "version": "1.26.12"}
+  ],
+  "notes": [
+    {"source": "made", "text": "Module downloads go through the proxy."}
+  ]
+}
+```
 
 ## 14. Bindings
 
@@ -1033,8 +1189,6 @@ conforming client of the old wire cannot read takes a new one.
 
 The issues that will add or change a rule here:
 
-- #9: an offered server's isolation, beyond the trust rule
-  ([section 13](#13-isolation-statement)); waits for a second product.
 - #30: a container backend: conformance, descriptor, its instance
   ended at close.
 - #34: named roots ([section 10](#10-roots)).
@@ -1043,6 +1197,19 @@ Draft 0.2 listed four places where the code and its doc comments
 disagreed (the root, error kinds and messages over mcpworkspace, the
 signals), and two questions with no issue (reach over a wire, a wire
 corpus); draft 0.3 settles each, as its changes below say.
+
+## Changes since draft 0.4
+
+- [Section 13](#13-isolation-statement): the place statement, the
+  answer to #9 (an offered server's isolation, widened to the whole
+  place). It defines the members, each with its source (made, observed
+  or declared), the rule that only a made statement from the party that
+  built the place may relax policy, and that a reader ignores a member
+  it does not know. Its JSON is [the example](#example) above. #9 is no
+  longer open.
+- [Section 13](#13-isolation-statement): the MUST covers statements
+  about the place; a tool fact the person chose to trust is a separate
+  rule.
 
 ## Changes since draft 0.3
 

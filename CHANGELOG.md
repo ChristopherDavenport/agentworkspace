@@ -5,6 +5,262 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added: persistent places. `MakeRequest.Persistent` makes a place that lives
+  across sessions (`Made.Persistent`, and the manifest's `persistent`): `Sweep`
+  leaves a running one `kept`, and `DockerMaker.Persistent(location)` finds it
+  again by its location. A place over a location a live persistent place holds
+  is refused, persistent or not.
+- Added: `ecosystem.ResolveCacheDir`, which resolves a cache's host
+  directory for the maker. A literal directory is cleaned; a command's
+  directory runs in a fresh empty directory, with a minimal environment
+  and a PATH without the project's own directories, killed at a timeout,
+  and must print one absolute line, whose symlinks are resolved. A
+  credential or a whole home is refused whichever way it came. It returns
+  a `CacheLocation` (the path, and whether it is missing) and
+  `ErrCacheRefused` and `ErrCacheCommand`.
+- Changed: the shipped Go module cache is an overlay, so the place writes
+  its own layer over the host's copy, which is never written; npm's cache
+  replaces its `_cacache/index-v5` index on ingest rather than merging it.
+- Changed: an rw return whose place ended on the start branch fast-forwards
+  that branch to the work it landed, and HEAD stays on it; the
+  `workspace/<id>/<branch>` branch is removed. It is kept, with HEAD moved to
+  it as before, when the branch moved since Make, the work is not a
+  fast-forward, or HEAD is blocked, and the note says why.
+- Added: package `container`, in the root module and standard library
+  only: a container as a place over the docker CLI. It has a `Config`
+  (image, runtime and its docker name, user, name, work directory,
+  environment, mounts, tmpfs paths with size and mode, network, limits,
+  labels) with `Validate`, which refuses a configuration this package will
+  not make: a uid or gid 0 user, an environment entry that is not
+  `NAME=value` (one with no `=` copies the host's variable), a bind source
+  that is a link or goes through one (the resolved path must be given), or
+  that is the root, the home directory or one holding it, `/run`, `/var/run`,
+  `/proc`, `/sys`, `/dev` or under them, or is or holds a docker socket, a
+  path with `:`, `,` or a quote, two
+  mounts or tmpfs paths at one target, a runtime name of another runtime's
+  family, a name or volume name of one character, a network that is neither
+  `none` nor `allow`, and an `allow` with no hosts or no proxy.
+  `RunArgs`, `OneShotArgs` and `ExecArgv` are the docker command
+  lines that make the container, run a command in a fresh one and run a
+  command in it; they return an error, `RunArgs` and `OneShotArgs` validate
+  the configuration first, and `OneShotArgs` and `ExecArgv` refuse an empty
+  argv. What the arguments set:
+  no capabilities, `no-new-privileges`, a read-only root, `--log-driver
+  none`, `--network none`, binds as `--mount type=bind` (a missing source
+  fails rather than being created), volumes with `volume-nocopy`, tmpfs
+  paths with exec and a mode (1777 by default), memory with no swap beyond
+  it and CPUs (under kata the `default_vcpus` and `default_memory`
+  annotations in their place), a pid limit, and a `nproc` ulimit under
+  runsc and kata. `Place` is the
+  made part of its place statement; `Docker` is the seam that runs the CLI,
+  which streams a command's output and returns its exit code. The lifecycle:
+  `New` takes a container's lock, makes it (never reusing one), removes it
+  again when it does not start, and waits until it runs; every container
+  carries `OwnerLabel` (the lock directory's owner, a random ID the directory
+  keeps); `Container`
+  has `Exec` and `ExecStream` (the exit code is not an error; cancelling
+  ends the docker client only), `Close` (idempotent, `rm -f -v` by id,
+  releases the lock), `ID`, `Name`, `Config` (a copy), `ExecArgv` (by id)
+  and `Descriptor` (kind `container`, ref the image's content id, instance
+  the container's id); `Run` and `RunStream` run a command once in a fresh
+  container under a lock of their own, and a cancelled context removes it by
+  name after docker returns; `List(ctx, opts...)` reports owner and whether
+  the lock is held, `Remove(ctx, name, opts...)` takes the lock first, and
+  `Sweep(ctx, labels, recover, opts...)` removes only containers carrying
+  the labels, of this owner, with a free lock here, after `recover` returns
+  nil (not for a one-shot run's or a fetch's container, which goes with its
+  lock file),
+  and with the egress its box left (its sidecar, network and rules);
+  `DefaultLockDir`; `ImageEnv` and `ImageDigest`. `Exec` and `Run`
+  keep at most `MaxOutput` (1 MiB) of each stream, ending a cut stream with
+  `[output cut at N bytes]`. The networks are `none` and `allow`; an `allow`
+  container runs behind an egress proxy sidecar (the entry after this one) (#56).
+- Added: `container.CheckSource`, the check a bind source gets, for any host path
+  a caller mounts by other means (an overlay volume's lower directory), which
+  also refuses the lock directory; and `container.Attach`, which takes back a
+  running container by id under its lock, for recovery.
+- Added: `container.CheckLocalEndpoint`, which refuses a docker endpoint that is not this machine's socket, for a caller whose mounts are host paths.
+- Added: the egress proxy in `container`, ported from dax's box proxy: `ProxyRules`
+  is an allow list of host names (exact, `*.domain` for names below it, or `*` for any)
+  plus `Deny` address prefixes the proxy never dials, with `HostAddresses` returning this
+  machine's own addresses for the docker host to deny; `NewProxy` and `ServeProxy` serve
+  it, `CheckProxy` asks whether it answers, `ReadProxyRules` and `WriteProxyRules` hold its
+  rules file, and `ProxyMain` is the body of a hidden subcommand a sidecar runs. The
+  sidecar is started by `New` and `Run` for a network `allow` container, with
+  its shared egress network, its internal network `<name>-net` (an isolated
+  gateway, Docker 28 or newer), and its rules; `Close`, `Remove` and `Sweep`
+  clear what a box left, and `New` clears a crashed box's own leftovers under
+  its name. The sidecar runs on runc, and a remote docker is refused for
+  `allow`. The proxy refuses a host that is not a host name or an address
+  without a zone (an IPv6 zone ending in an allowed suffix passed dax's
+  match), a zoned address when dialled, and NAT64 addresses; the rules always
+  deny this machine's own addresses; the shared egress network keeps its
+  containers apart (`enable_icc=false`); a writable bind holding the lock
+  directory or the sidecar's program is refused; label keys under the
+  package's prefix are reserved; `Remove` checks its name (#56).
+- Added: the place statement, RFC 0001 draft 0.5 (section 13, "Place
+  statement"): a JSON object describing the place where a workspace's
+  tools act, carried as the MCP resource `workspace:///place`. Its
+  members (isolation, network, files, secrets, limits, ecosystems,
+  toolchains and notes) each carry a source (made, observed or
+  declared); only a made statement from the party that built the place
+  may relax policy; a reader ignores a member it does not know. It
+  answers section 13's open #9. The Go types are `Place` with one
+  member type each (`Isolation`, `Network`, `Files` with `Mount`,
+  `Secrets`, `Limits`, `Ecosystem` with `Cache`, `Toolchain`, `Note`),
+  `Source` with `SourceMade`, `SourceObserved` and `SourceDeclared`, and
+  the enumeration constants; `PlaceURI`; `Place.Validate`, `Place.Made`
+  and `MergePlace`. Standard library only (#55).
+- Added: `fetch`, the engine that brings outside files to a place with no
+  network, in the root module and standard library only. A `Request`
+  names the argv commands (no shell), their variables with `{staging}`,
+  the hosts they may reach (`Options.Hosts` refuses others), the project
+  files they start from (`Start`, `Stubs`), the directory they run in,
+  the caches they fill and what comes back (`Back`, whole files and JSON
+  members) and what refuses (`Refuse`). `Prepare` copies the start files
+  out of an `*os.Root` into a work directory, walking the project as the
+  box's snapshot does: `Options.Never`, `OnlyTracked` and `Tracked` keep
+  it out of directories, and nested repositories, mount points and
+  directories past `MaxDepth` are left out too, as are the paths
+  `Options.Skip` names, each named in `Skipped` (at most `MaxSkipped`,
+  those holding a marker file first, the rest counted in `SkippedMore`;
+  `Options.Mark` names the marker files, such as `go.mod`, a skipped
+  directory holds directly or one level down). Directories are
+  opened without blocking, so a FIFO in place of one is refused.
+  It refuses links, FIFOs and devices, files over `Options.MaxFile`, too
+  many files, refused content, and a file swapped after the walk; the
+  request's `Dir` must be a real directory and is made in the input. Each
+  copy is diffed against `Head`, a callback that gives the content at HEAD
+  (`Diff`: `Changed`, a bounded `Text` of unified hunks from a Myers
+  diff, and `Full`, the file holding a long difference whole), with
+  `Options.MaxDiffTotal` bounding the text across files. `Show` escapes
+  text that reaches a person and `ShowWord` keeps a path or name to one
+  line. A
+  `Runner` (`RunnerFunc` adapts a function) runs a `Job` in a confined
+  place and returns a `Result` (exit status, bounded output). `Fetch`
+  runs once and brings back the changed files into a project directory
+  through `os.Root`, all or nothing: staged beside their targets, renamed
+  into place, undone on any failure, and an undo that fails is named.
+  `BringBack` is the bring-back alone. A failed command or a cancelled
+  context brings nothing back. `ExpandStaging` replaces `{staging}` for
+  a Runner (#55).
+- Added: `ecosystem`, what a language needs in an isolated place, in the
+  root module and standard library only, importing `fetch` and never
+  the reverse. `Ecosystem` is the contract: `Recognise`, `Toolchain`
+  (`Pin.Want` reads a pin), `Caches` (`Shared` read-only or `PerPlace`),
+  `Offline` variables, `Dependencies` (a `fetch.Request` built from the
+  steps that run with `add`), `AfterFetch` and `Context`. `FromConfig`
+  is the generic implementation from JSON (`ParseConfig` is strict:
+  an unknown field, such as an ingest, is refused). It refuses a
+  credential among the offline variables, a URL with user information,
+  a placeholder or a credential in an after-fetch command, and a fetch
+  section `fetch` would refuse. `Shipped`, `Defaults` and `Detect` give
+  the shipped languages (Go, npm, pnpm, cargo, uv), whose fetch recipes
+  run no package code: npm and pnpm install with `--ignore-scripts` and
+  `npm_config_ignore_scripts`, uv builds no source distribution
+  (`--no-build`, `UV_NO_BUILD`), and no recipe has an ingest. npm's and
+  pnpm's offline variables include `COREPACK_ENABLE_NETWORK=0`, so a
+  corepack shim in the place does not download a package manager. A cache may
+  sit under a variable's directory (`Cache.Under`, as cargo's `registry`
+  and `git` under `CARGO_HOME`, which keeps its credentials out; an
+  offline variable may start with `{home}`, the place's home, which
+  `ExpandHome` fills in, while a cache's host directory never holds it),
+  be given as an overlay (`Cache.Overlay`), be read through as a read root
+  (`ReadRoot`) or have paths replaced per place (`Replace`). `Recognise`,
+  `Detect` and `Pin.Want` read through an `*os.Root`, refusing links out,
+  FIFOs and devices. `Member` and `ObservedWarm` give an ecosystem's
+  place member, made and observed, from the cache directories the maker
+  resolved. `KEY` and `access_key` count as
+  credential names (#55).
+- Added: `ecosystemtest`, the conformance table every `ecosystem`
+  implementation holds to, in a place with no network: `Run(t, eco,
+  place, fetchRunner, Case)` checks that a warm cache builds, a cold one
+  fails fast, a fetch and its after-fetch step build, and that no run
+  reaches the network or writes a shared cache. `Place` and `Command`
+  are the place's contract, and `FakePlace` and `FakeFetch` are the
+  offline fakes the table ships with. `Case.Home` is the place's home
+  (`/home/user` when empty), and `Case.Caches` names a warm host copy of
+  each cache. `Command.Home` and `Command.ProjectDir` give the home and
+  the project's host directory, and `Mounted.Dir` and `Mounted.Place` give
+  a cache's host directory and where the place sees it. A real runner
+  bind-mounts `ProjectDir` and each cache's `Dir` at its `Place`, read-only
+  when the cache is shared and as an overlay when `Mounted.Overlay`, with no
+  network. After a fetch, a cache's staged directory replaces its warm copy
+  only when the fetch filled it. The shipped languages pass it on real
+  containers (`TestDockerEcosystem`, below) (#55).
+- Added: `container.FetchRunner`, `fetch`'s first real runner: a `fetch.Runner`
+  that runs a job's commands in a fresh container made from its template
+  `Config`, with the job's input and staging mounted read-write at
+  `/fetch/input` and `/fetch/staging` (resolved through their links), no
+  network for a job with no hosts, and an allow network through the
+  template's `Proxy` for one with hosts. The job's directory must exist under
+  the input. The result keeps the last `fetch.MaxOutput` bytes of both
+  streams. A clean job removes its lock file, and `Sweep` removes a fetch
+  left behind without `recover`. `ProxyRules` entries and `Network.Hosts` may
+  name a port (`example.com:8443`, `*.example.org:443`; not `*`); an entry with
+  none takes ports 80 and 443. A writable bind of `DefaultLockDir()`, or of
+  where it would be, is refused as the lock directory in use is (#56).
+- Added: `TestDockerEcosystem` runs the ecosystem conformance table on real
+  containers for go, npm, cargo and uv under `-tags docker`, with
+  `AGENTWORKSPACE_ECOSYSTEM_IMAGE` naming the image (it skips when unset) (#56).
+- Added: the `Maker` contract (`maker.go`): what turns a location on the
+  computer into a workspace place and carries the work back as git objects,
+  the types every backend and the MCP mapping share. A request names the
+  directory the person started in (`Workdir`), which the place starts in, and
+  `Check` refuses negative limits, a runtime other than runc, runsc or kata,
+  and a path that is not clean. A model may ask only a `FetchRequest` (an
+  ecosystem, a directory and packages to add). The design is
+  `docs/checkout.md`.
+- Added: `checkout`'s `Sweep` and rerun: `Sweep` finishes each place a crash
+  left, by its state (unmade, kept, returned, abandoned, busy, or failed with
+  the reason), and a place whose container is gone or stopped is packed again
+  in one-shot containers over its volumes, as a return does when its own kill
+  cannot finish. A return or an abandon on a container that is closed, gone or
+  stopped skips the kill and lands what is saved; `Abandon` records that it
+  began before it packs; `Swept.Returned` carries each return's result; a
+  place ends only when its cleanup had no error; a return's kill counts
+  zombie-only passes as clean and gives up on zombies after 20 passes; a
+  failed commit is tried once more alone, and a retry that cannot finish
+  leaves its repositories uncommitted for the next return (`docs/checkout.md`,
+  Return and Recovery).
+- Added: `checkout`'s docker maker runs `Fetch`: an ecosystem's fetch brings
+  the files it changes back into the clone that holds the directory, all or
+  nothing, through its runner (`DockerOptions.FetchRunner`, by default a
+  `container.FetchRunner` over the docker seam, reaching the fetch's hosts
+  through `DockerOptions.FetchProxy`), then runs the ecosystem's after-fetch
+  steps in the place. `DockerOptions.Ecosystems` names the maker's ecosystems,
+  and `Made.FetchHosts` gives each one's hosts. The manifest records those
+  hosts (`fetch_hosts`), and a fetch reaches only the hosts recorded for its
+  ecosystem, so a config change after Make cannot widen it. The result's
+  `Diffs` give the diff of each file the fetch brought against its content at
+  the start head, each cut at 16 KiB and all at 64 KiB. Staged caches are kept
+  for a later step; no cache is brought into the place yet.
+- Added: `checkout`'s rw mode: `Make`, `Return`, `Abandon` and `Sweep` in rw
+  mode. The place mounts the person's own repositories writable, so it is not
+  isolated from them. Return packs the place, checks each git directory's
+  identity before host git runs, disables the git entries the session made by
+  one rename each (named in the notes with the rename that restores them),
+  lands the work as `workspace/<id>/<branch>` and moves HEAD only when that is
+  safe. An rw place whose container cannot be stopped or is gone, with unpacked
+  work, has no rerun recovery: it is not recovered, and everything is kept
+  (`docs/checkout.md`, rw mode). `Fetch` in rw mode is not built yet. rw mode is refused on kata when a file would be mounted over a file in a writable directory, which kata would empty on the host.
+- Fixed: `checkout`'s round 9: a rerun pins the commits of lost detached
+  worktrees and removes an earlier one-shot container first; `LostWorktrees`
+  are remembered across returns; a read-only directory is removed with the
+  tree; a place being abandoned is not returned; after-fetch steps run with the
+  image's PATH; and `Tracked` asks the start head, not the clone.
+
+- Fixed: an rw return moves each of the person's worktrees' HEAD only to the
+  work the place's own HEAD of that worktree names (read from the state
+  directory as data), never to the first landed branch. A linked worktree's
+  commit or a switched-back branch no longer moves the main checkout's HEAD,
+  the index is reset without refreshing its stat information, and the staged
+  check sees submodule pointers `.gitmodules` ignores. A bare-looking directory
+  in the person's tree at Make keeps its HEAD at the return.
+- Changed (breaking): `checkout.DockerOptions.Network` is replaced by `Networks` (the modes a request may name) and `PlaceProxy` (the egress sidecar an allow place goes through); a request names its network in `MakeRequest.Network`.
+
 ## v0.0.15 - 2026-12-11
 
 - Added: read roots, directories outside the workspace a caller may

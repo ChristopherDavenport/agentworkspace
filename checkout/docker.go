@@ -473,7 +473,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	defer func() { err = errors.Join(err, stateLock.Unlock()) }()
 	// One rw place per tree: an rw location may not overlap any un-ended place, and
 	// no location may overlap an un-ended rw place (rwOverlap).
-	if err := rwOverlap(stateDir, location, req.Mode == agentworkspace.ModeRW, req.Persistent); err != nil {
+	if err := m.rwOverlap(ctx, stateDir, location, req.Mode == agentworkspace.ModeRW, req.Persistent); err != nil {
 		return agentworkspace.Made{}, err
 	}
 	if err := container.CheckLocalEndpoint(ctx, m.o.Docker); err != nil {
@@ -947,10 +947,8 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		return agentworkspace.Made{}, err
 	}
 
-	// Step 10: the place is made.
-	if err = UpdateManifest(dir, func(mf *Manifest) { mf.Made = true }); err != nil {
-		return agentworkspace.Made{}, err
-	}
+	// Step 10: the place is made. What Make returns is recorded with it, so a
+	// persistent place found later is this same Made.
 	repos := make([]agentworkspace.Repo, 0, len(tree.Repos))
 	for i, r := range tree.Repos {
 		if r.Unclonable == "" {
@@ -959,9 +957,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		}
 		repos = append(repos, r)
 	}
-	m.keep(id, &livePlace{c: c, lock: lock})
-	kept = true
-	return agentworkspace.Made{
+	statement := agentworkspace.Made{
 		ID:         id,
 		Workdir:    req.Workdir,
 		Descriptor: desc,
@@ -971,7 +967,13 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		FetchHosts: hosts,
 		Notes:      notes,
 		Persistent: req.Persistent,
-	}, nil
+	}
+	if err = UpdateManifest(dir, func(mf *Manifest) { mf.Made, mf.Recorded = true, &statement }); err != nil {
+		return agentworkspace.Made{}, err
+	}
+	m.keep(id, &livePlace{c: c, lock: lock})
+	kept = true
+	return statement, nil
 }
 
 // placeDir is the state directory of the place id, under the resolved state

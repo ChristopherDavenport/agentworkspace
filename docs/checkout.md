@@ -516,9 +516,24 @@ over a location, through a symlink to it too, and takes it into the maker, as
 naming both places when two do. Until it is returned or abandoned, `Make`
 refuses a place over its location, persistent or not, and a persistent `Make`
 is refused over a place that is not persistent: the overlap is
-`rwOverlap`'s, which names the place to clear. A persistent place's Made is
-read from its container's attachment: the tmpfs mounts and environment are
-not read back (see `container`'s `attachedConfig`).
+`rwOverlap`'s, which names the place to clear, and says `Return, Abandon or
+Sweep` for a persistent place whose container is stopped (Sweep clears it),
+and `Return or Abandon` for one that runs.
+
+A found place is the recorded Made: `Make` writes what it returned into the
+manifest (`recorded`) when it finishes, and `Persistent` returns that, with
+the same place statement (the tmpfs mounts and allowed hosts included), the
+descriptor, the repositories, the notes and the workdir. Nothing is read from
+the person's repositories, and the container is only checked to run, so a
+repository in an unfinished merge is found too. A place made before the
+record was kept has none, and `Persistent` refuses it, naming Return or
+Abandon.
+
+One holder at a time: the place's state directory is locked for the process
+that holds it, so a second process that finds the place gets `ErrLocked`
+until the first one exits or ends the place. The found place keeps the mode,
+network and image it was made with; a caller compares them with what it
+wants before it uses the place.
 
 ## Recovery
 

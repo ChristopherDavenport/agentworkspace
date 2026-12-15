@@ -63,10 +63,12 @@ func (m MakeMode) Valid() bool {
 }
 
 // MakeRequest asks a Maker to make a place over a location on the
-// computer. It is what a caller sends, so it serialises to JSON, and a
-// caller cannot widen the place through it: the network, the user, the
-// environment and the read-only offering binary are options of the
-// Maker's constructor, not fields here.
+// computer. It is what a caller sends, so it serialises to JSON. A caller
+// cannot widen the place through the user, the environment or the read-only
+// offering binary: those are options of the Maker's constructor, not fields
+// here. The network is a field, and a caller may ask for any hosts once the
+// Maker lists `allow` among its networks, so a Maker served to untrusted
+// callers should not list it.
 type MakeRequest struct {
 	// Location is the absolute, clean host path the place is made over:
 	// one repository, or a folder holding several.

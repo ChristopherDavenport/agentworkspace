@@ -147,6 +147,12 @@ type Manifest struct {
 	// persistent place whose container runs alone, and DockerMaker.Persistent finds
 	// it by its location.
 	Persistent bool `json:"persistent,omitempty"`
+	// Recorded is the Made Make returned for the place, written when Make finished.
+	// DockerMaker.Persistent returns it as it is, so a found place has the place
+	// statement, descriptor, repositories and notes it was made with. It is nil for
+	// a place Make did not finish, and for a persistent place made before this was
+	// recorded.
+	Recorded *agentworkspace.Made `json:"recorded,omitempty"`
 	// Version is the format version, which is 1.
 	Version int `json:"version"`
 }

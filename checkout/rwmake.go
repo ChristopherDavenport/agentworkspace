@@ -133,8 +133,9 @@ func readAlternates(dst string) ([]string, error) {
 // place whose Make wrote no manifest yet made nothing, and one whose manifest
 // cannot be read is not counted: Sweep reports it failed and leaves it, and one
 // unreadable file must not stop every Make. The overlap of such a place is not
-// checked.
-func rwOverlap(stateDir, location string, rw, persistent bool) error {
+// checked. A persistent place's message says whether its container runs: a running
+// one is cleared by Return or Abandon, a stopped one by Sweep too.
+func (m *DockerMaker) rwOverlap(ctx context.Context, stateDir, location string, rw, persistent bool) error {
 	entries, err := os.ReadDir(stateDir)
 	if err != nil {
 		return fmt.Errorf("checkout: read the state directory: %w", err)
@@ -154,7 +155,16 @@ func rwOverlap(stateDir, location string, rw, persistent bool) error {
 		}
 		switch {
 		case mf.Persistent:
-			return fmt.Errorf("checkout: %s overlaps persistent place %s at %s; a persistent place takes its tree alone; Return or Abandon place %s to clear it", strconv.Quote(location), id, strconv.Quote(mf.Location), id)
+			running := false
+			if mf.ContainerID != "" {
+				if running, err = m.containerRunning(ctx, mf.ContainerID); err != nil {
+					return err
+				}
+			}
+			if running {
+				return fmt.Errorf("checkout: %s overlaps persistent place %s at %s; a persistent place takes its tree alone; Return or Abandon place %s to clear it", strconv.Quote(location), id, strconv.Quote(mf.Location), id)
+			}
+			return fmt.Errorf("checkout: %s overlaps persistent place %s at %s, whose container is stopped; a persistent place takes its tree alone; Return, Abandon or Sweep place %s to clear it", strconv.Quote(location), id, strconv.Quote(mf.Location), id)
 		case other:
 			return fmt.Errorf("checkout: %s overlaps rw place %s at %s; one rw place per tree; Return, Abandon or Sweep place %s to clear it", strconv.Quote(location), id, strconv.Quote(mf.Location), id)
 		case rw:
@@ -601,10 +611,6 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 	if err = UpdateManifest(dir, func(mf *Manifest) { mf.SleepPID = pid }); err != nil {
 		return agentworkspace.Made{}, err
 	}
-	if err = UpdateManifest(dir, func(mf *Manifest) { mf.Made = true }); err != nil {
-		return agentworkspace.Made{}, err
-	}
-
 	// Step 8: what Make returns. Each clone's start is its HEAD as it was.
 	repos := make([]agentworkspace.Repo, 0, len(tree.Repos))
 	notes := append([]string{"rw mode: no overlays; the tree is live"}, cm.notes...)
@@ -620,9 +626,7 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 	}
 	place := placeFiles(c.Config().Place(), mounts)
 	place.Notes = append(place.Notes, agentworkspace.Note{Source: agentworkspace.SourceMade, Text: rwNotIsolated})
-	m.keep(id, &livePlace{c: c, lock: lock})
-	kept = true
-	return agentworkspace.Made{
+	statement := agentworkspace.Made{
 		ID:         id,
 		Workdir:    req.Workdir,
 		Descriptor: desc,
@@ -632,7 +636,14 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 		FetchHosts: hosts,
 		Notes:      notes,
 		Persistent: req.Persistent,
-	}, nil
+	}
+	// The place is made, and what Make returns is recorded with it (Recorded).
+	if err = UpdateManifest(dir, func(mf *Manifest) { mf.Made, mf.Recorded = true, &statement }); err != nil {
+		return agentworkspace.Made{}, err
+	}
+	m.keep(id, &livePlace{c: c, lock: lock})
+	kept = true
+	return statement, nil
 }
 
 // rwTree is a repository's start tree and the gitlinks it was taken with.

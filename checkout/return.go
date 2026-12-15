@@ -202,7 +202,8 @@ func (m *DockerMaker) commit(ctx context.Context, ex placeExec, dir string, mf *
 	if len(repos) == 0 {
 		return nil
 	}
-	out, exit, err := m.runCommit(ctx, ex, repos)
+	rw := mf.Mode == rwModeName
+	out, exit, err := m.runCommit(ctx, ex, rw, repos)
 	if err != nil {
 		return err
 	}
@@ -237,22 +238,23 @@ func (m *DockerMaker) commit(ctx context.Context, ex placeExec, dir string, mf *
 		retry[j] = repos[k]
 		retryIdx[j] = idx[k]
 	}
-	out2, _, err := m.runCommit(ctx, ex, retry)
+	out2, _, err := m.runCommit(ctx, ex, rw, retry)
 	if err != nil {
 		return err
 	}
 	return recordCommits(dir, mf, retryIdx, commitStates(out2, commitDirs(retry)), lostPaths(out2), nil)
 }
 
-// runCommit runs CommitScript over repos under commitTimeout, and returns its
-// output and exit status. The script exits 0 when every repository was handled
-// and 4 when one failed. Any other status means it did not run to its end, and a
-// cut output lists some repositories' lines past the cut, so either is an error
-// and nothing it printed is recorded: the next return runs the commit again.
-func (m *DockerMaker) runCommit(ctx context.Context, ex placeExec, repos []CommitRepo) ([]byte, int, error) {
+// runCommit runs CommitScript over repos under commitTimeout, in rw mode when rw
+// is set, and returns its output and exit status. The script exits 0 when every
+// repository was handled and 4 when one failed. Any other status means it did
+// not run to its end, and a cut output lists some repositories' lines past the
+// cut, so either is an error and nothing it printed is recorded: the next return
+// runs the commit again.
+func (m *DockerMaker) runCommit(ctx context.Context, ex placeExec, rw bool, repos []CommitRepo) ([]byte, int, error) {
 	cctx, cancel := context.WithTimeout(ctx, commitTimeout)
 	defer cancel()
-	argv := append([]string{"/bin/sh", "-c", CommitScript, "sh"}, CommitArgs(repos)...)
+	argv := append([]string{"/bin/sh", "-c", CommitScript, "sh"}, CommitArgs(rw, repos)...)
 	out, _, exit, err := ex.Exec(cctx, argv, nil, "", nil)
 	if terr := timedOut(ctx, cctx, "the commit of the place's work", commitTimeout); terr != nil {
 		return nil, 0, terr
@@ -299,9 +301,10 @@ func recordCommits(dir string, mf *Manifest, idx []int, states []string, lost []
 
 // commitStates returns each repository's Committed state in dirs' order, from
 // the output CommitScript printed. A failure line names its repository exactly,
-// and gives "failed: <reason>". A worktree's committed or clean line belongs to
-// the longest repository its path lies in, and a repository is "committed" when
-// one of its worktrees committed, else "clean". Only the lines ParseCommitOutput
+// and gives "failed: <reason>". A worktree's committed, clean or left line belongs
+// to the longest repository its path lies in. A repository is "committed" when
+// one of its worktrees committed, else "left" when one of its worktrees was left
+// with its changes (rw mode), else "clean". Only the lines ParseCommitOutput
 // reads count, and a line that names no repository of the return is ignored. A
 // repository with no such line is unparsedCommit. When the whole output does not
 // parse, every repository is unparsedCommit.
@@ -316,6 +319,7 @@ func commitStates(out []byte, dirs []string) []string {
 	}
 	seen := make([]bool, len(dirs))
 	committed := make([]bool, len(dirs))
+	left := make([]bool, len(dirs))
 	failed := make([]bool, len(dirs))
 	reasons := make([]string, len(dirs))
 	for _, line := range lines {
@@ -338,6 +342,7 @@ func commitStates(out []byte, dirs []string) []string {
 		}
 		seen[k] = true
 		committed[k] = committed[k] || line.State == "committed"
+		left[k] = left[k] || line.State == "left"
 	}
 	for k := range dirs {
 		switch {
@@ -347,6 +352,8 @@ func commitStates(out []byte, dirs []string) []string {
 			states[k] = unparsedCommit
 		case committed[k]:
 			states[k] = "committed"
+		case left[k]:
+			states[k] = "left"
 		default:
 			states[k] = "clean"
 		}
@@ -971,6 +978,7 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 		for _, mr := range mf.Repos {
 			out.Notes = append(out.Notes, rwRefresh(ctx, m.o.Git, dir, mr)...)
 			out.Notes = append(out.Notes, rwStashNotes(id, mr)...)
+			out.Notes = append(out.Notes, rwLeftNotes(mr)...)
 		}
 	}
 

@@ -33,8 +33,9 @@ func expectLanded(t *testing.T, ret agentworkspace.Returned) {
 // TestDockerRWMakeAndReturn makes an rw place over a repository with an
 // uncommitted modification. Make writes no loose object into the person's object
 // store. Inside the place the agent commits a file on main; the return lands it as
-// workspace/<id>/main, moves the person's HEAD to it, and leaves main and the
-// uncommitted modification alone.
+// workspace/<id>/main, moves the person's HEAD to it, and leaves main alone. The
+// landed branch holds only the agent's commit: the return commits nothing in rw
+// mode, so the person's uncommitted modification stays in the tree.
 func TestDockerRWMakeAndReturn(t *testing.T) {
 	p := newRealPlace(t, nil)
 	writeFile(t, filepath.Join(p.repo, "README"), "changed by the person\n")
@@ -67,6 +68,9 @@ func TestDockerRWMakeAndReturn(t *testing.T) {
 	}
 	if got := gitRun(t, p.g, p.repo, "show", "workspace/"+p.id+"/main:agent.txt"); got != "agent" {
 		t.Errorf("agent.txt on the landed branch = %q, want agent", got)
+	}
+	if got, want := gitRun(t, p.g, p.repo, "show", "workspace/"+p.id+"/main:README"), gitRun(t, p.g, p.repo, "show", start+":README"); got != want {
+		t.Errorf("README on the landed branch = %q, want the start's %q: the person's modification was committed", got, want)
 	}
 	if got, err := os.ReadFile(filepath.Join(p.repo, "README")); err != nil || string(got) != "changed by the person\n" {
 		t.Errorf("the person's uncommitted README = %q, %v; want the modification still in the tree", got, err)

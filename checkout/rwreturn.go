@@ -580,6 +580,16 @@ func rwStashNotes(id string, mr ManifestRepo) []string {
 	return []string{note}
 }
 
+// rwLeftNotes is the note a return gives an rw repository whose commit step left
+// its worktree with changes (Committed "left"): the changes are in the person's
+// tree, not committed, and they stay there. Any other repository gets none.
+func rwLeftNotes(mr ManifestRepo) []string {
+	if mr.Committed != "left" {
+		return nil
+	}
+	return []string{fmt.Sprintf("checkout: uncommitted changes are left in %s, as the session left them", shellQuote(mr.Path))}
+}
+
 // rwReportHead is where a return's report says repository mr's HEAD is, when the
 // person's HEAD moved to work the return landed: the branch it moved to and the
 // commit it names, or, for a detached HEAD that landed, the commit alone. When it

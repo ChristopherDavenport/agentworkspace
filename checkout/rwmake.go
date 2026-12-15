@@ -362,11 +362,14 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 	}
 
 	// Step 3b: each repository's start tree and the gitlinks its nested
-	// repositories stand for, as clone mode records them. A return's commit
-	// compares the worktree with the tree it had here, so the person's own
-	// uncommitted changes are not committed as the agent's work. It runs after the
-	// git files, so each clone's git directory exists, and its new objects are
-	// written into that directory, never into the person's object store.
+	// repositories stand for, as clone mode records them. The return's commit step
+	// reads the start tree: a worktree still at its start tree, with HEAD still at
+	// its start head, is clean, so the person's own changes from before Make are
+	// not reported as the session's work. The commit step never commits in rw mode
+	// (CommitScript), so nothing is kept out of a commit by this; the changes stay
+	// in the tree. It runs after the git files, so each clone's git directory
+	// exists, and its new objects are written into that directory, never into the
+	// person's object store.
 	trees, err := rwStartTrees(ctx, m.o.Git, location, clones, starts, objs)
 	if err != nil {
 		return agentworkspace.Made{}, err

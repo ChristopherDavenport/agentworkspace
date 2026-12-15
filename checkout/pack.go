@@ -250,26 +250,33 @@ type CommitRepo struct {
 }
 
 // CommitScript commits what the agent left uncommitted in each repository's
-// worktrees, and gives each detached worktree HEAD a ref. For each repository
-// it lists the worktrees, the main one first, skipping a linked worktree that
-// is missing or marked prunable. Each worktree's stale locks are cleared first.
-// Its tree, as a commit would record it, is compared through a temporary index
-// under the git directory, with the gitlinks set for the main worktree, so no
-// flag such as assume-unchanged hides an edit from the comparison. It is clean
-// when it equals HEAD's tree, or when HEAD is still the start head and it
-// equals the start tree (the main worktree's StartTree; a linked worktree has
-// no start head, and its start tree is its HEAD tree). Otherwise a differing
-// tree is staged, a gitlink that is new in the index is unstaged (a nested
-// repository the agent made), and the rest is committed with the repository's
-// identity or agentworkspace's. So a commit the agent made and then undone in
-// the files is committed as the undo. An untracked nested repository with no
-// commit yet is left out of every add, since git refuses to add it. A detached
-// HEAD is pinned at the lowest refs/workspace-detached/<n> from 0 that is free
-// or already names its commit, so a pin that names another commit is never
-// overwritten. The script prints a
-// line per worktree, committed <dir> or clean <dir>. A failed repository prints
-// failed <dir>: <reason> and the script goes on to the next; it exits 4 when
-// any repository failed. Its arguments are CommitArgs. Hooks never run.
+// worktrees, and gives each detached worktree HEAD a ref. Its first argument is
+// the mode, clone or rw, and any other mode is refused with exit 2. For each
+// repository it lists the worktrees, the main one first, skipping a linked
+// worktree that is missing or marked prunable. Each worktree's stale locks are
+// cleared first. Its tree, as a commit would record it, is compared through a
+// temporary index under the git directory, with the gitlinks set for the main
+// worktree, so no flag such as assume-unchanged hides an edit from the
+// comparison. It is clean when it equals HEAD's tree, or when HEAD is still the
+// start head and it equals the start tree (the main worktree's StartTree; a
+// linked worktree has no start head, and its start tree is its HEAD tree).
+//
+// In clone mode, a differing tree is staged, a gitlink that is new in the index
+// is unstaged (a nested repository the agent made), and the rest is committed
+// with the repository's identity or agentworkspace's. So a commit the agent made
+// and then undone in the files is committed as the undo. In rw mode nothing is
+// committed and the real index is not touched: the worktree is the person's own
+// and keeps its changes, so a differing tree prints left <dir> and nothing else
+// happens to it.
+//
+// An untracked nested repository with no commit yet is left out of every add,
+// since git refuses to add it. A detached HEAD is pinned at the lowest
+// refs/workspace-detached/<n> from 0 that is free or already names its commit,
+// so a pin that names another commit is never overwritten. The script prints a
+// line per worktree: committed <dir>, clean <dir> or left <dir>. A failed
+// repository prints failed <dir>: <reason> and the script goes on to the next;
+// it exits 4 when any repository failed. Its arguments are CommitArgs. Hooks
+// never run.
 const CommitScript = hostGit + `nl='
 '
 failed_at() { printf 'failed %s: %s\n' "$1" "$2"; }
@@ -390,7 +397,8 @@ unstage_new_nested() {
 # commit_wt REPO WT START HEAD N PATH OID...: commits what WT left uncommitted.
 # WT is clean when its tree is HEAD's tree, or when HEAD is still HEAD (the start
 # head) and its tree is START; HEAD is "" for a linked worktree, which has no
-# start head. It prints committed or clean for WT.
+# start head. In rw mode a tree that is neither clean case is left, and nothing
+# is committed or staged. It prints committed, clean or left for WT.
 commit_wt() {
 	w_repo=$1 w_wt=$2 w_start=$3 w_head=$4 w_n=$5
 	shift 5
@@ -412,6 +420,13 @@ commit_wt() {
 	fi
 	if [ "$t_tree" = "$w_start" ] && [ -n "$w_head" ] && [ "$w_cur" = "$w_head" ]; then
 		printf 'clean %s\n' "$w_wt"
+		return 0
+	fi
+	# rw mode: the worktree is the person's own and keeps what it has. Nothing is
+	# committed, and the real index, which the person may have staged, is not read
+	# or changed.
+	if [ "$m_mode" = rw ]; then
+		printf 'left %s\n' "$w_wt"
 		return 0
 	fi
 	# The index is loaded from the tree the temporary index wrote, which is what
@@ -656,6 +671,12 @@ commit_repo() {
 	return "$r_bad"
 }
 
+m_mode=$1
+shift
+case $m_mode in
+clone | rw) ;;
+*) exit 2 ;;
+esac
 m_count=$1
 shift
 m_bad=0
@@ -672,12 +693,16 @@ fi
 exit 0
 `
 
-// CommitArgs are the arguments of CommitScript for repos: the count, then for
-// each repository its directory, its start tree, its start head (empty when it
-// had none), the number of its gitlinks, and each gitlink's path and commit, in
-// path order.
-func CommitArgs(repos []CommitRepo) []string {
-	args := []string{strconv.Itoa(len(repos))}
+// CommitArgs are the arguments of CommitScript for repos: the mode (rw when rw,
+// else clone), the count, then for each repository its directory, its start
+// tree, its start head (empty when it had none), the number of its gitlinks, and
+// each gitlink's path and commit, in path order.
+func CommitArgs(rw bool, repos []CommitRepo) []string {
+	mode := "clone"
+	if rw {
+		mode = "rw"
+	}
+	args := []string{mode, strconv.Itoa(len(repos))}
 	for _, r := range repos {
 		paths := slices.Sorted(maps.Keys(r.Gitlinks))
 		args = append(args, r.Dir, r.StartTree, r.StartHead, strconv.Itoa(len(paths)))
@@ -689,7 +714,9 @@ func CommitArgs(repos []CommitRepo) []string {
 }
 
 // CommitLine is one line of CommitScript's output. State is "committed",
-// "clean", "lost" (a linked worktree that is gone; Dir is its path) or "failed".
+// "clean", "left" (rw mode: a worktree whose tree differs from HEAD's and is
+// kept as it is), "lost" (a linked worktree that is gone; Dir is its path) or
+// "failed".
 // Dir is the worktree's path, or the repository's for a failure, and Reason says
 // why a repository failed.
 type CommitLine struct {
@@ -713,7 +740,7 @@ func ParseCommitOutput(out []byte) ([]CommitLine, error) {
 		}
 		state, rest, _ := strings.Cut(line, " ")
 		switch state {
-		case "committed", "clean", "lost":
+		case "committed", "clean", "left", "lost":
 			if rest == "" {
 				return nil, fmt.Errorf("checkout: commit output line %q names no directory", line)
 			}

@@ -211,8 +211,9 @@ type ManifestRepo struct {
 	// empty when no nested clone is mounted in this one.
 	Gitlinks map[string]string `json:"gitlinks,omitempty"`
 	// Committed is what the commit step of a return did to the clone's
-	// worktrees: "committed", "clean" or "failed: <reason>". It is "" before
-	// that step has run for the clone.
+	// worktrees: "committed", "clean", "left" (rw: the worktree differs from HEAD
+	// and is kept in the person's tree, uncommitted) or "failed: <reason>". It is
+	// "" before that step has run for the clone.
 	Committed string `json:"committed,omitempty"`
 	// Bundle is the host path of the bundle a return saved of the clone's moved
 	// refs, or "" when none is saved.

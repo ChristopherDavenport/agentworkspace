@@ -218,7 +218,8 @@ is noted, and the abandon goes on.
    zombie cannot write), so a zombie holds it for at most 20 passes unless it
    is reaped first; at most 100 passes. Then, per
    repository, with `-c core.hooksPath=/dev/null -c core.fsmonitor=false
-   -c commit.gpgsign=false`: compare the main worktree with HEAD's tree, and
+   -c commit.gpgsign=false`, in clone mode (rw mode commits nothing, see Return
+   in rw mode): compare the main worktree with HEAD's tree, and
    with its start tree while HEAD is still the start head; compare each added
    worktree with its own HEAD (assume-unchanged handled as `TreeOf` does).
    Where a tree differs from both, leave new nested repositories out of the
@@ -541,6 +542,20 @@ before anything is written. Then:
   the container running and the place held.
 - A pack that fails does no host work: nothing is disabled, landed or moved,
   and the container keeps running for a return tried again.
+- The return never commits in rw mode. The commit step (CommitScript, in rw
+  mode) compares each worktree with HEAD's tree and with its start tree, as in
+  clone mode, but where the tree differs from both it prints `left <dir>`
+  instead of committing: the person's real worktree keeps its changes, and the
+  real index is not read or changed. The host records that as `Committed`
+  `left`, which is not a failure and is not work to land. The return gives a
+  note for each such repository, `uncommitted changes are left in <path>, as
+  the session left them`, and the repository counts as clean for pruning and
+  unpinning, since its work is in the tree. Clone mode is unchanged.
+- Uncommitted work stays in the tree. The landed branch holds only commits the
+  session made. After HEAD moves to the landed branch (`reset --no-refresh`, a
+  mixed reset that leaves the working tree alone), the tree shows the person's
+  and the session's uncommitted changes as modifications against that branch.
+  That is intended.
 - Once the pack is done, the container is closed (`rm -f -v`, then its egress
   sidecar and network) before any host work, so the disable scan never runs
   while the container runs.

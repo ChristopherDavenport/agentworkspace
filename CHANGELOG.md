@@ -23,6 +23,11 @@ versions may break the API.
 - Changed: the shipped Go module cache is an overlay, so the place writes
   its own layer over the host's copy, which is never written; npm's cache
   replaces its `_cacache/index-v5` index on ingest rather than merging it.
+- Changed: an rw return whose place ended on the start branch fast-forwards
+  that branch to the work it landed, and HEAD stays on it; the
+  `workspace/<id>/<branch>` branch is removed. It is kept, with HEAD moved to
+  it as before, when the branch moved since Make, the work is not a
+  fast-forward, or HEAD is blocked, and the note says why.
 - Added: package `container`, in the root module and standard library
   only: a container as a place over the docker CLI. It has a `Config`
   (image, runtime and its docker name, user, name, work directory,

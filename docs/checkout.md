@@ -802,26 +802,39 @@ before anything is written. Then:
   `HEAD`, `objects` and `refs`, and its `HEAD`'s content, read as data); a
   return whose state differs notes the directory as changed and not disabled.
 - The work lands as `workspace/<id>/<branch>`, or `workspace/<id>/HEAD-<short>`
-  for a detached start.
+  for a detached start. The one exception is rw mode's start branch, below.
 - What the place's own HEAD names decides where HEAD moves, for each of the
   person's worktrees (the main checkout and each linked one). The place's HEAD
   is read from its state directory as plain data, never by git: a file holding
   exactly `ref: refs/heads/<name>` or a full commit id. Anything else (a link,
   another ref namespace, other text, a missing file) leaves HEAD, with a note
-  that says why. A branch the place's HEAD names moves the person's HEAD of
-  that worktree to `workspace/<id>/<branch>`, the branch it landed on, when it
-  has new work. A branch with no new work leaves HEAD alone, and the note says
-  the place ended there with no new work, unless it is the start branch. A
-  commit the place's HEAD is detached at moves a detached start's HEAD to that
-  commit, when a detached head landed there. The first landed branch is never
-  picked: a linked worktree's commit, or a commit on a new branch the agent
-  switched back from, leaves the main checkout's HEAD where it was.
-- HEAD moves only when it still names the start, the index has no staged
-  changes (submodule pointers included, whatever `.gitmodules` says), and no
-  merge, cherry-pick, revert or rebase is in progress. The index is then reset
-  without refreshing its stat information, so no clean filter runs on the
-  agent's files. Otherwise HEAD stays, and a note gives the commands that move
-  it.
+  that says why.
+- When the place's HEAD names the start branch, and the work it landed is a
+  fast-forward of that branch, the branch itself moves to the work and HEAD
+  stays on it: `update-ref` from the start commit, compare-and-swap, so a branch
+  that moved since Make is not overwritten. The workspace branch the work landed
+  on is then removed, and the note says the branch "moved to" the landed commit,
+  a fast-forward. It needs HEAD still on the branch, the branch still at the
+  start commit, the start commit an ancestor of the landed one, and nothing
+  blocking HEAD (below). When one of those fails, the workspace branch is kept
+  and HEAD moves to it as for any other branch, and the note gives the reason,
+  for example `main moved since the place was made, so the work is on
+  workspace/<id>/main`. A return tried again finds the branch already at the
+  landed commit and says nothing.
+- Any other branch the place's HEAD names moves the person's HEAD of that
+  worktree to `workspace/<id>/<branch>`, the branch it landed on, when it has
+  new work. A branch with no new work leaves HEAD alone, and the note says the
+  place ended there with no new work, unless it is the start branch. A commit
+  the place's HEAD is detached at moves a detached start's HEAD to that commit,
+  when a detached head landed there. The first landed branch is never picked: a
+  linked worktree's commit, or a commit on a new branch the agent switched back
+  from, leaves the main checkout's HEAD where it was.
+- HEAD (or the start branch) moves only when it still names the start, the
+  index has no staged changes (submodule pointers included, whatever
+  `.gitmodules` says), and no merge, cherry-pick, revert or rebase is in
+  progress. The index is then reset without refreshing its stat information, so
+  no clean filter runs on the agent's files. Otherwise HEAD stays, and a note
+  gives the commands that move it.
 
 Stashes. A `git stash` made in the place writes the place's own `refs/stash`,
 so the person's uncommitted changes can sit there, out of their live tree. The

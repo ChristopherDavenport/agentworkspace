@@ -276,7 +276,9 @@ caller cannot widen them.
   directory (`Dir`: a per-place cache, or an overlay's empty lower). A shared
   host directory is never removed. The record's volume must be named after the
   place's container, and its directory under the place's `caches`, or nothing is
-  removed for it.
+  removed for it. In rw mode the caches are removed after the safety scan (the
+  identity check and the disabling of the session's git entries), and a removal
+  failure is reported for a retry.
 - So a cache is never kept with work: a return or an abandon that keeps its
   state directory, or an outside overlay with unsaved work, keeps no cache
   volume, upper or directory. `Removed` is set in the manifest, so a second

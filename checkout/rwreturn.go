@@ -893,14 +893,17 @@ func (m *DockerMaker) rwAbandonUnpacked(ctx context.Context, id, dir string, lp 
 	if err := m.rwEndContainer(context.WithoutCancel(ctx), lp, mf); err != nil {
 		return agentworkspace.Returned{}, fmt.Errorf("checkout: abandon %s: %w", id, err)
 	}
-	if err := removeCaches(context.WithoutCancel(ctx), m.o.Docker, dir, &mf); err != nil {
-		return agentworkspace.Returned{}, fmt.Errorf("checkout: abandon %s: %w", id, err)
-	}
 	if mf.RW == nil {
 		return agentworkspace.Returned{}, fmt.Errorf("checkout: abandon %s: the rw place holds no plan to check its repositories against", id)
 	}
 	idErr := CheckIdentity(mf.Location, mf.RW.Identity)
 	disErr := m.rwDisable(id, dir, &mf)
+	// The caches go after the session's git entries are disabled, so a cache that
+	// cannot be removed leaves no entry enabled; the error is returned, and a retry
+	// removes the caches.
+	if err := removeCaches(context.WithoutCancel(ctx), m.o.Docker, dir, &mf); err != nil {
+		return agentworkspace.Returned{}, fmt.Errorf("checkout: abandon %s: %w", id, errors.Join(err, disErr))
+	}
 	notes := []string{fmt.Sprintf("checkout: abandon %s: nothing was recovered: the place's work was not packed (%s), so its container was removed without a pack; its pins stay in each repository, its bundles stay in %s, and its git directories stay in %s", id, strconv.Quote(cause.Error()), shellQuote(filepath.Join(dir, bundlesDir)), shellQuote(filepath.Join(dir, rwGitDirsDir)))}
 	if idErr != nil {
 		notes = append(notes, fmt.Sprintf("checkout: abandon %s: the identity changed since the place was made (%s), so nothing is landed or unpinned either", id, strconv.Quote(idErr.Error())))
@@ -960,16 +963,18 @@ func (m *DockerMaker) rwAbandonPlace(ctx context.Context, id, dir string, lp *li
 	if err := m.rwEndContainer(cctx, lp, mf); err != nil {
 		return agentworkspace.Returned{}, fmt.Errorf("checkout: abandon %s: %w", id, err)
 	}
-	// The caches go once the container is gone, refused or not (removeCaches).
-	if err := removeCaches(cctx, m.o.Docker, dir, &mf); err != nil {
-		return agentworkspace.Returned{}, fmt.Errorf("checkout: abandon %s: %w", id, err)
-	}
 	var notes []string
 	if mf.RW == nil {
 		return agentworkspace.Returned{}, fmt.Errorf("checkout: abandon %s: the rw place holds no plan to check its repositories against", id)
 	}
 	idErr := CheckIdentity(mf.Location, mf.RW.Identity)
 	disErr := m.rwDisable(id, dir, &mf)
+	// The caches go once the container is gone, refused or not (removeCaches), and
+	// after the session's git entries are disabled: a cache that cannot be removed
+	// leaves no entry enabled; the error is returned, and a retry removes the caches.
+	if err := removeCaches(cctx, m.o.Docker, dir, &mf); err != nil {
+		return agentworkspace.Returned{}, fmt.Errorf("checkout: abandon %s: %w", id, errors.Join(err, disErr))
+	}
 	if idErr != nil {
 		return m.rwAbandonRefused(id, dir, lp, mf, notes, idErr, disErr)
 	}

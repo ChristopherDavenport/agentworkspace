@@ -851,7 +851,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	if desc.Ref != imageID {
 		return agentworkspace.Made{}, fmt.Errorf("checkout: the image %s changed while the place was made: its id was %s and the container runs %s", req.Image, imageID, desc.Ref)
 	}
-	if err = UpdateManifest(dir, func(mf *Manifest) { mf.ContainerID = c.ID() }); err != nil {
+	if err = UpdateManifest(dir, func(mf *Manifest) { mf.ContainerID, mf.Workdir = c.ID(), req.Workdir }); err != nil {
 		return agentworkspace.Made{}, err
 	}
 

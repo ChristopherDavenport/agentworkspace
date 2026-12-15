@@ -461,6 +461,32 @@ the top of the repository that holds it.
   caches again; nothing a failed fetch staged is kept, since its scratch
   directory is removed on every path.
 
+## Reaching a place
+
+A harness that runs a command in a made place over stdio asks the maker for
+the command line: `ExecArgv(ctx, id, ExecRequest{Argv, Dir, Env, Interactive})`
+returns the `docker exec` argv, which the harness starts itself.
+
+- **What the line runs.** The command runs in the place's live container as
+  the place's user, with the place's environment (the maker's and the
+  caches' variables, and HOME) and the image's PATH, as an after-fetch step
+  gets them. Its directory is the place's workdir unless `Dir` names one. A
+  relative `Dir` is taken from the workdir, and an absolute one is kept; a
+  directory outside the workdir's tree is refused, relative or absolute.
+- **Env and stdin.** `Env` entries are added after the place's. An entry that
+  names a variable the place sets is refused, naming the variable only. The
+  standard input is open (`docker exec -i`) only when `Interactive` is set;
+  there is no terminal either way.
+- **Refused.** An id that is not a place's form, an unknown place, a place
+  that has ended, is being returned or was not made, a place whose container is
+  not running, and a request with no argv.
+- **Locks.** The place's turn is held only while the manifest is read and the
+  container is checked, not for the life of the process, so the caller runs the
+  argv after the call returns.
+- **Ownership.** The argv names the host's docker, so a program keeps it in
+  process and never offers it over a wire. The caller owns the process it
+  starts: `Return` and `Abandon` end it with the container.
+
 ## Recovery
 
 - The manifest is written first, with fsync, under the state directory, and

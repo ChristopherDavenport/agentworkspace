@@ -52,6 +52,11 @@ type Manifest struct {
 	Runtime agentworkspace.Runtime `json:"runtime,omitempty"`
 	// User is the user the place's processes run as.
 	User string `json:"user,omitempty"`
+	// Workdir is the directory the place starts in, relative to the Location, as
+	// Made.Workdir gives it: the container's working directory is the Location
+	// joined with it. "" is the Location itself, which a place made before this was
+	// recorded also takes.
+	Workdir string `json:"workdir,omitempty"`
 	// Limits are the resource limits the place was made with.
 	Limits agentworkspace.MakeLimits `json:"limits"`
 	// Mounts are every mount the place has, object directories included, in

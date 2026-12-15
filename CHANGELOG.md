@@ -7,6 +7,73 @@ versions may break the API.
 
 ## Unreleased
 
+- Added: package `container`, in the root module and standard library
+  only: a container as a place over the docker CLI. It has a `Config`
+  (image, runtime and its docker name, user, name, work directory,
+  environment, mounts, tmpfs paths with size and mode, network, limits,
+  labels) with `Validate`, which refuses a configuration this package will
+  not make: a uid or gid 0 user, an environment entry that is not
+  `NAME=value` (one with no `=` copies the host's variable), a bind source
+  that is a link or goes through one (the resolved path must be given), or
+  that is the root, the home directory or one holding it, `/run`, `/var/run`,
+  `/proc`, `/sys`, `/dev` or under them, or is or holds a docker socket, a
+  path with `:`, `,` or a quote, two
+  mounts or tmpfs paths at one target, a runtime name of another runtime's
+  family, a name or volume name of one character, a network that is neither
+  `none` nor `allow`, and an `allow` with no hosts or no proxy.
+  `RunArgs`, `OneShotArgs` and `ExecArgv` are the docker command
+  lines that make the container, run a command in a fresh one and run a
+  command in it; they return an error, `RunArgs` and `OneShotArgs` validate
+  the configuration first, and `OneShotArgs` and `ExecArgv` refuse an empty
+  argv. What the arguments set:
+  no capabilities, `no-new-privileges`, a read-only root, `--log-driver
+  none`, `--network none`, binds as `--mount type=bind` (a missing source
+  fails rather than being created), volumes with `volume-nocopy`, tmpfs
+  paths with exec and a mode (1777 by default), memory with no swap beyond
+  it and CPUs (under kata the `default_vcpus` and `default_memory`
+  annotations in their place), a pid limit, and a `nproc` ulimit under
+  runsc and kata. `Place` is the
+  made part of its place statement; `Docker` is the seam that runs the CLI,
+  which streams a command's output and returns its exit code. The lifecycle:
+  `New` takes a container's lock, makes it (never reusing one), removes it
+  again when it does not start, and waits until it runs; every container
+  carries `OwnerLabel` (the lock directory's owner, a random ID the directory
+  keeps); `Container`
+  has `Exec` and `ExecStream` (the exit code is not an error; cancelling
+  ends the docker client only), `Close` (idempotent, `rm -f -v` by id,
+  releases the lock), `ID`, `Name`, `Config` (a copy), `ExecArgv` (by id)
+  and `Descriptor` (kind `container`, ref the image's content id, instance
+  the container's id); `Run` and `RunStream` run a command once in a fresh
+  container under a lock of their own, and a cancelled context removes it by
+  name after docker returns; `List(ctx, opts...)` reports owner and whether
+  the lock is held, `Remove(ctx, name, opts...)` takes the lock first, and
+  `Sweep(ctx, labels, recover, opts...)` removes only containers carrying
+  the labels, of this owner, with a free lock here, after `recover` returns
+  nil (not for a one-shot run's or a fetch's container, which goes with its
+  lock file),
+  and with the egress its box left (its sidecar, network and rules);
+  `DefaultLockDir`; `ImageEnv` and `ImageDigest`. `Exec` and `Run`
+  keep at most `MaxOutput` (1 MiB) of each stream, ending a cut stream with
+  `[output cut at N bytes]`. The networks are `none` and `allow`; an `allow`
+  container runs behind an egress proxy sidecar (the entry after this one) (#56).
+- Added: the egress proxy in `container`, ported from dax's box proxy: `ProxyRules`
+  is an allow list of host names (exact, `*.domain` for names below it, or `*` for any)
+  plus `Deny` address prefixes the proxy never dials, with `HostAddresses` returning this
+  machine's own addresses for the docker host to deny; `NewProxy` and `ServeProxy` serve
+  it, `CheckProxy` asks whether it answers, `ReadProxyRules` and `WriteProxyRules` hold its
+  rules file, and `ProxyMain` is the body of a hidden subcommand a sidecar runs. The
+  sidecar is started by `New` and `Run` for a network `allow` container, with
+  its shared egress network, its internal network `<name>-net` (an isolated
+  gateway, Docker 28 or newer), and its rules; `Close`, `Remove` and `Sweep`
+  clear what a box left, and `New` clears a crashed box's own leftovers under
+  its name. The sidecar runs on runc, and a remote docker is refused for
+  `allow`. The proxy refuses a host that is not a host name or an address
+  without a zone (an IPv6 zone ending in an allowed suffix passed dax's
+  match), a zoned address when dialled, and NAT64 addresses; the rules always
+  deny this machine's own addresses; the shared egress network keeps its
+  containers apart (`enable_icc=false`); a writable bind holding the lock
+  directory or the sidecar's program is refused; label keys under the
+  package's prefix are reserved; `Remove` checks its name (#56).
 - Added: the place statement, RFC 0001 draft 0.5 (section 13, "Place
   statement"): a JSON object describing the place where a workspace's
   tools act, carried as the MCP resource `workspace:///place`. Its
@@ -95,8 +162,23 @@ versions may break the API.
   bind-mounts `ProjectDir` and each cache's `Dir` at its `Place`, read-only
   when the cache is shared and as an overlay when `Mounted.Overlay`, with no
   network. After a fetch, a cache's staged directory replaces its warm copy
-  only when the fetch filled it. The shipped languages have
-  been run against the fakes only so far, not against a real place (#55).
+  only when the fetch filled it. The shipped languages pass it on real
+  containers (`TestDockerEcosystem`, below) (#55).
+- Added: `container.FetchRunner`, `fetch`'s first real runner: a `fetch.Runner`
+  that runs a job's commands in a fresh container made from its template
+  `Config`, with the job's input and staging mounted read-write at
+  `/fetch/input` and `/fetch/staging` (resolved through their links), no
+  network for a job with no hosts, and an allow network through the
+  template's `Proxy` for one with hosts. The job's directory must exist under
+  the input. The result keeps the last `fetch.MaxOutput` bytes of both
+  streams. A clean job removes its lock file, and `Sweep` removes a fetch
+  left behind without `recover`. `ProxyRules` entries and `Network.Hosts` may
+  name a port (`example.com:8443`, `*.example.org:443`; not `*`); an entry with
+  none takes ports 80 and 443. A writable bind of `DefaultLockDir()`, or of
+  where it would be, is refused as the lock directory in use is (#56).
+- Added: `TestDockerEcosystem` runs the ecosystem conformance table on real
+  containers for go, npm, cargo and uv under `-tags docker`, with
+  `AGENTWORKSPACE_ECOSYSTEM_IMAGE` naming the image (it skips when unset) (#56).
 
 ## v0.0.15 - 2026-12-11
 

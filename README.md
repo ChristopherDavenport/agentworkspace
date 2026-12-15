@@ -427,9 +427,250 @@ fetch and its after-fetch step build, and nothing writes a shared cache.
 It takes the place and the fetch runner as parameters; the fakes in it
 run offline.
 
+## Containers: container
+
+`github.com/ChristopherDavenport/agentworkspace/container` describes a
+container as a place over the docker CLI, in the root module and the
+standard library alone. A `container.Config` names the image, the runtime
+(`runsc`, `kata` or `runc`, or docker's name for it when that name is of the
+same runtime), the user (uid:gid in decimal), the bind mounts and named
+volumes, the tmpfs paths with their size and mode, the environment
+(`NAME=value` entries, added to the image's own ENV), the limits, the labels and the network (mode `none`,
+or `allow` with a proxy sidecar, below). `RunArgs`, `OneShotArgs` and `ExecArgv` return the
+docker command lines, and an error: `RunArgs` makes a detached container kept
+up, `ExecArgv` a command run in it, and `OneShotArgs` a command run in a fresh
+one that is removed after. `RunArgs` and `OneShotArgs` validate the
+configuration first, and `OneShotArgs` and `ExecArgv` refuse an empty argv.
+`Place` returns the made part of the place statement the container is.
+
+`Validate` refuses a configuration this package will not make. It refuses a
+name or volume name of one character, a runtime name of another runtime's
+family, a user whose uid or gid is 0, a network mode other than `none` or
+`allow`, and an `allow` with no hosts or no proxy, or a host that is not a
+valid entry (see `ProxyRules`). It refuses an environment entry that is not
+`NAME=value` with a valid name: an entry with no `=` would make docker copy
+the host's variable of that name into the container. Under `allow` it also
+refuses an entry that sets a proxy variable, which the package sets itself. It
+refuses a path with a `:`, a `,` or a double quote in it, where docker reads
+those as separators. It refuses two mounts or
+tmpfs paths at one target. A bind source must be an absolute path that
+exists, given as its resolved path: one that is a link, or goes through one,
+is refused, since a box could swap a directory in its project for a link to
+`~/.config` and a later mount of that path would follow it. The resolved path
+is both what is checked and what is mounted. It is refused when it is the
+root, the user's home directory or a directory holding it (every bind is
+refused when the home directory cannot be found), `/run`, `/var/run`, `/proc`,
+`/sys`, `/dev` or a path under one of them (a tree that is itself a link is
+also checked by what it resolves to), or when it is or holds a docker socket:
+the usual ones, the one `DOCKER_HOST` names and the one under
+`XDG_RUNTIME_DIR`. A directory under the home directory, such as a project,
+may be bound.
+`ExecArgv` checks its name and user the same way.
+
+What the arguments set, for every container:
+
+- The user is the configured uid:gid, and the processes start in the work
+  directory.
+- No capabilities (`--cap-drop ALL`) and `no-new-privileges`.
+- A read-only root, with each tmpfs writable: its path with exec allowed and
+  its mode, which is 1777 unless a mode is given, and its size when one is
+  set.
+- A bind mount is `--mount type=bind`, so a source that is missing fails
+  rather than being created as root; a read-only mount adds `readonly`. A
+  volume is `type=volume` with `volume-nocopy`, so the image's files are not
+  copied into it.
+- The environment is the image's own ENV, which docker applies, with the
+  configuration's entries added to it or overriding its names, and nothing
+  else from the host.
+- Memory with no swap beyond it, CPUs (both under runc and runsc) and a
+  pid limit. A runtime that gives
+  the container processes its own kernel (runsc and kata) also gets a
+  `nproc` ulimit, since the pid limit counts this machine's processes, not
+  the sandbox's.
+- Under `kata`, the VM's `default_vcpus` annotation (the CPUs rounded up, at
+  least one) and `default_memory` (the memory limit in MiB, at least one),
+  in place of `--cpus` and `--memory`: with those, Kata resizes the VM by
+  hotplug, which fails under nested virtualization such as WSL2.
+- `--log-driver none`: docker keeps no log of the container's output.
+- `--network none`: the container has no route out. Under `allow`, it is
+  `--network <name>-net`, an internal network with an isolated gateway, and
+  the proxy variables below are set.
+
+These are the docker arguments this package passes, and the docker tests check
+that they run under runc, runsc and kata. The package makes no claim beyond them.
+
+The lifecycle runs docker through the `Docker` seam; its default is `CLI`,
+the docker command on PATH. The seam's `Run` writes the command's output to
+the writers it is given and returns its exit code, which is not an error; it
+returns an error only when docker could not run or the context ended.
+
+Every container ends with its maker: there are no kept containers. `New`
+takes the container's lock (a file in `DefaultLockDir()`, which is
+`os.UserCacheDir()/agentworkspace/containers`, or `WithLockDir`) and makes
+the container; a container of its name already there, made by this package
+or not, is refused, and so is a second `New` of a held name, with
+`ErrLocked`. The name prefix `agentworkspace-run-` is reserved for one-shot
+runs, which `New` refuses, and so is `agentworkspace-fetch-`, which
+`FetchRunner` names its containers with. A container that does not start is removed again.
+A run that failed to start removes only a container this owner made under the
+name, by its id, so another owner's container of the name is never removed.
+`New` and `Run` read the docker endpoint once, with `docker context inspect`;
+a remote endpoint (anything but `unix://` or `npipe://`) refuses a
+configuration with a bind mount, since a bind's source is checked on this
+machine and a remote docker would mount its own paths. Volumes are fine there.
+Each container carries `OwnerLabel`, the owner of its lock directory: a random
+ID the directory keeps in its `owner` file, made the first time, so a renamed
+machine keeps its containers and one owner's calls never touch another's. Two
+hosts that share a lock directory are one owner. `Exec` runs a command in it
+and returns its exit code,
+which is not an error; cancelling its context ends the docker client only,
+and the command runs on until `Close`. `Close` ends the container with
+`docker rm -f -v`, by its id, and releases the lock. `Descriptor` is what a
+session records: kind `container`, ref the content id of the image the
+container runs, instance its id, root its work directory, and host the name
+of the docker endpoint's host when that endpoint is a remote one.
+
+`Run` runs a command once in a fresh container, holding a lock of its own for
+the run. A run that ends with exit 0 removes its lock file. Any other end (a
+non-zero exit, a docker run that failed, or a cancelled context) waits for
+docker to return and removes the container by its name, with `docker rm -f
+-v` on a context of its own; the lock file goes once that removal succeeds. A
+run whose program crashed leaves its lock file and perhaps its container,
+which `Sweep` finds.
+
+`List` reports the containers this package made, with their owner and whether
+their lock is held now; a container gone while it lists is left out.
+`Remove` takes a container's lock and removes it, refusing one whose lock is
+held (`ErrLocked`) or that another owner made. `Sweep` takes labels, which it
+refuses empty, and a `recover` function: it considers only containers carrying
+those labels, of this owner, with a lock file here whose lock it can take, and
+whose name still holds the listed container once the lock is taken. It removes
+each only after `recover` returned nil for it under the lock, so the work in a
+crashed session's container is taken back before it goes; `recover` is not run
+for a one-shot run's or a fetch's container, which is removed with its lock file.
+
+`ImageEnv` reads an image's own environment, which docker applies to every
+container made from the image and `Config.Env` adds to, and `ImageDigest` an
+image's content id. Both need the image to be on the docker host already;
+neither pulls it.
+
+Output: `Exec` and `Run` return each of a command's standard output and
+standard error bounded at `MaxOutput` (1 MiB). A stream longer than that keeps
+its first bytes and ends with a line `[output cut at N bytes]`, where N is the
+number of bytes kept. `ExecStream` and `RunStream` write the output to the
+writers they are given as it comes, keeping none of it.
+
+The docker tests run real containers under `go test -tags docker
+./container/ -run Docker`, on each of runc, runsc and kata that docker
+lists. `TestDockerAllow` builds the proxy program in `testdata/proxy` and
+runs an allow box with its sidecar: from the box, `example.com` is reached
+through the proxy when this machine reaches it, `example.org` is refused, and
+a direct connection past the proxy fails; then `Close` and a one-shot `Run`
+leave no container, network or lock file behind.
+
+The package also holds the egress proxy a container's network `allow` goes
+through, ported from dax's box proxy. A `ProxyRules` has `Allow`, host
+names taken exactly, as `*.domain` (every name below `domain`, not `domain`
+itself) or as `*` (any name), each but `*` optionally with `:port` (that host
+on that port only; an entry with no port takes ports 80 and 443), and `Deny`, address prefixes the proxy never
+dials on top of the addresses it always refuses (this machine, private and
+link-local ones, CGNAT, NAT64, and any address with an IPv6 zone). A request's
+host must be a host name or an address with no zone before the allow list is
+asked, so a zone cannot end in an allowed suffix. `HostAddresses` lists this
+machine's own addresses. `NewProxy` and `ServeProxy` serve the
+proxy (CONNECT and absolute-URI plain HTTP, on the ports the entries take), and
+`ReadProxyRules` and `WriteProxyRules` hold its rules file. A bad or missing
+file refuses every request. `ProxyMain` is what a program's hidden subcommand
+runs for the sidecar.
+
+A network `allow` container reaches the hosts its `Network.Hosts` name, through
+an egress proxy the package runs as a sidecar. `Config.Proxy` is a
+`ProxySidecar`: `Binary`, an absolute path to a regular file of the caller's
+program, which is mounted read-only into the sidecar; `Args`, the program's
+arguments before the proxy's own flags (such as `box proxy` for a program
+whose subcommand is that); `Image`, the sidecar's image, which is the
+container's when empty; and `Deny`, address prefixes the proxy never dials.
+The rules always deny `HostAddresses()` as well, so a name that resolves to
+the docker host's own address does not reach it. The proxy listens on port 3128
+and serves only the allow list. The program must lie outside anything any
+container can write: a check sees only the configuration it is given, and a
+box with network `none` that could overwrite the program would change what a
+later sidecar runs.
+
+`New` makes an allow container's parts in this order, under the container's
+lock, and `Run` makes the same parts for its run. `New` first checks the name,
+so a refused name makes no sidecar; then both clear the sidecar and network a
+crashed `New` or `Run` left under the name, when this owner made them (one
+another owner made, or no one labelled, is refused, naming it). Then they make
+the shared network
+`agentworkspace-egress`, if it is missing (a bridge whose containers cannot
+reach each other, `enable_icc=false`, read back; one of this package's made
+without it is made again when no container uses it; never removed),
+the internal network `<name>-net`, which must report an isolated gateway, and
+the rules file `egress.json` in `<lock dir>/<name>.proxy`. The sidecar
+`<name>-proxy` runs on runc with the program and the rules mounted read-only;
+it is joined to the shared network and then connected to `<name>-net`, and its
+address there is read, and its proxy must answer its health check before the
+container runs. The container runs on `<name>-net` with `HTTP_PROXY`,
+`HTTPS_PROXY` and their lower-case forms set to the proxy's address, with
+`NO_PROXY` and `no_proxy` set to `localhost,127.0.0.1` and `NODE_USE_ENV_PROXY`
+set to `1`. The docker engine must be Docker 28 or newer, and a remote docker
+is refused, since the sidecar's program and rules are bind mounts on this
+machine. A writable bind that holds or lies inside the lock directory in use
+or `DefaultLockDir()` (where it would be, when it is not made yet), or that
+holds the sidecar's program, is refused, since a container could then rewrite
+the proxy's rules or the program the next sidecar runs. The docker test checks
+that a box reaches none of this machine's IPv4 addresses or its network's
+gateway. Label keys under this package's prefix are reserved: `New` and `Run`
+refuse a caller's, so no caller can mark a container as a sidecar.
+
+`Close` removes the container, its sidecar, its network and its rules
+directory; the shared egress network stays. `Remove` ends a name's container,
+then the sidecar, network and rules its box left, under the same lock, and
+clears them even when the container is already gone. `Sweep` clears them for
+each box it removes, and also for a box with no container and a free lock whose
+sidecar or network is left. A sidecar is found by its label, the box's name as
+its value, never by its name, and `List` reports boxes only.
+
+`FetchRunner` is a `fetch.Runner` over a container: `Config` is its template
+(image, runtime, user, limits, labels, tmpfs, environment and `Proxy`), and each
+job makes a fresh container from it, named `agentworkspace-fetch-` and random
+digits, mounts the job's input read-write at `/fetch/input` and its staging at
+`/fetch/staging`, starts the commands in `/fetch/input` joined with the job's
+directory, and removes the container when the job ends. A job with no hosts
+runs with no network and no proxy; one with hosts runs on an allow network
+through the template's `Proxy`, which is then required. The commands run with
+no shell, as the template's user, in a container whose root is read-only; HOME
+comes from the template's environment and should be a tmpfs path, and the
+image's own environment applies as docker applies it, with the template's
+over it. The input and staging directories are resolved through their links
+before they are mounted, and the job's directory must exist under the input,
+checked before docker runs, so docker never makes it as root. The first
+command that exits non-zero ends the job and is named in its result; the
+result keeps the last `fetch.MaxOutput` bytes of both streams, so the error a
+noisy tool prints last is kept. A clean job removes its lock file; a job whose
+container could not be removed releases its lock and keeps the file, and
+`Sweep` removes such a fetch as it does a one-shot run, without `recover`
+(`New` refuses the `agentworkspace-run-` and `agentworkspace-fetch-`
+prefixes). A template that sets mounts, a name, a work directory or a network
+is refused.
+`TestDockerFetchNoHosts` and `TestDockerFetchHosts` run it on runc.
+`TestDockerEcosystem` runs the ecosystem conformance table on real containers
+for the four shipped languages, go, npm, cargo and uv, with `container` as the
+place and `FetchRunner` as the fetch runner: `AGENTWORKSPACE_ECOSYSTEM_IMAGE=<image>
+go test -tags docker ./container/ -run DockerEcosystem -timeout 60m`. It skips
+when the variable is unset. The image must already be on the docker host and
+hold go, node and npm, cargo and rustup, uv, and a uv-managed python under
+`UV_PYTHON_INSTALL_DIR`, which the test copies out as uv's warm interpreters;
+`AGENTWORKSPACE_ECOSYSTEM_RUNTIME` names the runtime (runsc when docker lists
+it, else runc). Each language's project is in `testdata/ecosystems`; its warm
+caches are what a fetch of one dependency brings, from a fetch run first, so
+the fetch needs that language's hosts reachable from this machine.
+
 ## Planned
 
 - `Container`: a remote workspace whose server runs in a container.
+- A starter over `container`'s lifecycle (`Exec` with pipes).
 - The built-in tools over a `Workspace` (`tools/`), when a second
   product wants them, and a persistent shell built on `Start`.
 

@@ -193,6 +193,10 @@ type ManifestCache struct {
 	// Fallback is why an overlay cache is a read-only bind of its host directory
 	// instead: overlays are not available on this host. Empty when it is an overlay.
 	Fallback string `json:"fallback,omitempty"`
+	// Removed is whether the cache's volume and directories are gone. A place's
+	// caches are removed at every end (removeCaches), and a removal that finds
+	// them removed does nothing.
+	Removed bool `json:"removed,omitempty"`
 }
 
 // Tmpfs is a writable memory mount the place was given: docker's --tmpfs at

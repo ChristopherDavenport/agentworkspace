@@ -231,6 +231,23 @@ caller cannot widen them.
   path inside the place's home is fine.
 - A cache that does not resolve, or that a check refuses, is recorded with its
   reason in `Skipped`. `Make` never fails because of a cache.
+- A cache holds no work, so it is removed at every end of its place, whatever
+  else is kept: a return or an abandon (clone and rw, and the abandon of an rw
+  place whose work is not packed), a sweep that finishes either, a rerun, and a
+  failed Make (`unmake`). `removeCaches` (`cacheremove.go`) does it once the
+  container is gone, before any overlay is judged. For each cache it removes the
+  overlay volume the record names (`docker volume rm`; one already gone is not an
+  error), the upper and work directories of that overlay, and the cache's own
+  directory (`Dir`: a per-place cache, or an overlay's empty lower). A shared
+  host directory is never removed. The record's volume must be named after the
+  place's container, and its directory under the place's `caches`, or nothing is
+  removed for it.
+- So a cache is never kept with work: a return or an abandon that keeps its
+  state directory, or an outside overlay with unsaved work, keeps no cache
+  volume, upper or directory. `Removed` is set in the manifest, so a second
+  removal does nothing for a cache already removed.
+- A cache is never in `Discards`: a place's discards list its outside overlay
+  alone, and no cache overlay is that overlay.
 
 ## Host git
 

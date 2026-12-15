@@ -563,6 +563,9 @@ func (m *DockerMaker) rwEnd(ctx context.Context, id, dir string, lp *livePlace, 
 	}
 	out.Notes = append(out.Notes, rwGitDirNotes(id, keptGitDirs(dir, mf, keepsClone))...)
 	var errs []error
+	if err := removeCaches(cctx, m.o.Docker, dir, &mf); err != nil {
+		errs = append(errs, err)
+	}
 	kept := false
 	for _, mr := range mf.Repos {
 		if !isClean(mr) {
@@ -890,6 +893,9 @@ func (m *DockerMaker) rwAbandonUnpacked(ctx context.Context, id, dir string, lp 
 	if err := m.rwEndContainer(context.WithoutCancel(ctx), lp, mf); err != nil {
 		return agentworkspace.Returned{}, fmt.Errorf("checkout: abandon %s: %w", id, err)
 	}
+	if err := removeCaches(context.WithoutCancel(ctx), m.o.Docker, dir, &mf); err != nil {
+		return agentworkspace.Returned{}, fmt.Errorf("checkout: abandon %s: %w", id, err)
+	}
 	if mf.RW == nil {
 		return agentworkspace.Returned{}, fmt.Errorf("checkout: abandon %s: the rw place holds no plan to check its repositories against", id)
 	}
@@ -952,6 +958,10 @@ func (m *DockerMaker) rwAbandonPlace(ctx context.Context, id, dir string, lp *li
 	// The pack is done, so the container ends (a running one is closed by
 	// container.Close) before any host work.
 	if err := m.rwEndContainer(cctx, lp, mf); err != nil {
+		return agentworkspace.Returned{}, fmt.Errorf("checkout: abandon %s: %w", id, err)
+	}
+	// The caches go once the container is gone, refused or not (removeCaches).
+	if err := removeCaches(cctx, m.o.Docker, dir, &mf); err != nil {
 		return agentworkspace.Returned{}, fmt.Errorf("checkout: abandon %s: %w", id, err)
 	}
 	var notes []string

@@ -768,6 +768,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	if err != nil {
 		return agentworkspace.Made{}, err
 	}
+	st.caches = caches
 	cm, err := m.makeCaches(ctx, cacheSetup{docker: m.o.Docker, lockDir: lockDir, id: id, name: name, dir: dir, overlays: st.overlays, next: &overlayNo, mounts: mounts}, caches)
 	if err != nil {
 		return agentworkspace.Made{}, err
@@ -1030,7 +1031,9 @@ type makeState struct {
 	id, name, image string
 	dir, overlays   string
 	container       *container.Container
-	cloned          []string // the path of each repository cloned, whose pins are unpinned
+	// caches are the place's caches as Make recorded them, removed by unmake.
+	caches []ManifestCache
+	cloned []string // the path of each repository cloned, whose pins are unpinned
 }
 
 // unmake removes what a failed Make made: the container, the overlay volumes
@@ -1044,6 +1047,10 @@ func (m *DockerMaker) unmake(ctx context.Context, st *makeState) error {
 		if err := st.container.Close(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("checkout: end the container: %w", err))
 		}
+	}
+	// The caches go with the container, before the overlays (removeCaches).
+	if err := removeCaches(ctx, m.o.Docker, st.dir, &Manifest{ContainerName: st.name, ImageID: st.image, Caches: st.caches}); err != nil {
+		errs = append(errs, err)
 	}
 	if err := RemoveOverlays(ctx, m.o.Docker, st.id, st.name, st.image, st.overlays); err != nil {
 		errs = append(errs, err)

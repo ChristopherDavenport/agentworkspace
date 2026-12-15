@@ -487,7 +487,7 @@ func (m *DockerMaker) unmakeRecorded(ctx context.Context, id, dir string, mf Man
 	if err := container.Remove(ctx, mf.ContainerName, container.WithDocker(m.o.Docker), container.WithLockDir(lockDir)); err != nil {
 		return err
 	}
-	st := &makeState{id: id, name: mf.ContainerName, image: mf.ImageID, dir: dir, overlays: filepath.Join(dir, overlaysDir)}
+	st := &makeState{id: id, name: mf.ContainerName, image: mf.ImageID, dir: dir, overlays: filepath.Join(dir, overlaysDir), caches: mf.Caches}
 	for _, mr := range mf.Repos {
 		if mr.Clone != "" || mf.Mode == rwModeName {
 			st.cloned = append(st.cloned, mr.Path)
@@ -595,6 +595,9 @@ func (m *DockerMaker) abandonPlace(ctx context.Context, id, dir string, lp *live
 		lp.ended = true
 	}
 	var errs []error
+	if err := removeCaches(cctx, m.o.Docker, dir, &mf); err != nil {
+		errs = append(errs, err)
+	}
 	note, err := m.endOverlays(cctx, id, &mf, dir)
 	if note != "" {
 		out.Notes = append(out.Notes, note)

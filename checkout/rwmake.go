@@ -507,6 +507,7 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 	if err != nil {
 		return agentworkspace.Made{}, err
 	}
+	st.caches = caches
 	overlayNo := 0
 	overlayErr := cacheOverlayErr(ctx, m.o.Docker, caches, filepath.Join(dir, overlaysDir))
 	cm, err := m.makeCaches(ctx, cacheSetup{docker: m.o.Docker, lockDir: lockDir, id: id, name: name, dir: dir, overlays: filepath.Join(dir, overlaysDir), next: &overlayNo, hostErr: overlayErr, mounts: mounts}, caches)

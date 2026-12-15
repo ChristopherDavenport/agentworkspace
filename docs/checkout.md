@@ -618,9 +618,14 @@ worktree shares its owner's `refs/stash`, so only the owner, the main worktree
 linked worktrees count none. One note names the owner's path.
 
 **Abandon in rw mode** ends the place once its container is ended, and keeps
-the state (a pack that fails retryably still fails the abandon). A kill that
-fails removes the container without a pack (`rm -f -v` stops its processes);
-the note says the kill failed and what is kept. A changed identity
+the state. A kill that fails, or a pack that fails or is not done, is the
+unpacked path: the container is removed without a pack (`rm -f -v` stops its
+processes), nothing is recovered, and the place is ended. A stopped or gone
+container whose work is not packed is ended the same way, after the endpoint
+check; Sweep does not end such a place. In each of these, the notes say nothing was
+recovered and where each thing is kept: every pin, every saved bundle and every
+place git directory stays, and a new git repository the session made in the
+person's tree is disabled. A changed identity
 refuses the landings and the unpinning, keeps every pin, bundle and git
 directory, and marks the place abandoned and ended; the note says the identity
 changed and where each thing is kept. Otherwise an abandon is as clone mode's:
@@ -640,9 +645,12 @@ commit failed, whose refs were dropped, or that has stashes. A repository with
 stashes keeps its place git directory and its bundle, and its note names the
 directory and how to get the stashes: a `git fetch` of the bundle's
 `refs/agentworkspace-stash/*` into `refs/heads/recovered-stash/*` when a bundle
-was saved, and otherwise only a copy of the objects out of the directory, with
-care, since its config is the agent's. An abandon that did not pack a
-repository counts its stashes from the files (the stash reflog's lines, or a
+was saved (run with `-c fetch.fsckObjects=true`), and otherwise only a copy of
+the objects out of the directory, with care, since its config is the agent's.
+A submodule's stashes are kept under its own place git directory, which is the
+`modules/<name>` directory of its owner's git directory, and landed in the
+submodule's repository; the owner's own stashes are landed in the owner's. An abandon that did not
+pack a repository counts its stashes from the files (the stash reflog's lines, or a
 `refs/stash` file or packed-refs line), read as data; that count includes the
 person's own stashes, so the directory is kept when in doubt.
 
@@ -657,8 +665,14 @@ read.
 
 Sweep returns a running rw place as above. A stopped or gone container whose
 repositories are all packed is finished with no container. One with unpacked
-work and no container fails with the not-recovered error, and everything is
-kept. Status needs the container.
+work and no container fails with the not-recovered error, which names Abandon:
+Abandon ends such a place without recovering anything, and everything is kept
+until then. Status needs the container.
+
+A submodule's stashes land in the submodule's own repository on return, as
+`workspace/<id>/stash/<n>` there, and the superproject gets no stash refs. The
+return's note names the landed branch the apply command uses (`stash/0`, or
+another name when that one was taken), and where the older stashes are.
 
 Not yet tested on docker, gVisor or Kata: the fake docker runs the mounts'
 arguments, not the mounts. `Status` runs the same script in the place at the

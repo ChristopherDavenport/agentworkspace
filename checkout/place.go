@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -504,7 +505,7 @@ func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Re
 		return agentworkspace.Returned{}, err
 	}
 	defer release()
-	lp, mf, err := m.place(ctx, id)
+	lp, mf, err := m.placeHeld(ctx, id, true)
 	if err != nil {
 		return agentworkspace.Returned{}, err
 	}
@@ -538,13 +539,13 @@ func (m *DockerMaker) abandonPlace(ctx context.Context, id, dir string, lp *live
 	out, perr := m.stopAndPack(ctx, id, dir, lp, &mf)
 	out.LostWorktrees = slices.Clone(mf.LostWorktrees)
 	if perr != nil {
-		out.Notes = append(out.Notes, fmt.Sprintf("checkout: abandon %s: the place's work could not be packed, so only what was already saved is kept: %v", id, perr))
+		out.Notes = append(out.Notes, fmt.Sprintf("checkout: abandon %s: the place's work could not be packed, so only what was already saved is kept: %s", id, strconv.Quote(perr.Error())))
 	}
 	out.Notes = append(out.Notes, dropNotes(&mf)...)
 	if mf.OutsideUpper != "" {
 		dl, derr := Discards(ctx, mf.OutsideUpper, mf.Location, discardsMax)
 		if derr != nil {
-			out.Notes = append(out.Notes, fmt.Sprintf("checkout: the files changed outside the repositories could not all be listed: %v", derr))
+			out.Notes = append(out.Notes, fmt.Sprintf("checkout: the files changed outside the repositories could not all be listed: %s", strconv.Quote(derr.Error())))
 		}
 		out.Discards = dl
 	}

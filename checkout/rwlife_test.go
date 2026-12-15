@@ -182,8 +182,8 @@ func TestRWAbandonWithAFailedKillRemovesTheContainer(t *testing.T) {
 		t.Errorf("the abandon removed the place's git directory: %v", err)
 	}
 	notes := strings.Join(out.Notes, "\n")
-	if !strings.Contains(notes, "could not be stopped") || !strings.Contains(notes, "are kept") {
-		t.Errorf("the notes do not say the kill failed and what is kept:\n%s", notes)
+	if !strings.Contains(notes, "could not be stopped") || !strings.Contains(notes, unpackedNoteOf) {
+		t.Errorf("the notes do not say the kill failed and that nothing was recovered:\n%s", notes)
 	}
 }
 

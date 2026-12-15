@@ -846,7 +846,7 @@ func (m *DockerMaker) stopAndPack(ctx context.Context, id, dir string, lp *liveP
 			if ctx.Err() != nil {
 				return pre, kerr
 			}
-			pre.Notes = []string{fmt.Sprintf("checkout: return %s: the place's processes could not be stopped (%v), so its pack ran again in fresh containers over its volumes", id, kerr)}
+			pre.Notes = []string{fmt.Sprintf("checkout: return %s: the place's processes could not be stopped (%s), so its pack ran again in fresh containers over its volumes", id, strconv.Quote(kerr.Error()))}
 		} else {
 			pre.Notes = []string{fmt.Sprintf("checkout: return %s: the place's container is gone, so its pack ran again in fresh containers over its volumes", id)}
 		}
@@ -1023,7 +1023,7 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 	if mf.OutsideUpper != "" {
 		dl, err := Discards(ctx, mf.OutsideUpper, mf.Location, discardsMax)
 		if err != nil {
-			out.Notes = append(out.Notes, fmt.Sprintf("checkout: the files changed outside the repositories could not all be listed: %v", err))
+			out.Notes = append(out.Notes, fmt.Sprintf("checkout: the files changed outside the repositories could not all be listed: %s", strconv.Quote(err.Error())))
 		}
 		out.Discards = dl
 	}

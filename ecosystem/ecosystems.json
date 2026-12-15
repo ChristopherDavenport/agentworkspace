@@ -17,6 +17,7 @@
       "manifests": ["go.mod", "go.sum", "go.work", "go.work.sum", "**/go.mod", "**/go.sum"],
       "env": {
         "GOMODCACHE": "{staging}/mod",
+        "GOPATH": "{staging}/gopath",
         "GOFLAGS": "-modcacherw",
         "GOPROXY": "https://proxy.golang.org",
         "GOSUMDB": "sum.golang.org",

@@ -581,13 +581,26 @@ before anything is written. Then:
   and disables each git entry the plan did not record with one rename: a
   `.git` directory's or bare-looking directory's `HEAD` becomes
   `HEAD.agentworkspace-disabled-<id>`, and a `.git` file, link or other entry
-  becomes `.git.agentworkspace-disabled-<id>`. Nothing is moved whole. Each
-  disable is saved as a note before its rename, with the `mv` restoring it; a
-  rename that fails is noted with the repository git must not be run in. A
-  `.git` directory with no `HEAD` is not renamed, and a note says so. A
-  bare-looking directory that the Make found in the person's tree (the
-  place's `StartBareLike`, the same test) keeps its `HEAD`, since the person
-  had it before the place.
+  becomes `.git.agentworkspace-disabled-<id>`. Nothing is moved whole. If that
+  name is taken, the next free one is used, `-2`, `-3`, up to `-1000`, and the
+  note names the one used. Every disable's target is settled, and its note
+  written, in one manifest write before the first rename; the renames follow,
+  and a rename that fails replaces its note with a failure, in one more write.
+  The `mv` in a note restores the entry; a failure is noted with the
+  repository git must not be run in. Every path and error text in a note is
+  quoted (shell quoting for paths, `strconv.Quote` for errors), so no note
+  holds a raw newline or control character. A directory whose mode blocks the
+  scan's read, or the rename, is lifted for it: each directory from the root
+  down to the one read or renamed in, that is a real directory (not a link)
+  owned by this user, is raised to `0700` for that step and restored after it,
+  also when it fails. A directory the user does not own, or whose chmod fails,
+  is left as it is, and the scan notes what it could not read. A `.git`
+  directory with no `HEAD` is not renamed, and a note says so. A bare-looking
+  directory that the Make found in the person's tree (the place's
+  `StartBareLike`, the same test) keeps its `HEAD`, since the person had it
+  before the place. Make records each such directory's state (the kinds of its
+  `HEAD`, `objects` and `refs`, and its `HEAD`'s content, read as data); a
+  return whose state differs notes the directory as changed and not disabled.
 - The work lands as `workspace/<id>/<branch>`, or `workspace/<id>/HEAD-<short>`
   for a detached start.
 - What the place's own HEAD names decides where HEAD moves, for each of the
@@ -629,9 +642,14 @@ worktree shares its owner's `refs/stash`, so only the owner, the main worktree
 linked worktrees count none. One note names the owner's path.
 
 **Abandon in rw mode** ends the place once its container is ended, and keeps
-the state (a pack that fails retryably still fails the abandon). A kill that
-fails removes the container without a pack (`rm -f -v` stops its processes);
-the note says the kill failed and what is kept. A changed identity
+the state. A kill that fails, or a pack that fails or is not done, is the
+unpacked path: the container is removed without a pack (`rm -f -v` stops its
+processes), nothing is recovered, and the place is ended. A stopped or gone
+container whose work is not packed is ended the same way, after the endpoint
+check; Sweep does not end such a place. In each of these, the notes say nothing was
+recovered and where each thing is kept: every pin, every saved bundle and every
+place git directory stays, and a new git repository the session made in the
+person's tree is disabled. A changed identity
 refuses the landings and the unpinning, keeps every pin, bundle and git
 directory, and marks the place abandoned and ended; the note says the identity
 changed and where each thing is kept. Otherwise an abandon is as clone mode's:
@@ -651,16 +669,34 @@ commit failed, whose refs were dropped, or that has stashes. A repository with
 stashes keeps its place git directory and its bundle, and its note names the
 directory and how to get the stashes: a `git fetch` of the bundle's
 `refs/agentworkspace-stash/*` into `refs/heads/recovered-stash/*` when a bundle
-was saved, and otherwise only a copy of the objects out of the directory, with
-care, since its config is the agent's. An abandon that did not pack a
-repository counts its stashes from the files (the stash reflog's lines, or a
+was saved (run with `-c fetch.fsckObjects=true`), and otherwise only a copy of
+the objects out of the directory, with care, since its config is the agent's.
+A submodule's stashes are kept under its own place git directory, which is the
+`modules/<name>` directory of its owner's git directory, and landed in the
+submodule's repository; the owner's own stashes are landed in the owner's. An abandon that did not
+pack a repository counts its stashes from the files (the stash reflog's lines, or a
 `refs/stash` file or packed-refs line), read as data; that count includes the
 person's own stashes, so the directory is kept when in doubt.
 
+Every host read of a file the session wrote in a place git directory (the
+place's HEAD, the stash reflog, packed-refs) is a read as data (`readPlaceFile`,
+`rwread.go`). The file is checked with Lstat through an os.Root, opened without
+following a link at its last element and without blocking on a FIFO, and checked
+again once open. It must be a regular file of at most 1 MiB (16 MiB for
+packed-refs). A FIFO, a device, a link, a directory or a larger file is an error,
+and the stash count and the HEAD read give that error as their reason, not a
+read.
+
 Sweep returns a running rw place as above. A stopped or gone container whose
 repositories are all packed is finished with no container. One with unpacked
-work and no container fails with the not-recovered error, and everything is
-kept. Status needs the container.
+work and no container fails with the not-recovered error, which names Abandon:
+Abandon ends such a place without recovering anything, and everything is kept
+until then. Status needs the container.
+
+A submodule's stashes land in the submodule's own repository on return, as
+`workspace/<id>/stash/<n>` there, and the superproject gets no stash refs. The
+return's note names the landed branch the apply command uses (`stash/0`, or
+another name when that one was taken), and where the older stashes are.
 
 Not yet tested on docker, gVisor or Kata: the fake docker runs the mounts'
 arguments, not the mounts. `Status` runs the same script in the place at the

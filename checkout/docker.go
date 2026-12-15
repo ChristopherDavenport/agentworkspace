@@ -919,6 +919,14 @@ func (m *DockerMaker) takeTurn(ctx context.Context, id string) (func(), error) {
 // state directory's lock is released then. An id that is not
 // placeIDPattern's form is refused before any path is made from it.
 func (m *DockerMaker) place(ctx context.Context, id string) (*livePlace, Manifest, error) {
+	return m.placeHeld(ctx, id, false)
+}
+
+// placeHeld is place. With abandon set, an rw place whose container is stopped or
+// gone is held with no container even when its work is not packed: Abandon ends
+// such a place without recovering anything (rwAbandonUnpacked), and its pack
+// reports the place unpacked. Every other caller keeps place's refusal.
+func (m *DockerMaker) placeHeld(ctx context.Context, id string, abandon bool) (*livePlace, Manifest, error) {
 	if !placeIDPattern.MatchString(id) {
 		return nil, Manifest{}, fmt.Errorf("checkout: place id %q is not twelve lowercase hex digits", id)
 	}
@@ -946,10 +954,11 @@ func (m *DockerMaker) place(ctx context.Context, id string) (*livePlace, Manifes
 		return nil, Manifest{}, errors.Join(err, lock.Unlock())
 	}
 	c, err := container.Attach(ctx, mf.ContainerID, container.WithDocker(m.o.Docker), container.WithLockDir(lockDir))
-	if err != nil && errors.Is(err, container.ErrNotRunning) && mf.Mode == rwModeName && packed(&mf) {
+	if err != nil && errors.Is(err, container.ErrNotRunning) && mf.Mode == rwModeName && (abandon || packed(&mf)) {
 		// An rw place whose container is stopped or gone, and whose work is all in
 		// saved bundles, has nothing left to stop: it is held with no container, and
-		// its return finishes it (rwreturn.go).
+		// its return finishes it (rwreturn.go). An abandon holds one whose work is not
+		// packed too (rwAbandonUnpacked ends it).
 		lp = &livePlace{lock: lock}
 		m.keep(id, lp)
 		return lp, mf, nil

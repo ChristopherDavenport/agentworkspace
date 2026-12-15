@@ -68,6 +68,10 @@ type Manifest struct {
 	// git directories. A return does not rename their HEAD: the person's tree had
 	// them before the place. Empty for a clone-mode place.
 	StartBareLike []string `json:"start_bare_like,omitempty"`
+	// StartBareState is each StartBareLike directory's state at Make (bareState):
+	// the kinds of its HEAD, objects and refs, and its HEAD's content. A return
+	// notes a directory whose state changed. Empty when none was kept.
+	StartBareState map[string]string `json:"start_bare_state,omitempty"`
 	// Unclonable are the absolute host paths of the repositories the place does
 	// not clone: those bound read-only, and those left out of the place. A fetch
 	// refuses a directory in one of them.

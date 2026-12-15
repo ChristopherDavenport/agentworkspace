@@ -213,21 +213,23 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 		return agentworkspace.Made{}, fmt.Errorf("checkout: the image %s: %w", req.Image, err)
 	}
 	tmpfs := placeTmpfs()
+	startBare := rwStartBareLike(location, plan)
 	if err = WriteManifest(dir, Manifest{
-		ID:            id,
-		Location:      location,
-		Mode:          rwModeName,
-		ContainerName: name,
-		ImageID:       imageID,
-		ImagePath:     imagePath,
-		Runtime:       req.Runtime,
-		User:          m.o.User,
-		Limits:        req.Limits,
-		Tmpfs:         tmpfs,
-		Ecosystems:    slices.Clone(req.Ecosystems),
-		FetchHosts:    hosts,
-		RW:            &plan,
-		StartBareLike: rwStartBareLike(location, plan),
+		ID:             id,
+		Location:       location,
+		Mode:           rwModeName,
+		ContainerName:  name,
+		ImageID:        imageID,
+		ImagePath:      imagePath,
+		Runtime:        req.Runtime,
+		User:           m.o.User,
+		Limits:         req.Limits,
+		Tmpfs:          tmpfs,
+		Ecosystems:     slices.Clone(req.Ecosystems),
+		FetchHosts:     hosts,
+		RW:             &plan,
+		StartBareLike:  startBare,
+		StartBareState: rwStartBareState(location, startBare),
 	}); err != nil {
 		return agentworkspace.Made{}, err
 	}

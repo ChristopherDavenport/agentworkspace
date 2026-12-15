@@ -191,45 +191,43 @@ func TestRWDisableHasNoEntryLimit(t *testing.T) {
 	}
 }
 
-// TestRWDisableNotesAnUnreadableDirectory: a directory that cannot be read is
-// noted as not searched, and the rest of the tree is still disabled.
-func TestRWDisableNotesAnUnreadableDirectory(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root reads a directory whatever its mode")
-	}
+// TestRWDisableReadsAnUnreadableDirectoryItOwns: a directory of this user that
+// cannot be read is read through its mode, so the repository in it is disabled,
+// and the directory's mode is restored after.
+func TestRWDisableReadsAnUnreadableDirectoryItOwns(t *testing.T) {
+	needUser(t)
 	g := testGit(t)
 	loc := t.TempDir()
 	locked := filepath.Join(loc, "locked")
 	writeFile(t, filepath.Join(locked, "hidden.txt"), "x\n")
-	if err := os.Chmod(locked, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(locked, 0o755) })
+	newRepo(t, g, filepath.Join(locked, "inside"))
+	chmodBack(t, locked, 0)
 	newRepo(t, g, filepath.Join(loc, "late"))
 
 	mf := runDisable(t, loc, t.TempDir())
-	if notes := strings.Join(mf.Disabled, "\n"); !strings.Contains(notes, fmt.Sprintf("checkout: not searched: %q", locked)) {
-		t.Errorf("the notes do not say the directory was not searched:\n%s", notes)
+	requireMode(t, locked, 0)
+	// The directory is searchable again only for the checks that follow.
+	if err := os.Chmod(locked, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	requireRenamed(t, loc, mf, "late/.git/HEAD")
+	requireRenamed(t, loc, mf, "late/.git/HEAD", "locked/inside/.git/HEAD")
 }
 
-// TestRWDisableNotesAFailedRename: a rename that fails is noted, naming the
-// repository git must not be run in, the manifest holds that note instead of the
-// success note, and the rest is still disabled.
+// TestRWDisableNotesAFailedRename: a rename that cannot be planned, because every
+// name its tag would take is taken, is noted, naming the repository git must not
+// be run in; the manifest holds that note instead of a success note, and the rest
+// is still disabled.
 func TestRWDisableNotesAFailedRename(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root renames in a read-only directory")
-	}
 	g := testGit(t)
 	loc := t.TempDir()
 	newRepo(t, g, filepath.Join(loc, "bad"))
 	newRepo(t, g, filepath.Join(loc, "good"))
 	gitDir := filepath.Join(loc, "bad", ".git")
-	if err := os.Chmod(gitDir, 0o555); err != nil {
-		t.Fatal(err)
+	base := filepath.Join(gitDir, "HEAD"+rwDisabledTag+testPlaceID)
+	writeFile(t, base, "taken\n")
+	for n := 2; n <= maxDisabledNames; n++ {
+		writeFile(t, fmt.Sprintf("%s-%d", base, n), "taken\n")
 	}
-	t.Cleanup(func() { os.Chmod(gitDir, 0o755) })
 	state := t.TempDir()
 
 	mf := runDisable(t, loc, state)

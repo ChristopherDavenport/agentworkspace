@@ -56,6 +56,9 @@ type MakeRequest struct {
 // person that wider grant), passing the subdirectory as Workdir.
 // Path relative to Location. Each is validated against the person's repo
 // (the branch exists there) before anything is made.
+// DockerOptions.MaxLimits are the maker's ceilings on a request's limits: a request
+// asking for more in a field is refused, naming the limit, before anything is written;
+// a zero field is no ceiling, and NewDocker refuses a default Limits over a ceiling.
 type ResumeFrom struct{ Path, Branch string }
 
 type Made struct {

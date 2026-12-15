@@ -140,6 +140,11 @@ type DockerOptions struct {
 	// their hosts through, as container.Config.Proxy takes it. Default: none, so
 	// the default runner refuses a fetch that names a host.
 	FetchProxy *container.ProxySidecar
+	// ResolveCache resolves an ecosystem cache's host directory, as
+	// ecosystem.ResolveCacheDir does. Make calls it for each cache of the
+	// ecosystems a request names. Default: ecosystem.ResolveCacheDir; a test gives
+	// its own.
+	ResolveCache func(context.Context, ecosystem.Cache, ecosystem.ResolveOptions) (ecosystem.CacheLocation, error)
 }
 
 // DockerMaker makes places with the docker seam in its options. Make calls for
@@ -252,6 +257,9 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 	}
 	if opts.Docker == nil {
 		opts.Docker = container.CLI{}
+	}
+	if opts.ResolveCache == nil {
+		opts.ResolveCache = ecosystem.ResolveCacheDir
 	}
 	if opts.Git == nil {
 		g, err := NewGit()
@@ -751,10 +759,18 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 			unclonable = append(unclonable, filepath.Join(location, r.Path))
 		}
 	}
+	// The caches are recorded with the mounts, before the container is made. They
+	// are not mounts yet: they are never in mf.Mounts.
+	var caches []ManifestCache
+	caches, err = m.placeCaches(ctx, req.Ecosystems, cachePlan{location: location, stateDir: stateDir, lockDir: lockDir, mounts: mounts})
+	if err != nil {
+		return agentworkspace.Made{}, err
+	}
 	if err = UpdateManifest(dir, func(mf *Manifest) {
 		mf.Mounts = append(mf.Mounts, recs...)
 		mf.Ignored = tree.Ignored
 		mf.Unclonable = unclonable
+		mf.Caches = caches
 	}); err != nil {
 		return agentworkspace.Made{}, err
 	}

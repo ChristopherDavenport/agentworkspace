@@ -498,10 +498,18 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 			unclonable = append(unclonable, filepath.Join(location, r.Path))
 		}
 	}
+	// The caches are recorded with the mounts, before the container is made, as
+	// clone mode records them. They are never in mf.Mounts.
+	var caches []ManifestCache
+	caches, err = m.placeCaches(ctx, req.Ecosystems, cachePlan{location: location, stateDir: stateDir, lockDir: lockDir, mounts: mounts})
+	if err != nil {
+		return agentworkspace.Made{}, err
+	}
 	if err = UpdateManifest(dir, func(mf *Manifest) {
 		mf.Mounts = append(mf.Mounts, recs...)
 		mf.Ignored = tree.Ignored
 		mf.Unclonable = unclonable
+		mf.Caches = caches
 	}); err != nil {
 		return agentworkspace.Made{}, err
 	}

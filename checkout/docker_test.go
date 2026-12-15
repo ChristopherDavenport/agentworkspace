@@ -43,11 +43,12 @@ func newDockerFixtureOver(t *testing.T, names ...string) *dockerFixture {
 	}
 	f := &dockerFixture{g: g, ws: ws, state: filepath.Join(root, "state"), docker: newFakeDocker()}
 	m, err := NewDocker(DockerOptions{
-		StateDir: f.state,
-		LockDir:  filepath.Join(root, "lock"),
-		User:     currentUser(),
-		Docker:   f.docker,
-		Git:      g,
+		StateDir:     f.state,
+		LockDir:      filepath.Join(root, "lock"),
+		User:         currentUser(),
+		Docker:       f.docker,
+		Git:          g,
+		ResolveCache: resolveTo(nil),
 	})
 	if err != nil {
 		t.Fatal(err)

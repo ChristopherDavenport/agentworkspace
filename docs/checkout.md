@@ -177,6 +177,30 @@ caller cannot widen them.
   image the host does not hold is refused before anything is made, since
   `ImageDigest` does not pull.
 
+### Caches
+
+- `Make` resolves each cache of the ecosystems the request names (`ecosystem`
+  `ResolveCacheDir`, or the `ResolveCache` a test gives) and records it in the
+  manifest's `Caches`, in clone and rw mode, before the container is made. A
+  record gives the ecosystem, the cache's name and access, its host directory
+  (`HostDir`, `HostMissing` when it does not exist yet), the container path
+  the place sees it at (`PlacePath`, as `ecosystem.Member` states it) and the
+  variable that names it (`Env`).
+- A cache is never in the manifest's `Mounts`, so a rerun's one-shot, which
+  mounts only `Mounts`, never has one. Mounting the recorded caches in the
+  place's container, and bringing a cache in, are the next parts.
+- The host side refuses a directory that is the root, holds the home directory,
+  or overlaps the location, the state directory, the lock directory or a
+  planned mount's host source. A directory that exists is also checked by
+  `container.CheckSource`. A missing one is checked by its path alone. A
+  directory inside the home or under `/tmp` is fine on the host side.
+- The place side refuses a path that is the root, holds the place's home
+  (`/home/agent`), is or lies in `/tmp` or a system tree, overlaps a planned
+  mount's container target, or overlaps another recorded cache's place. A
+  path inside the place's home is fine.
+- A cache that does not resolve, or that a check refuses, is recorded with its
+  reason in `Skipped`. `Make` never fails because of a cache.
+
 ## Host git
 
 Host git never runs in a clone after the place has started. Before start,

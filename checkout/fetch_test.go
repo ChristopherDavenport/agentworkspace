@@ -264,13 +264,14 @@ func answeredDocker(f *dockerFixture) *sweepDocker {
 func makerOver(t *testing.T, f *dockerFixture, ecos []ecosystem.Ecosystem, runner fetch.Runner, d container.Docker) *DockerMaker {
 	t.Helper()
 	m, err := NewDocker(DockerOptions{
-		StateDir:    f.state,
-		LockDir:     filepath.Join(filepath.Dir(f.state), "lock"),
-		User:        currentUser(),
-		Docker:      d,
-		Git:         f.g,
-		Ecosystems:  ecos,
-		FetchRunner: runner,
+		StateDir:     f.state,
+		LockDir:      filepath.Join(filepath.Dir(f.state), "lock"),
+		User:         currentUser(),
+		Docker:       d,
+		Git:          f.g,
+		Ecosystems:   ecos,
+		FetchRunner:  runner,
+		ResolveCache: resolveTo(nil),
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -218,6 +218,33 @@ func TestDockerRWLinkedWorktreeMovesOnlyItsHEAD(t *testing.T) {
 	}
 }
 
+// TestDockerRWWorktreeOutsideTheLocationIsCommitted makes an rw place over a
+// repository, then inside it adds a worktree at /tmp/side, outside the location,
+// on a new branch side, and writes a file there without committing it. That
+// worktree goes with the place, so the return commits it as clone mode does and
+// lands it as workspace/<id>/side; no "left" note names it, since the person's
+// tree does not hold it.
+func TestDockerRWWorktreeOutsideTheLocationIsCommitted(t *testing.T) {
+	p := newRealPlace(t, nil)
+	p.make(agentworkspace.MakeRequest{Mode: agentworkspace.ModeRW})
+	p.run("sh", "-c", fmt.Sprintf("git -C %s worktree add -q /tmp/side -b side && echo agent > /tmp/side/side.txt", p.evalRepo))
+
+	ret, err := p.m.Return(p.ctx, p.id)
+	if err != nil {
+		t.Fatalf("return: %v; repos %+v; notes %q", err, ret.Repos, ret.Notes)
+	}
+	expectLanded(t, ret)
+	if got := gitRun(t, p.g, p.repo, "show", "workspace/"+p.id+"/side:side.txt"); got != "agent" {
+		t.Errorf("side.txt on workspace/%s/side = %q, want the agent's file committed", p.id, got)
+	}
+	if notes := strings.Join(ret.Notes, "\n"); strings.Contains(notes, "uncommitted changes are left") {
+		t.Errorf("a note says changes were left, but the worktree outside the location was committed:\n%s", notes)
+	}
+	if left := p.containersLeft(); left != "" {
+		t.Errorf("docker ps left %q behind", left)
+	}
+}
+
 // TestDockerRWAbandonLandsNothing makes an rw place, commits inside it, and
 // abandons it. Nothing lands and HEAD does not move. The work is kept in a
 // bundle, the pins stay, the container is gone and the place is marked abandoned

@@ -203,7 +203,7 @@ func (m *DockerMaker) commit(ctx context.Context, ex placeExec, dir string, mf *
 		return nil
 	}
 	rw := mf.Mode == rwModeName
-	out, exit, err := m.runCommit(ctx, ex, rw, repos)
+	out, exit, err := m.runCommit(ctx, ex, rw, mf.Location, repos)
 	if err != nil {
 		return err
 	}
@@ -238,7 +238,7 @@ func (m *DockerMaker) commit(ctx context.Context, ex placeExec, dir string, mf *
 		retry[j] = repos[k]
 		retryIdx[j] = idx[k]
 	}
-	out2, _, err := m.runCommit(ctx, ex, rw, retry)
+	out2, _, err := m.runCommit(ctx, ex, rw, mf.Location, retry)
 	if err != nil {
 		return err
 	}
@@ -246,15 +246,16 @@ func (m *DockerMaker) commit(ctx context.Context, ex placeExec, dir string, mf *
 }
 
 // runCommit runs CommitScript over repos under commitTimeout, in rw mode when rw
-// is set, and returns its output and exit status. The script exits 0 when every
-// repository was handled and 4 when one failed. Any other status means it did
-// not run to its end, and a cut output lists some repositories' lines past the
-// cut, so either is an error and nothing it printed is recorded: the next return
-// runs the commit again.
-func (m *DockerMaker) runCommit(ctx context.Context, ex placeExec, rw bool, repos []CommitRepo) ([]byte, int, error) {
+// is set, with location the person's mounted path (rw mode leaves the worktrees
+// inside it), and returns its output and exit status. The script exits 0 when
+// every repository was handled and 4 when one failed. Any other status means it
+// did not run to its end, and a cut output lists some repositories' lines past
+// the cut, so either is an error and nothing it printed is recorded: the next
+// return runs the commit again.
+func (m *DockerMaker) runCommit(ctx context.Context, ex placeExec, rw bool, location string, repos []CommitRepo) ([]byte, int, error) {
 	cctx, cancel := context.WithTimeout(ctx, commitTimeout)
 	defer cancel()
-	argv := append([]string{"/bin/sh", "-c", CommitScript, "sh"}, CommitArgs(rw, repos)...)
+	argv := append([]string{"/bin/sh", "-c", CommitScript, "sh"}, CommitArgs(rw, location, repos)...)
 	out, _, exit, err := ex.Exec(cctx, argv, nil, "", nil)
 	if terr := timedOut(ctx, cctx, "the commit of the place's work", commitTimeout); terr != nil {
 		return nil, 0, terr

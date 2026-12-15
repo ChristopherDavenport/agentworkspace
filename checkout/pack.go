@@ -264,10 +264,12 @@ type CommitRepo struct {
 // In clone mode, a differing tree is staged, a gitlink that is new in the index
 // is unstaged (a nested repository the agent made), and the rest is committed
 // with the repository's identity or agentworkspace's. So a commit the agent made
-// and then undone in the files is committed as the undo. In rw mode nothing is
-// committed and the real index is not touched: the worktree is the person's own
-// and keeps its changes, so a differing tree prints left <dir> and nothing else
-// happens to it.
+// and then undone in the files is committed as the undo. In rw mode a worktree
+// inside the location (the script's second argument, the person's mounted path)
+// is the person's own: nothing is committed there and the real index is not
+// touched, so a differing tree prints left <dir> and nothing else happens to it.
+// A worktree outside the location, which the agent made in the place's own files
+// and which goes with the place, is committed as clone mode commits it.
 //
 // An untracked nested repository with no commit yet is left out of every add,
 // since git refuses to add it. A detached HEAD is pinned at the lowest
@@ -394,11 +396,22 @@ unstage_new_nested() {
 	return 0
 }
 
+# in_location PATH: returns 0 when PATH is the location or lies inside it.
+in_location() {
+	case $1 in
+	"$m_loc" | "$m_loc"/*) return 0 ;;
+	esac
+	return 1
+}
+
 # commit_wt REPO WT START HEAD N PATH OID...: commits what WT left uncommitted.
 # WT is clean when its tree is HEAD's tree, or when HEAD is still HEAD (the start
 # head) and its tree is START; HEAD is "" for a linked worktree, which has no
-# start head. In rw mode a tree that is neither clean case is left, and nothing
-# is committed or staged. It prints committed, clean or left for WT.
+# start head. In rw mode a worktree inside the location is the person's, and a
+# tree that is neither clean case is left there, and nothing is committed or
+# staged. A worktree outside the location is committed as clone mode commits it,
+# since the place's own files do not outlive it. It prints committed, clean or
+# left for WT.
 commit_wt() {
 	w_repo=$1 w_wt=$2 w_start=$3 w_head=$4 w_n=$5
 	shift 5
@@ -422,10 +435,10 @@ commit_wt() {
 		printf 'clean %s\n' "$w_wt"
 		return 0
 	fi
-	# rw mode: the worktree is the person's own and keeps what it has. Nothing is
-	# committed, and the real index, which the person may have staged, is not read
-	# or changed.
-	if [ "$m_mode" = rw ]; then
+	# rw mode, inside the location: the worktree is the person's own and keeps what
+	# it has. Nothing is committed, and the real index, which the person may have
+	# staged, is not read or changed.
+	if [ "$m_mode" = rw ] && in_location "$w_wt"; then
 		printf 'left %s\n' "$w_wt"
 		return 0
 	fi
@@ -671,10 +684,11 @@ commit_repo() {
 	return "$r_bad"
 }
 
-m_mode=$1
-shift
+m_mode=$1 m_loc=$2
+shift 2
 case $m_mode in
-clone | rw) ;;
+clone) ;;
+rw) [ -n "$m_loc" ] || exit 2 ;;
 *) exit 2 ;;
 esac
 m_count=$1
@@ -694,15 +708,16 @@ exit 0
 `
 
 // CommitArgs are the arguments of CommitScript for repos: the mode (rw when rw,
-// else clone), the count, then for each repository its directory, its start
-// tree, its start head (empty when it had none), the number of its gitlinks, and
-// each gitlink's path and commit, in path order.
-func CommitArgs(rw bool, repos []CommitRepo) []string {
+// else clone), the location (the person's mounted path, which rw mode needs and
+// clone mode ignores), the count, then for each repository its directory, its
+// start tree, its start head (empty when it had none), the number of its
+// gitlinks, and each gitlink's path and commit, in path order.
+func CommitArgs(rw bool, location string, repos []CommitRepo) []string {
 	mode := "clone"
 	if rw {
 		mode = "rw"
 	}
-	args := []string{mode, strconv.Itoa(len(repos))}
+	args := []string{mode, location, strconv.Itoa(len(repos))}
 	for _, r := range repos {
 		paths := slices.Sorted(maps.Keys(r.Gitlinks))
 		args = append(args, r.Dir, r.StartTree, r.StartHead, strconv.Itoa(len(paths)))
@@ -714,9 +729,9 @@ func CommitArgs(rw bool, repos []CommitRepo) []string {
 }
 
 // CommitLine is one line of CommitScript's output. State is "committed",
-// "clean", "left" (rw mode: a worktree whose tree differs from HEAD's and is
-// kept as it is), "lost" (a linked worktree that is gone; Dir is its path) or
-// "failed".
+// "clean", "left" (rw mode: a worktree inside the location whose tree differs
+// from HEAD's and is kept as it is), "lost" (a linked worktree that is gone; Dir
+// is its path) or "failed".
 // Dir is the worktree's path, or the repository's for a failure, and Reason says
 // why a repository failed.
 type CommitLine struct {

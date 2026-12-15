@@ -62,20 +62,21 @@ func runSh(t *testing.T, env []string, stdin []byte, script string, args ...stri
 // and exit status. It fails the test when the output does not parse.
 func commitRepos(t *testing.T, repos ...CommitRepo) ([]CommitLine, int) {
 	t.Helper()
-	return commitReposIn(t, false, repos...)
+	return commitReposIn(t, false, "", repos...)
 }
 
-// commitReposRW is commitRepos in rw mode.
-func commitReposRW(t *testing.T, repos ...CommitRepo) ([]CommitLine, int) {
+// commitReposRW is commitRepos in rw mode, with loc the person's mounted path.
+func commitReposRW(t *testing.T, loc string, repos ...CommitRepo) ([]CommitLine, int) {
 	t.Helper()
-	return commitReposIn(t, true, repos...)
+	return commitReposIn(t, true, loc, repos...)
 }
 
-// commitReposIn runs CommitScript over repos in the given mode, and returns its
-// lines and exit status. It fails the test when the output does not parse.
-func commitReposIn(t *testing.T, rw bool, repos ...CommitRepo) ([]CommitLine, int) {
+// commitReposIn runs CommitScript over repos in the given mode and location, and
+// returns its lines and exit status. It fails the test when the output does not
+// parse.
+func commitReposIn(t *testing.T, rw bool, loc string, repos ...CommitRepo) ([]CommitLine, int) {
 	t.Helper()
-	out, status := runSh(t, scriptEnv(t), nil, CommitScript, CommitArgs(rw, repos)...)
+	out, status := runSh(t, scriptEnv(t), nil, CommitScript, CommitArgs(rw, loc, repos)...)
 	lines, err := ParseCommitOutput(out)
 	if err != nil {
 		t.Fatalf("%v (output %q)", err, out)
@@ -577,13 +578,13 @@ func TestCommitArgsGroupsEachRepo(t *testing.T) {
 		{Dir: "/w/a", StartTree: "t1", StartHead: "h1", Gitlinks: map[string]string{"z": "oz", "m": "om"}},
 		{Dir: "/w/b", StartTree: "t2", StartHead: "h2"},
 	}
-	args := CommitArgs(false, repos)
-	want := []string{"clone", "2", "/w/a", "t1", "h1", "2", "m", "om", "z", "oz", "/w/b", "t2", "h2", "0"}
+	args := CommitArgs(false, "", repos)
+	want := []string{"clone", "", "2", "/w/a", "t1", "h1", "2", "m", "om", "z", "oz", "/w/b", "t2", "h2", "0"}
 	if !slices.Equal(args, want) {
 		t.Fatalf("args = %q, want %q", args, want)
 	}
-	if got := CommitArgs(true, repos)[0]; got != "rw" {
-		t.Fatalf("rw mode argument = %q, want rw", got)
+	if got := CommitArgs(true, "/w", repos)[:2]; !slices.Equal(got, []string{"rw", "/w"}) {
+		t.Fatalf("rw mode arguments = %q, want rw and the location", got)
 	}
 }
 
@@ -619,7 +620,8 @@ func TestRWCommitCommitsNothingAndKeepsTheTree(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := testGit(t)
-			repo := filepath.Join(t.TempDir(), "repo")
+			loc := t.TempDir()
+			repo := filepath.Join(loc, "repo")
 			newRepo(t, g, repo)
 			startHead := headSHA(t, g, repo)
 			if tc.personChange {
@@ -640,7 +642,7 @@ func TestRWCommitCommitsNothingAndKeepsTheTree(t *testing.T) {
 			before := headSHA(t, g, repo)
 			statusBefore := gitRun(t, g, repo, "status", "--porcelain")
 
-			lines, status := commitReposRW(t, CommitRepo{Dir: repo, StartTree: start, StartHead: startHead})
+			lines, status := commitReposRW(t, loc, CommitRepo{Dir: repo, StartTree: start, StartHead: startHead})
 			if status != 0 {
 				t.Fatalf("exit %d", status)
 			}
@@ -662,7 +664,8 @@ func TestRWCommitCommitsNothingAndKeepsTheTree(t *testing.T) {
 // mode, even when the tree differs from HEAD's.
 func TestRWCommitLeavesTheIndexAsThePersonStagedIt(t *testing.T) {
 	g := testGit(t)
-	repo := filepath.Join(t.TempDir(), "repo")
+	loc := t.TempDir()
+	repo := filepath.Join(loc, "repo")
 	newRepo(t, g, repo)
 	startHead := headSHA(t, g, repo)
 	start, err := TreeOf(context.Background(), g, repo)
@@ -673,12 +676,64 @@ func TestRWCommitLeavesTheIndexAsThePersonStagedIt(t *testing.T) {
 	gitRun(t, g, repo, "add", "staged.txt")
 	writeFile(t, filepath.Join(repo, "README"), "edited by the agent")
 
-	lines, status := commitReposRW(t, CommitRepo{Dir: repo, StartTree: start, StartHead: startHead})
+	lines, status := commitReposRW(t, loc, CommitRepo{Dir: repo, StartTree: start, StartHead: startHead})
 	if status != 0 || len(lines) != 1 || lines[0].State != "left" {
 		t.Fatalf("lines = %v, exit %d; want one left line and exit 0", lines, status)
 	}
 	if staged := gitRun(t, g, repo, "diff", "--cached", "--name-only"); staged != "staged.txt" {
 		t.Fatalf("staged files = %q, want staged.txt", staged)
+	}
+}
+
+// TestRWCommitLeavesTheWorktreeInsideTheLocationAndCommitsTheOneOutside: in rw
+// mode a linked worktree inside the location is left with its changes and no
+// commit, and a linked worktree the agent made outside it is committed as clone
+// mode commits it, since the place's own files go with the place. The script
+// refuses rw mode with no location.
+func TestRWCommitLeavesTheWorktreeInsideTheLocationAndCommitsTheOneOutside(t *testing.T) {
+	g := testGit(t)
+	loc, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(loc, "repo")
+	newRepo(t, g, repo)
+	inside := filepath.Join(loc, "inside")
+	gitRun(t, g, repo, "worktree", "add", "-q", "-b", "inside", inside)
+	outside := filepath.Join(t.TempDir(), "side")
+	gitRun(t, g, repo, "worktree", "add", "-q", "-b", "side", outside)
+	if outside, err = filepath.EvalSymlinks(outside); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(inside, "edit.txt"), "agent")
+	writeFile(t, filepath.Join(outside, "side.txt"), "agent")
+	insideBefore := headSHA(t, g, inside)
+
+	lines, status := commitReposRW(t, loc, CommitRepo{Dir: repo})
+	if status != 0 {
+		t.Fatalf("exit %d", status)
+	}
+	got := map[string]string{}
+	for _, l := range lines {
+		got[l.Dir] = l.State
+	}
+	if want := map[string]string{repo: "clean", inside: "left", outside: "committed"}; !maps.Equal(got, want) {
+		t.Fatalf("states = %v, want %v", got, want)
+	}
+	if after := headSHA(t, g, inside); after != insideBefore {
+		t.Fatalf("the worktree inside the location moved its HEAD from %s to %s", insideBefore, after)
+	}
+	if st := gitRun(t, g, inside, "status", "--porcelain"); !strings.Contains(st, "edit.txt") {
+		t.Fatalf("the worktree inside the location lost its change: status %q", st)
+	}
+	if subject := gitRun(t, g, outside, "log", "-1", "--format=%s"); subject != "agentworkspace: work left uncommitted" {
+		t.Fatalf("the worktree outside the location has subject %q, want the work-left commit", subject)
+	}
+	if files := gitRun(t, g, outside, "show", "--name-only", "--format=", "HEAD"); files != "side.txt" {
+		t.Fatalf("the commit of the worktree outside the location holds %q, want side.txt", files)
+	}
+	if _, status := runSh(t, scriptEnv(t), nil, CommitScript, "rw", "", "0"); status != 2 {
+		t.Fatalf("rw mode with no location exit %d, want 2", status)
 	}
 }
 

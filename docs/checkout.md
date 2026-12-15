@@ -551,11 +551,14 @@ before anything is written. Then:
   the container running and the place held.
 - A pack that fails does no host work: nothing is disabled, landed or moved,
   and the container keeps running for a return tried again.
-- The return never commits in rw mode. The commit step (CommitScript, in rw
-  mode) compares each worktree with HEAD's tree and with its start tree, as in
-  clone mode, but where the tree differs from both it prints `left <dir>`
-  instead of committing: the person's real worktree keeps its changes, and the
-  real index is not read or changed. The host records that as `Committed`
+- The return commits nothing in the person's tree in rw mode. The commit step
+  (CommitScript, in rw mode, given the location as its second argument) compares
+  each worktree with HEAD's tree and with its start tree, as in clone mode, but
+  a worktree inside the location where the tree differs from both prints
+  `left <dir>` instead of committing; a linked worktree the agent made outside
+  the location (`git worktree add /tmp/x`), which goes with the place, is
+  committed as clone mode commits it, so its work lands. A `left` worktree keeps
+  its changes, and the real index is not read or changed. The host records that as `Committed`
   `left`, which is not a failure and is not work to land. The return gives a
   note for each such repository, `uncommitted changes are left in <path>, as
   the session left them`, and the repository counts as clean for pruning and

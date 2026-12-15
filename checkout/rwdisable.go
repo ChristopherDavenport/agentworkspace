@@ -16,6 +16,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -106,9 +107,17 @@ func scanForDisable(root string, recorded map[string]bool, tag string, startBare
 			continue // a planned git directory, and its internals, are not searched
 		}
 		dir := filepath.Join(root, filepath.FromSlash(rel))
+		// The directory is read as it is; a mode that blocks the read is lifted for it.
 		ents, err := os.ReadDir(dir)
 		if err != nil {
-			notes = append(notes, fmt.Sprintf("checkout: not searched: %q: %v", dir, err))
+			err = withDirUnlocked(root, dir, func() error {
+				var rerr error
+				ents, rerr = os.ReadDir(dir)
+				return rerr
+			})
+		}
+		if err != nil {
+			notes = append(notes, fmt.Sprintf("checkout: not searched: %s: %s", shellQuote(dir), strconv.Quote(err.Error())))
 			continue
 		}
 		byName := map[string]fs.DirEntry{}
@@ -127,7 +136,7 @@ func scanForDisable(root string, recorded map[string]bool, tag string, startBare
 					// No HEAD: git cannot open it. An earlier return that disabled
 					// its HEAD leaves the renamed HEAD beside it, and says nothing.
 					if _, err := os.Lstat(filepath.Join(root, filepath.FromSlash(head+tag))); err != nil {
-						notes = append(notes, fmt.Sprintf("checkout: %s is a git directory with no HEAD, so git cannot open it as a repository; not disabled: no HEAD", gitRel))
+						notes = append(notes, fmt.Sprintf("checkout: %s is a git directory with no HEAD, so git cannot open it as a repository; not disabled: no HEAD", shellQuote(gitRel)))
 					}
 				default:
 					cands = append(cands, disableCandidate{repo: rel, entry: gitRel, from: head, to: head + tag})
@@ -145,6 +154,157 @@ func scanForDisable(root string, recorded map[string]bool, tag string, startBare
 		}
 	}
 	return cands, notes
+}
+
+// withDirUnlocked runs fn with dir, and each directory from base down to dir,
+// readable, writable and searchable by their owner, so a read or a rename under
+// dir is not blocked by a mode on the way. A directory that is a real directory
+// (not a link) owned by this process, whose mode lacks some of that, is raised
+// for fn and restored after it, also when fn fails. A directory that is not so,
+// or whose chmod fails, is left as it is, and fn's own error says what its mode
+// blocked. A link is never chmodded: each directory came from a walk that does
+// not follow one. base must hold dir.
+func withDirUnlocked(base, dir string, fn func() error) error {
+	rel, err := filepath.Rel(base, dir)
+	if err != nil {
+		return fn()
+	}
+	paths := []string{base}
+	if rel != "." {
+		cur := base
+		for _, part := range strings.Split(rel, string(filepath.Separator)) {
+			cur = filepath.Join(cur, part)
+			paths = append(paths, cur)
+		}
+	}
+	type saved struct {
+		path string
+		mode fs.FileMode
+	}
+	var undo []saved
+	for _, p := range paths {
+		fi, err := os.Lstat(p)
+		if err != nil || !fi.IsDir() || !ownedByUs(fi) || fi.Mode().Perm()&0o700 == 0o700 {
+			continue
+		}
+		if err := os.Chmod(p, fi.Mode()|0o700); err != nil {
+			continue
+		}
+		undo = append(undo, saved{p, fi.Mode()})
+	}
+	err = fn()
+	for i := len(undo) - 1; i >= 0; i-- {
+		if rerr := os.Chmod(undo[i].path, undo[i].mode); rerr != nil {
+			err = errors.Join(err, fmt.Errorf("restore the mode of %s: %w", shellQuote(undo[i].path), rerr))
+		}
+	}
+	return err
+}
+
+// maxDisabledNames bounds the names a disable tries for one entry: the tag, then
+// the tag with -2 to -maxDisabledNames.
+const maxDisabledNames = 1000
+
+// freeDisabledName is the first of base, base-2, base-3, ... that location does
+// not hold, up to maxDisabledNames. It is checked with Lstat, so a link of that
+// name is taken too. A race between the check and the rename is accepted. The
+// check and the rename use the path, not an os.Root: a root walks each component
+// with read permission, which a directory on the way may not have.
+func freeDisabledName(location, base string) (string, error) {
+	for n := 1; n <= maxDisabledNames; n++ {
+		name := base
+		if n > 1 {
+			name = fmt.Sprintf("%s-%d", base, n)
+		}
+		_, err := os.Lstat(filepath.Join(location, filepath.FromSlash(name)))
+		if errors.Is(err, fs.ErrNotExist) {
+			return name, nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("the names %s to %s-%d are all taken", base, base, maxDisabledNames)
+}
+
+// disableOK is the note of a git entry the session made that is disabled: the
+// mv that restores it, from the disabled name to the entry. Paths are quoted.
+func disableOK(entry, from, to string) string {
+	return fmt.Sprintf("checkout: %s is a git entry the session made, so it is disabled; to restore it, run: mv %s %s", shellQuote(entry), shellQuote(to), shellQuote(from))
+}
+
+// disableFailed is the note of a git entry the session made that could not be
+// disabled. The error text is quoted, so no control character reaches a note.
+func disableFailed(location string, c disableCandidate, err error) string {
+	repo := filepath.Join(location, filepath.FromSlash(c.repo))
+	return fmt.Sprintf("checkout: %s is a git entry the session made that could not be disabled (%s): git must not be run in %s", shellQuote(c.entry), strconv.Quote(err.Error()), shellQuote(repo))
+}
+
+// entryKind is the kind of the entry at p, read with Lstat: a directory, a
+// regular file, a link, another kind, or missing.
+func entryKind(p string) string {
+	fi, err := os.Lstat(p)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return "missing"
+	case err != nil:
+		return "unknown"
+	case fi.Mode().IsDir():
+		return "dir"
+	case fi.Mode().IsRegular():
+		return "file"
+	case fi.Mode()&fs.ModeSymlink != 0:
+		return "link"
+	default:
+		return "other"
+	}
+}
+
+// bareState is the state of the bare-looking directory at rel under loc: the kinds
+// of its HEAD, objects and refs, and HEAD's content when it is a plain file of a
+// HEAD's size, read as data. Make records it, and a return compares it, so a
+// directory the person had at Make that the session changed is noted.
+func bareState(loc, rel string) string {
+	var b strings.Builder
+	for _, name := range []string{"HEAD", "objects", "refs"} {
+		fmt.Fprintf(&b, "%s=%s;", name, entryKind(filepath.Join(loc, filepath.FromSlash(rel), name)))
+	}
+	data, err := readPlaceFile(loc, rel+"/HEAD", maxPlaceHead)
+	if err != nil {
+		fmt.Fprintf(&b, "content=%s", strconv.Quote(err.Error()))
+	} else {
+		fmt.Fprintf(&b, "content=%s", strconv.Quote(string(data)))
+	}
+	return b.String()
+}
+
+// rwStartBareState is bareState for each of paths, keyed by path: the state Make
+// records with the StartBareLike it made. Nil when there are none.
+func rwStartBareState(location string, paths []string) map[string]string {
+	if len(paths) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(paths))
+	for _, p := range paths {
+		out[p] = bareState(location, p)
+	}
+	return out
+}
+
+// startBareChanges is a note for each StartBareLike directory whose state differs
+// from the one Make recorded. A place made before the state was kept has none, so
+// it is not checked. Such a directory is not disabled, so the note says it is
+// changed and left as it is.
+func startBareChanges(loc string, mf Manifest) []string {
+	var out []string
+	for _, p := range mf.StartBareLike {
+		want, ok := mf.StartBareState[p]
+		if !ok || bareState(loc, p) == want {
+			continue
+		}
+		out = append(out, fmt.Sprintf("checkout: %s is a bare-looking directory the place started with, whose HEAD, objects or refs changed since the place was made; it is changed and not disabled: git must not be run in %s", shellQuote(p), shellQuote(filepath.Join(loc, filepath.FromSlash(p)))))
+	}
+	return out
 }
 
 // shellPlain are the characters a word may hold unquoted in a note's mv.
@@ -211,15 +371,4 @@ func appendNote(notes []string, note string) []string {
 		return notes
 	}
 	return append(notes, note)
-}
-
-// replaceNote puts note in place of notes[idx], the note a disable recorded before
-// its rename. A note already elsewhere in the list is not repeated, so the entry
-// at idx goes instead.
-func replaceNote(notes []string, idx int, note string) []string {
-	if j := slices.Index(notes, note); j >= 0 && j != idx {
-		return slices.Delete(notes, idx, idx+1)
-	}
-	notes[idx] = note
-	return notes
 }

@@ -557,13 +557,26 @@ before anything is written. Then:
   and disables each git entry the plan did not record with one rename: a
   `.git` directory's or bare-looking directory's `HEAD` becomes
   `HEAD.agentworkspace-disabled-<id>`, and a `.git` file, link or other entry
-  becomes `.git.agentworkspace-disabled-<id>`. Nothing is moved whole. Each
-  disable is saved as a note before its rename, with the `mv` restoring it; a
-  rename that fails is noted with the repository git must not be run in. A
-  `.git` directory with no `HEAD` is not renamed, and a note says so. A
-  bare-looking directory that the Make found in the person's tree (the
-  place's `StartBareLike`, the same test) keeps its `HEAD`, since the person
-  had it before the place.
+  becomes `.git.agentworkspace-disabled-<id>`. Nothing is moved whole. If that
+  name is taken, the next free one is used, `-2`, `-3`, up to `-1000`, and the
+  note names the one used. Every disable's target is settled, and its note
+  written, in one manifest write before the first rename; the renames follow,
+  and a rename that fails replaces its note with a failure, in one more write.
+  The `mv` in a note restores the entry; a failure is noted with the
+  repository git must not be run in. Every path and error text in a note is
+  quoted (shell quoting for paths, `strconv.Quote` for errors), so no note
+  holds a raw newline or control character. A directory whose mode blocks the
+  scan's read, or the rename, is lifted for it: each directory from the root
+  down to the one read or renamed in, that is a real directory (not a link)
+  owned by this user, is raised to `0700` for that step and restored after it,
+  also when it fails. A directory the user does not own, or whose chmod fails,
+  is left as it is, and the scan notes what it could not read. A `.git`
+  directory with no `HEAD` is not renamed, and a note says so. A bare-looking
+  directory that the Make found in the person's tree (the place's
+  `StartBareLike`, the same test) keeps its `HEAD`, since the person had it
+  before the place. Make records each such directory's state (the kinds of its
+  `HEAD`, `objects` and `refs`, and its `HEAD`'s content, read as data); a
+  return whose state differs notes the directory as changed and not disabled.
 - The work lands as `workspace/<id>/<branch>`, or `workspace/<id>/HEAD-<short>`
   for a detached start.
 - What the place's own HEAD names decides where HEAD moves, for each of the

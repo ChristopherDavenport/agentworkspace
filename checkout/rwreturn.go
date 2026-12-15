@@ -208,50 +208,59 @@ func (m *DockerMaker) rwDisable(id, dir string, mf *Manifest) error {
 	for _, p := range mf.StartBareLike {
 		startBare[p] = true
 	}
-	root, err := os.OpenRoot(mf.Location)
-	if err != nil {
-		return fmt.Errorf("checkout: open %s to disable what the session made: %w", mf.Location, err)
-	}
-	defer root.Close()
 	tag := rwDisabledTag + id
 	cands, notes := scanForDisable(mf.Location, recorded, tag, startBare)
 	for _, n := range notes {
 		mf.Disabled = appendNote(mf.Disabled, n)
 	}
+	for _, n := range startBareChanges(mf.Location, *mf) {
+		mf.Disabled = appendNote(mf.Disabled, n)
+	}
+	// Every candidate's target name and its note are settled before the first
+	// rename, so one manifest write records every intent.
+	type intent struct {
+		c   disableCandidate
+		to  string // the name renamed to, relative to the root
+		ok  string // the note that gives the mv restoring it
+		err error  // why no rename is planned, when set
+	}
+	intents := make([]intent, 0, len(cands))
+	for _, c := range cands {
+		it := intent{c: c}
+		from := filepath.Join(mf.Location, filepath.FromSlash(c.from))
+		it.err = withDirUnlocked(mf.Location, filepath.Dir(from), func() error {
+			var err error
+			it.to, err = freeDisabledName(mf.Location, c.to)
+			return err
+		})
+		if it.err == nil {
+			it.ok = disableOK(c.entry, from, filepath.Join(mf.Location, filepath.FromSlash(it.to)))
+			mf.Disabled = appendNote(mf.Disabled, it.ok)
+		} else {
+			mf.Disabled = appendNote(mf.Disabled, disableFailed(mf.Location, c, it.err))
+		}
+		intents = append(intents, it)
+	}
 	if err := saveDisabled(dir, mf); err != nil {
 		return err
 	}
-	for _, c := range cands {
-		repo := filepath.Join(mf.Location, filepath.FromSlash(c.repo))
-		from := filepath.Join(mf.Location, filepath.FromSlash(c.from))
-		to := filepath.Join(mf.Location, filepath.FromSlash(c.to))
-		failed := func(err error) string {
-			return fmt.Sprintf("checkout: %s is a git entry the session made that could not be disabled (%v): git must not be run in %s", c.entry, err, repo)
-		}
-		if _, err := root.Lstat(c.to); err == nil {
-			mf.Disabled = appendNote(mf.Disabled, failed(fmt.Errorf("the name %s is taken", c.to)))
-			if err := saveDisabled(dir, mf); err != nil {
-				return err
-			}
+	for _, it := range intents {
+		if it.err != nil {
 			continue
 		}
-		ok := fmt.Sprintf("checkout: %s is a git entry the session made, so it is disabled; to restore it, run: mv %s %s", c.entry, shellQuote(to), shellQuote(from))
-		idx := slices.Index(mf.Disabled, ok)
-		if idx < 0 {
-			mf.Disabled = append(mf.Disabled, ok)
-			idx = len(mf.Disabled) - 1
-		}
-		if err := saveDisabled(dir, mf); err != nil {
-			return err
-		}
-		if err := root.Rename(c.from, c.to); err != nil {
-			mf.Disabled = replaceNote(mf.Disabled, idx, failed(err))
-			if err := saveDisabled(dir, mf); err != nil {
-				return err
-			}
+		from := filepath.Join(mf.Location, filepath.FromSlash(it.c.from))
+		to := filepath.Join(mf.Location, filepath.FromSlash(it.to))
+		err := withDirUnlocked(mf.Location, filepath.Dir(from), func() error {
+			return os.Rename(from, to)
+		})
+		if err != nil {
+			// The rename did not happen, so there is nothing to restore: the note
+			// of the intent is replaced by the failure.
+			mf.Disabled = slices.DeleteFunc(mf.Disabled, func(s string) bool { return s == it.ok })
+			mf.Disabled = appendNote(mf.Disabled, disableFailed(mf.Location, it.c, err))
 		}
 	}
-	return nil
+	return saveDisabled(dir, mf)
 }
 
 // saveDisabled writes the manifest's notes of disabled git entries to dir.
@@ -279,7 +288,7 @@ func rwRefresh(ctx context.Context, g *Git, dir string, mr ManifestRepo) []strin
 	}
 	ph, why := rwPlaceHead(dir, mr)
 	if why != "" {
-		return []string{fmt.Sprintf("checkout: %s: HEAD is left as it is, because %s", mr.Path, why)}
+		return []string{fmt.Sprintf("checkout: %s: HEAD is left as it is, because %s", shellQuote(mr.Path), why)}
 	}
 	if ph.ref != "" {
 		return rwRefreshBranch(ctx, g, mr, ph.ref)
@@ -353,7 +362,7 @@ func rwRefreshBranch(ctx context.Context, g *Git, mr ManifestRepo, ref string) [
 		if ref == mr.StartBranch {
 			return nil // the start branch did not move: nothing to move to, and nothing to say
 		}
-		return []string{fmt.Sprintf("checkout: %s: HEAD is left as it is, because the place ended on %s with no new work", mr.Path, strings.TrimPrefix(ref, "refs/heads/"))}
+		return []string{fmt.Sprintf("checkout: %s: HEAD is left as it is, because the place ended on %s with no new work", shellQuote(mr.Path), shellQuote(strings.TrimPrefix(ref, "refs/heads/")))}
 	}
 	return rwMoveHead(ctx, g, mr, "refs/heads/"+landed.Branch, "")
 }
@@ -365,14 +374,14 @@ func rwRefreshDetached(ctx context.Context, g *Git, mr ManifestRepo, commit stri
 		return nil
 	}
 	if mr.StartBranch != "" {
-		return []string{fmt.Sprintf("checkout: %s: HEAD is left as it is, because the place's HEAD is detached at %s and the start was on %s", mr.Path, commit, strings.TrimPrefix(mr.StartBranch, "refs/heads/"))}
+		return []string{fmt.Sprintf("checkout: %s: HEAD is left as it is, because the place's HEAD is detached at %s and the start was on %s", shellQuote(mr.Path), shellQuote(commit), shellQuote(strings.TrimPrefix(mr.StartBranch, "refs/heads/")))}
 	}
 	for _, lr := range mr.LandedRefs {
 		if (lr.Name == "HEAD" || strings.HasPrefix(lr.Name, "refs/workspace-detached/")) && lr.New == commit {
 			return rwMoveHead(ctx, g, mr, "", commit)
 		}
 	}
-	return []string{fmt.Sprintf("checkout: %s: HEAD is left as it is, because the place's HEAD is detached at %s, which did not land", mr.Path, commit)}
+	return []string{fmt.Sprintf("checkout: %s: HEAD is left as it is, because the place's HEAD is detached at %s, which did not land", shellQuote(mr.Path), shellQuote(commit))}
 }
 
 // rwMoveHead moves the person's HEAD in mr's repository to the branch target, or,
@@ -387,16 +396,16 @@ func rwMoveHead(ctx context.Context, g *Git, mr ManifestRepo, target, commit str
 		cmds = fmt.Sprintf("git symbolic-ref HEAD %s && git reset --no-refresh --quiet", target)
 	}
 	left := func(why string) []string {
-		return []string{fmt.Sprintf("checkout: %s: HEAD is left as it is, because %s; to move it to the work the return landed, run in %s: %s", mr.Path, why, mr.Path, cmds)}
+		return []string{fmt.Sprintf("checkout: %s: HEAD is left as it is, because %s; to move it to the work the return landed, run in %s: %s", shellQuote(mr.Path), why, shellQuote(mr.Path), cmds)}
 	}
 
 	cur, err := symbolicHead(ctx, g, mr.Path)
 	if err != nil {
-		return left("git could not read HEAD: " + err.Error())
+		return left("git could not read HEAD: " + strconv.Quote(err.Error()))
 	}
 	head, err := gitText(ctx, g, mr.Path, "rev-parse", "--verify", "-q", "HEAD")
 	if err != nil {
-		return left("git could not read HEAD's commit: " + err.Error())
+		return left("git could not read HEAD's commit: " + strconv.Quote(err.Error()))
 	}
 	if (target != "" && cur == target) || (target == "" && cur == "" && head == commit) {
 		return nil // already moved to the work it landed
@@ -405,27 +414,27 @@ func rwMoveHead(ctx context.Context, g *Git, mr ManifestRepo, target, commit str
 		return left("HEAD moved since the place was made")
 	}
 	if why, err := rwBlocked(ctx, g, mr.Path); err != nil {
-		return left("git could not check the index and the repository's state: " + err.Error())
+		return left("git could not check the index and the repository's state: " + strconv.Quote(err.Error()))
 	} else if why != "" {
 		return left(why)
 	}
 
 	if target != "" {
 		if _, err := g.Run(ctx, mr.Path, "symbolic-ref", "HEAD", target); err != nil {
-			return left("git could not move HEAD: " + err.Error())
+			return left("git could not move HEAD: " + strconv.Quote(err.Error()))
 		}
 	} else if _, err := g.Run(ctx, mr.Path, "update-ref", "--no-deref", "HEAD", commit); err != nil {
-		return left("git could not move HEAD: " + err.Error())
+		return left("git could not move HEAD: " + strconv.Quote(err.Error()))
 	}
 	if _, err := g.Run(ctx, mr.Path, "reset", "--no-refresh", "--quiet"); err != nil {
-		return []string{fmt.Sprintf("checkout: %s: HEAD moved to the work the return landed, but its index was not reset: run in %s: git reset --no-refresh --quiet (%v)", mr.Path, mr.Path, err)}
+		return []string{fmt.Sprintf("checkout: %s: HEAD moved to the work the return landed, but its index was not reset: run in %s: git reset --no-refresh --quiet (%s)", shellQuote(mr.Path), shellQuote(mr.Path), strconv.Quote(err.Error()))}
 	}
 	if target == "" {
-		return []string{fmt.Sprintf("checkout: %s: HEAD now names commit %s, where the return landed the work", mr.Path, commit)}
+		return []string{fmt.Sprintf("checkout: %s: HEAD now names commit %s, where the return landed the work", shellQuote(mr.Path), shellQuote(commit))}
 	}
-	note := fmt.Sprintf("checkout: %s: HEAD now names %s, where the return landed the work", mr.Path, strings.TrimPrefix(target, "refs/heads/"))
+	note := fmt.Sprintf("checkout: %s: HEAD now names %s, where the return landed the work", shellQuote(mr.Path), shellQuote(strings.TrimPrefix(target, "refs/heads/")))
 	if mr.StartBranch != "" {
-		note += fmt.Sprintf("; %s is unchanged", strings.TrimPrefix(mr.StartBranch, "refs/heads/"))
+		note += fmt.Sprintf("; %s is unchanged", shellQuote(strings.TrimPrefix(mr.StartBranch, "refs/heads/")))
 	}
 	return []string{note}
 }
@@ -781,9 +790,9 @@ func rwPruneGitDirs(dir string, mf Manifest) error {
 func (m *DockerMaker) rwAbandonRefused(id, dir string, lp *livePlace, mf Manifest, notes []string, idErr, disErr error) (agentworkspace.Returned, error) {
 	refusal := fmt.Errorf("refused: the identity changed since the place was made: %w", idErr)
 	out := agentworkspace.Returned{Repos: rwRefused(mf, refusal), Notes: append(slices.Clone(mf.Disabled), notes...)}
-	out.Notes = append(out.Notes, fmt.Sprintf("checkout: abandon %s: the identity changed since the place was made (%v), so nothing is unpinned or removed: the place's pins stay in each repository, its bundles stay in %s, and its git directories stay in %s", id, idErr, shellQuote(filepath.Join(dir, bundlesDir)), shellQuote(filepath.Join(dir, rwGitDirsDir))))
+	out.Notes = append(out.Notes, fmt.Sprintf("checkout: abandon %s: the identity changed since the place was made (%s), so nothing is unpinned or removed: the place's pins stay in each repository, its bundles stay in %s, and its git directories stay in %s", id, strconv.Quote(idErr.Error()), shellQuote(filepath.Join(dir, bundlesDir)), shellQuote(filepath.Join(dir, rwGitDirsDir))))
 	if disErr != nil {
-		out.Notes = append(out.Notes, fmt.Sprintf("checkout: abandon %s: the session's git entries could not all be disabled: %v", id, disErr))
+		out.Notes = append(out.Notes, fmt.Sprintf("checkout: abandon %s: the session's git entries could not all be disabled: %s", id, strconv.Quote(disErr.Error())))
 	}
 	out.Notes = append(out.Notes, rwGitDirNotes(id, keptGitDirs(dir, mf, func(ManifestRepo) bool { return true }))...)
 	if err := UpdateManifest(dir, func(d *Manifest) { d.Abandoned, d.Ended = true, true }); err != nil {
@@ -828,7 +837,7 @@ func (m *DockerMaker) rwAbandonPlace(ctx context.Context, id, dir string, lp *li
 	}
 	var notes []string
 	if killErr != nil {
-		notes = append(notes, fmt.Sprintf("checkout: abandon %s: the place's processes could not be stopped (%v), so its container was removed without a pack; the place's git directories, pins and any saved bundles are kept", id, killErr))
+		notes = append(notes, fmt.Sprintf("checkout: abandon %s: the place's processes could not be stopped (%s), so its container was removed without a pack; the place's git directories, pins and any saved bundles are kept", id, strconv.Quote(killErr.Error())))
 	}
 	if mf.RW == nil {
 		return agentworkspace.Returned{}, fmt.Errorf("checkout: abandon %s: the rw place holds no plan to check its repositories against", id)
@@ -862,7 +871,7 @@ func (m *DockerMaker) rwAbandonPlace(ctx context.Context, id, dir string, lp *li
 					out.Notes = append(out.Notes, rwStashAbandonNote(id, dir, mr))
 				}
 				if mr.Bundle == "" || strings.HasPrefix(mr.Committed, "failed") || len(mr.DroppedRefs) > 0 {
-					keptRepos = append(keptRepos, rr.Path)
+					keptRepos = append(keptRepos, shellQuote(rr.Path))
 				}
 			}
 		}

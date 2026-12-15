@@ -683,7 +683,7 @@ A submodule's stashes are kept under its own place git directory, which is the
 submodule's repository; the owner's own stashes are landed in the owner's. An abandon that did not
 pack a repository counts its stashes from the files (the stash reflog's lines, or a
 `refs/stash` file or packed-refs line), read as data; that count includes the
-person's own stashes, so the directory is kept when in doubt.
+person's own stashes, so the directory is kept when in doubt. A count that fails (a FIFO, a link or a file too large, as below) is unknown, not zero: the repository's git directory is kept, and a note says the count could not be made.
 
 Every host read of a file the session wrote in a place git directory (the
 place's HEAD, the stash reflog, packed-refs) is a read as data (`readPlaceFile`,
@@ -714,9 +714,11 @@ ends it and keeps the work. Otherwise Status needs the container.
 
 One rw place per tree. Make refuses a location that overlaps the location of an
 un-ended place, when either place is rw, with `checkout: "<location>" overlaps rw
-place <id> at "<location>"; one rw place per tree` when the other place is rw, and
+place <id> at "<location>"; one rw place per tree; Return, Abandon or Sweep place <id>
+to clear it` when the other place is rw, and
 with `checkout: "<location>" overlaps place <id> at "<location>"; an rw place takes
-its tree alone` when the other is a clone-mode place. Overlap is equal, inside or
+its tree alone; Return, Abandon or Sweep place <id> to clear it` when the other is a
+clone-mode place. Make takes the state directory's lock before this check and holds it until the new place's manifest names its location and mode, so two Makes over one tree cannot both pass it; a Make that cannot take the lock waits until its context ends. Overlap is equal, inside or
 containing, as the state and lock directories are checked. Two clone-mode places
 may overlap as before, and an ended place (returned, abandoned or otherwise
 finished) is not counted, so a clone-mode place may be made over its tree. Make

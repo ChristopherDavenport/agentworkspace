@@ -1187,7 +1187,7 @@ func locationReview(location, repo string, items []agentworkspace.ReviewItem) []
 // holds no stash (a stash is work the person's tree no longer shows). Any other
 // repository keeps what it needs.
 func isClean(mr ManifestRepo) bool {
-	return mr.Landed && mr.Err == "" && !strings.HasPrefix(mr.Committed, "failed") && len(mr.DroppedRefs) == 0 && stashCount(mr) == 0
+	return mr.Landed && mr.Err == "" && !strings.HasPrefix(mr.Committed, "failed") && len(mr.DroppedRefs) == 0 && stashCount(mr) == 0 && !mr.StashUnknown
 }
 
 // stashCount is how many stashes the pack counted in repository mr's place git
@@ -1204,7 +1204,7 @@ func stashCount(mr ManifestRepo) int {
 // of it was dropped, or it has stashes, whose bundle is no reason to lose the
 // place git directory they are in. Any other clone is removed.
 func keepsClone(mr ManifestRepo) bool {
-	return !isClean(mr) && (mr.Bundle == "" || strings.HasPrefix(mr.Committed, "failed") || len(mr.DroppedRefs) > 0 || stashCount(mr) > 0)
+	return !isClean(mr) && (mr.Bundle == "" || strings.HasPrefix(mr.Committed, "failed") || len(mr.DroppedRefs) > 0 || stashCount(mr) > 0 || mr.StashUnknown)
 }
 
 // removeTree removes the file or directory at p. A p that is already gone is not

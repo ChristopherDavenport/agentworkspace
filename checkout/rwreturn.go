@@ -736,11 +736,15 @@ func withoutStashRefs(current map[string]string) map[string]string {
 // rwCountStashes counts the stashes of each rw repository that no pack counted
 // (its Stashes unset), as data: the stash reflog's lines in its place git
 // directory. The counts are recorded in the manifest, so a later call does not
-// count them again.
-func rwCountStashes(dir string, mf *Manifest) error {
+// count them again. A count that fails is unknown, not zero: the repository is
+// marked StashUnknown in memory, which keeps its git directory as if it had
+// stashes, and the note returned says so. It is not recorded, so a later call
+// counts again. The error is only for a count that cannot be recorded.
+func rwCountStashes(dir string, mf *Manifest) ([]string, error) {
 	if mf.Mode != rwModeName {
-		return nil
+		return nil, nil
 	}
+	var notes []string
 	for i, mr := range mf.Repos {
 		key := stashKey(mr)
 		if mr.ReadOnly || mr.Stashes != nil || key == "" || !stashOwned(mf.Repos, i) {
@@ -748,13 +752,15 @@ func rwCountStashes(dir string, mf *Manifest) error {
 		}
 		n, err := stashesOnDisk(dir, key)
 		if err != nil {
-			return err
+			mf.Repos[i].StashUnknown = true
+			notes = append(notes, fmt.Sprintf("checkout: could not count the stashes in %s: %s; its git directory is kept", shellQuote(dir), strconv.Quote(err.Error())))
+			continue
 		}
 		if err := recordRepo(dir, mf, i, func(r *ManifestRepo) { r.Stashes = &n }); err != nil {
-			return err
+			return notes, err
 		}
 	}
-	return nil
+	return notes, nil
 }
 
 // stashesOnDisk counts the stashes of the place git directory key, a path below
@@ -961,10 +967,12 @@ func (m *DockerMaker) rwAbandonPlace(ctx context.Context, id, dir string, lp *li
 		return agentworkspace.Returned{Repos: rwRefused(mf, disErr), Notes: append(slices.Clone(mf.Disabled), notes...)}, fmt.Errorf("checkout: abandon %s: %w", id, disErr)
 	}
 
-	if err := rwCountStashes(dir, &mf); err != nil {
+	countNotes, err := rwCountStashes(dir, &mf)
+	if err != nil {
 		return agentworkspace.Returned{Notes: slices.Clone(mf.Disabled)}, fmt.Errorf("checkout: abandon %s: %w", id, err)
 	}
 	out := agentworkspace.Returned{Notes: append(slices.Clone(mf.Disabled), notes...)}
+	out.Notes = append(out.Notes, countNotes...)
 	out.Notes = append(out.Notes, dropNotes(&mf)...)
 	out.Repos = make([]agentworkspace.ReturnedRepo, len(mf.Repos))
 	kept := false

@@ -152,9 +152,9 @@ func rwOverlap(stateDir, location string, rw bool) error {
 			continue
 		}
 		if other {
-			return fmt.Errorf("checkout: %s overlaps rw place %s at %s; one rw place per tree", strconv.Quote(location), id, strconv.Quote(mf.Location))
+			return fmt.Errorf("checkout: %s overlaps rw place %s at %s; one rw place per tree; Return, Abandon or Sweep place %s to clear it", strconv.Quote(location), id, strconv.Quote(mf.Location), id)
 		}
-		return fmt.Errorf("checkout: %s overlaps place %s at %s; an rw place takes its tree alone", strconv.Quote(location), id, strconv.Quote(mf.Location))
+		return fmt.Errorf("checkout: %s overlaps place %s at %s; an rw place takes its tree alone; Return, Abandon or Sweep place %s to clear it", strconv.Quote(location), id, strconv.Quote(mf.Location), id)
 	}
 	return nil
 }
@@ -168,7 +168,7 @@ func rwOverlap(stateDir, location string, rw bool) error {
 // alternates name the slots as the last host step, and the container is started
 // with its mounts in parent-first order. A failed Make is unmade, as clone mode's
 // is.
-func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest, location, stateDir, lockDir, imageID string, hosts map[string][]string) (made agentworkspace.Made, err error) {
+func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest, location, stateDir, lockDir, imageID string, hosts map[string][]string, state *Lock) (made agentworkspace.Made, err error) {
 	if len(req.From) > 0 {
 		return agentworkspace.Made{}, errors.New("checkout: rw mode takes no resume branch: the person's own checkout is the work; clone mode resumes a branch")
 	}
@@ -266,6 +266,11 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 		StartBareLike:  startBare,
 		StartBareState: rwStartBareState(location, startBare),
 	}); err != nil {
+		return agentworkspace.Made{}, err
+	}
+	// The state lock taken by Make is released now: the place's manifest names its
+	// location and mode, so a later Make's overlap check sees it.
+	if err = state.Unlock(); err != nil {
 		return agentworkspace.Made{}, err
 	}
 	if err = os.MkdirAll(filepath.Join(dir, rwGitDirsDir), 0o700); err != nil {

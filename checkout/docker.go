@@ -380,6 +380,15 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 			return agentworkspace.Made{}, fmt.Errorf("checkout: location %s overlaps the %s directory %s: choose a location apart from it", location, d.kind, d.path)
 		}
 	}
+	// The state directory's lock is held from the overlap check until this place's
+	// manifest, with its location and mode, is written: a Make over the same tree
+	// that ran meanwhile would pass the check too. It is released there, and on any
+	// other return by the defer. Nothing taken under it takes it again.
+	stateLock, err := lockStateWait(ctx, stateDir)
+	if err != nil {
+		return agentworkspace.Made{}, err
+	}
+	defer func() { err = errors.Join(err, stateLock.Unlock()) }()
 	// One rw place per tree: an rw location may not overlap any un-ended place, and
 	// no location may overlap an un-ended rw place (rwOverlap).
 	if err := rwOverlap(stateDir, location, req.Mode == agentworkspace.ModeRW); err != nil {
@@ -411,7 +420,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		return agentworkspace.Made{}, fmt.Errorf("checkout: the image %s: %w", req.Image, err)
 	}
 	if req.Mode == agentworkspace.ModeRW {
-		return m.makeRW(ctx, req, location, stateDir, lockDir, imageID, hosts)
+		return m.makeRW(ctx, req, location, stateDir, lockDir, imageID, hosts, stateLock)
 	}
 
 	// Step 3: the place's id and directory, its lock, and the manifest, written
@@ -467,6 +476,9 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		Ecosystems:    slices.Clone(req.Ecosystems),
 		FetchHosts:    hosts,
 	}); err != nil {
+		return agentworkspace.Made{}, err
+	}
+	if err = stateLock.Unlock(); err != nil {
 		return agentworkspace.Made{}, err
 	}
 

@@ -55,7 +55,7 @@ func TestRWOverlappingPlacesAreRefused(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, err = m.Make(ctx, rwReq(app))
-		want := fmt.Sprintf("checkout: %s overlaps rw place %s at %s; one rw place per tree", strconv.Quote(app), made.ID, strconv.Quote(app))
+		want := fmt.Sprintf("checkout: %s overlaps rw place %s at %s; one rw place per tree; Return, Abandon or Sweep place %s to clear it", strconv.Quote(app), made.ID, strconv.Quote(app), made.ID)
 		requireOverlap(t, err, want)
 		if ents, err := os.ReadDir(state); err != nil || len(ents) != 1 {
 			t.Errorf("the refused Make left %d entries in the state directory (%v), want the first place alone", len(ents), err)
@@ -68,7 +68,7 @@ func TestRWOverlappingPlacesAreRefused(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, err = m.Make(ctx, rwReq(deep))
-		want := fmt.Sprintf("checkout: %s overlaps place %s at %s; an rw place takes its tree alone", strconv.Quote(deep), made.ID, strconv.Quote(app))
+		want := fmt.Sprintf("checkout: %s overlaps place %s at %s; an rw place takes its tree alone; Return, Abandon or Sweep place %s to clear it", strconv.Quote(deep), made.ID, strconv.Quote(app), made.ID)
 		requireOverlap(t, err, want)
 	})
 	t.Run("a clone-mode place over a live rw place", func(t *testing.T) {
@@ -78,7 +78,7 @@ func TestRWOverlappingPlacesAreRefused(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, err = m.Make(ctx, makeRequest(app))
-		want := fmt.Sprintf("checkout: %s overlaps rw place %s at %s; one rw place per tree", strconv.Quote(app), made.ID, strconv.Quote(app))
+		want := fmt.Sprintf("checkout: %s overlaps rw place %s at %s; one rw place per tree; Return, Abandon or Sweep place %s to clear it", strconv.Quote(app), made.ID, strconv.Quote(app), made.ID)
 		requireOverlap(t, err, want)
 	})
 	t.Run("a clone-mode place over an ended rw place is allowed", func(t *testing.T) {

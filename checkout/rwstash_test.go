@@ -347,6 +347,36 @@ func TestRWAbandonCountsAStashTheFilesShow(t *testing.T) {
 	}
 }
 
+// TestRWAbandonKeepsAStashCountThatFailsAsUnknown: a repository no pack counted
+// whose stash reflog is a FIFO cannot be counted. The abandon goes on, its git
+// directory is kept, a note says the count failed, and no count is recorded.
+func TestRWAbandonKeepsAStashCountThatFailsAsUnknown(t *testing.T) {
+	ctx := context.Background()
+	p := newRWPlaced(t, nil)
+	p.setPacked(t, false)
+	mf := mustManifest(t, p.dir)
+	i := repoIndex(t, mf, p.app)
+	gd := filepath.Join(p.dir, filepath.FromSlash(mf.Repos[i].GitDir))
+	mkdir(t, filepath.Join(gd, "logs", "refs"))
+	mkfifo(t, filepath.Join(gd, "logs", "refs", "stash"))
+	p.stop(t)
+	p.release(t)
+
+	out, err := p.m.Abandon(ctx, p.id)
+	if err != nil {
+		t.Fatalf("Abandon: %v", err)
+	}
+	if _, err := os.Stat(gd); err != nil {
+		t.Errorf("the repository whose stashes could not be counted lost its git directory: %v", err)
+	}
+	if notes := strings.Join(out.Notes, "\n"); !strings.Contains(notes, "could not count the stashes in ") || !strings.Contains(notes, "its git directory is kept") {
+		t.Errorf("the notes do not say the stashes could not be counted:\n%s", notes)
+	}
+	if got := mustManifest(t, p.dir).Repos[i]; got.Stashes != nil {
+		t.Errorf("the failed count was recorded as %d, want none", *got.Stashes)
+	}
+}
+
 // TestRWAbandonWithoutAStashPrunesEveryGitDir: an abandon of a place with no
 // stash anywhere removes each repository's place git directory, as before.
 func TestRWAbandonWithoutAStashPrunesEveryGitDir(t *testing.T) {

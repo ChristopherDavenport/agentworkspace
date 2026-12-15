@@ -230,6 +230,10 @@ type ManifestRepo struct {
 	// counted them (StashScript), for an rw repository: each is bundled under a
 	// temporary ref. nil when no pack or abandon has counted them.
 	Stashes *int `json:"stashes,omitempty"`
+	// StashUnknown is set in memory only, by an abandon whose count of the
+	// stashes failed (rwCountStashes): the repository is then kept as if it had
+	// stashes. It is never written, so each abandon counts again.
+	StashUnknown bool `json:"-"`
 	// Landed is whether the clone's work is in the person's repository, or
 	// whether there was none to land.
 	Landed bool `json:"landed,omitempty"`

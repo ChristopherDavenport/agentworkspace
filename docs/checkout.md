@@ -219,7 +219,42 @@ caller cannot widen them.
   the Make before any container is made, and names both sources.
 - The place can read whatever the shared caches hold (private modules, URLs with
   tokens), read-only.
-- Bringing a cache in is the next part.
+- What a fetch brought into a staged cache is planned on the host
+  (`planIngest`, in `ingest.go`) and packed as one tar stream
+  (`writeIngestTar`). The planner takes only the caches the place mounts
+  writable (a per-place cache or an overlay; a read-only fallback or a skipped
+  cache is left out), and walks each one's staged directory `staging/<name>`
+  alone, through an `os.Root`. The staging directory itself is never walked,
+  and a staged cache that is a link or not a directory brings nothing and is
+  marked incomplete. The rules:
+  - nothing is followed. Every entry is checked with `Lstat`; a link is kept as
+    a link, its target read with `Readlink` and its content never read. An
+    absolute target `/fetch/staging/<name>`, or one under it, is rewritten to
+    the same path under the cache's place; any other target is kept as it is.
+  - only regular files, directories and links come in. A FIFO, a socket or a
+    device is left out, and a name with a control character or invalid UTF-8
+    too; either marks the cache incomplete with a note. A file is opened with
+    `O_NOFOLLOW|O_NONBLOCK` and must be the regular file that was checked.
+  - modes are forced: a directory is 0755; a file is 0755 when any execute bit
+    is set, else 0644. Every entry is owned by 0:0 with no user or group name,
+    since the in-place step runs as the place's user.
+  - bounds: 8 GiB of file content and 500000 entries (directories, files and
+    links) across the plan, counted before anything is written. Past one, the
+    ingest is refused with the cache and the bound named, and nothing is brought.
+  - `replace` patterns name the paths an ingest overwrites rather than merges.
+    `**` matches zero or more path elements, so `index/**` names `index` too,
+    and any other element matches one element by `path.Match`. Cargo's
+    `index/**`, uv's `simple-v*/**` and npm's `_cacache/index-v5/**` are the
+    shipped ones. Every other entry is kept, and written only when absent in
+    the place.
+  - the tar has `caches`, one line `<i>\t<PlacePath>` per cache; per cache `i`,
+    `c<i>/keep` and `c<i>/replace`, NUL-separated relative paths; and
+    `c<i>/data/<path>`, the entries in walk order (parents first). The entries
+    under each first path component are contiguous, so one can be renamed whole
+    when its destination is absent. The cache's place is not an entry. A file
+    whose size changed after the plan is an error.
+  - the in-place step that applies this stream is the next part; until it
+    exists nothing is brought into a place.
 - The host side refuses a directory that is the root, holds the home directory,
   or overlaps the location, the state directory, the lock directory or a
   planned mount's host source. A directory that exists is also checked by

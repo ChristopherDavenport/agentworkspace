@@ -271,6 +271,29 @@ type FetchResult struct {
 	// file the fetch brought that is unchanged from its start head has none.
 	// See FileDiff for the caps.
 	Diffs []FileDiff `json:"diffs,omitempty"`
+	// Caches are what the fetch brought of each cache it staged, one for each
+	// cache the request named that the place mounts writable, in the order the
+	// request named them. Nothing is brought when the fetch failed.
+	Caches []FetchCache `json:"caches,omitempty"`
+}
+
+// FetchCache is what a fetch brought of one cache it staged into the place's
+// cache, a shared or per-place directory the place mounts writable.
+type FetchCache struct {
+	// Name is the cache's name in its ecosystem.
+	Name string `json:"name"`
+	// Brought is the entries brought: files, directories and links.
+	Brought int `json:"brought"`
+	// Bytes is the total size of the files brought.
+	Bytes int64 `json:"bytes,omitempty"`
+	// Incomplete is whether something the fetch staged was left out, with the
+	// reason in Notes: a name with a control character, a FIFO, a socket, a
+	// device or a link that could not be read.
+	Incomplete bool `json:"incomplete,omitempty"`
+	// Notes say what was left out, in the order it was found.
+	Notes []string `json:"notes,omitempty"`
+	// Err is why the cache was not brought, "" when it was.
+	Err string `json:"err,omitempty"`
 }
 
 // FileDiff is the difference a fetch made to one file it brought: a unified

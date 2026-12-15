@@ -249,6 +249,7 @@ versions may break the API.
   the index is reset without refreshing its stat information, and the staged
   check sees submodule pointers `.gitmodules` ignores. A bare-looking directory
   in the person's tree at Make keeps its HEAD at the return.
+- Changed (breaking): `checkout.DockerOptions.Network` is replaced by `Networks` (the modes a request may name) and `PlaceProxy` (the egress sidecar an allow place goes through); a request names its network in `MakeRequest.Network`.
 
 ## v0.0.15 - 2026-12-11
 

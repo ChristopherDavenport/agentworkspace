@@ -143,9 +143,17 @@ type Maker interface {
 }
 ```
 
-Network, user, env and the read-only offering binary are options of the docker
-maker's constructor, not request fields, so a request stays serialisable and a
-caller cannot widen them.
+Network is a request field, `MakeRequest.Network`: none, or allow with hosts.
+The request's network must be one the docker maker's `Networks` lists (none
+alone by default), or the request is refused before anything is written. An
+allow network needs the maker's `PlaceProxy`, the egress sidecar the place's
+container goes through, and the maker refuses an allow network it was given no
+sidecar for. The place's network is recorded in the manifest and in the place
+statement. A rerun's one-shot container is always network none, whatever the
+place's network was, and a fetch reaches its hosts through its own runner,
+never through the place's network. User, env and the read-only offering binary
+stay options of the docker maker's constructor, not request fields, so a
+request stays serialisable and a caller cannot widen them.
 
 ## The walk (port of dax #283 `internal/box/tree.go`)
 

@@ -120,8 +120,15 @@ type DockerOptions struct {
 	// LockDir holds the containers' locks, which container.New takes. Default:
 	// container.DefaultLockDir().
 	LockDir string
-	// Network is the network every place runs on. Default: none.
-	Network container.Network
+	// Networks are the network modes, none and allow, a request may name for its
+	// place. A request for a mode not listed is refused before anything is written,
+	// and a request that names no network takes none, which must then be listed.
+	// Default: none alone.
+	Networks []string
+	// PlaceProxy is the egress sidecar an allow place's container goes through, as
+	// container.Config.Proxy takes it. It is required when Networks names allow, and
+	// refused otherwise. Default: none.
+	PlaceProxy *container.ProxySidecar
 	// User is the uid:gid, in decimal, the place's processes run as. Its uid must
 	// be this process's own uid, since the clones are this process's files, and
 	// neither its uid nor its gid may be 0: NewDocker refuses any other user.
@@ -247,8 +254,26 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 	if len(opts.Ecosystems) > 0 && opts.FetchRunner == nil && opts.FetchProxy == nil {
 		return nil, errors.New("checkout: ecosystems need a FetchRunner or a FetchProxy, or no fetch could reach its hosts")
 	}
-	if opts.Network.Mode == "" {
-		opts.Network.Mode = container.NetworkNone
+	if len(opts.Networks) == 0 {
+		opts.Networks = []string{string(container.NetworkNone)}
+	}
+	listedNet := map[string]bool{}
+	for _, n := range opts.Networks {
+		switch container.NetworkMode(n) {
+		case container.NetworkNone, container.NetworkAllow:
+		default:
+			return nil, fmt.Errorf("checkout: network %q is not none or allow", n)
+		}
+		if listedNet[n] {
+			return nil, fmt.Errorf("checkout: network %q is listed twice", n)
+		}
+		listedNet[n] = true
+	}
+	switch {
+	case listedNet[string(container.NetworkAllow)] && opts.PlaceProxy == nil:
+		return nil, errors.New("checkout: network allow needs a PlaceProxy, or no place could reach its hosts")
+	case !listedNet[string(container.NetworkAllow)] && opts.PlaceProxy != nil:
+		return nil, errors.New("checkout: a PlaceProxy is for network allow, which the networks do not list")
 	}
 	if opts.User == "" {
 		if os.Getuid() == 0 {
@@ -321,6 +346,7 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 	}
 	opts.Ecosystems = slices.Clone(opts.Ecosystems)
 	opts.Env = slices.Clone(opts.Env)
+	opts.Networks = slices.Clone(opts.Networks)
 	return &DockerMaker{o: opts}, nil
 }
 
@@ -381,6 +407,10 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	}
 	if cerr := req.Check(); cerr != nil {
 		return agentworkspace.Made{}, fmt.Errorf("checkout: the request is refused: %w", cerr)
+	}
+	netw, err := m.placeNetwork(req.Network)
+	if err != nil {
+		return agentworkspace.Made{}, err
 	}
 	hosts, err := m.fetchHostsFor(req.Ecosystems)
 	if err != nil {
@@ -472,7 +502,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		return agentworkspace.Made{}, fmt.Errorf("checkout: the image %s: %w", req.Image, err)
 	}
 	if req.Mode == agentworkspace.ModeRW {
-		return m.makeRW(ctx, req, location, stateDir, lockDir, imageID, hosts, stateLock)
+		return m.makeRW(ctx, req, location, stateDir, lockDir, imageID, hosts, netw, stateLock)
 	}
 
 	// Step 3: the place's id and directory, its lock, and the manifest, written
@@ -527,6 +557,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		Tmpfs:         tmpfs,
 		Ecosystems:    slices.Clone(req.Ecosystems),
 		FetchHosts:    hosts,
+		Network:       placeNetworkRecord(netw),
 	}); err != nil {
 		return agentworkspace.Made{}, err
 	}
@@ -866,7 +897,8 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		Env:         placeEnv(slices.Concat(m.o.Env, cacheVars)),
 		Mounts:      mounts,
 		Tmpfs:       append(containerTmpfs(tmpfs), cm.tmpfs...),
-		Network:     m.o.Network,
+		Network:     netw,
+		Proxy:       m.placeProxy(netw),
 		Limits: container.Limits{
 			CPUs:        req.Limits.CPUs,
 			MemoryBytes: req.Limits.MemoryBytes,

@@ -95,6 +95,9 @@ type MakeRequest struct {
 	// From names earlier work to resume, each on a branch in one of the
 	// person's repositories.
 	From []ResumeFrom `json:"from,omitempty"`
+	// Network is the network the place runs on. Nil takes the maker's
+	// default, which is none. A maker refuses a mode it does not allow.
+	Network *PlaceNetwork `json:"network,omitempty"`
 }
 
 // MakeLimits are the resource limits a request asks a place for. A zero
@@ -128,7 +131,8 @@ type ResumeFrom struct {
 // kata. The limits must not be negative, and CPUs
 // must be a finite number. The workdir must be a local, clean path, and so
 // must a resume path, which may also be "."; a resume branch must be named.
-// An ecosystem name must be non-empty and listed once.
+// An ecosystem name must be non-empty and listed once. A network, when given,
+// must be a PlaceNetwork that checks (see PlaceNetwork).
 func (r MakeRequest) Check() error {
 	var errs []error
 	if r.Location == "" || !filepath.IsAbs(r.Location) || filepath.Clean(r.Location) != r.Location {
@@ -175,6 +179,9 @@ func (r MakeRequest) Check() error {
 			errs = append(errs, fmt.Errorf("agentworkspace: ecosystem %q is listed twice", e))
 		}
 		listed[e] = true
+	}
+	if r.Network != nil {
+		errs = append(errs, r.Network.check())
 	}
 	return errors.Join(errs...)
 }

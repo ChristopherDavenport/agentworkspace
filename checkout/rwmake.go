@@ -168,7 +168,7 @@ func rwOverlap(stateDir, location string, rw bool) error {
 // alternates name the slots as the last host step, and the container is started
 // with its mounts in parent-first order. A failed Make is unmade, as clone mode's
 // is.
-func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest, location, stateDir, lockDir, imageID string, hosts map[string][]string, state *Lock) (made agentworkspace.Made, err error) {
+func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest, location, stateDir, lockDir, imageID string, hosts map[string][]string, netw container.Network, state *Lock) (made agentworkspace.Made, err error) {
 	if len(req.From) > 0 {
 		return agentworkspace.Made{}, errors.New("checkout: rw mode takes no resume branch: the person's own checkout is the work; clone mode resumes a branch")
 	}
@@ -262,6 +262,7 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 		Tmpfs:          tmpfs,
 		Ecosystems:     slices.Clone(req.Ecosystems),
 		FetchHosts:     hosts,
+		Network:        placeNetworkRecord(netw),
 		RW:             &plan,
 		StartBareLike:  startBare,
 		StartBareState: rwStartBareState(location, startBare),
@@ -547,7 +548,8 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 		Env:         placeEnv(slices.Concat(m.o.Env, cacheVars)),
 		Mounts:      mounts,
 		Tmpfs:       append(containerTmpfs(tmpfs), cm.tmpfs...),
-		Network:     m.o.Network,
+		Network:     netw,
+		Proxy:       m.placeProxy(netw),
 		Limits: container.Limits{
 			CPUs:        req.Limits.CPUs,
 			MemoryBytes: req.Limits.MemoryBytes,

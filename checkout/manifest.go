@@ -89,6 +89,10 @@ type Manifest struct {
 	// request names are cut to the ones recorded for its ecosystem, so a config
 	// change after Make cannot widen the place.
 	FetchHosts map[string][]string `json:"fetch_hosts,omitempty"`
+	// Network is the network the place was made on, as the request named it: its
+	// mode, and the hosts an allow network reaches. A place made before this was
+	// recorded has none, which is network none.
+	Network *agentworkspace.PlaceNetwork `json:"network,omitempty"`
 	// Caches are the ecosystem caches of the place's ecosystems, as Make resolved
 	// them, in the order the request names the ecosystems. They are recorded
 	// before the container is made and are never in Mounts: a cache is mounted

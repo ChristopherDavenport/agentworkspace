@@ -498,10 +498,23 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 			unclonable = append(unclonable, filepath.Join(location, r.Path))
 		}
 	}
-	// The caches are recorded with the mounts, before the container is made, as
-	// clone mode records them. They are never in mf.Mounts.
+	// The caches are resolved, checked against the mounts and made, as clone mode
+	// makes them. Their volumes and directories join the mounts here, but never
+	// mf.Mounts. An rw place has no overlays of its own, so the caches' overlays are
+	// checked here, and a cache falls back to a read-only bind when they fail.
 	var caches []ManifestCache
 	caches, err = m.placeCaches(ctx, req.Ecosystems, cachePlan{location: location, stateDir: stateDir, lockDir: lockDir, mounts: mounts})
+	if err != nil {
+		return agentworkspace.Made{}, err
+	}
+	overlayNo := 0
+	overlayErr := cacheOverlayErr(ctx, m.o.Docker, caches, filepath.Join(dir, overlaysDir))
+	cm, err := m.makeCaches(ctx, cacheSetup{docker: m.o.Docker, lockDir: lockDir, id: id, name: name, dir: dir, overlays: filepath.Join(dir, overlaysDir), next: &overlayNo, hostErr: overlayErr, mounts: mounts}, caches)
+	if err != nil {
+		return agentworkspace.Made{}, err
+	}
+	mounts = append(mounts, cm.mounts...)
+	cacheVars, err := m.cacheEnv(req.Ecosystems, caches, m.o.Env)
 	if err != nil {
 		return agentworkspace.Made{}, err
 	}
@@ -528,9 +541,9 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 		Name:    name,
 		User:    m.o.User,
 		WorkDir: filepath.Join(location, req.Workdir),
-		Env:     placeEnv(m.o.Env),
+		Env:     placeEnv(slices.Concat(m.o.Env, cacheVars)),
 		Mounts:  mounts,
-		Tmpfs:   containerTmpfs(tmpfs),
+		Tmpfs:   append(containerTmpfs(tmpfs), cm.tmpfs...),
 		Network: m.o.Network,
 		Limits: container.Limits{
 			CPUs:        req.Limits.CPUs,
@@ -582,7 +595,7 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 
 	// Step 8: what Make returns. Each clone's start is its HEAD as it was.
 	repos := make([]agentworkspace.Repo, 0, len(tree.Repos))
-	notes := []string{"rw mode: no overlays; the tree is live"}
+	notes := append([]string{"rw mode: no overlays; the tree is live"}, cm.notes...)
 	for _, r := range tree.Repos {
 		if r.Unclonable == "" {
 			s := starts[cleanRel(r.Path)]

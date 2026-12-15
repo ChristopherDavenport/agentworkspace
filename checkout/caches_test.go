@@ -117,24 +117,30 @@ func TestMakeRecordsTheGoCachesApartFromItsMounts(t *testing.T) {
 		t.Fatalf("caches = %+v, want the go module and build caches", mf.Caches)
 	}
 	gomod := cacheNamed(t, mf.Caches, "mod")
+	if gomod.Volume == "" {
+		t.Errorf("mod cache has no overlay volume: %+v", gomod)
+	}
+	gomod.Volume = ""
 	want := ManifestCache{Ecosystem: "go", Name: "mod", Access: "shared", Overlay: true, HostDir: mod, PlacePath: mod, Env: "GOMODCACHE"}
 	if gomod != want {
 		t.Errorf("mod cache = %+v, want %+v", gomod, want)
 	}
 	gobuild := cacheNamed(t, mf.Caches, "build")
+	if gobuild.Dir == "" {
+		t.Errorf("build cache has no directory of the place's: %+v", gobuild)
+	}
+	gobuild.Dir = ""
 	want = ManifestCache{Ecosystem: "go", Name: "build", Access: "per-place", HostDir: build, HostMissing: true, PlacePath: build, Env: "GOCACHE"}
 	if gobuild != want {
 		t.Errorf("build cache = %+v, want %+v", gobuild, want)
 	}
-	run := requireCalls(t, f.docker, "run -d --init", true)[0]
+	// The manifest's Mounts never hold a cache: the container's mounts of them are
+	// made by makeCaches and kept out of the record a rerun reads.
 	for _, c := range mf.Caches {
 		for _, mt := range mf.Mounts {
 			if mt.Source == c.HostDir || mt.Target == c.PlacePath {
 				t.Errorf("cache %s is among the mounts: %+v", c.Name, mt)
 			}
-		}
-		if strings.Contains(run, c.HostDir) {
-			t.Errorf("cache %s is in the container's command: %s", c.Name, run)
 		}
 	}
 }
@@ -262,8 +268,9 @@ func TestMakeInRWModeRecordsTheCaches(t *testing.T) {
 	}
 	run := requireCalls(t, d, "run -d --init", true)[0]
 	for _, mt := range rwMounts(run) {
-		if mt.src == mod || mt.dst == mod {
-			t.Errorf("the module cache is among the container's mounts: %+v", mt)
+		// The module cache is mounted as its overlay volume, never as its host directory.
+		if mt.src == mod || (mt.dst == mod && !strings.Contains(mt.src, "-ov-")) {
+			t.Errorf("the module cache's host directory is mounted: %+v", mt)
 		}
 	}
 }

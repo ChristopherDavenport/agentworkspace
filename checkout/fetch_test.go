@@ -174,7 +174,10 @@ func TestDockerFetchRunsAfterFetchInThePlace(t *testing.T) {
 	if !strings.Contains(res.Output, "ERR boom") {
 		t.Errorf("Output = %q, want the step's output", res.Output)
 	}
-	requireCalls(t, f.docker, "npm install --offline", true)
+	steps := requireCalls(t, f.docker, "npm install --offline", true)
+	if argvAt(steps[0], "-e", "npm_config_offline=true") < 0 {
+		t.Errorf("the after-fetch step lacks the npm offline variable: %s", steps[0])
+	}
 	if calls != 1 {
 		t.Errorf("the fetch's commands ran %d times, want once", calls)
 	}

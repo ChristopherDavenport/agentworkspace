@@ -2,9 +2,10 @@ package checkout
 
 // The caches of a place's ecosystems. Make resolves each cache's host directory
 // and records it in the manifest, with the place path the cache has and why it is
-// not mounted when it is not; the place's container mounts the recorded ones
-// (not yet). A cache is recorded, never added to the place's Mounts, so a rerun's
-// one-shot, which takes its mounts from the manifest's Mounts, never has one.
+// not mounted when it is not; then makeCaches (cachemount.go) makes the mounts of
+// the recorded ones, and the place's container takes them. A cache is never added
+// to the place's Mounts, so a rerun's one-shot, which takes its mounts from the
+// manifest's Mounts, never has one.
 
 import (
 	"context"
@@ -75,7 +76,7 @@ func (m *DockerMaker) placeCaches(ctx context.Context, names []string, plan cach
 // placeCache is the record of one cache of ecosystem eco, e. off are e's offline
 // variables with the place's home expanded.
 func (m *DockerMaker) placeCache(ctx context.Context, eco string, e ecosystem.Ecosystem, off map[string]string, c ecosystem.Cache, plan cachePlan, home string, homeErr error) ManifestCache {
-	rec := ManifestCache{Ecosystem: eco, Name: c.Name, Access: accessName(c.Access), Overlay: c.Overlay, Env: c.Env}
+	rec := ManifestCache{Ecosystem: eco, Name: c.Name, Access: accessName(c.Access), Overlay: c.Overlay, Env: c.Env, Under: c.Under}
 	if homeErr != nil {
 		rec.Skipped = fmt.Sprintf("the home directory is not known, so no cache can be checked against it: %v", homeErr)
 		return rec

@@ -759,10 +759,22 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 			unclonable = append(unclonable, filepath.Join(location, r.Path))
 		}
 	}
-	// The caches are recorded with the mounts, before the container is made. They
-	// are not mounts yet: they are never in mf.Mounts.
+	// The caches are resolved and checked against the mounts, then made: each one's
+	// volume or directory, and the mounts it takes, which join the place's mounts
+	// here but never mf.Mounts. Their variables are checked before the manifest and
+	// the container, so a conflict fails the Make before any container exists.
 	var caches []ManifestCache
 	caches, err = m.placeCaches(ctx, req.Ecosystems, cachePlan{location: location, stateDir: stateDir, lockDir: lockDir, mounts: mounts})
+	if err != nil {
+		return agentworkspace.Made{}, err
+	}
+	cm, err := m.makeCaches(ctx, cacheSetup{docker: m.o.Docker, lockDir: lockDir, id: id, name: name, dir: dir, overlays: st.overlays, next: &overlayNo, mounts: mounts}, caches)
+	if err != nil {
+		return agentworkspace.Made{}, err
+	}
+	mounts = append(mounts, cm.mounts...)
+	notes = append(notes, cm.notes...)
+	cacheVars, err := m.cacheEnv(req.Ecosystems, caches, m.o.Env)
 	if err != nil {
 		return agentworkspace.Made{}, err
 	}
@@ -804,9 +816,9 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		Name:    name,
 		User:    m.o.User,
 		WorkDir: filepath.Join(location, req.Workdir),
-		Env:     placeEnv(m.o.Env),
+		Env:     placeEnv(slices.Concat(m.o.Env, cacheVars)),
 		Mounts:  mounts,
-		Tmpfs:   containerTmpfs(tmpfs),
+		Tmpfs:   append(containerTmpfs(tmpfs), cm.tmpfs...),
 		Network: m.o.Network,
 		Limits: container.Limits{
 			CPUs:        req.Limits.CPUs,

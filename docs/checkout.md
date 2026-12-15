@@ -187,8 +187,39 @@ caller cannot widen them.
   the place sees it at (`PlacePath`, as `ecosystem.Member` states it) and the
   variable that names it (`Env`).
 - A cache is never in the manifest's `Mounts`, so a rerun's one-shot, which
-  mounts only `Mounts`, never has one. Mounting the recorded caches in the
-  place's container, and bringing a cache in, are the next parts.
+  mounts only `Mounts`, never has one. The place's container takes the caches
+  (`makeCaches`, in `cachemount.go`), each as it is recorded:
+  - a per-place cache is a directory under the place's state directory
+    (`caches/<ecosystem>-<name>`, mode 0700), bound read-write at its place, and
+    `Dir` names it;
+  - a shared cache with `overlay` is an overlay volume over its host directory,
+    mounted read-write at its place, with no metacopy; `Volume` names it. When
+    the host directory is missing, the overlay's lower is an empty directory
+    under `caches/<ecosystem>-<name>-lower`, which `Dir` names. The volume's upper
+    and work directories are under the place's overlays directory, so removing the
+    overlays removes them;
+  - a shared cache without `overlay` is a read-only bind of its host directory,
+    and is skipped (`Skipped`) when that directory is missing.
+- Overlays need dockerd running as root on this machine. Where they are not
+  available (rw mode checks it for its caches; clone mode has already failed
+  without them), an overlay cache is a read-only bind of its host directory
+  instead: `Fallback` gives the reason, and the Make's notes say the cache is
+  read-only in the place. A missing host directory is skipped then.
+- A cache under a home (`under`, cargo's registry and git under `CARGO_HOME`) is
+  mounted at its place below that home. The home gets a tmpfs first, mode 1777,
+  so docker does not make the home's directory root-owned, and the cache mounts
+  come after it. The tmpfs is not in the manifest's `Tmpfs`: a rerun mounts no
+  caches, so it has no use for it.
+- The place's variables are set for the container and the after-fetch steps
+  (`cacheEnv`): each recorded ecosystem's offline variables, with `{home}`
+  expanded, and each mounted cache's variable (`Env`) set to its place path. A
+  cache under a home sets no variable of its own, since its variable names the
+  home that the offline variables set. A variable that two of these set to
+  different values, or that the maker's environment sets to another value, fails
+  the Make before any container is made, and names both sources.
+- The place can read whatever the shared caches hold (private modules, URLs with
+  tokens), read-only.
+- Bringing a cache in is the next part.
 - The host side refuses a directory that is the root, holds the home directory,
   or overlaps the location, the state directory, the lock directory or a
   planned mount's host source. A directory that exists is also checked by

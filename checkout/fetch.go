@@ -9,7 +9,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -185,21 +184,6 @@ func (m *DockerMaker) fetchRunner(mf Manifest, lockDir string) fetch.Runner {
 		},
 		Options: []container.Option{container.WithDocker(m.o.Docker), container.WithLockDir(lockDir)},
 	}
-}
-
-// offlineEnv is eco's offline variables as NAME=value entries, sorted by name,
-// with the place's home directory expanded into each value.
-func offlineEnv(eco ecosystem.Ecosystem) ([]string, error) {
-	off := eco.Offline()
-	var env []string
-	for _, k := range slices.Sorted(maps.Keys(off)) {
-		v, err := ecosystem.ExpandHome(off[k], placeHome)
-		if err != nil {
-			return nil, fmt.Errorf("offline variable %s: %w", k, err)
-		}
-		env = append(env, k+"="+v)
-	}
-	return env, nil
 }
 
 // imagePATH is the PATH the image sets for its processes, as Make recorded it in
@@ -417,7 +401,9 @@ func (m *DockerMaker) fetchInto(ctx context.Context, id string, lp *livePlace, m
 	if len(steps) == 0 {
 		return res, nil
 	}
-	env, err := offlineEnv(eco)
+	// The variables are the place's: each recorded ecosystem's offline variables and
+	// its mounted caches' places, as the container runs with them (cacheEnv).
+	env, err := m.cacheEnv(mf.Ecosystems, mf.Caches, m.o.Env)
 	if err != nil {
 		res.Failed = "after-fetch: " + err.Error()
 		return res, nil

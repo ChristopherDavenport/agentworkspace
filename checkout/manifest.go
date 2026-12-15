@@ -175,15 +175,24 @@ type ManifestCache struct {
 	PlacePath string `json:"place_path,omitempty"`
 	// Env is the variable the place sets to the cache's path, if any.
 	Env string `json:"env,omitempty"`
-	// Skipped is why the cache is not mounted: the resolver's error, or the refusal
-	// that kept it out of the place. Empty when it is to be mounted.
+	// Skipped is why the cache is not mounted: the resolver's error, the refusal
+	// that kept it out of the place, or a mount that could not be made. Empty when
+	// it is mounted.
 	Skipped string `json:"skipped,omitempty"`
-	// Volume is the overlay volume the place's mount is made from. It is filled in
-	// when the caches are mounted.
+	// Under is the cache's Under: the directory below the home Env names, which the
+	// cache is mounted at. Empty for a cache at its own path.
+	Under string `json:"under,omitempty"`
+	// Volume is the overlay volume the cache is mounted from. It is filled in when
+	// the caches are mounted.
 	Volume string `json:"volume,omitempty"`
-	// Dir is the place's own directory for the cache, which its mount is made over.
-	// It is filled in when the caches are mounted.
+	// Dir is the host directory the cache's mount is made from, when it is the
+	// place's own: a per-place cache's directory, or the empty lower directory of an
+	// overlay whose host directory is missing. It is filled in when the caches are
+	// mounted.
 	Dir string `json:"dir,omitempty"`
+	// Fallback is why an overlay cache is a read-only bind of its host directory
+	// instead: overlays are not available on this host. Empty when it is an overlay.
+	Fallback string `json:"fallback,omitempty"`
 }
 
 // Tmpfs is a writable memory mount the place was given: docker's --tmpfs at

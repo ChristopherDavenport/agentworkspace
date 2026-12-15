@@ -59,6 +59,11 @@ func (m *DockerMaker) Status(ctx context.Context, id string) (agentworkspace.Pla
 		return agentworkspace.PlaceStatus{}, err
 	}
 	if lp.c == nil {
+		// An rw place held with no container whose work is not packed has its work in
+		// its git directories, in no saved bundle: only Abandon ends it.
+		if mf.Mode == rwModeName && !packed(&mf) {
+			return agentworkspace.PlaceStatus{}, fmt.Errorf("checkout: status of place %s: its container is stopped or gone, and its work was not packed, so it is in no saved bundle; only Abandon ends it, and keeps the work", id)
+		}
 		return agentworkspace.PlaceStatus{}, fmt.Errorf("checkout: status of place %s: its container is stopped or gone, and its work is in saved bundles; Return finishes it", id)
 	}
 	var repos []StatusRepo
@@ -176,9 +181,12 @@ const (
 //     removed first): its pack is rerun in fresh containers over its volumes,
 //     and it ends as a return does. A rerun that fails is failed, and a later
 //     sweep runs it again. An rw place has no rerun: when its container is gone
-//     it is failed, with the not-recovered error, and everything is kept.
+//     it is failed, with the not-recovered error, and everything is kept, unless
+//     its Abandoning is set (see abandoned).
 //   - abandoned: an Abandon began on it and a crash interrupted it. It is
 //     finished as Abandon finishes: its work is packed, kept, and nothing lands.
+//     An rw place whose container is stopped or gone is finished this way too,
+//     packed or not, as Abandon finishes one with no container.
 //
 // A returned place carries what its return brought back in Returned, partial when
 // the return failed. Its Err is set when a repository did not land, and names it.
@@ -390,9 +398,11 @@ func (m *DockerMaker) sweepContainer(ctx context.Context, id, dir string) sweepO
 		return m.sweepFinish(ctx, id, dir, lp, mf)
 	case errors.Is(err, container.ErrLocked):
 		return sweepDone(lock, sweepBusy, nil)
-	case errors.Is(err, container.ErrNotRunning) && mf.Mode == rwModeName && packed(&mf):
+	case errors.Is(err, container.ErrNotRunning) && mf.Mode == rwModeName && (mf.Abandoning || packed(&mf)):
 		// Its work is all in saved bundles, so nothing is left to stop or pack: the
-		// return finishes it with no container (rwreturn.go).
+		// return finishes it with no container (rwreturn.go). An abandon a crash
+		// interrupted finishes so too, packed or not: abandonPlace ends an unpacked
+		// one without recovering anything (rwAbandonUnpacked), as Abandon does.
 		return m.sweepFinish(ctx, id, dir, lp, mf)
 	case errors.Is(err, container.ErrNotRunning) && mf.Mode == rwModeName:
 		// An rw place has no rerun: its processes cannot be stopped from here, so

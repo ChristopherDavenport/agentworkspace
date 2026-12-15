@@ -315,7 +315,9 @@ func defaultStateDir() (string, error) {
 // refused before anything is made.
 // It refuses a request that names ecosystems or no image, or that does not
 // Check; a location or workdir that is not a directory; a location that is,
-// holds or lies in the state or lock directory; a docker endpoint that is not
+// holds or lies in the state or lock directory; a location that overlaps an
+// un-ended rw place's, or an rw location that overlaps any un-ended place's
+// (rwOverlap); a docker endpoint that is not
 // this machine's socket; and a docker that cannot mount overlays. It returns the place's id,
 // descriptor, place statement and repositories. On any error after the place's
 // directory is made, what was made is unmade (the container, the overlay
@@ -377,6 +379,11 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		if overlaps(location, d.path) {
 			return agentworkspace.Made{}, fmt.Errorf("checkout: location %s overlaps the %s directory %s: choose a location apart from it", location, d.kind, d.path)
 		}
+	}
+	// One rw place per tree: an rw location may not overlap any un-ended place, and
+	// no location may overlap an un-ended rw place (rwOverlap).
+	if err := rwOverlap(stateDir, location, req.Mode == agentworkspace.ModeRW); err != nil {
+		return agentworkspace.Made{}, err
 	}
 	if err := container.CheckLocalEndpoint(ctx, m.o.Docker); err != nil {
 		return agentworkspace.Made{}, fmt.Errorf("checkout: %w", err)

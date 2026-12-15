@@ -124,6 +124,41 @@ func readAlternates(dst string) ([]string, error) {
 	return out, nil
 }
 
+// rwOverlap refuses a place over a location that overlaps the location of a place
+// that is not ended, when either of the two is rw: one rw place per tree, and no
+// place over a tree an rw place works in. Two clone-mode places may overlap, as
+// they always could. An ended place is not counted, since nothing of it is left in
+// a tree. The places are read from the state directory, as Sweep lists them. A
+// place whose Make wrote no manifest yet made nothing, and one whose manifest
+// cannot be read is not counted: Sweep reports it failed and leaves it, and one
+// unreadable file must not stop every Make. The overlap of such a place is not
+// checked.
+func rwOverlap(stateDir, location string, rw bool) error {
+	entries, err := os.ReadDir(stateDir)
+	if err != nil {
+		return fmt.Errorf("checkout: read the state directory: %w", err)
+	}
+	for _, e := range entries {
+		id := e.Name()
+		if !e.IsDir() || !placeIDPattern.MatchString(id) {
+			continue
+		}
+		mf, err := ReadManifest(filepath.Join(stateDir, id))
+		if err != nil {
+			continue
+		}
+		other := mf.Mode == rwModeName
+		if mf.Ended || (!rw && !other) || !overlaps(location, mf.Location) {
+			continue
+		}
+		if other {
+			return fmt.Errorf("checkout: %s overlaps rw place %s at %s; one rw place per tree", strconv.Quote(location), id, strconv.Quote(mf.Location))
+		}
+		return fmt.Errorf("checkout: %s overlaps place %s at %s; an rw place takes its tree alone", strconv.Quote(location), id, strconv.Quote(mf.Location))
+	}
+	return nil
+}
+
 // makeRW is Make in rw mode, after Make's request checks, its image digest and
 // its location checks. The request takes no resume branch: the person's own
 // checkout is the work. Everything the plan refuses is refused before anything is

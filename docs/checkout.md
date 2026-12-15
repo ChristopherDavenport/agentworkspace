@@ -633,6 +633,15 @@ repository counts its stashes from the files (the stash reflog's lines, or a
 `refs/stash` file or packed-refs line), read as data; that count includes the
 person's own stashes, so the directory is kept when in doubt.
 
+Every host read of a file the session wrote in a place git directory (the
+place's HEAD, the stash reflog, packed-refs) is a read as data (`readPlaceFile`,
+`rwread.go`). The file is checked with Lstat through an os.Root, opened without
+following a link at its last element and without blocking on a FIFO, and checked
+again once open. It must be a regular file of at most 1 MiB (16 MiB for
+packed-refs). A FIFO, a device, a link, a directory or a larger file is an error,
+and the stash count and the HEAD read give that error as their reason, not a
+read.
+
 Sweep returns a running rw place as above. A stopped or gone container whose
 repositories are all packed is finished with no container. One with unpacked
 work and no container fails with the not-recovered error, and everything is

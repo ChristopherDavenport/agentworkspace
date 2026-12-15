@@ -10,7 +10,6 @@ package checkout
 // docs/checkout.md, "rw mode".
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -19,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/ChristopherDavenport/agentworkspace"
@@ -314,9 +314,9 @@ func rwPlaceHead(dir string, mr ManifestRepo) (placeHead, string) {
 	if !fi.Mode().IsRegular() || fi.Size() > maxPlaceHead {
 		return placeHead{}, "the place's HEAD is not a plain file of a HEAD's size"
 	}
-	data, err := os.ReadFile(file)
+	data, err := readPlaceFile(dir, mr.GitHead, maxPlaceHead)
 	if err != nil {
-		return placeHead{}, "the place's HEAD cannot be read: " + err.Error()
+		return placeHead{}, "the place's HEAD cannot be read: " + strconv.Quote(err.Error())
 	}
 	text, ok := strings.CutSuffix(string(data), "\n")
 	if !ok {
@@ -705,8 +705,8 @@ func rwCountStashes(dir string, mf *Manifest) error {
 // git: the non-empty lines of its refs/stash reflog, or 1 when refs/stash names a
 // stash and the reflog holds none, loose or in packed-refs.
 func stashesOnDisk(gitDir string) (int, error) {
-	data, err := os.ReadFile(filepath.Join(gitDir, "logs", "refs", "stash"))
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	data, err := readPlaceFile(gitDir, "logs/refs/stash", maxPlaceFile)
+	if err != nil && !isAbsent(err) {
 		return 0, fmt.Errorf("checkout: read the stash reflog of %s: %w", gitDir, err)
 	}
 	n := 0
@@ -718,27 +718,23 @@ func stashesOnDisk(gitDir string) (int, error) {
 	if n > 0 {
 		return n, nil
 	}
+	// refs/stash is only looked at, never read: its name is enough.
 	if _, err := os.Lstat(filepath.Join(gitDir, "refs", "stash")); err == nil {
 		return 1, nil
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return 0, fmt.Errorf("checkout: read the stash of %s: %w", gitDir, err)
 	}
-	packed, err := os.Open(filepath.Join(gitDir, "packed-refs"))
-	if errors.Is(err, fs.ErrNotExist) {
+	packed, err := readPlaceFile(gitDir, "packed-refs", maxPackedRefs)
+	if isAbsent(err) {
 		return 0, nil
 	}
 	if err != nil {
 		return 0, fmt.Errorf("checkout: read the packed refs of %s: %w", gitDir, err)
 	}
-	defer packed.Close()
-	sc := bufio.NewScanner(packed)
-	for sc.Scan() {
-		if strings.HasSuffix(sc.Text(), " refs/stash") {
+	for _, line := range strings.Split(string(packed), "\n") {
+		if strings.HasSuffix(line, " refs/stash") {
 			return 1, nil
 		}
-	}
-	if err := sc.Err(); err != nil {
-		return 0, fmt.Errorf("checkout: read the packed refs of %s: %w", gitDir, err)
 	}
 	return 0, nil
 }

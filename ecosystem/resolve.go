@@ -41,8 +41,9 @@ type ResolveOptions struct {
 	// Home is the HOME the cache's command runs with. Empty leaves HOME unset.
 	Home string
 	// Path is the PATH the command runs with. Entries that are empty or relative,
-	// and entries inside a Forbidden directory, are dropped, so the command finds
-	// nothing in the project or the place.
+	// and entries inside a Forbidden directory by their cleaned or their resolved
+	// (symlink-free) path, are dropped, so the command finds nothing in the project
+	// or the place.
 	Path string
 	// Forbidden are absolute directories a PATH entry may not be in or under, such
 	// as the project's own directory.
@@ -262,20 +263,44 @@ func lookupEnviron(environ []string, name string) (string, bool) {
 }
 
 // keptPath is path without its empty and relative entries, and without those
-// inside a forbidden directory.
+// inside a forbidden directory. An entry is inside one when its cleaned path is, or
+// when the path it resolves to through symbolic links is (where it resolves), so a
+// link into a forbidden directory is dropped too.
 func keptPath(path string, forbidden []string) string {
 	var kept []string
+	dirs := forbiddenForms(forbidden)
 	for _, dir := range filepath.SplitList(path) {
 		if dir == "" || !filepath.IsAbs(dir) {
 			continue
 		}
 		d := filepath.Clean(dir)
-		if slices.ContainsFunc(forbidden, func(f string) bool { return within(d, f) }) {
+		if inForbidden(d, dirs) {
+			continue
+		}
+		if r, err := filepath.EvalSymlinks(d); err == nil && inForbidden(r, dirs) {
 			continue
 		}
 		kept = append(kept, d)
 	}
 	return strings.Join(kept, string(filepath.ListSeparator))
+}
+
+// forbiddenForms is each forbidden directory in the forms a PATH entry is checked
+// against: its cleaned path, and its resolved path when it exists.
+func forbiddenForms(forbidden []string) []string {
+	var out []string
+	for _, f := range forbidden {
+		out = append(out, filepath.Clean(f))
+		if r, err := filepath.EvalSymlinks(f); err == nil {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// inForbidden reports whether p is, or is under, one of dirs (forbiddenForms).
+func inForbidden(p string, dirs []string) bool {
+	return slices.ContainsFunc(dirs, func(f string) bool { return within(p, f) })
 }
 
 // within reports whether p is dir or under it. Both are clean and absolute.

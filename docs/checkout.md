@@ -265,7 +265,8 @@ caller cannot widen them.
   mount's container target, or overlaps another recorded cache's place. A
   path inside the place's home is fine.
 - A cache that does not resolve, or that a check refuses, is recorded with its
-  reason in `Skipped`. `Make` never fails because of a cache.
+  reason in `Skipped`. `Make` never fails because of a cache, and each skipped
+  cache gets a note in both modes: `cache <ecosystem>/<name> is not mounted: <reason>`.
 - A cache holds no work, so it is removed at every end of its place, whatever
   else is kept: a return or an abandon (clone and rw, and the abandon of an rw
   place whose work is not packed), a sweep that finishes either, a rerun, and a

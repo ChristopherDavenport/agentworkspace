@@ -342,6 +342,50 @@ func TestResolveCacheDirLooksUpOnlyTheKeptPath(t *testing.T) {
 	}
 }
 
+// TestResolveCacheDirDropsALinkIntoAForbiddenDir holds the PATH filter to the
+// resolved path of an entry: a PATH entry that is a symlink into a forbidden
+// directory is dropped, so a program only there is not found; a symlink elsewhere
+// is kept, and its program runs.
+func TestResolveCacheDirDropsALinkIntoAForbiddenDir(t *testing.T) {
+	skipWithoutShell(t)
+	project := t.TempDir()
+	script(t, filepath.Join(project, "bin"), "tool", "echo /wrong")
+	cache := filepath.Join(t.TempDir(), "cache")
+	if err := os.Mkdir(cache, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	good := t.TempDir()
+	script(t, good, "tool", "echo '"+cache+"'")
+	into := filepath.Join(t.TempDir(), "into")
+	if err := os.Symlink(filepath.Join(project, "bin"), into); err != nil {
+		t.Fatal(err)
+	}
+	elsewhere := filepath.Join(t.TempDir(), "elsewhere")
+	if err := os.Symlink(good, elsewhere); err != nil {
+		t.Fatal(err)
+	}
+	c := cacheWith(ecosystem.CacheDir{Command: []string{"tool", "dir"}})
+
+	_, err := ecosystem.ResolveCacheDir(context.Background(), c, ecosystem.ResolveOptions{
+		Path:      into,
+		Forbidden: []string{project},
+	})
+	if !errors.Is(err, ecosystem.ErrCacheCommand) {
+		t.Errorf("a link into a forbidden directory: error = %v, want ErrCacheCommand", err)
+	}
+
+	loc, err := ecosystem.ResolveCacheDir(context.Background(), c, ecosystem.ResolveOptions{
+		Path:      into + ":" + elsewhere,
+		Forbidden: []string{project},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want, _ := filepath.EvalSymlinks(cache); loc.Path != want {
+		t.Errorf("the symlink elsewhere was not kept: got %q, want %q", loc.Path, want)
+	}
+}
+
 // TestResolveCacheDirTimeoutIsHonoured holds a command that runs past its timeout
 // to ErrCacheCommand and the deadline, and to a prompt return.
 func TestResolveCacheDirTimeoutIsHonoured(t *testing.T) {

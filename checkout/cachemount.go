@@ -44,7 +44,7 @@ type cacheSetup struct {
 
 // cacheMade is what the caches add to the place: their mounts, in parent-first
 // order, the tmpfs mounts their Under directories need, and a note for each cache
-// that fell back.
+// that fell back or is skipped.
 type cacheMade struct {
 	mounts []container.Mount
 	tmpfs  []container.Tmpfs
@@ -138,6 +138,12 @@ func (m *DockerMaker) makeCaches(ctx context.Context, s cacheSetup, caches []Man
 		if home != "" && !slices.ContainsFunc(placeTmpfs(), func(t Tmpfs) bool { return t.Target == home }) &&
 			!slices.ContainsFunc(out.tmpfs, func(t container.Tmpfs) bool { return t.Path == home }) {
 			out.tmpfs = append(out.tmpfs, container.Tmpfs{Path: home, Mode: os.ModeSticky | 0o777})
+		}
+	}
+	// Every cache that is skipped, here or when it was recorded, is noted.
+	for _, c := range caches {
+		if c.Skipped != "" {
+			out.notes = append(out.notes, fmt.Sprintf("cache %s/%s is not mounted: %s", c.Ecosystem, c.Name, c.Skipped))
 		}
 	}
 	slices.SortStableFunc(out.mounts, mountsByDepth)

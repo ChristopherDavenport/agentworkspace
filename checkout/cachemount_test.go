@@ -255,6 +255,58 @@ func TestMakeInRWModeFallsBackToAReadOnlyBindWithoutOverlays(t *testing.T) {
 	}
 }
 
+// TestMakeNotesASkippedCacheInBothModes: a cache that is not mounted is noted in the
+// place's notes, in clone mode and in rw mode, with the reason it was skipped. The
+// module cache is not an overlay and its host directory is missing, so it is skipped;
+// the build cache is mounted and is not noted.
+func TestMakeNotesASkippedCacheInBothModes(t *testing.T) {
+	noOverlay := func(c *ecosystem.Config) {
+		c.Caches = slices.Clone(c.Caches)
+		for i := range c.Caches {
+			if c.Caches[i].Name == "mod" {
+				c.Caches[i].Overlay = false
+			}
+		}
+	}
+	const want = "cache go/mod is not mounted: the host cache does not exist"
+	resolve := func() cacheResolver {
+		return resolveTo(map[string]string{"mod": filepath.Join(keptDir(t), "mod"), "build": filepath.Join(keptDir(t), "gocache")})
+	}
+	check := func(t *testing.T, notes []string) {
+		t.Helper()
+		if !slices.Contains(notes, want) {
+			t.Errorf("notes = %q, want %q", notes, want)
+		}
+		if slices.ContainsFunc(notes, func(n string) bool { return strings.Contains(n, "go/build is not mounted") }) {
+			t.Errorf("notes = %q, want no note for the mounted build cache", notes)
+		}
+	}
+	t.Run("clone", func(t *testing.T) {
+		f := newDockerFixture(t)
+		f.m = cacheMakerWith(t, f.g, f.state, filepath.Join(filepath.Dir(f.state), "lock"), f.docker,
+			resolve(), []ecosystem.Ecosystem{shippedEcosystem(t, "go", noOverlay)}, nil)
+		made, err := f.m.Make(context.Background(), goRequest(f.ws))
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(t, made.Notes)
+	})
+	t.Run("rw", func(t *testing.T) {
+		g := testGit(t)
+		root := t.TempDir()
+		app, _ := rwFixtureRepo(t, g, root)
+		m := cacheMakerWith(t, g, filepath.Join(root, "state"), filepath.Join(root, "lock"), newFakeDocker(),
+			resolve(), []ecosystem.Ecosystem{shippedEcosystem(t, "go", noOverlay)}, nil)
+		req := goRequest(app)
+		req.Mode = agentworkspace.ModeRW
+		made, err := m.Make(context.Background(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(t, made.Notes)
+	})
+}
+
 // TestMakeMountsACargoCacheUnderATmpfsAtItsHome: cargo's caches sit under CARGO_HOME,
 // which the image may not have. The home gets a 1777 tmpfs before the caches mounted
 // under it, and CARGO_HOME keeps its offline value: the caches' places are below it.

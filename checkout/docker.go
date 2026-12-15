@@ -315,7 +315,9 @@ func defaultStateDir() (string, error) {
 // refused before anything is made.
 // It refuses a request that names ecosystems or no image, or that does not
 // Check; a location or workdir that is not a directory; a location that is,
-// holds or lies in the state or lock directory; a docker endpoint that is not
+// holds or lies in the state or lock directory; a location that overlaps an
+// un-ended rw place's, or an rw location that overlaps any un-ended place's
+// (rwOverlap); a docker endpoint that is not
 // this machine's socket; and a docker that cannot mount overlays. It returns the place's id,
 // descriptor, place statement and repositories. On any error after the place's
 // directory is made, what was made is unmade (the container, the overlay
@@ -378,20 +380,37 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 			return agentworkspace.Made{}, fmt.Errorf("checkout: location %s overlaps the %s directory %s: choose a location apart from it", location, d.kind, d.path)
 		}
 	}
+	// The state directory's lock is held from the overlap check until this place's
+	// manifest, with its location and mode, is written: a Make over the same tree
+	// that ran meanwhile would pass the check too. It is released there, and on any
+	// other return by the defer. Nothing taken under it takes it again.
+	stateLock, err := lockStateWait(ctx, stateDir)
+	if err != nil {
+		return agentworkspace.Made{}, err
+	}
+	defer func() { err = errors.Join(err, stateLock.Unlock()) }()
+	// One rw place per tree: an rw location may not overlap any un-ended place, and
+	// no location may overlap an un-ended rw place (rwOverlap).
+	if err := rwOverlap(stateDir, location, req.Mode == agentworkspace.ModeRW); err != nil {
+		return agentworkspace.Made{}, err
+	}
 	if err := container.CheckLocalEndpoint(ctx, m.o.Docker); err != nil {
 		return agentworkspace.Made{}, fmt.Errorf("checkout: %w", err)
 	}
 	if err := container.CheckSource(ctx, location, lockDir); err != nil {
 		return agentworkspace.Made{}, fmt.Errorf("checkout: location %s: %w", location, err)
 	}
-	if err := CheckOverlayPath(location); err != nil {
-		return agentworkspace.Made{}, err
-	}
-	if err := CheckOverlayPath(stateDir); err != nil {
-		return agentworkspace.Made{}, err
-	}
-	if err := CheckOverlayHost(ctx, m.o.Docker); err != nil {
-		return agentworkspace.Made{}, err
+	// An rw place has no overlays, so the overlay checks are clone mode's alone.
+	if req.Mode != agentworkspace.ModeRW {
+		if err := CheckOverlayPath(location); err != nil {
+			return agentworkspace.Made{}, err
+		}
+		if err := CheckOverlayPath(stateDir); err != nil {
+			return agentworkspace.Made{}, err
+		}
+		if err := CheckOverlayHost(ctx, m.o.Docker); err != nil {
+			return agentworkspace.Made{}, err
+		}
 	}
 	// The image's content id is read before anything is made, and recorded in the
 	// manifest with the first write: a wipe of an overlay after a crash runs through
@@ -399,6 +418,9 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	imageID, err := container.ImageDigest(ctx, m.o.Docker, req.Image)
 	if err != nil {
 		return agentworkspace.Made{}, fmt.Errorf("checkout: the image %s: %w", req.Image, err)
+	}
+	if req.Mode == agentworkspace.ModeRW {
+		return m.makeRW(ctx, req, location, stateDir, lockDir, imageID, hosts, stateLock)
 	}
 
 	// Step 3: the place's id and directory, its lock, and the manifest, written
@@ -454,6 +476,9 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		Ecosystems:    slices.Clone(req.Ecosystems),
 		FetchHosts:    hosts,
 	}); err != nil {
+		return agentworkspace.Made{}, err
+	}
+	if err = stateLock.Unlock(); err != nil {
 		return agentworkspace.Made{}, err
 	}
 
@@ -913,6 +938,14 @@ func (m *DockerMaker) takeTurn(ctx context.Context, id string) (func(), error) {
 // state directory's lock is released then. An id that is not
 // placeIDPattern's form is refused before any path is made from it.
 func (m *DockerMaker) place(ctx context.Context, id string) (*livePlace, Manifest, error) {
+	return m.placeHeld(ctx, id, false)
+}
+
+// placeHeld is place. With abandon set, an rw place whose container is stopped or
+// gone is held with no container even when its work is not packed: Abandon ends
+// such a place without recovering anything (rwAbandonUnpacked), and its pack
+// reports the place unpacked. Every other caller keeps place's refusal.
+func (m *DockerMaker) placeHeld(ctx context.Context, id string, abandon bool) (*livePlace, Manifest, error) {
 	if !placeIDPattern.MatchString(id) {
 		return nil, Manifest{}, fmt.Errorf("checkout: place id %q is not twelve lowercase hex digits", id)
 	}
@@ -940,9 +973,20 @@ func (m *DockerMaker) place(ctx context.Context, id string) (*livePlace, Manifes
 		return nil, Manifest{}, errors.Join(err, lock.Unlock())
 	}
 	c, err := container.Attach(ctx, mf.ContainerID, container.WithDocker(m.o.Docker), container.WithLockDir(lockDir))
+	if err != nil && errors.Is(err, container.ErrNotRunning) && mf.Mode == rwModeName && (abandon || packed(&mf)) {
+		// An rw place whose container is stopped or gone, and whose work is all in
+		// saved bundles, has nothing left to stop: it is held with no container, and
+		// its return finishes it (rwreturn.go). An abandon holds one whose work is not
+		// packed too (rwAbandonUnpacked ends it).
+		lp = &livePlace{lock: lock}
+		m.keep(id, lp)
+		return lp, mf, nil
+	}
 	if err != nil {
 		uerr := lock.Unlock()
-		if errors.Is(err, container.ErrNotRunning) {
+		if errors.Is(err, container.ErrNotRunning) && mf.Mode == rwModeName {
+			err = rwNotRecovered(dir, err)
+		} else if errors.Is(err, container.ErrNotRunning) {
 			err = fmt.Errorf("checkout: place %s has no running container, and Sweep recovers such a place: %w", id, err)
 		}
 		return nil, mf, errors.Join(err, uerr)

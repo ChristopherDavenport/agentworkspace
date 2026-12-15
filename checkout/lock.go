@@ -6,8 +6,11 @@ package checkout
 // on the other systems.
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"os"
+	"time"
 )
 
 // ErrLocked is what LockDir returns when another holder has the lock.
@@ -20,4 +23,25 @@ const lockName = "lock"
 // with LockDir.
 type Lock struct {
 	file *os.File
+}
+
+// lockStateWait takes LockDir's lock on the state directory dir, waiting for
+// another holder to release it until ctx ends. The wait polls, starting at 50ms
+// and doubling to 500ms. When ctx ends first it returns ctx's error, wrapped.
+func lockStateWait(ctx context.Context, dir string) (*Lock, error) {
+	delay := 50 * time.Millisecond
+	for {
+		l, err := LockDir(dir)
+		if !errors.Is(err, ErrLocked) {
+			return l, err
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, fmt.Errorf("checkout: wait for the state directory lock on %s: %w", dir, ctx.Err())
+		case <-timer.C:
+		}
+		delay = min(2*delay, 500*time.Millisecond)
+	}
 }

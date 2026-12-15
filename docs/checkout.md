@@ -30,13 +30,13 @@ or codes, never `error`.
 
 ```go
 type MakeMode string
-const ModeClone MakeMode = "clone" // the default; ModeRW is reserved
+const ModeClone MakeMode = "clone" // the default
 const ModeRW MakeMode = "rw"
 var ErrModeUnsupported = errors.New("agentworkspace: mode not supported")
 
 type MakeRequest struct {
     Location   string            // absolute host path
-    Mode       MakeMode          // "" means ModeClone; ModeRW is refused for now
+    Mode       MakeMode          // "" means ModeClone; ModeRW is rw mode (below)
     Image      string
     Runtime    Runtime           // the place statement's Runtime type
     Limits     MakeLimits        // {CPUs float64, MemoryBytes int64, PIDs int}; the root's
@@ -47,7 +47,7 @@ type MakeRequest struct {
     Workdir    string            // where the person started, relative to Location;
                                  // the offering's working directory in the place
 }
-// Check refuses: a Location not absolute and clean; ModeRW; negative or
+// Check refuses: a Location not absolute and clean; an unknown mode; negative or
 // non-finite limits; a Runtime other than "", runc, runsc or kata; a From or
 // Workdir path not local and clean; an empty or repeated ecosystem. A caller
 // started inside a repository resolves its top as the Location (and shows the
@@ -218,7 +218,8 @@ is noted, and the abandon goes on.
    zombie cannot write), so a zombie holds it for at most 20 passes unless it
    is reaped first; at most 100 passes. Then, per
    repository, with `-c core.hooksPath=/dev/null -c core.fsmonitor=false
-   -c commit.gpgsign=false`: compare the main worktree with HEAD's tree, and
+   -c commit.gpgsign=false`, in clone mode (rw mode commits nothing, see Return
+   in rw mode): compare the main worktree with HEAD's tree, and
    with its start tree while HEAD is still the start head; compare each added
    worktree with its own HEAD (assume-unchanged handled as `TreeOf` does).
    Where a tree differs from both, leave new nested repositories out of the
@@ -414,3 +415,324 @@ lands; resume from a `From` branch fast-forwards and an agent-made
 `workspace/other/x` does not move `other`'s branch; landing refuses a branch
 that moved meanwhile. P4: the agent's `git init` inside a repo does not
 refuse its return; a detached worktree's commits come back.
+
+## rw mode (planned)
+
+rw mode gives the agent the person's own repositories to write. `Make`,
+`Return`, `Abandon` and `Sweep` build it (`rwmake.go` and `rwreturn.go`,
+below); `box_fetch` does not yet (rw RW3). Its plan is in `rwplan.go`, over
+the person's tree before any place exists, with no docker:
+
+- `FindGitDirs(root)` lists every git directory and `.git` entry under
+  the root at any depth, ignored folders included, by git's own rule; it
+  never follows a symbolic link, does not enter a git directory, and fails
+  past 200000 directory entries of the tree.
+- `EffectiveConfigPaths(ctx, g, repo)` names the tree paths the person's
+  effective git configuration points at (`core.hooksPath`, `include.path`
+  and `includeIf` targets, the default hook links that lead into the tree),
+  read with host git through the safe runner.
+- `PlanRW(ctx, g, root, cloned)` returns an `RWPlan`: `Covered` (the cloned
+  repositories' `.git` directories), `GitFiles` (the `.git` files of a
+  clone or inside one, a generated file goes over each), `ReadOnly` (every
+  other git entry, each configured path, and the empty folders of
+  submodules not checked out), `MountPoints` (each ancestor, parent first,
+  so a rename cannot move a covered path), `Identity` and `Refuse`. A
+  symlinked `.git`, a configured path that is missing or a link, a `.git`
+  file over 4 KiB and any failed walk or git call are refusals, not errors.
+- `CheckIdentity(root, ids)` re-checks each git directory's device and
+  inode and each `.git` file's content before host git runs in a
+  repository again; any change or missing entry is an error that names it.
+
+Host git runs in the person's repositories and in the place's new git
+directories only. Making the place from the plan is `Make` in rw mode (below);
+the return is the later stage.
+
+**The place's own git directory (`rwgit.go`, `BuildPlaceGitDir`).** Built on
+the host before the place starts, so no working tree or git directory a place
+could write exists yet, and host git runs in the person's repository and in
+the new directory only.
+- `dst`, an empty directory in the maker's state, becomes the git directory
+  the place mounts over the person's `.git`. Its `HEAD` is the person's: a
+  `ref: refs/heads/<branch>` with that branch set to the person's commit in
+  `dst`, or the detached commit. An unborn `HEAD` is refused.
+- `objects/info/alternates` names the person's object directories (its own,
+  then each its alternates name, as `Clone` lists them). The place mounts
+  each read-only. `Alternates` returns them.
+- The index is `read-tree HEAD`, run with `--git-dir=dst --work-tree=person`,
+  so uncommitted changes show as modifications and the place's `status`
+  sees the person's tree.
+- `info/exclude` and the global excludes file are copied (a file over 1 MiB
+  is refused, since a cut copy ignores other files); the global copy is named
+  in `dst/config` by its place path.
+- `config` is written from nothing: the repository format, `bare = false`,
+  `core.filemode` and the person's `user.name` and `user.email` when set,
+  `core.hooksPath = /dev/null`, `core.fsmonitor = false`. The person's own
+  configuration is not copied.
+- The start commit is pinned in the person's repository under
+  `refs/workspace-pin/<place id>/<dst's base name>/start`, as `Clone` pins.
+  `dst`'s base name is the pin's key, so the caller names each git directory
+  uniquely, as `CloneDirName` does for clones.
+- An error leaves `dst` empty and deletes the pin.
+
+**Linked worktrees and submodules (`AddPlaceWorktree`, `AddPlaceModule`).**
+Both add to a `PlaceGitDir` before the place starts, and each returns the
+generated `.git` file that RW2b mounts over the worktree's or submodule's
+own `.git`. The file names the place path, so it resolves once the place's
+git directory is mounted.
+- A linked worktree: `dst/worktrees/<name>` holds `HEAD` (the person's
+  worktree HEAD, read from the person's `.git/worktrees/<name>`), `commondir`
+  (`../..`), `gitdir` (the worktree's `.git` file) and an index read from
+  that HEAD. The worktree's branch is set in `dst`, since the refs are shared.
+  Its commit is pinned under the key `worktree-<name>`. The `.git` file must
+  match the one on disk, and must name the person's worktree directory.
+- A submodule: `dst/modules/<name>` is the same git directory as the
+  person's own, built over the submodule's working tree and its
+  `.git/modules/<name>` objects. Its pin is in its own repository. The `.git`
+  file must name `.git/modules/<name>`.
+- Each refuses before it writes anything it cannot undo; an error removes its
+  directory and pin.
+
+*Resolved in RW2b.* The person's object directories sit under their `.git`,
+which the place's git directory covers, so mounting them at their own paths
+would shadow `dst/objects`. Each object directory takes an `ObjectsMount`
+slot, as `Clone`'s step 8 gives them, and `FinishForPlace` names the slots in
+each git directory's alternates as the last host step before the place
+starts. Host git runs over a git directory only before that. A submodule's
+objects under `.git/modules` take slots the same way: `Make` reads the
+alternates `AddPlaceModule`'s build wrote, so the builder's signature is
+unchanged.
+
+**Make in rw mode (`rwmake.go`, built).** A request in rw mode takes no
+resume branch, and its checks are clone mode's. The plan runs over the
+repositories clone mode would clone. Anything it refuses (a symbolic link
+named `.git`, a configured path that does not exist, a `.git` file whose
+owner has no git directory of its own) returns
+`checkout: rw mode is refused for <location>: <reasons>; clone mode is the way`
+before anything is written. Then:
+
+- The manifest is written first with `mode: "rw"` and the plan, `Identity`
+  included.
+- Each cloned repository with a `.git` directory gets `gitdirs/<n>`, pinned in
+  its own repository; each linked worktree and submodule gets a generated
+  `.git` file in `gitfiles/<n>`.
+- The container's mounts are sorted parent first, by depth then path: the
+  location read-write at its own path; each mount point read-write, over
+  itself; each covered `.git` read-write, from its `gitdirs/<n>`; each
+  generated `.git` file read-only, from its state file; each read-only path
+  read-only, over itself; then each object directory read-only at its slot.
+  The container takes the mounts in the order given, so the sort is
+  `Make`'s.
+- The place statement says `rw: the person's tree is live and writable; not
+  isolated`. `Made.Notes` says `rw mode: no overlays; the tree is live`: a
+  `DiscardList` has no note field, so Discards returns an empty list.
+- `Fetch` refuses an rw place with a not-built error. `Sweep` unmakes an
+  unmade one: its git directories, pins and container. A made one is returned
+  (below).
+- A failed `Make` is unmade, as clone mode's is: nothing is left in the state
+  directory, and each pin is removed.
+- On kata, rw mode is refused before anything is written when a file would be
+  mounted over a file inside a writable directory: `checkout: rw mode on kata
+  would empty "<path>": ...`, naming the first such path. Kata truncates the
+  host file when the container starts (measured on kata 4.2.0, runtime-rs, over
+  virtio-fs), and a linked worktree's or submodule's `.git` file, or a
+  read-only path that is a file, is such a mount inside the location. runsc and
+  runc keep the file, and so does a directory over a directory or a file under a
+  read-only parent. Clone mode mounts no file over a file in a writable
+  directory, so it has no such refusal.
+
+**Return in rw mode (`rwreturn.go`, built).** Return runs in this order:
+
+- The place's processes are killed and its work packed in the place, as clone
+  mode packs it. A container that is stopped or gone has nothing to kill, so
+  it is returned only when its pack is done already; its container is then
+  removed by name, after the endpoint check, as Sweep removes a stopped one.
+  Otherwise Return fails with the not-recovered error and keeps everything: there
+  is no rerun for an rw place. A kill that fails fails the return again, with
+  the container running and the place held.
+- A pack that fails does no host work: nothing is disabled, landed or moved,
+  and the container keeps running for a return tried again.
+- The return commits nothing in the person's tree in rw mode. The commit step
+  (CommitScript, in rw mode, given the location as its second argument) compares
+  each worktree with HEAD's tree and with its start tree, as in clone mode, but
+  a worktree inside the location where the tree differs from both prints
+  `left <dir>` instead of committing; a linked worktree the agent made outside
+  the location (`git worktree add /tmp/x`), which goes with the place, is
+  committed as clone mode commits it, so its work lands. A `left` worktree keeps
+  its changes, and the real index is not read or changed. The host records that as `Committed`
+  `left`, which is not a failure and is not work to land. The return gives a
+  note for each such repository, `uncommitted changes are left in <path>, as
+  the session left them`, and the repository counts as clean for pruning and
+  unpinning, since its work is in the tree. Clone mode is unchanged.
+- Uncommitted work stays in the tree. The landed branch holds only commits the
+  session made. After HEAD moves to the landed branch (`reset --no-refresh`, a
+  mixed reset that leaves the working tree alone), the tree shows the person's
+  and the session's uncommitted changes as modifications against that branch.
+  That is intended.
+- Once the pack is done, the container is closed (`rm -f -v`, then its egress
+  sidecar and network) before any host work, so the disable scan never runs
+  while the container runs.
+- Each git directory and `.git` file the plan recorded is checked against its
+  identity (`CheckIdentity`) before host git runs in any repository. A
+  mismatch refuses every repository: nothing lands or is unpinned, and the
+  bundles, the place's git directories and the pins stay.
+- Each git directory the return keeps is named in a note, with the warning
+  that git must not be run in it: its config and hooks are written by the
+  session. Paths in the notes are shell-quoted.
+- The disable scan runs whether or not that check passes, since it only
+  renames. It walks every directory under the tree (no entry limit; links to
+  directories are not followed; a directory that cannot be read is a note),
+  and disables each git entry the plan did not record with one rename: a
+  `.git` directory's or bare-looking directory's `HEAD` becomes
+  `HEAD.agentworkspace-disabled-<id>`, and a `.git` file, link or other entry
+  becomes `.git.agentworkspace-disabled-<id>`. Nothing is moved whole. If that
+  name is taken, the name gets 16 random hex characters after a `-`, a fresh
+  draw for each try up to 16 tries, and the note names the one used; a rename
+  that then finds its name taken (`ENOTEMPTY` or `EEXIST`) draws again, so
+  nothing that is taken in advance can keep the disable from running. Every
+  disable's target is settled, and its note written, in one manifest write
+  before the first rename; the renames follow,
+  and a rename that fails replaces its note with a failure, in one more write.
+  The `mv` in a note restores the entry; a failure is noted with the
+  repository git must not be run in. Every path and error text in a note is
+  quoted (shell quoting for paths, `strconv.Quote` for errors), so no note
+  holds a raw newline or control character. A directory whose mode blocks the
+  scan's read, or the rename, is lifted for it: each directory from the root
+  down to the one read or renamed in, that is a real directory (not a link)
+  owned by this user, is raised to `0700` for that step and restored after it,
+  also when it fails. A directory the user does not own, or whose chmod fails,
+  is left as it is, and the scan notes what it could not read. A `.git`
+  directory with no `HEAD` is not renamed, and a note says so. A bare-looking
+  directory that the Make found in the person's tree (the place's
+  `StartBareLike`, the same test) keeps its `HEAD`, since the person had it
+  before the place. Make records each such directory's state (the kinds of its
+  `HEAD`, `objects` and `refs`, and its `HEAD`'s content, read as data); a
+  return whose state differs notes the directory as changed and not disabled.
+- The work lands as `workspace/<id>/<branch>`, or `workspace/<id>/HEAD-<short>`
+  for a detached start.
+- What the place's own HEAD names decides where HEAD moves, for each of the
+  person's worktrees (the main checkout and each linked one). The place's HEAD
+  is read from its state directory as plain data, never by git: a file holding
+  exactly `ref: refs/heads/<name>` or a full commit id. Anything else (a link,
+  another ref namespace, other text, a missing file) leaves HEAD, with a note
+  that says why. A branch the place's HEAD names moves the person's HEAD of
+  that worktree to `workspace/<id>/<branch>`, the branch it landed on, when it
+  has new work. A branch with no new work leaves HEAD alone, and the note says
+  the place ended there with no new work, unless it is the start branch. A
+  commit the place's HEAD is detached at moves a detached start's HEAD to that
+  commit, when a detached head landed there. The first landed branch is never
+  picked: a linked worktree's commit, or a commit on a new branch the agent
+  switched back from, leaves the main checkout's HEAD where it was.
+- HEAD moves only when it still names the start, the index has no staged
+  changes (submodule pointers included, whatever `.gitmodules` says), and no
+  merge, cherry-pick, revert or rebase is in progress. The index is then reset
+  without refreshing its stat information, so no clean filter runs on the
+  agent's files. Otherwise HEAD stays, and a note gives the commands that move
+  it.
+
+Stashes. A `git stash` made in the place writes the place's own `refs/stash`,
+so the person's uncommitted changes can sit there, out of their live tree. The
+pack counts the place's stash list (StashScript, which prints
+`stashes <count> <dir>`) and points each stash at a temporary ref,
+`refs/agentworkspace-stash/<n>`, where n is its index in the list, newest
+first. The bundle carries those refs; `refs/stash` itself is not changed. A
+stash that was in the person's repository when the place was made (the
+manifest's `start_stashes`) is theirs already, and is left out. The return lands
+each new stash as `workspace/<id>/stash/<n>`, and its note for the repository
+names the command that applies the newest, `git -C <repo> stash apply
+workspace/<id>/stash/0`, and where the older ones are. A repository with new
+stashes is not clean: its place git directory and its bundle are kept, even
+when no branch moved. The count of new stashes is recorded per repository
+(`stashes`), and the count the pack gives is only a check on it. A linked
+worktree shares its owner's `refs/stash`, so only the owner, the main worktree
+(or the first repository naming that git directory), packs and lands them; the
+linked worktrees count none. One note names the owner's path.
+
+**Abandon in rw mode** ends the place once its container is ended, and keeps
+the state. A kill that fails, or a pack that fails or is not done, is the
+unpacked path: the container is removed without a pack (`rm -f -v` stops its
+processes), nothing is recovered, and the place is ended. A stopped or gone
+container whose work is not packed is ended the same way, after the endpoint
+check; so is one a crash left with its abandon begun, which Sweep finishes (see
+Sweep below). In each of these, the notes say nothing was
+recovered and where each thing is kept: every pin, every saved bundle and every
+place git directory stays, and a new git repository the session made in the
+person's tree is disabled. A changed identity
+refuses the landings and the unpinning, keeps every pin, bundle and git
+directory, and marks the place abandoned and ended; the note says the identity
+changed and where each thing is kept. Otherwise an abandon is as clone mode's:
+a clean repository is unpinned and its bundle removed, and the rest are kept.
+
+The start trees are taken at Make into each place git directory, with the
+person's object directories as alternates, so the person's object store gains
+nothing. The pins are refs in the person's repositories, as clone mode's are.
+A return keeps only the git entries of the repositories it keeps: each one's
+git directory and generated `.git` file, and the owner's git directory that a
+linked worktree's or submodule's `.git` file names.
+
+Abandon lands nothing and moves no HEAD. A repository that is not clean keeps
+its bundle and pins; a clean one is unpinned and its bundle removed. Its git
+directories stay only for a repository whose work is in no saved bundle, whose
+commit failed, whose refs were dropped, or that has stashes. A repository with
+stashes keeps its place git directory and its bundle, and its note names the
+directory and how to get the stashes: a `git fetch` of the bundle's
+`refs/agentworkspace-stash/*` into `refs/heads/recovered-stash/*` when a bundle
+was saved (run with `-c fetch.fsckObjects=true`), and otherwise only a copy of
+the objects out of the directory, with care, since its config is the agent's.
+A submodule's stashes are kept under its own place git directory, which is the
+`modules/<name>` directory of its owner's git directory, and landed in the
+submodule's repository; the owner's own stashes are landed in the owner's. An abandon that did not
+pack a repository counts its stashes from the files (the stash reflog's lines, or a
+`refs/stash` file or packed-refs line), read as data; that count includes the
+person's own stashes, so the directory is kept when in doubt. A count that fails (a FIFO, a link or a file too large, as below) is unknown, not zero: the repository's git directory is kept, and a note says the count could not be made.
+
+Every host read of a file the session wrote in a place git directory (the
+place's HEAD, the stash reflog, packed-refs) is a read as data (`readPlaceFile`,
+`rwread.go`). A stash count reads through a root at the place's own git directory,
+`gitdirs/<n>`, with a submodule's `modules/<name>` as the path below it, so a link
+the session planted there that leaves `gitdirs/<n>` is refused, not followed.
+The file is checked with Lstat through an os.Root, opened without
+following a link at its last element and without blocking on a FIFO, and checked
+again once open. It must be a regular file of at most 1 MiB (16 MiB for
+packed-refs). A FIFO, a device, a link, a directory or a larger file is an error,
+and the stash count and the HEAD read give that error as their reason, not a
+read.
+
+Sweep returns a running rw place as above. A stopped or gone container whose
+repositories are all packed is finished with no container. A stopped or gone
+container whose place has `Abandoning` set, an abandon a crash interrupted, is
+finished by abandoning, packed or not: the endpoint is checked, the container is
+removed, and nothing is recovered, as `Abandon` does; the action is `abandoned`
+with no error. One with unpacked work and no container and no `Abandoning` fails
+with the not-recovered error, which names Abandon: Abandon ends such a place
+without recovering anything, and everything is kept until then.
+
+Status of a place held with no container says which of two cases it is. When its
+work is all in saved bundles it says so and that Return finishes it. When its work
+was not packed (its pack did not finish, or an abandon that could not finish holds
+it), it says the work was not packed, is in no saved bundle, and that only Abandon
+ends it and keeps the work. Otherwise Status needs the container.
+
+One rw place per tree. Make refuses a location that overlaps the location of an
+un-ended place, when either place is rw, with `checkout: "<location>" overlaps rw
+place <id> at "<location>"; one rw place per tree; Return, Abandon or Sweep place <id>
+to clear it` when the other place is rw, and
+with `checkout: "<location>" overlaps place <id> at "<location>"; an rw place takes
+its tree alone; Return, Abandon or Sweep place <id> to clear it` when the other is a
+clone-mode place. Make takes the state directory's lock before this check and holds it until the new place's manifest names its location and mode, so two Makes over one tree cannot both pass it; a Make that cannot take the lock waits until its context ends. The state lock is a `lock` file in the state directory, flocked, so it holds on NFS, and Sweep and the overlap check skip it as they skip any file that is not a place. Overlap is equal, inside or
+containing, as the state and lock directories are checked. Two clone-mode places
+may overlap as before, and an ended place (returned, abandoned or otherwise
+finished) is not counted, so a clone-mode place may be made over its tree. Make
+reads each place's manifest from the state directory, as Sweep lists them, and
+refuses before anything is written. A place whose manifest cannot be read is not
+counted, so its overlap is not checked: Sweep reports it failed, and one unreadable
+file does not stop every Make. A place whose Make wrote no manifest yet is not
+counted either.
+
+A submodule's stashes land in the submodule's own repository on return, as
+`workspace/<id>/stash/<n>` there, and the superproject gets no stash refs. The
+return's note names the landed branch the apply command uses (`stash/0`, or
+another name when that one was taken), and where the older stashes are.
+
+Not yet tested on docker, gVisor or Kata: the fake docker runs the mounts'
+arguments, not the mounts. `Status` runs the same script in the place at the
+person's paths, which the fake cannot run.

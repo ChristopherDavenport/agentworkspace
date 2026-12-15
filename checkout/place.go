@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -56,6 +57,14 @@ func (m *DockerMaker) Status(ctx context.Context, id string) (agentworkspace.Pla
 	lp, mf, err := m.place(ctx, id)
 	if err != nil {
 		return agentworkspace.PlaceStatus{}, err
+	}
+	if lp.c == nil {
+		// An rw place held with no container whose work is not packed has its work in
+		// its git directories, in no saved bundle: only Abandon ends it.
+		if mf.Mode == rwModeName && !packed(&mf) {
+			return agentworkspace.PlaceStatus{}, fmt.Errorf("checkout: status of place %s: its container is stopped or gone, and its work was not packed, so it is in no saved bundle; only Abandon ends it, and keeps the work", id)
+		}
+		return agentworkspace.PlaceStatus{}, fmt.Errorf("checkout: status of place %s: its container is stopped or gone, and its work is in saved bundles; Return finishes it", id)
 	}
 	var repos []StatusRepo
 	var dirs []string
@@ -123,6 +132,8 @@ func (m *DockerMaker) Fetch(ctx context.Context, id string, req agentworkspace.F
 		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: place %s has ended", id)
 	case !mf.Made:
 		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: place %s is not made: its Make did not finish, so Sweep unmakes it", id)
+	case mf.Mode == rwModeName:
+		return agentworkspace.FetchResult{}, errors.New("checkout: fetch in rw mode is not built yet")
 	}
 	if !slices.Contains(mf.Ecosystems, req.Ecosystem) {
 		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: place %s was not made with ecosystem %q", id, req.Ecosystem)
@@ -169,9 +180,13 @@ const (
 //   - returned, for a place whose container is gone (a stopped container is
 //     removed first): its pack is rerun in fresh containers over its volumes,
 //     and it ends as a return does. A rerun that fails is failed, and a later
-//     sweep runs it again.
+//     sweep runs it again. An rw place has no rerun: when its container is gone
+//     it is failed, with the not-recovered error, and everything is kept, unless
+//     its Abandoning is set (see abandoned).
 //   - abandoned: an Abandon began on it and a crash interrupted it. It is
 //     finished as Abandon finishes: its work is packed, kept, and nothing lands.
+//     An rw place whose container is stopped or gone is finished this way too,
+//     packed or not, as Abandon finishes one with no container.
 //
 // A returned place carries what its return brought back in Returned, partial when
 // the return failed. Its Err is set when a repository did not land, and names it.
@@ -383,6 +398,16 @@ func (m *DockerMaker) sweepContainer(ctx context.Context, id, dir string) sweepO
 		return m.sweepFinish(ctx, id, dir, lp, mf)
 	case errors.Is(err, container.ErrLocked):
 		return sweepDone(lock, sweepBusy, nil)
+	case errors.Is(err, container.ErrNotRunning) && mf.Mode == rwModeName && (mf.Abandoning || packed(&mf)):
+		// Its work is all in saved bundles, so nothing is left to stop or pack: the
+		// return finishes it with no container (rwreturn.go). An abandon a crash
+		// interrupted finishes so too, packed or not: abandonPlace ends an unpacked
+		// one without recovering anything (rwAbandonUnpacked), as Abandon does.
+		return m.sweepFinish(ctx, id, dir, lp, mf)
+	case errors.Is(err, container.ErrNotRunning) && mf.Mode == rwModeName:
+		// An rw place has no rerun: its processes cannot be stopped from here, so
+		// nothing is returned, and its work stays in its git directories.
+		return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: %w", id, rwNotRecovered(dir, nil)))
 	case errors.Is(err, container.ErrNotRunning):
 		return m.rerunGone(ctx, id, dir, lp, mf)
 	default:
@@ -464,7 +489,7 @@ func (m *DockerMaker) unmakeRecorded(ctx context.Context, id, dir string, mf Man
 	}
 	st := &makeState{id: id, name: mf.ContainerName, image: mf.ImageID, dir: dir, overlays: filepath.Join(dir, overlaysDir)}
 	for _, mr := range mf.Repos {
-		if mr.Clone != "" {
+		if mr.Clone != "" || mf.Mode == rwModeName {
 			st.cloned = append(st.cloned, mr.Path)
 		}
 	}
@@ -490,7 +515,7 @@ func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Re
 		return agentworkspace.Returned{}, err
 	}
 	defer release()
-	lp, mf, err := m.place(ctx, id)
+	lp, mf, err := m.placeHeld(ctx, id, true)
 	if err != nil {
 		return agentworkspace.Returned{}, err
 	}
@@ -509,6 +534,9 @@ func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Re
 // in the middle leaves a place that a sweep abandons, never returns. Its pack runs as
 // a return's does (stopAndPack), with the same fallback to fresh containers.
 func (m *DockerMaker) abandonPlace(ctx context.Context, id, dir string, lp *livePlace, mf Manifest) (agentworkspace.Returned, error) {
+	if mf.Mode == rwModeName {
+		return m.rwAbandonPlace(ctx, id, dir, lp, mf)
+	}
 	if !lp.noContainer() {
 		if err := m.checkEndpoint(ctx); err != nil {
 			return agentworkspace.Returned{}, err
@@ -521,13 +549,13 @@ func (m *DockerMaker) abandonPlace(ctx context.Context, id, dir string, lp *live
 	out, perr := m.stopAndPack(ctx, id, dir, lp, &mf)
 	out.LostWorktrees = slices.Clone(mf.LostWorktrees)
 	if perr != nil {
-		out.Notes = append(out.Notes, fmt.Sprintf("checkout: abandon %s: the place's work could not be packed, so only what was already saved is kept: %v", id, perr))
+		out.Notes = append(out.Notes, fmt.Sprintf("checkout: abandon %s: the place's work could not be packed, so only what was already saved is kept: %s", id, strconv.Quote(perr.Error())))
 	}
 	out.Notes = append(out.Notes, dropNotes(&mf)...)
 	if mf.OutsideUpper != "" {
 		dl, derr := Discards(ctx, mf.OutsideUpper, mf.Location, discardsMax)
 		if derr != nil {
-			out.Notes = append(out.Notes, fmt.Sprintf("checkout: the files changed outside the repositories could not all be listed: %v", derr))
+			out.Notes = append(out.Notes, fmt.Sprintf("checkout: the files changed outside the repositories could not all be listed: %s", strconv.Quote(derr.Error())))
 		}
 		out.Discards = dl
 	}

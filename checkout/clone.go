@@ -803,6 +803,13 @@ func TreeOf(ctx context.Context, g *Git, dir string) (string, error) {
 // idle state has. A path that is not a local, clean path other than "." is
 // refused. With nil gitlinks, TreeOfWith is TreeOf.
 func TreeOfWith(ctx context.Context, g *Git, dir string, gitlinks map[string]string) (string, error) {
+	return treeOfWithEnv(ctx, g, dir, gitlinks, nil)
+}
+
+// treeOfWithEnv is TreeOfWith with extra added to each git call's environment,
+// such as the object directories an rw place's start tree is written into. The
+// temporary index is named by GIT_INDEX_FILE in every call.
+func treeOfWithEnv(ctx context.Context, g *Git, dir string, gitlinks map[string]string, extra []string) (string, error) {
 	for _, path := range slices.Sorted(maps.Keys(gitlinks)) {
 		if path == "." || !filepath.IsLocal(path) || filepath.Clean(path) != path {
 			return "", fmt.Errorf("checkout: gitlink %q is not a local, clean path in the tree", path)
@@ -814,7 +821,7 @@ func TreeOfWith(ctx context.Context, g *Git, dir string, gitlinks map[string]str
 	}
 	defer os.RemoveAll(tmp)
 	index := filepath.Join(tmp, "index")
-	env := []string{"GIT_INDEX_FILE=" + index}
+	env := append(slices.Clone(extra), "GIT_INDEX_FILE="+index)
 	if own, err := gitText(ctx, g, dir, "rev-parse", "--path-format=absolute", "--git-path", "index"); err == nil {
 		if copyFile(own, index, 0o600) == nil {
 			if !flagged(ctx, g, dir, env) {

@@ -58,11 +58,25 @@ func runSh(t *testing.T, env []string, stdin []byte, script string, args ...stri
 	return stdout.Bytes(), exit.ExitCode()
 }
 
-// commitRepos runs CommitScript over repos, and returns its lines and exit
-// status. It fails the test when the output does not parse.
+// commitRepos runs CommitScript in clone mode over repos, and returns its lines
+// and exit status. It fails the test when the output does not parse.
 func commitRepos(t *testing.T, repos ...CommitRepo) ([]CommitLine, int) {
 	t.Helper()
-	out, status := runSh(t, scriptEnv(t), nil, CommitScript, CommitArgs(repos)...)
+	return commitReposIn(t, false, "", repos...)
+}
+
+// commitReposRW is commitRepos in rw mode, with loc the person's mounted path.
+func commitReposRW(t *testing.T, loc string, repos ...CommitRepo) ([]CommitLine, int) {
+	t.Helper()
+	return commitReposIn(t, true, loc, repos...)
+}
+
+// commitReposIn runs CommitScript over repos in the given mode and location, and
+// returns its lines and exit status. It fails the test when the output does not
+// parse.
+func commitReposIn(t *testing.T, rw bool, loc string, repos ...CommitRepo) ([]CommitLine, int) {
+	t.Helper()
+	out, status := runSh(t, scriptEnv(t), nil, CommitScript, CommitArgs(rw, loc, repos)...)
 	lines, err := ParseCommitOutput(out)
 	if err != nil {
 		t.Fatalf("%v (output %q)", err, out)
@@ -560,13 +574,205 @@ func TestCommitCommitsAnEditOfAnAssumeUnchangedFile(t *testing.T) {
 }
 
 func TestCommitArgsGroupsEachRepo(t *testing.T) {
-	args := CommitArgs([]CommitRepo{
+	repos := []CommitRepo{
 		{Dir: "/w/a", StartTree: "t1", StartHead: "h1", Gitlinks: map[string]string{"z": "oz", "m": "om"}},
 		{Dir: "/w/b", StartTree: "t2", StartHead: "h2"},
-	})
-	want := []string{"2", "/w/a", "t1", "h1", "2", "m", "om", "z", "oz", "/w/b", "t2", "h2", "0"}
+	}
+	args := CommitArgs(false, "", repos)
+	want := []string{"clone", "", "2", "/w/a", "t1", "h1", "2", "m", "om", "z", "oz", "/w/b", "t2", "h2", "0"}
 	if !slices.Equal(args, want) {
 		t.Fatalf("args = %q, want %q", args, want)
+	}
+	if got := CommitArgs(true, "/w", repos)[:2]; !slices.Equal(got, []string{"rw", "/w"}) {
+		t.Fatalf("rw mode arguments = %q, want rw and the location", got)
+	}
+}
+
+// TestCommitScriptRefusesAnUnknownMode checks that a mode the script does not
+// know is an error, so no commit or left line is printed under it.
+func TestCommitScriptRefusesAnUnknownMode(t *testing.T) {
+	out, status := runSh(t, scriptEnv(t), nil, CommitScript, "both", "0")
+	if status != 2 || len(out) != 0 {
+		t.Fatalf("exit %d, output %q; want exit 2 and no output", status, out)
+	}
+}
+
+// TestRWCommitCommitsNothingAndKeepsTheTree runs the commit step in rw mode over
+// a worktree in each state a session can leave it in. Whatever the state, the
+// script commits nothing, moves no HEAD and leaves the worktree and the index as
+// they were. It prints left for a tree that differs from HEAD's and is not the
+// start tree, and clean otherwise. The person's change from before Make is in
+// the start tree.
+func TestRWCommitCommitsNothingAndKeepsTheTree(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name         string
+		personChange bool // a change of the person's, made before Make, in the start tree
+		agentCommit  bool // the agent committed agent.txt, moving HEAD
+		agentEdit    bool // the agent changed README, uncommitted
+		want         string
+	}{
+		{name: "the person's change alone is clean", personChange: true, want: "clean"},
+		{name: "an agent commit alone is clean", agentCommit: true, want: "clean"},
+		{name: "an agent edit with no commit is left", agentEdit: true, want: "left"},
+		{name: "an agent commit with the person's change is left", personChange: true, agentCommit: true, want: "left"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := testGit(t)
+			loc := t.TempDir()
+			repo := filepath.Join(loc, "repo")
+			newRepo(t, g, repo)
+			startHead := headSHA(t, g, repo)
+			if tc.personChange {
+				writeFile(t, filepath.Join(repo, "README"), "changed by the person")
+			}
+			start, err := TreeOf(ctx, g, repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.agentCommit {
+				writeFile(t, filepath.Join(repo, "agent.txt"), "agent")
+				gitRun(t, g, repo, "add", "agent.txt")
+				gitRun(t, g, repo, "-c", "user.name=agent", "-c", "user.email=agent@example.test", "commit", "--quiet", "-m", "the agent work")
+			}
+			if tc.agentEdit {
+				writeFile(t, filepath.Join(repo, "README"), "edited by the agent")
+			}
+			before := headSHA(t, g, repo)
+			statusBefore := gitRun(t, g, repo, "status", "--porcelain")
+
+			lines, status := commitReposRW(t, loc, CommitRepo{Dir: repo, StartTree: start, StartHead: startHead})
+			if status != 0 {
+				t.Fatalf("exit %d", status)
+			}
+			if want := []CommitLine{{State: tc.want, Dir: repo}}; !slices.Equal(lines, want) {
+				t.Fatalf("lines = %v, want %v", lines, want)
+			}
+			if after := headSHA(t, g, repo); after != before {
+				t.Fatalf("HEAD moved from %s to %s", before, after)
+			}
+			if statusAfter := gitRun(t, g, repo, "status", "--porcelain"); statusAfter != statusBefore {
+				t.Fatalf("status changed from %q to %q", statusBefore, statusAfter)
+			}
+		})
+	}
+}
+
+// TestRWCommitLeavesTheIndexAsThePersonStagedIt checks that the real index, which
+// the person may have staged, is not read or changed by the commit step in rw
+// mode, even when the tree differs from HEAD's.
+func TestRWCommitLeavesTheIndexAsThePersonStagedIt(t *testing.T) {
+	g := testGit(t)
+	loc := t.TempDir()
+	repo := filepath.Join(loc, "repo")
+	newRepo(t, g, repo)
+	startHead := headSHA(t, g, repo)
+	start, err := TreeOf(context.Background(), g, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(repo, "staged.txt"), "person")
+	gitRun(t, g, repo, "add", "staged.txt")
+	writeFile(t, filepath.Join(repo, "README"), "edited by the agent")
+
+	lines, status := commitReposRW(t, loc, CommitRepo{Dir: repo, StartTree: start, StartHead: startHead})
+	if status != 0 || len(lines) != 1 || lines[0].State != "left" {
+		t.Fatalf("lines = %v, exit %d; want one left line and exit 0", lines, status)
+	}
+	if staged := gitRun(t, g, repo, "diff", "--cached", "--name-only"); staged != "staged.txt" {
+		t.Fatalf("staged files = %q, want staged.txt", staged)
+	}
+}
+
+// TestRWCommitLeavesTheWorktreeInsideTheLocationAndCommitsTheOneOutside: in rw
+// mode a linked worktree inside the location is left with its changes and no
+// commit, and a linked worktree the agent made outside it is committed as clone
+// mode commits it, since the place's own files go with the place. The script
+// refuses rw mode with no location.
+func TestRWCommitLeavesTheWorktreeInsideTheLocationAndCommitsTheOneOutside(t *testing.T) {
+	g := testGit(t)
+	loc, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(loc, "repo")
+	newRepo(t, g, repo)
+	inside := filepath.Join(loc, "inside")
+	gitRun(t, g, repo, "worktree", "add", "-q", "-b", "inside", inside)
+	outside := filepath.Join(t.TempDir(), "side")
+	gitRun(t, g, repo, "worktree", "add", "-q", "-b", "side", outside)
+	if outside, err = filepath.EvalSymlinks(outside); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(inside, "edit.txt"), "agent")
+	writeFile(t, filepath.Join(outside, "side.txt"), "agent")
+	insideBefore := headSHA(t, g, inside)
+
+	lines, status := commitReposRW(t, loc, CommitRepo{Dir: repo})
+	if status != 0 {
+		t.Fatalf("exit %d", status)
+	}
+	got := map[string]string{}
+	for _, l := range lines {
+		got[l.Dir] = l.State
+	}
+	if want := map[string]string{repo: "clean", inside: "left", outside: "committed"}; !maps.Equal(got, want) {
+		t.Fatalf("states = %v, want %v", got, want)
+	}
+	if after := headSHA(t, g, inside); after != insideBefore {
+		t.Fatalf("the worktree inside the location moved its HEAD from %s to %s", insideBefore, after)
+	}
+	if st := gitRun(t, g, inside, "status", "--porcelain"); !strings.Contains(st, "edit.txt") {
+		t.Fatalf("the worktree inside the location lost its change: status %q", st)
+	}
+	if subject := gitRun(t, g, outside, "log", "-1", "--format=%s"); subject != "agentworkspace: work left uncommitted" {
+		t.Fatalf("the worktree outside the location has subject %q, want the work-left commit", subject)
+	}
+	if files := gitRun(t, g, outside, "show", "--name-only", "--format=", "HEAD"); files != "side.txt" {
+		t.Fatalf("the commit of the worktree outside the location holds %q, want side.txt", files)
+	}
+	if _, status := runSh(t, scriptEnv(t), nil, CommitScript, "rw", "", "0"); status != 2 {
+		t.Fatalf("rw mode with no location exit %d, want 2", status)
+	}
+}
+
+// TestCommitStatesAndNotesForALeftRepository checks the host's reading of a
+// repository whose worktree the commit step left: not a failure, clean for
+// pruning, and named in a note. It needs no docker.
+func TestCommitStatesAndNotesForALeftRepository(t *testing.T) {
+	const path = "/home/p/my repo"
+	states := commitStates([]byte("left "+path+"\n"), []string{path})
+	if !slices.Equal(states, []string{"left"}) {
+		t.Fatalf("states = %q, want left", states)
+	}
+	// A committed worktree wins over a left one, and a clean one alone is clean.
+	if got := commitStates([]byte("left "+path+"\ncommitted "+path+"\n"), []string{path}); !slices.Equal(got, []string{"committed"}) {
+		t.Fatalf("committed and left states = %q, want committed", got)
+	}
+	if got := commitStates([]byte("clean "+path+"\n"), []string{path}); !slices.Equal(got, []string{"clean"}) {
+		t.Fatalf("clean state = %q, want clean", got)
+	}
+
+	left := ManifestRepo{Path: path, Landed: true, Committed: "left"}
+	if !isClean(left) {
+		t.Fatal("a left repository that landed is not counted clean")
+	}
+	if keepsClone(left) {
+		t.Fatal("a left repository that landed keeps its clone")
+	}
+	if isClean(ManifestRepo{Path: path, Landed: true, Committed: "failed: git could not read"}) {
+		t.Fatal("a failed repository counts as clean")
+	}
+
+	want := []string{"checkout: uncommitted changes are left in " + shellQuote(path) + ", as the session left them"}
+	if got := rwLeftNotes(left); !slices.Equal(got, want) {
+		t.Fatalf("notes = %q, want %q", got, want)
+	}
+	for _, state := range []string{"", "clean", "committed"} {
+		if got := rwLeftNotes(ManifestRepo{Path: path, Committed: state}); got != nil {
+			t.Fatalf("notes for state %q = %q, want none", state, got)
+		}
 	}
 }
 

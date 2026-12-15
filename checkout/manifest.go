@@ -26,6 +26,13 @@ type Manifest struct {
 	ID string `json:"id"`
 	// Location is the absolute host path the place was made over.
 	Location string `json:"location"`
+	// Mode is the mode the place was made in: "rw" for rw mode, and "" for clone
+	// mode.
+	Mode string `json:"mode,omitempty"`
+	// RW is the rw plan the place was made from, which records what it covers,
+	// what it makes read-only and the identities a return checks. It is nil for
+	// a clone-mode place.
+	RW *RWPlan `json:"rw,omitempty"`
 	// Made is whether Make finished. An unfinished place is unmade, never
 	// packed.
 	Made bool `json:"made"`
@@ -56,6 +63,15 @@ type Manifest struct {
 	// to the location, as the walk found them. Their overlays are remounted
 	// when their volumes survive.
 	Ignored []string `json:"ignored,omitempty"`
+	// StartBareLike are the directories of the location, relative to it, that
+	// looked like a bare repository at Make (rwBareLike) and were not recorded
+	// git directories. A return does not rename their HEAD: the person's tree had
+	// them before the place. Empty for a clone-mode place.
+	StartBareLike []string `json:"start_bare_like,omitempty"`
+	// StartBareState is each StartBareLike directory's state at Make (bareState):
+	// the kinds of its HEAD, objects and refs, and its HEAD's content. A return
+	// notes a directory whose state changed. Empty when none was kept.
+	StartBareState map[string]string `json:"start_bare_state,omitempty"`
 	// Unclonable are the absolute host paths of the repositories the place does
 	// not clone: those bound read-only, and those left out of the place. A fetch
 	// refuses a directory in one of them.
@@ -84,6 +100,11 @@ type Manifest struct {
 	// An abandoned place keeps its state directory only when a repository's
 	// bundle or clone is kept in it.
 	Abandoned bool `json:"abandoned,omitempty"`
+	// Disabled are the notes of the git entries an rw return or abandon disabled
+	// because the session made them (each names the rename that restores it), and
+	// of what its disable scan could not search or disable. A return tried again
+	// says them again. Empty for a clone-mode place.
+	Disabled []string `json:"disabled,omitempty"`
 	// Abandoning is whether an Abandon has begun on the place. It is set before the
 	// abandon packs anything, so a crash in the middle leaves a place a sweep
 	// finishes by abandoning it, never by returning it: the work it packed is not
@@ -141,8 +162,26 @@ type Tmpfs struct {
 type ManifestRepo struct {
 	// Path is the repository's top level on the host.
 	Path string `json:"path"`
-	// Clone is the clone's directory on the host.
+	// Clone is the clone's directory on the host. An rw place has no clone: its
+	// repositories' git directories are the place's own (gitdirs/<n>), and Clone
+	// is "" for each. Such a repository is named in the state directory by its
+	// index (repoName).
 	Clone string `json:"clone,omitempty"`
+	// GitDir is the state-directory path (gitdirs/<n>) of the repository's own
+	// git directory in an rw place, "" when it has none. GitFile is the path
+	// (gitfiles/<i>) of the generated .git file at the repository, and GitOwner
+	// the path of the git directory that file names (the owner's). An rw return
+	// keeps only the git entries of the repositories it keeps, and their owners'.
+	GitDir   string `json:"git_dir,omitempty"`
+	GitFile  string `json:"git_file,omitempty"`
+	GitOwner string `json:"git_owner,omitempty"`
+	// GitHead is the state-directory path of the HEAD file of the repository's own
+	// git directory: gitdirs/<n>/HEAD for a repository with a git directory,
+	// gitdirs/<n>/worktrees/<w>/HEAD for a linked worktree and
+	// gitdirs/<n>/modules/<name>/HEAD for a submodule, each under its owner's
+	// git directory. A return reads what the place's HEAD names from it as data.
+	// "" when the place built no git directory for the repository.
+	GitHead string `json:"git_head,omitempty"`
 	// Objects are the host object directories the clone borrows. Each is
 	// mounted in the place where the clone's alternates name it.
 	Objects []string `json:"objects,omitempty"`
@@ -154,6 +193,10 @@ type ManifestRepo struct {
 	// StartRefs is every ref in the clone when it was made, by name, with the
 	// object each names.
 	StartRefs map[string]string `json:"start_refs,omitempty"`
+	// StartStashes are the commits of the stash list when an rw place was made,
+	// newest first: the person's own stashes. A return does not carry them back,
+	// since they are in the person's repository already. Empty for clone mode.
+	StartStashes []string `json:"start_stashes,omitempty"`
 	// StartTree is the clone's working tree as a tree, before the place runs.
 	StartTree string `json:"start_tree,omitempty"`
 	// Stash is the commit git stash create made of the person's tracked
@@ -172,8 +215,9 @@ type ManifestRepo struct {
 	// empty when no nested clone is mounted in this one.
 	Gitlinks map[string]string `json:"gitlinks,omitempty"`
 	// Committed is what the commit step of a return did to the clone's
-	// worktrees: "committed", "clean" or "failed: <reason>". It is "" before
-	// that step has run for the clone.
+	// worktrees: "committed", "clean", "left" (rw: the worktree differs from HEAD
+	// and is kept in the person's tree, uncommitted) or "failed: <reason>". It is
+	// "" before that step has run for the clone.
 	Committed string `json:"committed,omitempty"`
 	// Bundle is the host path of the bundle a return saved of the clone's moved
 	// refs, or "" when none is saved.
@@ -182,6 +226,14 @@ type ManifestRepo struct {
 	// their names are not ones a return carries. The clone keeps them, so the
 	// repository is not clean while any remains.
 	DroppedRefs []string `json:"dropped_refs,omitempty"`
+	// Stashes is how many stashes the place's git directory held when the pack
+	// counted them (StashScript), for an rw repository: each is bundled under a
+	// temporary ref. nil when no pack or abandon has counted them.
+	Stashes *int `json:"stashes,omitempty"`
+	// StashUnknown is set in memory only, by an abandon whose count of the
+	// stashes failed (rwCountStashes): the repository is then kept as if it had
+	// stashes. It is never written, so each abandon counts again.
+	StashUnknown bool `json:"-"`
 	// Landed is whether the clone's work is in the person's repository, or
 	// whether there was none to land.
 	Landed bool `json:"landed,omitempty"`
@@ -196,6 +248,10 @@ type ManifestRepo struct {
 	LandedBranch  string `json:"landed_branch,omitempty"`
 	LandedHead    string `json:"landed_head,omitempty"`
 	LandedCommits int    `json:"landed_commits,omitempty"`
+	// LandedRefs are the heads of the clone's bundle that landed, each with the
+	// branch it landed on. A return moves the person's HEAD only to one of these,
+	// never to the first of them.
+	LandedRefs []LandedRef `json:"landed_refs,omitempty"`
 	// LandedReview is the review items the landing raised, which a later return
 	// reports again with the rest.
 	LandedReview []agentworkspace.ReviewItem `json:"landed_review,omitempty"`

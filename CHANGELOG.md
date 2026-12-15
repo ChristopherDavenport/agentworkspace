@@ -216,11 +216,28 @@ versions may break the API.
   `Diffs` give the diff of each file the fetch brought against its content at
   the start head, each cut at 16 KiB and all at 64 KiB. Staged caches are kept
   for a later step; no cache is brought into the place yet.
+- Added: `checkout`'s rw mode: `Make`, `Return`, `Abandon` and `Sweep` in rw
+  mode. The place mounts the person's own repositories writable, so it is not
+  isolated from them. Return packs the place, checks each git directory's
+  identity before host git runs, disables the git entries the session made by
+  one rename each (named in the notes with the rename that restores them),
+  lands the work as `workspace/<id>/<branch>` and moves HEAD only when that is
+  safe. An rw place whose container cannot be stopped or is gone, with unpacked
+  work, has no rerun recovery: it is not recovered, and everything is kept
+  (`docs/checkout.md`, rw mode). `Fetch` in rw mode is not built yet. rw mode is refused on kata when a file would be mounted over a file in a writable directory, which kata would empty on the host.
 - Fixed: `checkout`'s round 9: a rerun pins the commits of lost detached
   worktrees and removes an earlier one-shot container first; `LostWorktrees`
   are remembered across returns; a read-only directory is removed with the
   tree; a place being abandoned is not returned; after-fetch steps run with the
   image's PATH; and `Tracked` asks the start head, not the clone.
+
+- Fixed: an rw return moves each of the person's worktrees' HEAD only to the
+  work the place's own HEAD of that worktree names (read from the state
+  directory as data), never to the first landed branch. A linked worktree's
+  commit or a switched-back branch no longer moves the main checkout's HEAD,
+  the index is reset without refreshing its stat information, and the staged
+  check sees submodule pointers `.gitmodules` ignores. A bare-looking directory
+  in the person's tree at Make keeps its HEAD at the return.
 
 ## v0.0.15 - 2026-12-11
 

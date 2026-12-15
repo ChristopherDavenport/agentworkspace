@@ -250,26 +250,35 @@ type CommitRepo struct {
 }
 
 // CommitScript commits what the agent left uncommitted in each repository's
-// worktrees, and gives each detached worktree HEAD a ref. For each repository
-// it lists the worktrees, the main one first, skipping a linked worktree that
-// is missing or marked prunable. Each worktree's stale locks are cleared first.
-// Its tree, as a commit would record it, is compared through a temporary index
-// under the git directory, with the gitlinks set for the main worktree, so no
-// flag such as assume-unchanged hides an edit from the comparison. It is clean
-// when it equals HEAD's tree, or when HEAD is still the start head and it
-// equals the start tree (the main worktree's StartTree; a linked worktree has
-// no start head, and its start tree is its HEAD tree). Otherwise a differing
-// tree is staged, a gitlink that is new in the index is unstaged (a nested
-// repository the agent made), and the rest is committed with the repository's
-// identity or agentworkspace's. So a commit the agent made and then undone in
-// the files is committed as the undo. An untracked nested repository with no
-// commit yet is left out of every add, since git refuses to add it. A detached
-// HEAD is pinned at the lowest refs/workspace-detached/<n> from 0 that is free
-// or already names its commit, so a pin that names another commit is never
-// overwritten. The script prints a
-// line per worktree, committed <dir> or clean <dir>. A failed repository prints
-// failed <dir>: <reason> and the script goes on to the next; it exits 4 when
-// any repository failed. Its arguments are CommitArgs. Hooks never run.
+// worktrees, and gives each detached worktree HEAD a ref. Its first argument is
+// the mode, clone or rw, and any other mode is refused with exit 2. For each
+// repository it lists the worktrees, the main one first, skipping a linked
+// worktree that is missing or marked prunable. Each worktree's stale locks are
+// cleared first. Its tree, as a commit would record it, is compared through a
+// temporary index under the git directory, with the gitlinks set for the main
+// worktree, so no flag such as assume-unchanged hides an edit from the
+// comparison. It is clean when it equals HEAD's tree, or when HEAD is still the
+// start head and it equals the start tree (the main worktree's StartTree; a
+// linked worktree has no start head, and its start tree is its HEAD tree).
+//
+// In clone mode, a differing tree is staged, a gitlink that is new in the index
+// is unstaged (a nested repository the agent made), and the rest is committed
+// with the repository's identity or agentworkspace's. So a commit the agent made
+// and then undone in the files is committed as the undo. In rw mode a worktree
+// inside the location (the script's second argument, the person's mounted path)
+// is the person's own: nothing is committed there and the real index is not
+// touched, so a differing tree prints left <dir> and nothing else happens to it.
+// A worktree outside the location, which the agent made in the place's own files
+// and which goes with the place, is committed as clone mode commits it.
+//
+// An untracked nested repository with no commit yet is left out of every add,
+// since git refuses to add it. A detached HEAD is pinned at the lowest
+// refs/workspace-detached/<n> from 0 that is free or already names its commit,
+// so a pin that names another commit is never overwritten. The script prints a
+// line per worktree: committed <dir>, clean <dir> or left <dir>. A failed
+// repository prints failed <dir>: <reason> and the script goes on to the next;
+// it exits 4 when any repository failed. Its arguments are CommitArgs. Hooks
+// never run.
 const CommitScript = hostGit + `nl='
 '
 failed_at() { printf 'failed %s: %s\n' "$1" "$2"; }
@@ -387,10 +396,22 @@ unstage_new_nested() {
 	return 0
 }
 
+# in_location PATH: returns 0 when PATH is the location or lies inside it.
+in_location() {
+	case $1 in
+	"$m_loc" | "$m_loc"/*) return 0 ;;
+	esac
+	return 1
+}
+
 # commit_wt REPO WT START HEAD N PATH OID...: commits what WT left uncommitted.
 # WT is clean when its tree is HEAD's tree, or when HEAD is still HEAD (the start
 # head) and its tree is START; HEAD is "" for a linked worktree, which has no
-# start head. It prints committed or clean for WT.
+# start head. In rw mode a worktree inside the location is the person's, and a
+# tree that is neither clean case is left there, and nothing is committed or
+# staged. A worktree outside the location is committed as clone mode commits it,
+# since the place's own files do not outlive it. It prints committed, clean or
+# left for WT.
 commit_wt() {
 	w_repo=$1 w_wt=$2 w_start=$3 w_head=$4 w_n=$5
 	shift 5
@@ -412,6 +433,13 @@ commit_wt() {
 	fi
 	if [ "$t_tree" = "$w_start" ] && [ -n "$w_head" ] && [ "$w_cur" = "$w_head" ]; then
 		printf 'clean %s\n' "$w_wt"
+		return 0
+	fi
+	# rw mode, inside the location: the worktree is the person's own and keeps what
+	# it has. Nothing is committed, and the real index, which the person may have
+	# staged, is not read or changed.
+	if [ "$m_mode" = rw ] && in_location "$w_wt"; then
+		printf 'left %s\n' "$w_wt"
 		return 0
 	fi
 	# The index is loaded from the tree the temporary index wrote, which is what
@@ -656,6 +684,13 @@ commit_repo() {
 	return "$r_bad"
 }
 
+m_mode=$1 m_loc=$2
+shift 2
+case $m_mode in
+clone) ;;
+rw) [ -n "$m_loc" ] || exit 2 ;;
+*) exit 2 ;;
+esac
 m_count=$1
 shift
 m_bad=0
@@ -672,12 +707,17 @@ fi
 exit 0
 `
 
-// CommitArgs are the arguments of CommitScript for repos: the count, then for
-// each repository its directory, its start tree, its start head (empty when it
-// had none), the number of its gitlinks, and each gitlink's path and commit, in
-// path order.
-func CommitArgs(repos []CommitRepo) []string {
-	args := []string{strconv.Itoa(len(repos))}
+// CommitArgs are the arguments of CommitScript for repos: the mode (rw when rw,
+// else clone), the location (the person's mounted path, which rw mode needs and
+// clone mode ignores), the count, then for each repository its directory, its
+// start tree, its start head (empty when it had none), the number of its
+// gitlinks, and each gitlink's path and commit, in path order.
+func CommitArgs(rw bool, location string, repos []CommitRepo) []string {
+	mode := "clone"
+	if rw {
+		mode = "rw"
+	}
+	args := []string{mode, location, strconv.Itoa(len(repos))}
 	for _, r := range repos {
 		paths := slices.Sorted(maps.Keys(r.Gitlinks))
 		args = append(args, r.Dir, r.StartTree, r.StartHead, strconv.Itoa(len(paths)))
@@ -689,7 +729,9 @@ func CommitArgs(repos []CommitRepo) []string {
 }
 
 // CommitLine is one line of CommitScript's output. State is "committed",
-// "clean", "lost" (a linked worktree that is gone; Dir is its path) or "failed".
+// "clean", "left" (rw mode: a worktree inside the location whose tree differs
+// from HEAD's and is kept as it is), "lost" (a linked worktree that is gone; Dir
+// is its path) or "failed".
 // Dir is the worktree's path, or the repository's for a failure, and Reason says
 // why a repository failed.
 type CommitLine struct {
@@ -713,7 +755,7 @@ func ParseCommitOutput(out []byte) ([]CommitLine, error) {
 		}
 		state, rest, _ := strings.Cut(line, " ")
 		switch state {
-		case "committed", "clean", "lost":
+		case "committed", "clean", "left", "lost":
 			if rest == "" {
 				return nil, fmt.Errorf("checkout: commit output line %q names no directory", line)
 			}
@@ -731,15 +773,103 @@ func ParseCommitOutput(out []byte) ([]CommitLine, error) {
 	return lines, nil
 }
 
-// RefsScript prints each branch and each detached-HEAD ref of the repository
-// its argument names, as <oid> <refname> a line.
+// RefsScript prints each branch, each detached-HEAD ref and each temporary stash
+// ref StashScript made (refs/agentworkspace-stash/) of the repository its
+// argument names, as <oid> <refname> a line.
 const RefsScript = hostGit + `dir=$1
-g -C "$dir" for-each-ref --format='%(objectname) %(refname)' refs/heads/ refs/workspace-detached/
+g -C "$dir" for-each-ref --format='%(objectname) %(refname)' refs/heads/ refs/workspace-detached/ refs/agentworkspace-stash/
 `
 
 // RefsArgs are the arguments of RefsScript: the repository's directory.
 func RefsArgs(dir string) []string {
 	return []string{dir}
+}
+
+// stashRefPrefix is the namespace of the temporary refs StashScript points each
+// stash at: refs/agentworkspace-stash/<n>, n the stash's index in the stash list.
+const stashRefPrefix = "refs/agentworkspace-stash/"
+
+// StashScript points each stash of the repository its argument names at a
+// temporary ref, refs/agentworkspace-stash/<n>, where n is the stash's index in
+// the stash list (stash@{n}, newest first), so the pack can bundle them. The list
+// is read from refs/stash's reflog; a refs/stash with no reflog is one stash, its
+// tip. refs/stash itself is not changed. Each run first deletes the temporary
+// refs an earlier run made, so they name only the stashes there are now. It
+// prints stashes <count> <dir> once, and exits 0. Its arguments are StashArgs.
+const StashScript = hostGit + `dir=$1
+old=$(g -C "$dir" for-each-ref --format='%(refname)' refs/agentworkspace-stash/) || exit 1
+while IFS= read -r s_ref; do
+	if [ -n "$s_ref" ]; then
+		g -C "$dir" update-ref -d "$s_ref" || exit 1
+	fi
+done <<S_OLD
+$old
+S_OLD
+s_rc=0
+s_top=$(g -C "$dir" rev-parse -q --verify refs/stash) || s_rc=$?
+case $s_rc in
+0) ;;
+1)
+	printf 'stashes 0 %s\n' "$dir"
+	exit 0
+	;;
+*) exit 1 ;;
+esac
+s_list=$(g -C "$dir" reflog show --format=%H refs/stash) || exit 1
+if [ -z "$s_list" ]; then
+	s_list=$s_top
+fi
+s_n=0
+while IFS= read -r s_oid; do
+	if [ -n "$s_oid" ]; then
+		g -C "$dir" update-ref "refs/agentworkspace-stash/$s_n" "$s_oid" || exit 1
+		s_n=$((s_n + 1))
+	fi
+done <<S_LIST
+$s_list
+S_LIST
+printf 'stashes %s %s\n' "$s_n" "$dir"
+exit 0
+`
+
+// StashArgs are the arguments of StashScript: the repository's directory.
+func StashArgs(dir string) []string {
+	return []string{dir}
+}
+
+// ParseStash reads the line StashScript printed for dir: the repository's stash
+// count. The output must hold exactly one stashes line, naming dir. A line of
+// another form, a second line, or a cut output is an error (errOutputCut).
+func ParseStash(out []byte, dir string) (int, error) {
+	if outputCut(out) {
+		return 0, errOutputCut
+	}
+	count, seen := 0, false
+	for _, line := range strings.Split(string(out), "\n") {
+		if line == "" {
+			continue
+		}
+		rest, ok := strings.CutPrefix(line, "stashes ")
+		if !ok {
+			return 0, fmt.Errorf("checkout: stash output line %q is not a stashes line", line)
+		}
+		num, named, ok := strings.Cut(rest, " ")
+		if !ok || named != dir {
+			return 0, fmt.Errorf("checkout: stash output line %q does not name %s", line, dir)
+		}
+		n, err := statusCount(num)
+		if err != nil {
+			return 0, fmt.Errorf("checkout: stash output line %q: %w", line, err)
+		}
+		if seen {
+			return 0, fmt.Errorf("checkout: stash output names %s twice", dir)
+		}
+		seen, count = true, n
+	}
+	if !seen {
+		return 0, fmt.Errorf("checkout: stash output names no stash count for %s", dir)
+	}
+	return count, nil
 }
 
 // MovedRefs is what a repository brings back: the refs in current that are

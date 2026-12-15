@@ -2,14 +2,14 @@
   "go": {
     "detect": ["go.mod", "go.work"],
     "caches": [
-      { "name": "mod", "dir": ["go", "env", "GOMODCACHE"], "env": "GOMODCACHE", "access": "shared", "read_root": true },
+      { "name": "mod", "dir": ["go", "env", "GOMODCACHE"], "env": "GOMODCACHE", "access": "shared", "overlay": true, "read_root": true },
       { "name": "build", "dir": ["go", "env", "GOCACHE"], "env": "GOCACHE", "access": "place" }
     ],
     "env": { "GOPROXY": "off", "GOSUMDB": "off", "GOTOOLCHAIN": "local" },
     "version": ["go", "env", "GOVERSION"],
     "pins": [{ "file": "go.mod", "match": "(?m)^toolchain\\s+go(\\S+)" }],
     "notes": [
-      "Modules are not downloaded in the place (GOPROXY=off); the module cache is shared and read-only.",
+      "Modules are not downloaded in the place (GOPROXY=off); the module cache is shared: the place writes its own overlay layer over the host's copy, which is never written.",
       "A new dependency comes through the fetch step, not through go get in the place."
     ],
     "fetch": {
@@ -30,7 +30,7 @@
   "npm": {
     "detect": ["package.json"],
     "caches": [
-      { "name": "cache", "dir": ["npm", "config", "get", "cache"], "env": "npm_config_cache", "access": "shared", "overlay": true }
+      { "name": "cache", "dir": ["npm", "config", "get", "cache"], "env": "npm_config_cache", "access": "shared", "overlay": true, "replace": ["_cacache/index-v5/**"] }
     ],
     "env": { "npm_config_offline": "true", "npm_config_update_notifier": "false", "COREPACK_ENABLE_NETWORK": "0" },
     "version": ["node", "--version"],

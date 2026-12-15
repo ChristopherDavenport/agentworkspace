@@ -7,6 +7,17 @@ versions may break the API.
 
 ## Unreleased
 
+- Added: `ecosystem.ResolveCacheDir`, which resolves a cache's host
+  directory for the maker. A literal directory is cleaned; a command's
+  directory runs in a fresh empty directory, with a minimal environment
+  and a PATH without the project's own directories, killed at a timeout,
+  and must print one absolute line, whose symlinks are resolved. A
+  credential or a whole home is refused whichever way it came. It returns
+  a `CacheLocation` (the path, and whether it is missing) and
+  `ErrCacheRefused` and `ErrCacheCommand`.
+- Changed: the shipped Go module cache is an overlay, so the place writes
+  its own layer over the host's copy, which is never written; npm's cache
+  replaces its `_cacache/index-v5` index on ingest rather than merging it.
 - Added: package `container`, in the root module and standard library
   only: a container as a place over the docker CLI. It has a `Config`
   (image, runtime and its docker name, user, name, work directory,

@@ -369,7 +369,7 @@ func TestRWAbandonKeepsAStashCountThatFailsAsUnknown(t *testing.T) {
 	if _, err := os.Stat(gd); err != nil {
 		t.Errorf("the repository whose stashes could not be counted lost its git directory: %v", err)
 	}
-	if notes := strings.Join(out.Notes, "\n"); !strings.Contains(notes, "could not count the stashes in ") || !strings.Contains(notes, "its git directory is kept") {
+	if notes := strings.Join(out.Notes, "\n"); !strings.Contains(notes, "could not count the stashes of ") || !strings.Contains(notes, "its place git directory is kept") {
 		t.Errorf("the notes do not say the stashes could not be counted:\n%s", notes)
 	}
 	if got := mustManifest(t, p.dir).Repos[i]; got.Stashes != nil {

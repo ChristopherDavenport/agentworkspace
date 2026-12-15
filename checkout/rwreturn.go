@@ -753,7 +753,7 @@ func rwCountStashes(dir string, mf *Manifest) ([]string, error) {
 		n, err := stashesOnDisk(dir, key)
 		if err != nil {
 			mf.Repos[i].StashUnknown = true
-			notes = append(notes, fmt.Sprintf("checkout: could not count the stashes in %s: %s; its git directory is kept", shellQuote(dir), strconv.Quote(err.Error())))
+			notes = append(notes, fmt.Sprintf("checkout: could not count the stashes of %s: %s; its place git directory is kept", shellQuote(mr.Path), strconv.Quote(err.Error())))
 			continue
 		}
 		if err := recordRepo(dir, mf, i, func(r *ManifestRepo) { r.Stashes = &n }); err != nil {

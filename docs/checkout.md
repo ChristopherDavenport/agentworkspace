@@ -646,7 +646,8 @@ the state. A kill that fails, or a pack that fails or is not done, is the
 unpacked path: the container is removed without a pack (`rm -f -v` stops its
 processes), nothing is recovered, and the place is ended. A stopped or gone
 container whose work is not packed is ended the same way, after the endpoint
-check; Sweep does not end such a place. In each of these, the notes say nothing was
+check; so is one a crash left with its abandon begun, which Sweep finishes (see
+Sweep below). In each of these, the notes say nothing was
 recovered and where each thing is kept: every pin, every saved bundle and every
 place git directory stays, and a new git repository the session made in the
 person's tree is disabled. A changed identity
@@ -680,7 +681,10 @@ person's own stashes, so the directory is kept when in doubt.
 
 Every host read of a file the session wrote in a place git directory (the
 place's HEAD, the stash reflog, packed-refs) is a read as data (`readPlaceFile`,
-`rwread.go`). The file is checked with Lstat through an os.Root, opened without
+`rwread.go`). A stash count reads through a root at the place's own git directory,
+`gitdirs/<n>`, with a submodule's `modules/<name>` as the path below it, so a link
+the session planted there that leaves `gitdirs/<n>` is refused, not followed.
+The file is checked with Lstat through an os.Root, opened without
 following a link at its last element and without blocking on a FIFO, and checked
 again once open. It must be a regular file of at most 1 MiB (16 MiB for
 packed-refs). A FIFO, a device, a link, a directory or a larger file is an error,
@@ -688,10 +692,33 @@ and the stash count and the HEAD read give that error as their reason, not a
 read.
 
 Sweep returns a running rw place as above. A stopped or gone container whose
-repositories are all packed is finished with no container. One with unpacked
-work and no container fails with the not-recovered error, which names Abandon:
-Abandon ends such a place without recovering anything, and everything is kept
-until then. Status needs the container.
+repositories are all packed is finished with no container. A stopped or gone
+container whose place has `Abandoning` set, an abandon a crash interrupted, is
+finished by abandoning, packed or not: the endpoint is checked, the container is
+removed, and nothing is recovered, as `Abandon` does; the action is `abandoned`
+with no error. One with unpacked work and no container and no `Abandoning` fails
+with the not-recovered error, which names Abandon: Abandon ends such a place
+without recovering anything, and everything is kept until then.
+
+Status of a place held with no container says which of two cases it is. When its
+work is all in saved bundles it says so and that Return finishes it. When its work
+was not packed (its pack did not finish, or an abandon that could not finish holds
+it), it says the work was not packed, is in no saved bundle, and that only Abandon
+ends it and keeps the work. Otherwise Status needs the container.
+
+One rw place per tree. Make refuses a location that overlaps the location of an
+un-ended place, when either place is rw, with `checkout: "<location>" overlaps rw
+place <id> at "<location>"; one rw place per tree` when the other place is rw, and
+with `checkout: "<location>" overlaps place <id> at "<location>"; an rw place takes
+its tree alone` when the other is a clone-mode place. Overlap is equal, inside or
+containing, as the state and lock directories are checked. Two clone-mode places
+may overlap as before, and an ended place (returned, abandoned or otherwise
+finished) is not counted, so a clone-mode place may be made over its tree. Make
+reads each place's manifest from the state directory, as Sweep lists them, and
+refuses before anything is written. A place whose manifest cannot be read is not
+counted, so its overlap is not checked: Sweep reports it failed, and one unreadable
+file does not stop every Make. A place whose Make wrote no manifest yet is not
+counted either.
 
 A submodule's stashes land in the submodule's own repository on return, as
 `workspace/<id>/stash/<n>` there, and the superproject gets no stash refs. The

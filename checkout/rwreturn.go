@@ -734,7 +734,7 @@ func rwCountStashes(dir string, mf *Manifest) error {
 		if mr.ReadOnly || mr.Stashes != nil || key == "" || !stashOwned(mf.Repos, i) {
 			continue
 		}
-		n, err := stashesOnDisk(filepath.Join(dir, filepath.FromSlash(key)))
+		n, err := stashesOnDisk(dir, key)
 		if err != nil {
 			return err
 		}
@@ -745,11 +745,25 @@ func rwCountStashes(dir string, mf *Manifest) error {
 	return nil
 }
 
-// stashesOnDisk counts the stashes in the git directory gitDir without running
-// git: the non-empty lines of its refs/stash reflog, or 1 when refs/stash names a
-// stash and the reflog holds none, loose or in packed-refs.
-func stashesOnDisk(gitDir string) (int, error) {
-	data, err := readPlaceFile(gitDir, "logs/refs/stash", maxPlaceFile)
+// stashesOnDisk counts the stashes of the place git directory key, a path below
+// the place's dir that is gitdirs/<n> or a submodule's gitdirs/<n>/modules/<name>,
+// without running git: the non-empty lines of its refs/stash reflog, or 1 when
+// refs/stash names a stash and the reflog holds none, loose or in packed-refs. The
+// reads are rooted at gitdirs/<n>, the place git directory's root, so a link the
+// session planted under it, which leaves that root, is refused by the root and is
+// never followed.
+func stashesOnDisk(dir, key string) (int, error) {
+	parts := strings.SplitN(filepath.ToSlash(key), "/", 3)
+	if len(parts) < 2 || parts[0] != rwGitDirsDir {
+		return 0, fmt.Errorf("checkout: the stash directory %q is not under %s", key, rwGitDirsDir)
+	}
+	root := filepath.Join(dir, rwGitDirsDir, parts[1])
+	prefix := ""
+	if len(parts) == 3 {
+		prefix = parts[2] + "/"
+	}
+	gitDir := filepath.Join(dir, filepath.FromSlash(key))
+	data, err := readPlaceFile(root, prefix+"logs/refs/stash", maxPlaceFile)
 	if err != nil && !isAbsent(err) {
 		return 0, fmt.Errorf("checkout: read the stash reflog of %s: %w", gitDir, err)
 	}
@@ -763,12 +777,17 @@ func stashesOnDisk(gitDir string) (int, error) {
 		return n, nil
 	}
 	// refs/stash is only looked at, never read: its name is enough.
-	if _, err := os.Lstat(filepath.Join(gitDir, "refs", "stash")); err == nil {
+	rootFS, err := os.OpenRoot(root)
+	if err != nil {
+		return 0, fmt.Errorf("checkout: read the stash of %s: %w", gitDir, err)
+	}
+	defer rootFS.Close()
+	if _, err := rootFS.Lstat(prefix + "refs/stash"); err == nil {
 		return 1, nil
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return 0, fmt.Errorf("checkout: read the stash of %s: %w", gitDir, err)
 	}
-	packed, err := readPlaceFile(gitDir, "packed-refs", maxPackedRefs)
+	packed, err := readPlaceFile(root, prefix+"packed-refs", maxPackedRefs)
 	if isAbsent(err) {
 		return 0, nil
 	}

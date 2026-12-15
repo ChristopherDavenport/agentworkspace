@@ -84,16 +84,43 @@ func TestStashesOnDiskRefusesAFIFOAndALinkQuickly(t *testing.T) {
 	}
 	for name, build := range cases {
 		t.Run(name, func(t *testing.T) {
-			gd := filepath.Join(t.TempDir(), "gitdir")
+			dir := t.TempDir()
+			gd := filepath.Join(dir, rwGitDirsDir, "0")
 			mkdir(t, gd)
 			build(t, gd)
 			if err := boundedRead(t, func() error {
-				_, err := stashesOnDisk(gd)
+				_, err := stashesOnDisk(dir, "gitdirs/0")
 				return err
 			}); err == nil {
 				t.Fatal("the stash count read it")
 			}
 		})
+	}
+}
+
+// TestStashesOnDiskRefusesASubmoduleLinkOutOfItsGitDir: a submodule's stash
+// directory, gitdirs/<n>/modules/<name>, is read through a root at gitdirs/<n>, so
+// a link the session planted at modules/<name>, to a directory outside, is refused
+// and nothing outside is read. A real modules/<name> counts its own stashes.
+func TestStashesOnDiskRefusesASubmoduleLinkOutOfItsGitDir(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	mkdir(t, filepath.Join(outside, "logs", "refs"))
+	writeFile(t, filepath.Join(outside, "logs", "refs", "stash"), "one\ntwo\n")
+	gd := filepath.Join(dir, rwGitDirsDir, "0")
+	mkdir(t, filepath.Join(gd, "modules"))
+	symlinkTo(t, outside, filepath.Join(gd, "modules", "sub"))
+	if err := boundedRead(t, func() error {
+		_, err := stashesOnDisk(dir, "gitdirs/0/modules/sub")
+		return err
+	}); err == nil {
+		t.Fatal("a link out of the git directory's modules was followed, and the stashes outside were counted")
+	}
+	mod := filepath.Join(gd, "modules", "real")
+	mkdir(t, filepath.Join(mod, "logs", "refs"))
+	writeFile(t, filepath.Join(mod, "logs", "refs", "stash"), "one\ntwo\n")
+	if n, err := stashesOnDisk(dir, "gitdirs/0/modules/real"); err != nil || n != 2 {
+		t.Errorf("a real submodule's stashes = %d, %v; want 2, nil", n, err)
 	}
 }
 

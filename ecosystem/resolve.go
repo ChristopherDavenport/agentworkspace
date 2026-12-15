@@ -47,6 +47,11 @@ type ResolveOptions struct {
 	// Forbidden are absolute directories a PATH entry may not be in or under, such
 	// as the project's own directory.
 	Forbidden []string
+	// Environ is the maker's environment, as KEY=VALUE strings. A cache's command
+	// gets from it only the variables a cache may name: its own Env variable, and
+	// the caches' homes a host's toolchain reads (passedVariables). Nothing else
+	// reaches the command, and the resolver's own fixed values win over any of them.
+	Environ []string
 	// Timeout bounds the command. Zero means DefaultResolveTimeout.
 	Timeout time.Duration
 	// Run, when set, runs a cache's command in place of os/exec, so tests need no
@@ -66,17 +71,19 @@ type CacheLocation struct {
 }
 
 // ResolveCacheDir is the host directory of c, as the maker needs it to put the
-// cache in a place. A literal Dir is returned cleaned. A command Dir is run with
-// os/exec (or opts.Run) under these rules: in a fresh empty temporary directory,
-// removed after, never the caller's working directory; with a minimal environment
-// of HOME and PATH from opts, plus GOTOOLCHAIN=local, GOWORK=off, an empty
-// GOFLAGS, the COREPACK_ENABLE_* switches that keep corepack offline, and
-// npm_config_offline=true; with its PATH filtered as ResolveOptions.Path says;
-// killed at the timeout, with its stderr discarded and its stdout bounded. Its
-// output must be exactly one absolute line, which is cleaned and has its symlinks
+// cache in a place. A literal Dir is cleaned and has its symlinks resolved when it
+// exists. A command Dir is run with os/exec (or opts.Run) under these rules: in a
+// fresh empty temporary directory, removed after, never the caller's working
+// directory; with a minimal environment of HOME and PATH from opts, plus
+// GOTOOLCHAIN=local, GOWORK=off, an empty GOFLAGS, the COREPACK_ENABLE_* switches
+// that keep corepack offline, and npm_config_offline=true, and of the variables
+// resolveEnv names from opts.Environ; with its PATH filtered as
+// ResolveOptions.Path says; in a process group of its own, which is killed whole
+// at the timeout, with its stderr discarded and its stdout bounded. Its output
+// must be exactly one absolute line, which is cleaned and has its symlinks
 // resolved. Either way the directory is refused if it is a credential or a whole
-// home (credentialDir), with ErrCacheRefused. A command that fails gives
-// ErrCacheCommand.
+// home (credentialDir), by its name and by where it resolves to, with
+// ErrCacheRefused. A command that fails gives ErrCacheCommand.
 func ResolveCacheDir(ctx context.Context, c Cache, opts ResolveOptions) (CacheLocation, error) {
 	forbidden, err := checkResolveOptions(opts)
 	if err != nil {
@@ -94,22 +101,31 @@ func ResolveCacheDir(ctx context.Context, c Cache, opts ResolveOptions) (CacheLo
 	return CacheLocation{}, fmt.Errorf("cache %q: give a path or a command", c.Name)
 }
 
-// resolveLiteral is a literal cache directory: absolute, cleaned and not a
-// credential or a whole home.
+// resolveLiteral is a literal cache directory: absolute, cleaned, with its
+// symlinks resolved when it exists, and not a credential or a whole home, by its
+// name as given and by where it resolves to. A missing directory is kept as
+// given, as a command's is.
 func resolveLiteral(c Cache) (CacheLocation, error) {
 	p := c.Dir.Path
 	if !filepath.IsAbs(p) || strings.Contains(p, homePlaceholder) {
 		return CacheLocation{}, fmt.Errorf("cache %q dir %q: want an absolute host path with no %s", c.Name, p, homePlaceholder)
 	}
-	p = filepath.Clean(p)
-	if err := refuseCacheDir(c.Name, p); err != nil {
+	clean := filepath.Clean(p)
+	if err := refuseCacheDir(c.Name, clean); err != nil {
 		return CacheLocation{}, err
 	}
-	missing, err := isMissing(p)
-	if err != nil {
-		return CacheLocation{}, fmt.Errorf("cache %q dir %q: %w", c.Name, p, err)
+	resolved, err := filepath.EvalSymlinks(clean)
+	missing := errors.Is(err, fs.ErrNotExist)
+	switch {
+	case missing:
+		resolved = clean
+	case err != nil:
+		return CacheLocation{}, fmt.Errorf("cache %q dir %q: %w", c.Name, clean, err)
 	}
-	return CacheLocation{Path: p, Missing: missing}, nil
+	if err := refuseCacheDir(c.Name, resolved); err != nil {
+		return CacheLocation{}, err
+	}
+	return CacheLocation{Path: resolved, Missing: missing}, nil
 }
 
 // resolveCommand runs a command Dir and checks what it prints.
@@ -129,7 +145,7 @@ func resolveCommand(ctx context.Context, c Cache, opts ResolveOptions) (CacheLoc
 	if err != nil {
 		return CacheLocation{}, fmt.Errorf("cache %q: %w", c.Name, err)
 	}
-	env := resolveEnv(opts)
+	env := resolveEnv(c, opts)
 	run := opts.Run
 	if run == nil {
 		run = runCommand
@@ -193,8 +209,17 @@ func checkResolveOptions(opts ResolveOptions) ([]string, error) {
 	return out, nil
 }
 
-// resolveEnv is the whole environment a cache's command runs with.
-func resolveEnv(opts ResolveOptions) []string {
+// passedVariables are the host variables a cache's command may see, beside the
+// cache's own Env variable: the homes a host's toolchains keep their caches under.
+var passedVariables = []string{
+	"XDG_CACHE_HOME", "XDG_DATA_HOME", "GOPATH", "GOMODCACHE", "CARGO_HOME",
+	"UV_CACHE_DIR", "npm_config_cache", "PNPM_HOME",
+}
+
+// resolveEnv is the whole environment a cache's command runs with: the fixed
+// values, HOME and the kept PATH, then each of c.Env and passedVariables that
+// opts.Environ sets, unless a fixed value already names it.
+func resolveEnv(c Cache, opts ResolveOptions) []string {
 	env := []string{
 		"GOTOOLCHAIN=local",
 		"GOWORK=off",
@@ -207,7 +232,33 @@ func resolveEnv(opts ResolveOptions) []string {
 	if opts.Home != "" {
 		env = append(env, "HOME="+opts.Home)
 	}
-	return append(env, "PATH="+keptPath(opts.Path, opts.Forbidden))
+	env = append(env, "PATH="+keptPath(opts.Path, opts.Forbidden))
+	names := passedVariables
+	if c.Env != "" {
+		names = append([]string{c.Env}, passedVariables...)
+	}
+	for _, name := range names {
+		if name == "" || strings.Contains(name, "=") || slices.ContainsFunc(env, func(kv string) bool { return strings.HasPrefix(kv, name+"=") }) {
+			continue
+		}
+		if v, ok := lookupEnviron(opts.Environ, name); ok {
+			env = append(env, name+"="+v)
+		}
+	}
+	return env
+}
+
+// lookupEnviron is the value of name in environ (KEY=VALUE strings), the last one
+// given, and whether it is there.
+func lookupEnviron(environ []string, name string) (string, bool) {
+	var v string
+	var ok bool
+	for _, kv := range environ {
+		if rest, found := strings.CutPrefix(kv, name+"="); found {
+			v, ok = rest, true
+		}
+	}
+	return v, ok
 }
 
 // keptPath is path without its empty and relative entries, and without those
@@ -243,18 +294,6 @@ func refuseCacheDir(name, p string) error {
 	return nil
 }
 
-// isMissing reports whether p does not exist. Any other error is returned.
-func isMissing(p string) (bool, error) {
-	_, err := os.Lstat(p)
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		return true, nil
-	case err != nil:
-		return false, err
-	}
-	return false, nil
-}
-
 // runCommand is the default runner: argv in dir with env, its program looked up
 // on env's PATH, killed at ctx's end, its stdout bounded and its stderr dropped.
 func runCommand(ctx context.Context, dir string, env, argv []string) ([]byte, error) {
@@ -270,6 +309,7 @@ func runCommand(ctx context.Context, dir string, env, argv []string) ([]byte, er
 	cmd.Dir = dir
 	cmd.Env = env
 	cmd.WaitDelay = resolveWaitDelay
+	ownGroup(cmd)
 	var out limitedBuffer
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {

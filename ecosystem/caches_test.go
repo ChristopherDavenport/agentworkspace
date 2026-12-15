@@ -372,6 +372,89 @@ func TestResolveCacheDirOptionsRefused(t *testing.T) {
 	}
 }
 
+// TestResolveCacheDirPassesOnlyTheNamedVariables holds a command's environment to
+// the variables it may have: the cache's own Env variable and the toolchain cache
+// homes, when the maker's environment sets them. An unlisted variable does not
+// reach it, and the resolver's fixed values win over a passed one of the same name.
+func TestResolveCacheDirPassesOnlyTheNamedVariables(t *testing.T) {
+	var gotEnv []string
+	run := func(_ context.Context, _ string, env, _ []string) ([]byte, error) {
+		gotEnv = env
+		return []byte(t.TempDir() + "\n"), nil
+	}
+	c := ecosystem.Cache{Name: "tool", Access: ecosystem.Shared, Env: "TOOL_HOME", Dir: ecosystem.CacheDir{Command: []string{"tool"}}}
+	opts := ecosystem.ResolveOptions{
+		Environ: []string{
+			"GOMODCACHE=/host/mod", "TOOL_HOME=/host/tool", "UNLISTED=secret",
+			"GOFLAGS=-mod=mod", "GOTOOLCHAIN=go1.25.0", "PATH=/evil",
+		},
+		Path: "/usr/bin:/bin",
+		Run:  run,
+	}
+	if _, err := ecosystem.ResolveCacheDir(context.Background(), c, opts); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"GOMODCACHE=/host/mod", "TOOL_HOME=/host/tool", "GOTOOLCHAIN=local", "GOFLAGS=", "PATH=/usr/bin:/bin"} {
+		if !slices.Contains(gotEnv, want) {
+			t.Errorf("environment lacks %q: %v", want, gotEnv)
+		}
+	}
+	for _, kv := range gotEnv {
+		if strings.HasPrefix(kv, "UNLISTED=") {
+			t.Errorf("an unlisted variable reached the command: %q", kv)
+		}
+	}
+	for _, name := range []string{"GOFLAGS", "GOTOOLCHAIN", "PATH"} {
+		n := 0
+		for _, kv := range gotEnv {
+			if strings.HasPrefix(kv, name+"=") {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("%s is set %d times, want once: %v", name, n, gotEnv)
+		}
+	}
+}
+
+// TestResolveCacheDirLiteralSymlinkIsResolved holds a literal directory that is a
+// symlink to be resolved as a command's is, and refused by where it resolves to: a
+// link named as an ordinary cache that points at a credential directory is refused.
+func TestResolveCacheDirLiteralSymlinkIsResolved(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	if err := os.Mkdir(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	loc, err := ecosystem.ResolveCacheDir(context.Background(), cacheWith(ecosystem.CacheDir{Path: link}), ecosystem.ResolveOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := filepath.EvalSymlinks(real)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loc.Path != want || loc.Missing {
+		t.Errorf("got %+v, want the resolved %q, present", loc, want)
+	}
+
+	credential := filepath.Join(base, ".ssh")
+	if err := os.Mkdir(credential, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	via := filepath.Join(base, "via")
+	if err := os.Symlink(credential, via); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ecosystem.ResolveCacheDir(context.Background(), cacheWith(ecosystem.CacheDir{Path: via}), ecosystem.ResolveOptions{}); !errors.Is(err, ecosystem.ErrCacheRefused) {
+		t.Errorf("a link to a credential directory: error = %v, want ErrCacheRefused", err)
+	}
+}
+
 // TestShippedGoModuleCacheIsAnOverlay holds Go's module cache to the overlay the
 // place writes into over the host's copy, which stays read-only and is a read root.
 func TestShippedGoModuleCacheIsAnOverlay(t *testing.T) {

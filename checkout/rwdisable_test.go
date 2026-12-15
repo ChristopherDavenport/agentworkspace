@@ -2,10 +2,12 @@ package checkout
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -213,10 +215,65 @@ func TestRWDisableReadsAnUnreadableDirectoryItOwns(t *testing.T) {
 	requireRenamed(t, loc, mf, "late/.git/HEAD", "locked/inside/.git/HEAD")
 }
 
-// TestRWDisableNotesAFailedRename: a rename that cannot be planned, because every
-// name its tag would take is taken, is noted, naming the repository git must not
-// be run in; the manifest holds that note instead of a success note, and the rest
-// is still disabled.
+// setRandomBytes replaces the random source of the disable names with fn until
+// the test ends.
+func setRandomBytes(t *testing.T, fn func([]byte) error) {
+	t.Helper()
+	prev := randomBytes
+	randomBytes = fn
+	t.Cleanup(func() { randomBytes = prev })
+}
+
+// randomNameOf is the one name in base's directory that base's random form took:
+// base, then "-" and 16 hex characters. It fails the test unless exactly one such
+// name is there.
+func randomNameOf(t *testing.T, base string) string {
+	t.Helper()
+	dir := filepath.Dir(base)
+	re := regexp.MustCompile("^" + regexp.QuoteMeta(filepath.Base(base)) + `-[0-9a-f]{16}$`)
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found []string
+	for _, e := range ents {
+		if re.MatchString(e.Name()) {
+			found = append(found, filepath.Join(dir, e.Name()))
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("the random form of %s: found %q, want exactly one", base, found)
+	}
+	return found[0]
+}
+
+// TestRWDisableTakesARandomNameWhenTheTagNamesAreTaken: the tag name and every
+// -2 to -1000 suffix of it are taken, and the disable still runs: HEAD is renamed
+// to a random form of the tag name, and the note names that one.
+func TestRWDisableTakesARandomNameWhenTheTagNamesAreTaken(t *testing.T) {
+	loc, state := t.TempDir(), t.TempDir()
+	head := filepath.Join(loc, "x", ".git", "HEAD")
+	writeFile(t, head, "ref: refs/heads/main\n")
+	base := head + rwDisabledTag + testPlaceID
+	writeFile(t, base, "taken\n")
+	for n := 2; n <= 1000; n++ {
+		writeFile(t, fmt.Sprintf("%s-%d", base, n), "taken\n")
+	}
+
+	mf := runDisable(t, loc, state)
+	used := randomNameOf(t, base)
+	if _, err := os.Lstat(head); !os.IsNotExist(err) {
+		t.Errorf("HEAD is not disabled: %v", err)
+	}
+	if want := "mv " + shellQuote(used) + " " + shellQuote(head); !strings.Contains(strings.Join(mf.Disabled, "\n"), want) {
+		t.Errorf("the notes do not give %q:\n%s", want, strings.Join(mf.Disabled, "\n"))
+	}
+}
+
+// TestRWDisableNotesAFailedRename: a name that cannot be chosen, because the
+// random source fails, is noted, naming the repository git must not be run in;
+// the manifest holds that note instead of a success note, and the rest is still
+// disabled.
 func TestRWDisableNotesAFailedRename(t *testing.T) {
 	g := testGit(t)
 	loc := t.TempDir()
@@ -225,9 +282,7 @@ func TestRWDisableNotesAFailedRename(t *testing.T) {
 	gitDir := filepath.Join(loc, "bad", ".git")
 	base := filepath.Join(gitDir, "HEAD"+rwDisabledTag+testPlaceID)
 	writeFile(t, base, "taken\n")
-	for n := 2; n <= maxDisabledNames; n++ {
-		writeFile(t, fmt.Sprintf("%s-%d", base, n), "taken\n")
-	}
+	setRandomBytes(t, func([]byte) error { return errors.New("no entropy") })
 	state := t.TempDir()
 
 	mf := runDisable(t, loc, state)
@@ -244,6 +299,52 @@ func TestRWDisableNotesAFailedRename(t *testing.T) {
 	requireRenamed(t, loc, mf, "good/.git/HEAD")
 	if saved := strings.Join(mustManifest(t, state).Disabled, "\n"); !strings.Contains(saved, "could not be disabled") {
 		t.Errorf("the saved manifest does not hold the failed rename:\n%s", saved)
+	}
+}
+
+// TestRenameDisabledTakesAFreshNameWhenTheOneItHadIsTaken: a directory renamed onto
+// a non-empty directory fails with ENOTEMPTY, which is fs.ErrExist, so the rename
+// is tried again under a random name, and the name it took is returned.
+func TestRenameDisabledTakesAFreshNameWhenTheOneItHadIsTaken(t *testing.T) {
+	loc := t.TempDir()
+	from := filepath.Join(loc, "src")
+	writeFile(t, filepath.Join(from, "HEAD"), "ref: refs/heads/main\n")
+	writeFile(t, filepath.Join(loc, "dst", "keep"), "x\n")
+
+	used, err := renameDisabled(loc, from, "dst", "dst")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`^dst-[0-9a-f]{16}$`).MatchString(used) {
+		t.Fatalf("renamed to %q, want dst with 16 random hex characters", used)
+	}
+	if _, err := os.Lstat(filepath.Join(loc, used, "HEAD")); err != nil {
+		t.Errorf("the entry is not under %s: %v", used, err)
+	}
+	if _, err := os.Lstat(from); !os.IsNotExist(err) {
+		t.Errorf("the source is still there: %v", err)
+	}
+}
+
+// TestRenameDisabledGivesUpAfterItsRandomNamesAreTaken: the planned name and every
+// random name the rename tries are taken, so the rename fails and the entry stays
+// where it was.
+func TestRenameDisabledGivesUpAfterItsRandomNamesAreTaken(t *testing.T) {
+	setRandomBytes(t, func(b []byte) error {
+		clear(b)
+		return nil
+	})
+	loc := t.TempDir()
+	from := filepath.Join(loc, "src")
+	writeFile(t, filepath.Join(from, "HEAD"), "ref: refs/heads/main\n")
+	writeFile(t, filepath.Join(loc, "dst", "keep"), "x\n")
+	writeFile(t, filepath.Join(loc, "dst-0000000000000000", "keep"), "x\n")
+
+	if _, err := renameDisabled(loc, from, "dst", "dst"); err == nil {
+		t.Fatal("the rename succeeded with every name taken")
+	}
+	if _, err := os.Lstat(filepath.Join(from, "HEAD")); err != nil {
+		t.Errorf("the failed rename moved the entry: %v", err)
 	}
 }
 

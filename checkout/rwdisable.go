@@ -9,6 +9,7 @@ package checkout
 // and it runs no git. The design is docs/checkout.md, "Return in rw mode".
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -201,30 +202,89 @@ func withDirUnlocked(base, dir string, fn func() error) error {
 	return err
 }
 
-// maxDisabledNames bounds the names a disable tries for one entry: the tag, then
-// the tag with -2 to -maxDisabledNames.
-const maxDisabledNames = 1000
+// disableNameTries is how many random names a disable tries for one entry after
+// the base name is taken, and again when a rename finds its name taken.
+const disableNameTries = 16
 
-// freeDisabledName is the first of base, base-2, base-3, ... that location does
-// not hold, up to maxDisabledNames. It is checked with Lstat, so a link of that
-// name is taken too. A race between the check and the rename is accepted. The
-// check and the rename use the path, not an os.Root: a root walks each component
-// with read permission, which a directory on the way may not have.
+// randomBytes fills b with random bytes. A test replaces it to force a name.
+var randomBytes = func(b []byte) error {
+	_, err := rand.Read(b)
+	return err
+}
+
+// randomDisabledName is base with "-" and 16 random hex characters after it.
+func randomDisabledName(base string) (string, error) {
+	var b [8]byte
+	if err := randomBytes(b[:]); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s-%x", base, b[:]), nil
+}
+
+// nameFree is whether location holds nothing at name. It is checked with Lstat,
+// so a link of that name is taken too.
+func nameFree(location, name string) (bool, error) {
+	_, err := os.Lstat(filepath.Join(location, filepath.FromSlash(name)))
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return true, nil
+	case err != nil:
+		return false, err
+	}
+	return false, nil
+}
+
+// freeDisabledName is base when location does not hold it. Otherwise it is base
+// with 16 random hex characters after "-" that location does not hold, tried up
+// to disableNameTries times, so a name that a person or the agent took in
+// advance does not stop the disable. A race between the check and the rename is
+// accepted, and renameDisabled answers one that is lost. The check and the rename
+// use the path, not an os.Root: a root walks each component with read permission,
+// which a directory on the way may not have.
 func freeDisabledName(location, base string) (string, error) {
-	for n := 1; n <= maxDisabledNames; n++ {
-		name := base
-		if n > 1 {
-			name = fmt.Sprintf("%s-%d", base, n)
-		}
-		_, err := os.Lstat(filepath.Join(location, filepath.FromSlash(name)))
-		if errors.Is(err, fs.ErrNotExist) {
-			return name, nil
-		}
+	free, err := nameFree(location, base)
+	if err != nil {
+		return "", err
+	}
+	if free {
+		return base, nil
+	}
+	for range disableNameTries {
+		name, err := randomDisabledName(base)
 		if err != nil {
 			return "", err
 		}
+		free, err := nameFree(location, name)
+		if err != nil {
+			return "", err
+		}
+		if free {
+			return name, nil
+		}
 	}
-	return "", fmt.Errorf("the names %s to %s-%d are all taken", base, base, maxDisabledNames)
+	return "", fmt.Errorf("no free name for %s: %s and %d random names are taken", base, base, disableNameTries)
+}
+
+// renameDisabled renames from to name, a path relative to location, which the
+// planned name freeDisabledName chose. A rename that fails because the name is
+// taken (fs.ErrExist: EEXIST, and ENOTEMPTY for a directory) is tried again with
+// a fresh random name from base, up to disableNameTries times. It returns the name
+// renamed to, and any other rename failure as it is.
+func renameDisabled(location, from, base, name string) (string, error) {
+	for try := 0; ; try++ {
+		err := os.Rename(from, filepath.Join(location, filepath.FromSlash(name)))
+		if err == nil {
+			return name, nil
+		}
+		if !errors.Is(err, fs.ErrExist) || try >= disableNameTries {
+			return "", err
+		}
+		next, rerr := randomDisabledName(base)
+		if rerr != nil {
+			return "", errors.Join(err, rerr)
+		}
+		name = next
+	}
 }
 
 // disableOK is the note of a git entry the session made that is disabled: the

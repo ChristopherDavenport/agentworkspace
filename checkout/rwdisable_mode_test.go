@@ -40,7 +40,8 @@ func requireMode(t *testing.T, path string, mode os.FileMode) {
 }
 
 // TestRWDisableTakenNameGetsASuffix: a name the tag would take is taken, and the
-// disable renames to the next free one, -2, and the note names that one.
+// disable renames to a random form of it, the tag name with 16 hex characters
+// after "-", and the note names that one.
 func TestRWDisableTakenNameGetsASuffix(t *testing.T) {
 	loc, state := t.TempDir(), t.TempDir()
 	head := filepath.Join(loc, "x", ".git", "HEAD")
@@ -49,10 +50,7 @@ func TestRWDisableTakenNameGetsASuffix(t *testing.T) {
 	writeFile(t, taken, "taken\n")
 
 	mf := runDisable(t, loc, state)
-	used := taken + "-2"
-	if _, err := os.Lstat(used); err != nil {
-		t.Fatalf("the disable did not rename to -2: %v", err)
-	}
+	used := randomNameOf(t, taken)
 	if _, err := os.Lstat(head); !os.IsNotExist(err) {
 		t.Errorf("HEAD is not disabled: %v", err)
 	}

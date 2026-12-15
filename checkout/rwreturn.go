@@ -260,20 +260,32 @@ func (m *DockerMaker) rwDisable(id, dir string, mf *Manifest) error {
 	if err := saveDisabled(dir, mf); err != nil {
 		return err
 	}
-	for _, it := range intents {
+	for i := range intents {
+		it := &intents[i]
 		if it.err != nil {
 			continue
 		}
 		from := filepath.Join(mf.Location, filepath.FromSlash(it.c.from))
-		to := filepath.Join(mf.Location, filepath.FromSlash(it.to))
+		var used string
 		err := withDirUnlocked(mf.Location, filepath.Dir(from), func() error {
-			return os.Rename(from, to)
+			var rerr error
+			used, rerr = renameDisabled(mf.Location, from, it.c.to, it.to)
+			return rerr
 		})
 		if err != nil {
 			// The rename did not happen, so there is nothing to restore: the note
 			// of the intent is replaced by the failure.
 			mf.Disabled = slices.DeleteFunc(mf.Disabled, func(s string) bool { return s == it.ok })
 			mf.Disabled = appendNote(mf.Disabled, disableFailed(mf.Location, it.c, err))
+			continue
+		}
+		if used != it.to {
+			// The planned name was taken at the rename, so the entry went to a
+			// fresh random name: its note names that one.
+			mf.Disabled = slices.DeleteFunc(mf.Disabled, func(s string) bool { return s == it.ok })
+			it.to = used
+			it.ok = disableOK(it.c.entry, from, filepath.Join(mf.Location, filepath.FromSlash(used)))
+			mf.Disabled = appendNote(mf.Disabled, it.ok)
 		}
 	}
 	return saveDisabled(dir, mf)

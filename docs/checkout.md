@@ -582,9 +582,12 @@ before anything is written. Then:
   `.git` directory's or bare-looking directory's `HEAD` becomes
   `HEAD.agentworkspace-disabled-<id>`, and a `.git` file, link or other entry
   becomes `.git.agentworkspace-disabled-<id>`. Nothing is moved whole. If that
-  name is taken, the next free one is used, `-2`, `-3`, up to `-1000`, and the
-  note names the one used. Every disable's target is settled, and its note
-  written, in one manifest write before the first rename; the renames follow,
+  name is taken, the name gets 16 random hex characters after a `-`, a fresh
+  draw for each try up to 16 tries, and the note names the one used; a rename
+  that then finds its name taken (`ENOTEMPTY` or `EEXIST`) draws again, so
+  nothing that is taken in advance can keep the disable from running. Every
+  disable's target is settled, and its note written, in one manifest write
+  before the first rename; the renames follow,
   and a rename that fails replaces its note with a failure, in one more write.
   The `mv` in a note restores the entry; a failure is noted with the
   repository git must not be run in. Every path and error text in a note is

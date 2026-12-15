@@ -452,7 +452,9 @@ the top of the repository that holds it.
   note and no error, and the other caches are still brought. A failed step, or a refused cache, sets
   `Failed` to `bringing caches in: ...` (`the image has no tar` for exit 3),
   keeps the files brought back, runs no after-fetch step, and the caches
-  brought before it stay. A retry is a new fetch, which stages and brings its
+  brought before it stay. The cache's tar ends with an empty `end` entry after
+  all its data, and the in-place step (exit 6) installs nothing from a stream
+  that lacks it, so a cut-off stream brings no entries. A retry is a new fetch, which stages and brings its
   caches again; nothing a failed fetch staged is kept, since its scratch
   directory is removed on every path.
 

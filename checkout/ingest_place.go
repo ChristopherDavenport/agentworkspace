@@ -37,9 +37,10 @@ import (
 // which holds tar, mv, rm and mkdir. It prints one line, "moved N skipped M", and
 // exits 0 when every move it tried worked, 2 for bad arguments, 3 when tar is not on
 // the PATH, 4 when the place path is a link, 5 when the place or the temporary
-// directory cannot be made, 6 when the tar does not extract or lacks its entries, and
-// 7 after a move that failed. It removes its temporary directory on every exit after
-// it made one, and never touches what the place holds beyond the entries it applies.
+// directory cannot be made, 6 when the tar does not extract or lacks its entries or
+// its end (a stream cut short installs nothing), and 7 after a move that failed. It
+// removes its temporary directory on every exit after it made one, and never touches
+// what the place holds beyond the entries it applies.
 const IngestScript = `umask 022
 cd / || exit 2
 command -v tar >/dev/null 2>&1 || exit 3
@@ -62,6 +63,7 @@ if ! tar -xf - -C "$tmp"; then
 	rm -rf "$tmp"
 	exit 6
 fi
+[ -f "$tmp/end" ] && [ ! -L "$tmp/end" ] || { rm -rf "$tmp"; exit 6; }
 if [ -L "$tmp/entries" ] || [ ! -f "$tmp/entries" ]; then
 	rm -rf "$tmp"
 	exit 6

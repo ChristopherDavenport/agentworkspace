@@ -525,6 +525,11 @@ func writeCacheTar(w io.Writer, c ingestPlanCache) error {
 			}
 		}
 	}
+	// end is the stream's last entry, after all the data: a stream cut short before
+	// it is not a whole cache, and the in-place step installs nothing from it.
+	if err := writeIngestFile(tw, "end", nil); err != nil {
+		return err
+	}
 	return tw.Close()
 }
 

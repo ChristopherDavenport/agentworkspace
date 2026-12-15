@@ -518,7 +518,7 @@ func TestWriteIngestTarRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, order := ingReadTar(t, &buf)
-	wantOrder := []string{"entries", "data/", "data/index/", "data/index/x", "data/ln", "data/plain", "data/rel", "data/sub/", "data/sub/run.sh"}
+	wantOrder := []string{"entries", "data/", "data/index/", "data/index/x", "data/ln", "data/plain", "data/rel", "data/sub/", "data/sub/run.sh", "end"}
 	if !slices.Equal(order, wantOrder) {
 		t.Fatalf("cache 0's entries = %v, want %v", order, wantOrder)
 	}
@@ -527,6 +527,7 @@ func TestWriteIngestTarRoundTrip(t *testing.T) {
 		"data/index/x":    "idx",
 		"data/plain":      "p",
 		"data/sub/run.sh": "#!/bin/sh\n",
+		"end":             "",
 	}
 	for name, want := range wantFiles {
 		if string(got[name].data) != want {
@@ -566,7 +567,7 @@ func TestWriteIngestTarRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, order = ingReadTar(t, &buf)
-	if want := []string{"entries", "data/", "data/z"}; !slices.Equal(order, want) {
+	if want := []string{"entries", "data/", "data/z", "end"}; !slices.Equal(order, want) {
 		t.Errorf("cache 1's entries = %v, want %v", order, want)
 	}
 	if e := string(got["entries"].data); e != "k z\n" {
@@ -580,7 +581,7 @@ func TestWriteIngestTarRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, order = ingReadTar(t, &buf)
-	if want := []string{"entries", "data/"}; !slices.Equal(order, want) {
+	if want := []string{"entries", "data/", "end"}; !slices.Equal(order, want) {
 		t.Errorf("cache 2's entries = %v, want %v", order, want)
 	}
 	if e := got["entries"].data; len(e) != 0 {

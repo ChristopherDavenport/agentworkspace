@@ -91,6 +91,11 @@ func ingCustomTar(t *testing.T, entries string, files map[string]string) []byte 
 			t.Fatal(err)
 		}
 	}
+	// end comes last, as writeIngestCacheTar writes it: the script installs nothing
+	// from a stream without it.
+	if err := tw.WriteHeader(&tar.Header{Name: "end", Typeflag: tar.TypeReg, Mode: 0o644}); err != nil {
+		t.Fatal(err)
+	}
 	if err := tw.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -432,5 +437,53 @@ func TestIngestTokenIsSixteenHex(t *testing.T) {
 	}
 	if a == b {
 		t.Errorf("two tokens are the same: %s", a)
+	}
+}
+
+// TestIngestScriptInstallsNothingFromACutStream: a stream cut before its end entry
+// is not a whole cache. Cut just before end, it holds every entry but end; cut inside
+// the last file's data, the tar does not extract. Either way the script exits 6,
+// moves nothing into the place and removes its temporary directory. The whole stream
+// is the control: it installs its entries and exits 0.
+func TestIngestScriptInstallsNothingFromACutStream(t *testing.T) {
+	staging := t.TempDir()
+	ingWrite(t, filepath.Join(staging, "c"), "a", "first")
+	ingWrite(t, filepath.Join(staging, "c"), "sub/x", strings.Repeat("x", 300))
+	plan := ingPlanOf(t, staging, "c", "/p/c")
+	var buf bytes.Buffer
+	if err := writeIngestCacheTar(&buf, plan, 0); err != nil {
+		t.Fatal(err)
+	}
+	// The stream ends with the end entry's 512-byte header and the 1024-byte trailer.
+	whole := buf.Bytes()
+	const endAndTrailer = 512 + 1024
+
+	whole0 := t.TempDir()
+	if _, status := runSh(t, scriptEnv(t), whole, IngestScript, IngestArgs(whole0, ingToken)...); status != 0 {
+		t.Fatalf("the whole stream: exit %d, want 0", status)
+	}
+	if got := ingRead(t, filepath.Join(whole0, "a")); got != "first" {
+		t.Errorf("the whole stream's a = %q, want first", got)
+	}
+
+	cuts := []struct {
+		name   string
+		stream []byte
+	}{
+		{"just before end", whole[:len(whole)-endAndTrailer]},
+		{"inside the last file", whole[:len(whole)-endAndTrailer-100]},
+	}
+	for _, c := range cuts {
+		t.Run(c.name, func(t *testing.T) {
+			place := t.TempDir()
+			_, status := runSh(t, scriptEnv(t), c.stream, IngestScript, IngestArgs(place, ingToken)...)
+			if status != 6 {
+				t.Fatalf("exit %d, want 6", status)
+			}
+			if ents, _ := os.ReadDir(place); len(ents) != 0 {
+				t.Errorf("the place holds %d entries after a cut stream, want none", len(ents))
+			}
+			ingNoTmp(t, place)
+		})
 	}
 }

@@ -92,7 +92,7 @@ func TestMakeInRWModeRefusesAFileOverAFileOnKata(t *testing.T) {
 	if !named {
 		t.Errorf("Make = %v, want the kata refusal naming a .git file", err)
 	}
-	if entries, err := os.ReadDir(filepath.Join(root, "state")); err != nil || len(entries) != 0 {
+	if entries, err := stateEntries(filepath.Join(root, "state")); err != nil || len(entries) != 0 {
 		t.Errorf("the state directory holds %v (%v), want nothing", entries, err)
 	}
 	requireCalls(t, d, "run -d --init", false)

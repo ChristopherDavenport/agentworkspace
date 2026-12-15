@@ -67,10 +67,23 @@ func makeRequest(loc string) agentworkspace.MakeRequest {
 	}
 }
 
+// stateEntries is the entries of the state directory state except its lock
+// file, which every state directory holds once it has been locked.
+func stateEntries(state string) ([]os.DirEntry, error) {
+	entries, err := os.ReadDir(state)
+	var out []os.DirEntry
+	for _, e := range entries {
+		if e.Name() != lockName {
+			out = append(out, e)
+		}
+	}
+	return out, err
+}
+
 // onlyPlace is the one place directory under the state directory.
 func onlyPlace(t *testing.T, state string) string {
 	t.Helper()
-	entries, err := os.ReadDir(state)
+	entries, err := stateEntries(state)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -236,7 +249,7 @@ func TestMakeUnmakesAPlaceWhoseImageLacksGit(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "lacks git or sh") {
 		t.Fatalf("Make with an image that lacks git: %v", err)
 	}
-	if entries, rerr := os.ReadDir(f.state); rerr != nil || len(entries) != 0 {
+	if entries, rerr := stateEntries(f.state); rerr != nil || len(entries) != 0 {
 		t.Errorf("the state directory after the failure: %v (%v), want empty", entries, rerr)
 	}
 	if left := f.docker.volumesLeft(); len(left) != 0 {
@@ -271,7 +284,7 @@ func TestMakeRefusesAPlaceWithoutOneSleep(t *testing.T) {
 		if _, err := f.m.Make(context.Background(), makeRequest(f.ws)); err == nil {
 			t.Errorf("Make with sleep output %q succeeded", out)
 		}
-		if entries, _ := os.ReadDir(f.state); len(entries) != 0 {
+		if entries, _ := stateEntries(f.state); len(entries) != 0 {
 			t.Errorf("sleep output %q: the place was left behind", out)
 		}
 	}
@@ -291,7 +304,7 @@ func TestMakeRefusesAMissingResumeBranchBeforeAnyClone(t *testing.T) {
 		t.Error("a clone was made before the resume branch was checked")
 	}
 	requireCalls(t, f.docker, "volume create", false)
-	if entries, _ := os.ReadDir(f.state); len(entries) != 0 {
+	if entries, _ := stateEntries(f.state); len(entries) != 0 {
 		t.Errorf("the state directory after the refusal: %d entries, want none", len(entries))
 	}
 }
@@ -317,7 +330,7 @@ func TestMakeRefusesTwoResumeBranchesForOneRepository(t *testing.T) {
 	}
 	requireCalls(t, f.docker, "volume create", false)
 	requireCalls(t, f.docker, "run -d", false)
-	if entries, _ := os.ReadDir(f.state); len(entries) != 0 {
+	if entries, _ := stateEntries(f.state); len(entries) != 0 {
 		t.Errorf("the state directory after the refusal: %d entries, want none", len(entries))
 	}
 }

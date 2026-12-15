@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strconv"
 	"sync"
@@ -75,7 +74,7 @@ func TestMakeWaitsForTheStateLockUntilItsContextEnds(t *testing.T) {
 		t.Run(string(mode), func(t *testing.T) {
 			m, app, _, state := overlapMaker(t)
 			mkdir(t, state)
-			held, err := lockState(state)
+			held, err := LockDir(state)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -86,7 +85,7 @@ func TestMakeWaitsForTheStateLockUntilItsContextEnds(t *testing.T) {
 			if _, err := m.Make(ctx, req); !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("Make under a held state lock = %v, want the context's deadline", err)
 			}
-			if ents, _ := os.ReadDir(state); len(ents) != 0 {
+			if ents, _ := stateEntries(state); len(ents) != 0 {
 				t.Errorf("the state directory holds %d entries after the refused wait, want none", len(ents))
 			}
 			if err := held.Unlock(); err != nil {

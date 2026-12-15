@@ -3,7 +3,6 @@ package checkout
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -57,7 +56,7 @@ func TestRWOverlappingPlacesAreRefused(t *testing.T) {
 		_, err = m.Make(ctx, rwReq(app))
 		want := fmt.Sprintf("checkout: %s overlaps rw place %s at %s; one rw place per tree; Return, Abandon or Sweep place %s to clear it", strconv.Quote(app), made.ID, strconv.Quote(app), made.ID)
 		requireOverlap(t, err, want)
-		if ents, err := os.ReadDir(state); err != nil || len(ents) != 1 {
+		if ents, err := stateEntries(state); err != nil || len(ents) != 1 {
 			t.Errorf("the refused Make left %d entries in the state directory (%v), want the first place alone", len(ents), err)
 		}
 	})

@@ -718,7 +718,7 @@ place <id> at "<location>"; one rw place per tree; Return, Abandon or Sweep plac
 to clear it` when the other place is rw, and
 with `checkout: "<location>" overlaps place <id> at "<location>"; an rw place takes
 its tree alone; Return, Abandon or Sweep place <id> to clear it` when the other is a
-clone-mode place. Make takes the state directory's lock before this check and holds it until the new place's manifest names its location and mode, so two Makes over one tree cannot both pass it; a Make that cannot take the lock waits until its context ends. Overlap is equal, inside or
+clone-mode place. Make takes the state directory's lock before this check and holds it until the new place's manifest names its location and mode, so two Makes over one tree cannot both pass it; a Make that cannot take the lock waits until its context ends. The state lock is a `lock` file in the state directory, flocked, so it holds on NFS, and Sweep and the overlap check skip it as they skip any file that is not a place. Overlap is equal, inside or
 containing, as the state and lock directories are checked. Two clone-mode places
 may overlap as before, and an ended place (returned, abandoned or otherwise
 finished) is not counted, so a clone-mode place may be made over its tree. Make

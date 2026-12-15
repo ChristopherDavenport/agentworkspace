@@ -3,7 +3,6 @@ package checkout
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -285,7 +284,7 @@ func TestMakeInRWModeRefusesWhatItCannotCover(t *testing.T) {
 	if _, err := m.Make(ctx, req); err == nil || !strings.Contains(err.Error(), "rw mode is refused for "+loc) || !strings.Contains(err.Error(), "clone mode is the way") {
 		t.Fatalf("Make = %v, want the rw refusal naming the location", err)
 	}
-	if entries, err := os.ReadDir(filepath.Join(root, "state")); err != nil || len(entries) != 0 {
+	if entries, err := stateEntries(filepath.Join(root, "state")); err != nil || len(entries) != 0 {
 		t.Errorf("the state directory holds %v (%v), want nothing", entries, err)
 	}
 	requireCalls(t, d, "run -d --init", false)
@@ -304,7 +303,7 @@ func TestMakeInRWModeTakesNoResumeBranch(t *testing.T) {
 	if _, err := m.Make(context.Background(), req); err == nil || !strings.Contains(err.Error(), "takes no resume branch") {
 		t.Fatalf("Make = %v, want the resume refusal", err)
 	}
-	if entries, _ := os.ReadDir(filepath.Join(root, "state")); len(entries) != 0 {
+	if entries, _ := stateEntries(filepath.Join(root, "state")); len(entries) != 0 {
 		t.Errorf("the state directory holds %d entries, want none", len(entries))
 	}
 }
@@ -325,7 +324,7 @@ func TestMakeInRWModeUnmakesWhatItMadeWhenTheContainerDoesNotStart(t *testing.T)
 	if _, err := m.Make(ctx, req); err == nil {
 		t.Fatal("Make with a container that does not start succeeded")
 	}
-	if entries, _ := os.ReadDir(filepath.Join(root, "state")); len(entries) != 0 {
+	if entries, _ := stateEntries(filepath.Join(root, "state")); len(entries) != 0 {
 		t.Errorf("the state directory holds %d entries after the failed Make, want none", len(entries))
 	}
 	if pins := gitRun(t, g, app, "for-each-ref", "--format=%(refname)", "refs/workspace-pin/"); pins != "" {

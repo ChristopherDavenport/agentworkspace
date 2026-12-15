@@ -238,6 +238,23 @@ func dockerEndpoint(ctx context.Context, d Docker) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+// CheckLocalEndpoint refuses a docker d runs commands against when that endpoint
+// is not this machine's socket (or named pipe). A caller whose mounts are host
+// paths needs one: a remote docker would mount its own paths, not these. It
+// reads the endpoint as New does, through docker context inspect, and the
+// error does not name the endpoint, which may carry a host the person keeps
+// private.
+func CheckLocalEndpoint(ctx context.Context, d Docker) error {
+	endpoint, err := dockerEndpoint(ctx, d)
+	if err != nil {
+		return err
+	}
+	if strings.HasPrefix(endpoint, "unix://") || strings.HasPrefix(endpoint, "npipe://") {
+		return nil
+	}
+	return errors.New("container: the docker endpoint is not this machine's socket; host paths are mounted only through a local docker")
+}
+
 // checkEndpoint refuses a configuration with a bind mount when the endpoint is
 // not this machine's socket: a bind's source is checked on this machine, and a
 // remote docker would mount its own paths. Volumes are fine on any endpoint.
@@ -295,15 +312,9 @@ func checkEndpoint(cfg Config, endpoint string) error {
 // check cannot see: it knows only this configuration's Proxy. A box with network
 // none that could overwrite the program would have it run by the next sidecar.
 func checkBinds(cfg Config, lockDir string) error {
-	lock, err := filepath.EvalSymlinks(lockDir)
+	locks, err := lockRoots(lockDir)
 	if err != nil {
-		return fmt.Errorf("container: the lock directory %s: %w", lockDir, err)
-	}
-	locks := []string{lock}
-	if def, err := DefaultLockDir(); err == nil {
-		if r := resolvedAncestor(def); r != "" && r != lock {
-			locks = append(locks, r)
-		}
+		return err
 	}
 	var program string
 	if cfg.Proxy != nil {
@@ -319,16 +330,70 @@ func checkBinds(cfg Config, lockDir string) error {
 		if err != nil {
 			return err
 		}
-		for _, l := range locks {
-			if within(l, src) || within(src, l) {
-				return fmt.Errorf("container: writable bind of %s overlaps the lock directory %s, where the egress proxy's rules and owner ID are kept: the box could rewrite the proxy's rules; mount %s read-only or choose another source", src, l, src)
-			}
+		if l := overlappingLock(src, locks); l != "" {
+			return fmt.Errorf("container: writable bind of %s overlaps the lock directory %s, where the egress proxy's rules and owner ID are kept: the box could rewrite the proxy's rules; mount %s read-only or choose another source", src, l, src)
 		}
 		if program != "" && within(program, src) {
 			return fmt.Errorf("container: writable bind of %s holds the egress proxy's program %s: the box could replace the program the proxy runs; mount %s read-only or choose another source", src, program, src)
 		}
 	}
 	return nil
+}
+
+// CheckSource is the check a bind mount's source gets, for a host path a caller
+// mounts by other means, such as the lower directory of an overlay volume. It
+// refuses what a bind source is refused: a path that is not absolute, does not
+// exist, or is a link or goes through one, and a path refusedSource refuses (the
+// root, the user's home directory or one holding it, a system tree, a docker
+// socket). It also refuses a path that equals, holds or lies under the lock
+// directory lockDir, or the default lock directory, where the egress proxy's
+// rules and owner ID are kept, even for a read-only use: the lock directory
+// reaches no caller's mount at all. It returns nil for an allowed path. lockDir
+// must exist, as it does when New makes its lock directory. The check reads the
+// host only, so ctx is not used; it is there so a caller passes the context it
+// runs under.
+func CheckSource(ctx context.Context, path, lockDir string) error {
+	src, err := resolveSource(path)
+	if err != nil {
+		return err
+	}
+	locks, err := lockRoots(lockDir)
+	if err != nil {
+		return err
+	}
+	if l := overlappingLock(src, locks); l != "" {
+		return fmt.Errorf("container: %s overlaps the lock directory %s, where the egress proxy's rules and owner ID are kept: a box could rewrite the proxy's rules; choose another source", src, l)
+	}
+	return nil
+}
+
+// lockRoots are the resolved lock directories a bind source must stay clear of:
+// lockDir, resolved as the bind sources are, and the default lock directory
+// beside it when that resolves to another directory. A default lock directory
+// that is not made yet is resolved through its existing ancestor (resolvedAncestor).
+func lockRoots(lockDir string) ([]string, error) {
+	lock, err := filepath.EvalSymlinks(lockDir)
+	if err != nil {
+		return nil, fmt.Errorf("container: the lock directory %s: %w", lockDir, err)
+	}
+	locks := []string{lock}
+	if def, err := DefaultLockDir(); err == nil {
+		if r := resolvedAncestor(def); r != "" && r != lock {
+			locks = append(locks, r)
+		}
+	}
+	return locks, nil
+}
+
+// overlappingLock is the directory in locks that src equals, holds or lies
+// under, or "" when none does.
+func overlappingLock(src string, locks []string) string {
+	for _, l := range locks {
+		if within(l, src) || within(src, l) {
+			return l
+		}
+	}
+	return ""
 }
 
 // resolvedAncestor is p with its longest existing ancestor resolved through

@@ -320,7 +320,12 @@ func TestFetchMergesNamedJSONMembersAndWholeFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []fetch.Brought{{Path: "go.sum", How: "whole"}, {Path: "package.json", How: "fields dependencies"}}
+	// Data is what each write put in the project: the fetch's copy, and the
+	// merged object that landed.
+	want := []fetch.Brought{
+		{Path: "go.sum", How: "whole", Data: []byte("new\n")},
+		{Path: "package.json", How: "fields dependencies", Data: []byte(readFile(t, dir, "package.json"))},
+	}
 	if !reflect.DeepEqual(out.Brought, want) {
 		t.Fatalf("brought = %+v, want %+v", out.Brought, want)
 	}

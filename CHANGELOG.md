@@ -7,6 +7,27 @@ versions may break the API.
 
 ## Unreleased
 
+- Added: persistent places. `MakeRequest.Persistent` makes a place that lives
+  across sessions (`Made.Persistent`, and the manifest's `persistent`): `Sweep`
+  leaves a running one `kept`, and `DockerMaker.Persistent(location)` finds it
+  again by its location. A place over a location a live persistent place holds
+  is refused, persistent or not.
+- Added: `ecosystem.ResolveCacheDir`, which resolves a cache's host
+  directory for the maker. A literal directory is cleaned; a command's
+  directory runs in a fresh empty directory, with a minimal environment
+  and a PATH without the project's own directories, killed at a timeout,
+  and must print one absolute line, whose symlinks are resolved. A
+  credential or a whole home is refused whichever way it came. It returns
+  a `CacheLocation` (the path, and whether it is missing) and
+  `ErrCacheRefused` and `ErrCacheCommand`.
+- Changed: the shipped Go module cache is an overlay, so the place writes
+  its own layer over the host's copy, which is never written; npm's cache
+  replaces its `_cacache/index-v5` index on ingest rather than merging it.
+- Changed: an rw return whose place ended on the start branch fast-forwards
+  that branch to the work it landed, and HEAD stays on it; the
+  `workspace/<id>/<branch>` branch is removed. It is kept, with HEAD moved to
+  it as before, when the branch moved since Make, the work is not a
+  fast-forward, or HEAD is blocked, and the note says why.
 - Added: package `container`, in the root module and standard library
   only: a container as a place over the docker CLI. It has a `Config`
   (image, runtime and its docker name, user, name, work directory,
@@ -56,6 +77,11 @@ versions may break the API.
   keep at most `MaxOutput` (1 MiB) of each stream, ending a cut stream with
   `[output cut at N bytes]`. The networks are `none` and `allow`; an `allow`
   container runs behind an egress proxy sidecar (the entry after this one) (#56).
+- Added: `container.CheckSource`, the check a bind source gets, for any host path
+  a caller mounts by other means (an overlay volume's lower directory), which
+  also refuses the lock directory; and `container.Attach`, which takes back a
+  running container by id under its lock, for recovery.
+- Added: `container.CheckLocalEndpoint`, which refuses a docker endpoint that is not this machine's socket, for a caller whose mounts are host paths.
 - Added: the egress proxy in `container`, ported from dax's box proxy: `ProxyRules`
   is an allow list of host names (exact, `*.domain` for names below it, or `*` for any)
   plus `Deny` address prefixes the proxy never dials, with `HostAddresses` returning this
@@ -179,6 +205,61 @@ versions may break the API.
 - Added: `TestDockerEcosystem` runs the ecosystem conformance table on real
   containers for go, npm, cargo and uv under `-tags docker`, with
   `AGENTWORKSPACE_ECOSYSTEM_IMAGE` naming the image (it skips when unset) (#56).
+- Added: the `Maker` contract (`maker.go`): what turns a location on the
+  computer into a workspace place and carries the work back as git objects,
+  the types every backend and the MCP mapping share. A request names the
+  directory the person started in (`Workdir`), which the place starts in, and
+  `Check` refuses negative limits, a runtime other than runc, runsc or kata,
+  and a path that is not clean. A model may ask only a `FetchRequest` (an
+  ecosystem, a directory and packages to add). The design is
+  `docs/checkout.md`.
+- Added: `checkout`'s `Sweep` and rerun: `Sweep` finishes each place a crash
+  left, by its state (unmade, kept, returned, abandoned, busy, or failed with
+  the reason), and a place whose container is gone or stopped is packed again
+  in one-shot containers over its volumes, as a return does when its own kill
+  cannot finish. A return or an abandon on a container that is closed, gone or
+  stopped skips the kill and lands what is saved; `Abandon` records that it
+  began before it packs; `Swept.Returned` carries each return's result; a
+  place ends only when its cleanup had no error; a return's kill counts
+  zombie-only passes as clean and gives up on zombies after 20 passes; a
+  failed commit is tried once more alone, and a retry that cannot finish
+  leaves its repositories uncommitted for the next return (`docs/checkout.md`,
+  Return and Recovery).
+- Added: `checkout`'s docker maker runs `Fetch`: an ecosystem's fetch brings
+  the files it changes back into the clone that holds the directory, all or
+  nothing, through its runner (`DockerOptions.FetchRunner`, by default a
+  `container.FetchRunner` over the docker seam, reaching the fetch's hosts
+  through `DockerOptions.FetchProxy`), then runs the ecosystem's after-fetch
+  steps in the place. `DockerOptions.Ecosystems` names the maker's ecosystems,
+  and `Made.FetchHosts` gives each one's hosts. The manifest records those
+  hosts (`fetch_hosts`), and a fetch reaches only the hosts recorded for its
+  ecosystem, so a config change after Make cannot widen it. The result's
+  `Diffs` give the diff of each file the fetch brought against its content at
+  the start head, each cut at 16 KiB and all at 64 KiB. Staged caches are kept
+  for a later step; no cache is brought into the place yet.
+- Added: `checkout`'s rw mode: `Make`, `Return`, `Abandon` and `Sweep` in rw
+  mode. The place mounts the person's own repositories writable, so it is not
+  isolated from them. Return packs the place, checks each git directory's
+  identity before host git runs, disables the git entries the session made by
+  one rename each (named in the notes with the rename that restores them),
+  lands the work as `workspace/<id>/<branch>` and moves HEAD only when that is
+  safe. An rw place whose container cannot be stopped or is gone, with unpacked
+  work, has no rerun recovery: it is not recovered, and everything is kept
+  (`docs/checkout.md`, rw mode). `Fetch` in rw mode is not built yet. rw mode is refused on kata when a file would be mounted over a file in a writable directory, which kata would empty on the host.
+- Fixed: `checkout`'s round 9: a rerun pins the commits of lost detached
+  worktrees and removes an earlier one-shot container first; `LostWorktrees`
+  are remembered across returns; a read-only directory is removed with the
+  tree; a place being abandoned is not returned; after-fetch steps run with the
+  image's PATH; and `Tracked` asks the start head, not the clone.
+
+- Fixed: an rw return moves each of the person's worktrees' HEAD only to the
+  work the place's own HEAD of that worktree names (read from the state
+  directory as data), never to the first landed branch. A linked worktree's
+  commit or a switched-back branch no longer moves the main checkout's HEAD,
+  the index is reset without refreshing its stat information, and the staged
+  check sees submodule pointers `.gitmodules` ignores. A bare-looking directory
+  in the person's tree at Make keeps its HEAD at the return.
+- Changed (breaking): `checkout.DockerOptions.Network` is replaced by `Networks` (the modes a request may name) and `PlaceProxy` (the egress sidecar an allow place goes through); a request names its network in `MakeRequest.Network`.
 
 ## v0.0.15 - 2026-12-11
 

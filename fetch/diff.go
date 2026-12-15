@@ -1,6 +1,7 @@
 package fetch
 
 import (
+	"bytes"
 	"cmp"
 	"fmt"
 	"os"
@@ -28,6 +29,17 @@ type Diff struct {
 	// Full, when Truncated, is the file in the work directory that holds the
 	// whole difference, the same escapes as Text.
 	Full string
+}
+
+// DiffText is the difference of old and cur as unified hunks, with control
+// characters shown as escapes (see Show), whole: unlike a Diff's Text it is not
+// bounded, so a caller bounds it. It is "" when the two are equal.
+func DiffText(old, cur []byte) string {
+	if bytes.Equal(old, cur) {
+		return ""
+	}
+	_, text := lineDiff(old, cur)
+	return text
 }
 
 // The bounds of a Diff's Text, and of the search a difference makes.

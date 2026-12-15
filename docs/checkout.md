@@ -610,7 +610,7 @@ lands; resume from a `From` branch fast-forwards and an agent-made
 that moved meanwhile. P4: the agent's `git init` inside a repo does not
 refuse its return; a detached worktree's commits come back.
 
-## rw mode (planned)
+## rw mode
 
 rw mode gives the agent the person's own repositories to write. `Make`,
 `Return`, `Abandon` and `Sweep` build it (`rwmake.go` and `rwreturn.go`,

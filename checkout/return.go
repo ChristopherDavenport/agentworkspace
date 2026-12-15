@@ -1056,6 +1056,11 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 		lp.ended = true
 	}
 	var errs []error
+	// The caches go before the overlays are judged: a cache holds no work, so it is
+	// removed even when an overlay with work is kept (removeCaches).
+	if err := removeCaches(cctx, m.o.Docker, dir, &mf); err != nil {
+		errs = append(errs, err)
+	}
 	note, err := m.endOverlays(cctx, id, &mf, dir)
 	if note != "" {
 		out.Notes = append(out.Notes, note)
@@ -1109,10 +1114,11 @@ func (m *DockerMaker) forget(id string) {
 }
 
 // endOverlays ends the overlays of place id, which a return or an abandon has
-// finished with. A kept repository with no saved bundle, or whose commit failed,
-// has work that lives only in its overlay, so the overlays stay with the state
-// directory, and the returned note says why. Otherwise they are removed, and the
-// note is "".
+// finished with. The place's caches are removed first (removeCaches), so no cache
+// overlay is among those judged here. A kept repository with no saved bundle, or
+// whose commit failed, has work that lives only in its overlay, so the overlays stay
+// with the state directory, and the returned note says why. Otherwise they are
+// removed, and the note is "".
 func (m *DockerMaker) endOverlays(ctx context.Context, id string, mf *Manifest, dir string) (string, error) {
 	var unsaved []string
 	for _, mr := range mf.Repos {

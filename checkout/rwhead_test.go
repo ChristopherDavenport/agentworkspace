@@ -19,8 +19,8 @@ func placeHEAD(t *testing.T, dir, rel, text string) {
 
 // TestRWRefreshMainStaysWhileALinkedWorktreeMoved: the agent committed in a linked
 // worktree only. The branch it moved is shared, so the main checkout's HEAD names
-// main, which did not move: main's HEAD stays, and the linked worktree's moves to
-// the work it landed.
+// main, which did not move: main's HEAD stays. The linked worktree's start branch
+// wtb fast-forwards to the work it landed, and its HEAD stays on it.
 func TestRWRefreshMainStaysWhileALinkedWorktreeMoved(t *testing.T) {
 	ctx := context.Background()
 	g := testGit(t)
@@ -49,14 +49,154 @@ func TestRWRefreshMainStaysWhileALinkedWorktreeMoved(t *testing.T) {
 		t.Errorf("main's HEAD = %s, want main", got)
 	}
 	notes := rwRefresh(ctx, g, dir, linked)
-	if len(notes) != 1 || !strings.Contains(notes[0], "HEAD now names workspace/"+rwHeadID+"/wtb") {
+	if len(notes) != 1 || !strings.Contains(notes[0], "wtb moved to "+shortOID(landed)) || !strings.Contains(notes[0], "a fast-forward") {
 		t.Fatalf("linked worktree's notes = %q", notes)
 	}
-	if got := gitRun(t, g, wt, "symbolic-ref", "HEAD"); got != "refs/heads/workspace/"+rwHeadID+"/wtb" {
-		t.Errorf("linked worktree's HEAD = %s", got)
+	if got := gitRun(t, g, wt, "symbolic-ref", "HEAD"); got != "refs/heads/wtb" {
+		t.Errorf("linked worktree's HEAD = %s, want wtb", got)
+	}
+	if got := gitRun(t, g, app, "rev-parse", "wtb"); got != landed {
+		t.Errorf("wtb = %s, want the landed %s", got, landed)
+	}
+	if refs := gitRun(t, g, app, "for-each-ref", "--format=%(refname)", "refs/heads/workspace/"+rwHeadID+"/wtb"); refs != "" {
+		t.Errorf("the workspace branch remains: %q", refs)
 	}
 	if got := gitRun(t, g, app, "symbolic-ref", "HEAD"); got != "refs/heads/main" {
 		t.Errorf("main's HEAD moved to %s", got)
+	}
+}
+
+// fastForwardScenario makes app on main at start, with the agent's commit landed
+// as workspace/<id>/main on top of start, and the place's HEAD on main. The
+// agent's file is in the person's tree too, as rw mode has it. It returns the
+// repository's git, its path, the state directory, start and landed.
+func fastForwardScenario(t *testing.T) (*Git, string, string, string, string) {
+	t.Helper()
+	g := testGit(t)
+	app := filepath.Join(t.TempDir(), "app")
+	newRepo(t, g, app)
+	start := gitRun(t, g, app, "rev-parse", "HEAD")
+	gitRun(t, g, app, "branch", "workspace/"+rwHeadID+"/main", start)
+	gitRun(t, g, app, "checkout", "-q", "workspace/"+rwHeadID+"/main")
+	commit(t, g, app, "agent.txt", "agent work\n")
+	landed := gitRun(t, g, app, "rev-parse", "HEAD")
+	gitRun(t, g, app, "checkout", "-q", "main")
+	writeFile(t, filepath.Join(app, "agent.txt"), "agent work\n")
+	dir := t.TempDir()
+	placeHEAD(t, dir, "gitdirs/0/HEAD", "ref: refs/heads/main\n")
+	return g, app, dir, start, landed
+}
+
+// fastForwardRepo is the manifest of fastForwardScenario's repository: its start
+// branch main landed at landed, as workspace/<id>/main.
+func fastForwardRepo(app, start, landed string) ManifestRepo {
+	return ManifestRepo{Path: app, StartHead: start, StartBranch: "refs/heads/main", GitDir: "gitdirs/0", GitHead: "gitdirs/0/HEAD", Landed: true,
+		LandedRefs: []LandedRef{{Name: "refs/heads/main", Branch: "workspace/" + rwHeadID + "/main", New: landed}}}
+}
+
+// TestRWRefreshFastForwardsTheStartBranch: the place ended on the start branch,
+// and its landing is a fast-forward of it. main moves to the landed work and HEAD
+// stays on main; the workspace branch is removed; a return tried again says
+// nothing. The report names main at the landed commit.
+func TestRWRefreshFastForwardsTheStartBranch(t *testing.T) {
+	ctx := context.Background()
+	g, app, dir, start, landed := fastForwardScenario(t)
+	mr := fastForwardRepo(app, start, landed)
+
+	notes := rwRefresh(ctx, g, dir, mr)
+	if len(notes) != 1 || !strings.Contains(notes[0], "main moved to "+shortOID(landed)) || !strings.Contains(notes[0], "a fast-forward") {
+		t.Fatalf("notes = %q", notes)
+	}
+	if got := gitRun(t, g, app, "symbolic-ref", "HEAD"); got != "refs/heads/main" {
+		t.Errorf("HEAD = %s, want main", got)
+	}
+	if got := gitRun(t, g, app, "rev-parse", "main"); got != landed {
+		t.Errorf("main = %s, want the landed %s", got, landed)
+	}
+	if refs := gitRun(t, g, app, "for-each-ref", "--format=%(refname)", "refs/heads/workspace/"+rwHeadID+"/main"); refs != "" {
+		t.Errorf("the workspace branch remains: %q", refs)
+	}
+	if st := gitRun(t, g, app, "status", "--porcelain"); st != "" {
+		t.Errorf("status = %q, want empty", st)
+	}
+	if notes := rwRefresh(ctx, g, dir, mr); len(notes) != 0 {
+		t.Errorf("a return tried again: notes = %q, want none", notes)
+	}
+	if branch, head, ok := rwReportHead(ctx, g, mr); !ok || branch != "main" || head != landed {
+		t.Errorf("report = %q at %q, ok %v; want main at %s", branch, head, ok, landed)
+	}
+}
+
+// TestRWRefreshFastForwardFallsBackWithItsReason: when the start branch cannot
+// fast-forward, the workspace branch is kept and HEAD moves to it as for any other
+// branch, or stays when HEAD itself cannot move. The note gives the reason.
+func TestRWRefreshFastForwardFallsBackWithItsReason(t *testing.T) {
+	ctx := context.Background()
+	t.Run("the person's branch moved meanwhile", func(t *testing.T) {
+		g, app, dir, start, landed := fastForwardScenario(t)
+		commit(t, g, app, "person.txt", "person\n")
+		person := gitRun(t, g, app, "rev-parse", "main")
+		notes := rwRefresh(ctx, g, dir, fastForwardRepo(app, start, landed))
+		if len(notes) != 1 || !strings.Contains(notes[0], "main moved since the place was made, so the work is on workspace/"+rwHeadID+"/main") {
+			t.Fatalf("notes = %q", notes)
+		}
+		// HEAD names main and main moved, so HEAD stays where it is, as today.
+		if got := gitRun(t, g, app, "symbolic-ref", "HEAD"); got != "refs/heads/main" {
+			t.Errorf("HEAD = %s, want main", got)
+		}
+		if got := gitRun(t, g, app, "rev-parse", "main"); got != person {
+			t.Errorf("main = %s, want the person's %s", got, person)
+		}
+		if got := gitRun(t, g, app, "rev-parse", "workspace/"+rwHeadID+"/main"); got != landed {
+			t.Errorf("the workspace branch = %s, want the landed %s", got, landed)
+		}
+	})
+	t.Run("not a fast-forward: the place's main is unrelated to the start", func(t *testing.T) {
+		g, app, dir, start, _ := fastForwardScenario(t)
+		tree := gitRun(t, g, app, "rev-parse", start+"^{tree}")
+		unrelated := gitRun(t, g, app, "commit-tree", tree, "-m", "unrelated")
+		gitRun(t, g, app, "branch", "-f", "workspace/"+rwHeadID+"/main", unrelated)
+		notes := rwRefresh(ctx, g, dir, fastForwardRepo(app, start, unrelated))
+		if len(notes) != 1 || !strings.Contains(notes[0], "the work is not a fast-forward of main, so the work is on workspace/"+rwHeadID+"/main") {
+			t.Fatalf("notes = %q", notes)
+		}
+		if got := gitRun(t, g, app, "symbolic-ref", "HEAD"); got != "refs/heads/workspace/"+rwHeadID+"/main" {
+			t.Errorf("HEAD = %s, want the workspace branch", got)
+		}
+		if got := gitRun(t, g, app, "rev-parse", "main"); got != start {
+			t.Errorf("main = %s, want its start %s", got, start)
+		}
+	})
+	t.Run("staged changes: HEAD stays, with the reason", func(t *testing.T) {
+		g, app, dir, start, landed := fastForwardScenario(t)
+		writeFile(t, filepath.Join(app, "staged.txt"), "x\n")
+		gitRun(t, g, app, "add", "staged.txt")
+		notes := rwRefresh(ctx, g, dir, fastForwardRepo(app, start, landed))
+		if len(notes) != 1 || !strings.Contains(notes[0], "the index has staged changes") || !strings.Contains(notes[0], "left as it is") {
+			t.Fatalf("notes = %q", notes)
+		}
+		if got := gitRun(t, g, app, "rev-parse", "main"); got != start {
+			t.Errorf("main = %s, want its start %s", got, start)
+		}
+		if got := gitRun(t, g, app, "rev-parse", "workspace/"+rwHeadID+"/main"); got != landed {
+			t.Errorf("the workspace branch = %s, want the landed %s", got, landed)
+		}
+	})
+}
+
+// TestRWReportHeadNamesMainAfterAFastForward: a start branch that fast-forwarded
+// is reported as the branch HEAD names, at the landed commit; before the
+// fast-forward the report names the workspace branch, as it did.
+func TestRWReportHeadNamesMainAfterAFastForward(t *testing.T) {
+	ctx := context.Background()
+	g, app, _, start, landed := fastForwardScenario(t)
+	mr := fastForwardRepo(app, start, landed)
+	if branch, head, ok := rwReportHead(ctx, g, mr); !ok || branch != "workspace/"+rwHeadID+"/main" || head != landed {
+		t.Errorf("before the fast-forward: branch %q at %q, ok %v", branch, head, ok)
+	}
+	gitRun(t, g, app, "update-ref", "refs/heads/main", landed, start)
+	if branch, head, ok := rwReportHead(ctx, g, mr); !ok || branch != "main" || head != landed {
+		t.Errorf("after the fast-forward: branch %q at %q, ok %v; want main at %s", branch, head, ok, landed)
 	}
 }
 
@@ -252,7 +392,13 @@ func TestRWBlockedCatchesAStagedSubmoduleChangeIgnoredByConfig(t *testing.T) {
 	gitRun(t, g, app, "add", ".gitmodules")
 	gitRun(t, g, app, "commit", "-q", "-m", "add the submodule")
 	commit(t, g, filepath.Join(app, "sub"), "more.txt", "more\n")
-	gitRun(t, g, app, "add", "sub")
+	// update-index stages the new pointer on any git: a newer git's add
+	// honors ignore = all and stages nothing.
+	moved := gitRun(t, g, filepath.Join(app, "sub"), "rev-parse", "HEAD")
+	gitRun(t, g, app, "update-index", "--cacheinfo", "160000,"+moved+",sub")
+	if gitRun(t, g, app, "diff", "--cached", "--name-only", "--ignore-submodules=none") != "sub" {
+		t.Fatal("the submodule's new pointer is not staged")
+	}
 
 	if _, err := g.Run(ctx, app, "diff", "--cached", "--quiet"); err != nil {
 		t.Skipf("git shows the staged pointer without the flag here, so the config does not hide it: nothing to catch (%v)", err)

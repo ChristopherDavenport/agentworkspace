@@ -52,6 +52,11 @@ type Manifest struct {
 	Runtime agentworkspace.Runtime `json:"runtime,omitempty"`
 	// User is the user the place's processes run as.
 	User string `json:"user,omitempty"`
+	// Workdir is the directory the place starts in, relative to the Location, as
+	// Made.Workdir gives it: the container's working directory is the Location
+	// joined with it. "" is the Location itself, which a place made before this was
+	// recorded also takes.
+	Workdir string `json:"workdir,omitempty"`
 	// Limits are the resource limits the place was made with.
 	Limits agentworkspace.MakeLimits `json:"limits"`
 	// Mounts are every mount the place has, object directories included, in
@@ -84,6 +89,15 @@ type Manifest struct {
 	// request names are cut to the ones recorded for its ecosystem, so a config
 	// change after Make cannot widen the place.
 	FetchHosts map[string][]string `json:"fetch_hosts,omitempty"`
+	// Network is the network the place was made on, as the request named it: its
+	// mode, and the hosts an allow network reaches. A place made before this was
+	// recorded has none, which is network none.
+	Network *agentworkspace.PlaceNetwork `json:"network,omitempty"`
+	// Caches are the ecosystem caches of the place's ecosystems, as Make resolved
+	// them, in the order the request names the ecosystems. They are recorded
+	// before the container is made and are never in Mounts: a cache is mounted
+	// by the place's own container, and a rerun's one-shot never takes one (rerun.go).
+	Caches []ManifestCache `json:"caches,omitempty"`
 	// SleepPID is the place's keep-alive process: the real sleep, recorded at
 	// Make before anything else runs in the place. Zero when none was recorded.
 	SleepPID int `json:"sleep_pid,omitempty"`
@@ -129,6 +143,16 @@ type Manifest struct {
 	// sets it when it keeps the state directory for the work kept in it, so a
 	// later Sweep leaves that work alone. An abandoned place is ended too.
 	Ended bool `json:"ended,omitempty"`
+	// Persistent is whether the place outlives its session. Sweep leaves a
+	// persistent place whose container runs alone, and DockerMaker.Persistent finds
+	// it by its location.
+	Persistent bool `json:"persistent,omitempty"`
+	// Recorded is the Made Make returned for the place, written when Make finished.
+	// DockerMaker.Persistent returns it as it is, so a found place has the place
+	// statement, descriptor, repositories and notes it was made with. It is nil for
+	// a place Make did not finish, and for a persistent place made before this was
+	// recorded.
+	Recorded *agentworkspace.Made `json:"recorded,omitempty"`
 	// Version is the format version, which is 1.
 	Version int `json:"version"`
 }
@@ -143,6 +167,55 @@ type Mount struct {
 	ReadOnly bool `json:"read_only,omitempty"`
 	// Kind is the kind of mount, as the container backend names it.
 	Kind string `json:"kind,omitempty"`
+}
+
+// ManifestCache is one ecosystem cache a place records: where its host directory
+// is, where the place sees it, and why it is not mounted when it is not. Skipped
+// is empty for a cache that is to be mounted.
+type ManifestCache struct {
+	// Ecosystem is the name of the ecosystem the cache belongs to.
+	Ecosystem string `json:"ecosystem"`
+	// Name keys the cache within its ecosystem.
+	Name string `json:"name"`
+	// Access is "shared" (read-only, or an overlay where Overlay is set) or
+	// "per-place" (the place's own, writable).
+	Access string `json:"access"`
+	// Overlay is whether the place writes into the shared cache through an overlay
+	// of the host's copy.
+	Overlay bool `json:"overlay,omitempty"`
+	// HostDir is the host directory the cache resolved to, absolute and with its
+	// symlinks resolved. Empty when the resolver gave none.
+	HostDir string `json:"host_dir,omitempty"`
+	// HostMissing is whether HostDir does not exist yet. It is not skipped for that:
+	// the place mounts an empty lower there.
+	HostMissing bool `json:"host_missing,omitempty"`
+	// PlacePath is the container path the place sees the cache at, as
+	// ecosystem.Member states it.
+	PlacePath string `json:"place_path,omitempty"`
+	// Env is the variable the place sets to the cache's path, if any.
+	Env string `json:"env,omitempty"`
+	// Skipped is why the cache is not mounted: the resolver's error, the refusal
+	// that kept it out of the place, or a mount that could not be made. Empty when
+	// it is mounted.
+	Skipped string `json:"skipped,omitempty"`
+	// Under is the cache's Under: the directory below the home Env names, which the
+	// cache is mounted at. Empty for a cache at its own path.
+	Under string `json:"under,omitempty"`
+	// Volume is the overlay volume the cache is mounted from. It is filled in when
+	// the caches are mounted.
+	Volume string `json:"volume,omitempty"`
+	// Dir is the host directory the cache's mount is made from, when it is the
+	// place's own: a per-place cache's directory, or the empty lower directory of an
+	// overlay whose host directory is missing. It is filled in when the caches are
+	// mounted.
+	Dir string `json:"dir,omitempty"`
+	// Fallback is why an overlay cache is a read-only bind of its host directory
+	// instead: overlays are not available on this host. Empty when it is an overlay.
+	Fallback string `json:"fallback,omitempty"`
+	// Removed is whether the cache's volume and directories are gone. A place's
+	// caches are removed at every end (removeCaches), and a removal that finds
+	// them removed does nothing.
+	Removed bool `json:"removed,omitempty"`
 }
 
 // Tmpfs is a writable memory mount the place was given: docker's --tmpfs at

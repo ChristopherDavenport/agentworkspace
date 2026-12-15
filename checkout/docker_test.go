@@ -43,11 +43,12 @@ func newDockerFixtureOver(t *testing.T, names ...string) *dockerFixture {
 	}
 	f := &dockerFixture{g: g, ws: ws, state: filepath.Join(root, "state"), docker: newFakeDocker()}
 	m, err := NewDocker(DockerOptions{
-		StateDir: f.state,
-		LockDir:  filepath.Join(root, "lock"),
-		User:     currentUser(),
-		Docker:   f.docker,
-		Git:      g,
+		StateDir:     f.state,
+		LockDir:      filepath.Join(root, "lock"),
+		User:         currentUser(),
+		Docker:       f.docker,
+		Git:          g,
+		ResolveCache: resolveTo(nil),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -464,6 +465,87 @@ func TestNewDockerChecksUserRuntimeAndLimits(t *testing.T) {
 	if _, err := NewDocker(limits); err == nil {
 		t.Error("NewDocker with negative CPUs succeeded")
 	}
+}
+
+// TestMaxLimitsAreCeilings: a default over a ceiling stops NewDocker, naming the
+// limit; a ceiling of zero is none; a request asking for more than a ceiling is
+// refused, naming the limit, before anything is written; and a request equal to
+// a ceiling is made.
+func TestMaxLimitsAreCeilings(t *testing.T) {
+	g := testGit(t)
+	newMaker := func(t *testing.T, lim, ceil agentworkspace.MakeLimits) (*DockerMaker, *fakeDocker, string, string) {
+		t.Helper()
+		root := t.TempDir()
+		ws := filepath.Join(root, "ws")
+		mkdir(t, ws)
+		newRepo(t, g, filepath.Join(ws, "a"))
+		newRepo(t, g, filepath.Join(ws, "b"))
+		d := newFakeDocker()
+		m, err := NewDocker(DockerOptions{
+			StateDir: filepath.Join(root, "state"), LockDir: filepath.Join(root, "lock"),
+			User: currentUser(), Docker: d, Git: g, Limits: lim, MaxLimits: ceil,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m, d, ws, filepath.Join(root, "state")
+	}
+
+	for _, c := range []struct {
+		name string
+		ceil agentworkspace.MakeLimits
+		want string
+	}{
+		{"a cpus ceiling under the default", agentworkspace.MakeLimits{CPUs: 1}, "limit cpus 2 is over the ceiling 1"},
+		{"a memory ceiling under the default", agentworkspace.MakeLimits{MemoryBytes: 1 << 30}, "limit memory_bytes"},
+		{"a pids ceiling under the default", agentworkspace.MakeLimits{PIDs: 512}, "limit pids 1024 is over the ceiling 512"},
+		{"a negative ceiling", agentworkspace.MakeLimits{CPUs: -1}, "ceilings cpus -1"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := t.TempDir()
+			_, err := NewDocker(DockerOptions{
+				StateDir: filepath.Join(root, "state"), LockDir: filepath.Join(root, "lock"),
+				User: currentUser(), Docker: newFakeDocker(), Git: g, MaxLimits: c.ceil,
+			})
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("NewDocker = %v, want an error containing %q", err, c.want)
+			}
+		})
+	}
+
+	t.Run("a request over a ceiling is refused before anything is written", func(t *testing.T) {
+		m, d, ws, state := newMaker(t, agentworkspace.MakeLimits{CPUs: 2, MemoryBytes: 1 << 30, PIDs: 128}, agentworkspace.MakeLimits{CPUs: 2, MemoryBytes: 1 << 30, PIDs: 255})
+		_, err := m.Make(context.Background(), makeRequest(ws))
+		if err == nil || !strings.Contains(err.Error(), "limit pids 256 is over the ceiling 255") {
+			t.Fatalf("Make = %v, want the pids ceiling named", err)
+		}
+		if entries, _ := stateEntries(state); len(entries) != 0 {
+			t.Errorf("the state directory holds %v, want nothing", entries)
+		}
+		requireCalls(t, d, "run -d --init", false)
+	})
+	t.Run("a request equal to its ceilings is made", func(t *testing.T) {
+		m, _, ws, _ := newMaker(t, agentworkspace.MakeLimits{CPUs: 2, MemoryBytes: 1 << 30, PIDs: 256}, agentworkspace.MakeLimits{CPUs: 2, MemoryBytes: 1 << 30, PIDs: 256})
+		made, err := m.Make(context.Background(), makeRequest(ws))
+		if err != nil {
+			t.Fatalf("Make at the ceilings = %v", err)
+		}
+		if _, err := m.Abandon(context.Background(), made.ID); err != nil {
+			t.Errorf("Abandon = %v", err)
+		}
+	})
+	t.Run("a request that asks for none takes the default, under its ceiling", func(t *testing.T) {
+		m, _, ws, _ := newMaker(t, agentworkspace.MakeLimits{}, agentworkspace.MakeLimits{PIDs: 1024})
+		req := makeRequest(ws)
+		req.Limits = agentworkspace.MakeLimits{}
+		made, err := m.Make(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Make with no limits = %v, want the default made", err)
+		}
+		if _, err := m.Abandon(context.Background(), made.ID); err != nil {
+			t.Errorf("Abandon = %v", err)
+		}
+	})
 }
 
 // TestMakeStoresTheStartTreeWithANestedClonesHead makes a place over a folder

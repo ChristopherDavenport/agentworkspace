@@ -32,10 +32,11 @@ func expectLanded(t *testing.T, ret agentworkspace.Returned) {
 
 // TestDockerRWMakeAndReturn makes an rw place over a repository with an
 // uncommitted modification. Make writes no loose object into the person's object
-// store. Inside the place the agent commits a file on main; the return lands it as
-// workspace/<id>/main, moves the person's HEAD to it, and leaves main alone. The
-// landed branch holds only the agent's commit: the return commits nothing in rw
-// mode, so the person's uncommitted modification stays in the tree.
+// store. Inside the place the agent commits a file on main; the return
+// fast-forwards the person's main to it, HEAD stays on main, and no
+// workspace/<id>/main branch is left. Only the agent's commit lands: the return
+// commits nothing in rw mode, so the person's uncommitted modification stays in
+// the tree.
 func TestDockerRWMakeAndReturn(t *testing.T) {
 	p := newRealPlace(t, nil)
 	writeFile(t, filepath.Join(p.repo, "README"), "changed by the person\n")
@@ -56,21 +57,21 @@ func TestDockerRWMakeAndReturn(t *testing.T) {
 		t.Fatalf("return: %v; repos %+v; notes %q", err, ret.Repos, ret.Notes)
 	}
 	expectLanded(t, ret)
-	if got := p.landedCommits(); got != "1" {
-		t.Errorf("commits of workspace/%s/main past main = %s, want the agent's commit; log:\n%s", p.id, got,
-			gitRun(t, p.g, p.repo, "log", "--format=%h %s", "--name-status", "main..workspace/"+p.id+"/main"))
+	if got := gitRun(t, p.g, p.repo, "rev-list", "--count", start+"..main"); got != "1" {
+		t.Errorf("commits of main past its start = %s, want the agent's commit; log:\n%s", got,
+			gitRun(t, p.g, p.repo, "log", "--format=%h %s", "--name-status", start+"..main"))
 	}
-	if got := gitRun(t, p.g, p.repo, "rev-parse", "main"); got != start {
-		t.Errorf("the person's main = %s, want its start %s", got, start)
+	if got := gitRun(t, p.g, p.repo, "symbolic-ref", "HEAD"); got != "refs/heads/main" {
+		t.Errorf("the person's HEAD names %q, want main", got)
 	}
-	if got := gitRun(t, p.g, p.repo, "symbolic-ref", "HEAD"); got != "refs/heads/workspace/"+p.id+"/main" {
-		t.Errorf("the person's HEAD names %q, want workspace/%s/main", got, p.id)
+	if refs := gitRun(t, p.g, p.repo, "for-each-ref", "--format=%(refname)", "refs/heads/workspace/"+p.id+"/"); refs != "" {
+		t.Errorf("the return left workspace branches %q; the fast-forward should remove them", refs)
 	}
-	if got := gitRun(t, p.g, p.repo, "show", "workspace/"+p.id+"/main:agent.txt"); got != "agent" {
-		t.Errorf("agent.txt on the landed branch = %q, want agent", got)
+	if got := gitRun(t, p.g, p.repo, "show", "main:agent.txt"); got != "agent" {
+		t.Errorf("agent.txt on main = %q, want agent", got)
 	}
-	if got, want := gitRun(t, p.g, p.repo, "show", "workspace/"+p.id+"/main:README"), gitRun(t, p.g, p.repo, "show", start+":README"); got != want {
-		t.Errorf("README on the landed branch = %q, want the start's %q: the person's modification was committed", got, want)
+	if got, want := gitRun(t, p.g, p.repo, "show", "main:README"), gitRun(t, p.g, p.repo, "show", start+":README"); got != want {
+		t.Errorf("README on main = %q, want the start's %q: the person's modification was committed", got, want)
 	}
 	if got, err := os.ReadFile(filepath.Join(p.repo, "README")); err != nil || string(got) != "changed by the person\n" {
 		t.Errorf("the person's uncommitted README = %q, %v; want the modification still in the tree", got, err)
@@ -154,8 +155,8 @@ func TestDockerRWStashIsLanded(t *testing.T) {
 
 // TestDockerRWLinkedWorktreeMovesOnlyItsHEAD makes an rw place over a repository
 // with a linked worktree on branch feat, both under the location. The agent
-// commits only in the worktree. The return lands workspace/<id>/feat and moves the
-// worktree's HEAD to it; the main checkout's HEAD and main do not move.
+// commits only in the worktree. The return fast-forwards feat to it and the
+// worktree's HEAD stays on feat; the main checkout's HEAD and main do not move.
 func TestDockerRWLinkedWorktreeMovesOnlyItsHEAD(t *testing.T) {
 	p := newRealPlace(t, nil)
 	wt := filepath.Join(p.repo, "wt")
@@ -204,14 +205,14 @@ func TestDockerRWLinkedWorktreeMovesOnlyItsHEAD(t *testing.T) {
 	if refs := gitRun(t, p.g, p.repo, "for-each-ref", "--format=%(refname)", "refs/heads/workspace/"+p.id+"/main"); refs != "" {
 		t.Errorf("the main checkout's branch landed %q; only the worktree committed", refs)
 	}
-	if got := gitRun(t, p.g, p.repo, "rev-list", "--count", "feat..workspace/"+p.id+"/feat"); got != "1" {
-		t.Errorf("commits of workspace/%s/feat past feat = %s, want the agent's commit", p.id, got)
+	if got := gitRun(t, p.g, p.repo, "rev-list", "--count", featStart+"..feat"); got != "1" {
+		t.Errorf("commits of feat past its start = %s, want the agent's commit", got)
 	}
-	if got := gitRun(t, p.g, wt, "symbolic-ref", "HEAD"); got != "refs/heads/workspace/"+p.id+"/feat" {
-		t.Errorf("the worktree's HEAD names %q, want workspace/%s/feat", got, p.id)
+	if got := gitRun(t, p.g, wt, "symbolic-ref", "HEAD"); got != "refs/heads/feat" {
+		t.Errorf("the worktree's HEAD names %q, want feat", got)
 	}
-	if got := gitRun(t, p.g, wt, "rev-parse", "feat"); got != featStart {
-		t.Errorf("the worktree's feat = %s, want its start %s", got, featStart)
+	if refs := gitRun(t, p.g, p.repo, "for-each-ref", "--format=%(refname)", "refs/heads/workspace/"+p.id+"/feat"); refs != "" {
+		t.Errorf("the worktree's fast-forward left the workspace branch %q", refs)
 	}
 	if left := p.containersLeft(); left != "" {
 		t.Errorf("docker ps left %q behind", left)
@@ -291,10 +292,11 @@ func TestDockerRWAbandonLandsNothing(t *testing.T) {
 
 // TestDockerRWSweepReturnsARunningPlace makes an rw place, commits inside it, and
 // drops its maker without a return, as a crash would. A new maker's sweep finds
-// the container running and returns the place: the commit lands and HEAD moves to
-// it.
+// the container running and returns the place: the commit lands, main
+// fast-forwards to it, and HEAD stays on main.
 func TestDockerRWSweepReturnsARunningPlace(t *testing.T) {
 	p := newRealPlace(t, nil)
+	start := gitRun(t, p.g, p.repo, "rev-parse", "main")
 	p.make(agentworkspace.MakeRequest{Mode: agentworkspace.ModeRW})
 	p.commitAgentWork()
 	p.crash()
@@ -306,11 +308,11 @@ func TestDockerRWSweepReturnsARunningPlace(t *testing.T) {
 	if s := sweptPlace(t, swept, p.id); s.Action != "returned" || s.Err != "" {
 		t.Errorf("the sweep of the running rw place = %+v, want returned with no error", s)
 	}
-	if got := p.landedCommits(); got != "1" {
-		t.Errorf("commits of workspace/%s/main past main = %s, want the agent's commit", p.id, got)
+	if got := gitRun(t, p.g, p.repo, "rev-list", "--count", start+"..main"); got != "1" {
+		t.Errorf("commits of main past its start = %s, want the agent's commit", got)
 	}
-	if got := gitRun(t, p.g, p.repo, "symbolic-ref", "HEAD"); got != "refs/heads/workspace/"+p.id+"/main" {
-		t.Errorf("the person's HEAD names %q, want workspace/%s/main", got, p.id)
+	if got := gitRun(t, p.g, p.repo, "symbolic-ref", "HEAD"); got != "refs/heads/main" {
+		t.Errorf("the person's HEAD names %q, want main", got)
 	}
 	if left := p.containersLeft(); left != "" {
 		t.Errorf("docker ps left %q behind", left)

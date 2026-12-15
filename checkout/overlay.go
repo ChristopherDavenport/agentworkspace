@@ -120,6 +120,12 @@ type Overlay struct {
 // container.CheckSource allows, which refuses one under lockDir, and it is
 // checked before any volume is made.
 func MakeOverlay(ctx context.Context, d container.Docker, lockDir, id, name, lower, dir string, n int) (Overlay, error) {
+	return makeOverlay(ctx, d, lockDir, id, name, lower, dir, n, metacopy())
+}
+
+// makeOverlay is MakeOverlay with its metacopy option given: a cache's overlay is
+// made without it, the place's own are made with it where the kernel has it.
+func makeOverlay(ctx context.Context, d container.Docker, lockDir, id, name, lower, dir string, n int, withMetacopy bool) (Overlay, error) {
 	for _, p := range []string{lower, dir} {
 		if err := CheckOverlayPath(p); err != nil {
 			return Overlay{}, err
@@ -148,7 +154,7 @@ func MakeOverlay(ctx context.Context, d container.Docker, lockDir, id, name, low
 		}
 	}
 	opts := "lowerdir=" + ov.Lower + ",upperdir=" + ov.Upper + ",workdir=" + ov.Work
-	if metacopy() {
+	if withMetacopy {
 		opts += ",metacopy=on"
 	}
 	args := []string{

@@ -75,6 +75,9 @@ func (m *DockerMaker) oneShotOf(ctx context.Context, id string, mf *Manifest) (p
 	if err != nil {
 		return nil, nil, fmt.Errorf("checkout: place %s: list its overlay volumes: %w", id, err)
 	}
+	// The one-shot's mounts are mf.Mounts alone. mf.Caches is not read here: a
+	// cache is recorded for the place's container, and a rerun never mounts one, so
+	// a rerun's argv has no cache mount (TestARerunHasNoCacheMount).
 	var mounts []container.Mount
 	var gone []string
 	for _, mt := range mf.Mounts {
@@ -88,15 +91,17 @@ func (m *DockerMaker) oneShotOf(ctx context.Context, id string, mf *Manifest) (p
 		}
 	}
 	slices.SortStableFunc(mounts, mountsByDepth)
+	crt, crtName := containerRuntime(mf.Runtime)
 	cfg := container.Config{
-		Image:   mf.ImageID,
-		Runtime: container.Runtime(mf.Runtime),
-		User:    mf.User,
-		WorkDir: mf.Location,
-		Env:     placeEnv(m.o.Env),
-		Mounts:  mounts,
-		Tmpfs:   containerTmpfs(mf.Tmpfs),
-		Network: container.Network{Mode: container.NetworkNone},
+		Image:       mf.ImageID,
+		Runtime:     crt,
+		RuntimeName: crtName,
+		User:        mf.User,
+		WorkDir:     mf.Location,
+		Env:         placeEnv(m.o.Env),
+		Mounts:      mounts,
+		Tmpfs:       containerTmpfs(mf.Tmpfs),
+		Network:     container.Network{Mode: container.NetworkNone},
 		Limits: container.Limits{
 			CPUs:        mf.Limits.CPUs,
 			MemoryBytes: mf.Limits.MemoryBytes,

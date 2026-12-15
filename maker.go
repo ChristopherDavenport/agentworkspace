@@ -6,9 +6,35 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"unicode"
 )
+
+// runtimeNamePattern is the form of a docker runtime name: letters, digits, dots,
+// underscores and hyphens.
+var runtimeNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+// RuntimeFamily is the runtime a docker runtime name belongs to, by its prefix:
+// runc for "runc" and "io.containerd.runc.*", runsc for "runsc*" and
+// "io.containerd.runsc*", kata for "kata*" and "io.containerd.kata*". It is ""
+// for a name of none of the three, and for a name with a character outside
+// [A-Za-z0-9._-]. A place's runtime is named as docker names it, and the family
+// is what the place statement and the isolation rules say.
+func RuntimeFamily(name string) Runtime {
+	if !runtimeNamePattern.MatchString(name) {
+		return ""
+	}
+	switch {
+	case name == "runc" || strings.HasPrefix(name, "io.containerd.runc."):
+		return RuntimeRunc
+	case strings.HasPrefix(name, "runsc") || strings.HasPrefix(name, "io.containerd.runsc"):
+		return RuntimeRunsc
+	case strings.HasPrefix(name, "kata") || strings.HasPrefix(name, "io.containerd.kata"):
+		return RuntimeKata
+	}
+	return ""
+}
 
 // MakeMode is how a location on the computer is given to the agent: as
 // clones of its repositories, or, reserved for later, as the repositories
@@ -37,10 +63,12 @@ func (m MakeMode) Valid() bool {
 }
 
 // MakeRequest asks a Maker to make a place over a location on the
-// computer. It is what a caller sends, so it serialises to JSON, and a
-// caller cannot widen the place through it: the network, the user, the
-// environment and the read-only offering binary are options of the
-// Maker's constructor, not fields here.
+// computer. It is what a caller sends, so it serialises to JSON. A caller
+// cannot widen the place through the user, the environment or the read-only
+// offering binary: those are options of the Maker's constructor, not fields
+// here. The network is a field, and a caller may ask for any hosts once the
+// Maker lists `allow` among its networks, so a Maker served to untrusted
+// callers should not list it.
 type MakeRequest struct {
 	// Location is the absolute, clean host path the place is made over:
 	// one repository, or a folder holding several.
@@ -69,6 +97,14 @@ type MakeRequest struct {
 	// From names earlier work to resume, each on a branch in one of the
 	// person's repositories.
 	From []ResumeFrom `json:"from,omitempty"`
+	// Network is the network the place runs on. Nil takes the maker's
+	// default, which is none. A maker refuses a mode it does not allow.
+	Network *PlaceNetwork `json:"network,omitempty"`
+	// Persistent makes the place one that lives across sessions: Sweep leaves it
+	// running while its container runs, and DockerMaker.Persistent finds it again
+	// by its location. Until it is returned or abandoned, a place over the same
+	// location is refused, persistent or not.
+	Persistent bool `json:"persistent,omitempty"`
 }
 
 // MakeLimits are the resource limits a request asks a place for. A zero
@@ -98,10 +134,12 @@ type ResumeFrom struct {
 // nil for a valid request. The location must be an absolute, clean path.
 // The mode must be a known one, clone or rw; whether a Maker supports the
 // mode is the Maker's to say, with ErrModeUnsupported. The runtime must
-// be empty, runc, runsc or kata. The limits must not be negative, and CPUs
+// be empty or a docker runtime name whose RuntimeFamily is runc, runsc or
+// kata. The limits must not be negative, and CPUs
 // must be a finite number. The workdir must be a local, clean path, and so
 // must a resume path, which may also be "."; a resume branch must be named.
-// An ecosystem name must be non-empty and listed once.
+// An ecosystem name must be non-empty and listed once. A network, when given,
+// must be a PlaceNetwork that checks (see PlaceNetwork).
 func (r MakeRequest) Check() error {
 	var errs []error
 	if r.Location == "" || !filepath.IsAbs(r.Location) || filepath.Clean(r.Location) != r.Location {
@@ -110,10 +148,8 @@ func (r MakeRequest) Check() error {
 	if !r.Mode.Valid() {
 		errs = append(errs, fmt.Errorf("agentworkspace: mode %q is not clone or rw", string(r.Mode)))
 	}
-	switch r.Runtime {
-	case "", RuntimeRunc, RuntimeRunsc, RuntimeKata:
-	default:
-		errs = append(errs, fmt.Errorf("agentworkspace: runtime %q is not runc, runsc or kata", string(r.Runtime)))
+	if r.Runtime != "" && RuntimeFamily(string(r.Runtime)) == "" {
+		errs = append(errs, fmt.Errorf("agentworkspace: runtime %q is not a runc, runsc or kata runtime name", string(r.Runtime)))
 	}
 	switch {
 	case math.IsNaN(r.Limits.CPUs) || math.IsInf(r.Limits.CPUs, 0):
@@ -151,6 +187,9 @@ func (r MakeRequest) Check() error {
 		}
 		listed[e] = true
 	}
+	if r.Network != nil {
+		errs = append(errs, r.Network.check())
+	}
 	return errors.Join(errs...)
 }
 
@@ -178,6 +217,8 @@ type Made struct {
 	// Notes say what was left out of the place: overlays, files not
 	// copied, and a resume branch that is gone.
 	Notes []string `json:"notes,omitempty"`
+	// Persistent is whether the place is a persistent one (MakeRequest.Persistent).
+	Persistent bool `json:"persistent,omitempty"`
 }
 
 // Repo is one repository a place holds.
@@ -271,6 +312,32 @@ type FetchResult struct {
 	// file the fetch brought that is unchanged from its start head has none.
 	// See FileDiff for the caps.
 	Diffs []FileDiff `json:"diffs,omitempty"`
+	// Caches are one for each cache the request named, in the order it named them,
+	// with what the fetch brought of it: Brought, Bytes, Incomplete and Notes are the
+	// host's plan of the staged cache, and Err is why it was not brought (read-only,
+	// removed or skipped in the place, or a failed in-place step). Caches are brought
+	// only when the fetch landed; the first cache that fails stops the rest, and the
+	// caches brought before it stay. Nothing is brought when the fetch failed first.
+	Caches []FetchCache `json:"caches,omitempty"`
+}
+
+// FetchCache is what a fetch brought of one cache it staged into the place's
+// cache, a shared or per-place directory the place mounts writable.
+type FetchCache struct {
+	// Name is the cache's name in its ecosystem.
+	Name string `json:"name"`
+	// Brought is the entries brought: files, directories and links.
+	Brought int `json:"brought"`
+	// Bytes is the total size of the files brought.
+	Bytes int64 `json:"bytes,omitempty"`
+	// Incomplete is whether something the fetch staged was left out, with the
+	// reason in Notes: a name with a control character, a FIFO, a socket, a
+	// device or a link that could not be read.
+	Incomplete bool `json:"incomplete,omitempty"`
+	// Notes say what was left out, in the order it was found.
+	Notes []string `json:"notes,omitempty"`
+	// Err is why the cache was not brought, "" when it was.
+	Err string `json:"err,omitempty"`
 }
 
 // FileDiff is the difference a fetch made to one file it brought: a unified
@@ -389,7 +456,8 @@ type Swept struct {
 	// so it was removed), "returned" (its container ran, or was gone and the
 	// pack was rerun, so its work was returned), "abandoned" (an abandon began
 	// and did not finish, so it was finished by abandoning), "kept" (it ended or
-	// was abandoned with work kept, so nothing was done), "busy" (another holder
+	// was abandoned with work kept, or it is a persistent place whose container
+	// runs; nothing was done), "busy" (another holder
 	// has its lock, or another process holds its container's lock, so nothing
 	// was done) or "failed" (Err says why). A place the maker holds is not
 	// listed. A returned place whose Err is set did not land every repository:

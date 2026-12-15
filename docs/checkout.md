@@ -48,12 +48,17 @@ type MakeRequest struct {
                                  // the offering's working directory in the place
 }
 // Check refuses: a Location not absolute and clean; an unknown mode; negative or
-// non-finite limits; a Runtime other than "", runc, runsc or kata; a From or
+// non-finite limits; a Runtime that is not "" or a docker runtime name of the
+// family runc, runsc or kata (RuntimeFamily; the name's characters are letters,
+// digits, '.', '_' and '-'); a From or
 // Workdir path not local and clean; an empty or repeated ecosystem. A caller
 // started inside a repository resolves its top as the Location (and shows the
 // person that wider grant), passing the subdirectory as Workdir.
 // Path relative to Location. Each is validated against the person's repo
 // (the branch exists there) before anything is made.
+// DockerOptions.MaxLimits are the maker's ceilings on a request's limits: a request
+// asking for more in a field is refused, naming the limit, before anything is written;
+// a zero field is no ceiling, and NewDocker refuses a default Limits over a ceiling.
 type ResumeFrom struct{ Path, Branch string }
 
 type Made struct {
@@ -138,9 +143,17 @@ type Maker interface {
 }
 ```
 
-Network, user, env and the read-only offering binary are options of the docker
-maker's constructor, not request fields, so a request stays serialisable and a
-caller cannot widen them.
+Network is a request field, `MakeRequest.Network`: none, or allow with hosts.
+The request's network must be one the docker maker's `Networks` lists (none
+alone by default), or the request is refused before anything is written. An
+allow network needs the maker's `PlaceProxy`, the egress sidecar the place's
+container goes through, and the maker refuses an allow network it was given no
+sidecar for. The place's network is recorded in the manifest and in the place
+statement. A rerun's one-shot container is always network none, whatever the
+place's network was, and a fetch reaches its hosts through its own runner,
+never through the place's network. User, env and the read-only offering binary
+stay options of the docker maker's constructor, not request fields, so a
+request stays serialisable and a caller cannot widen them.
 
 ## The walk (port of dax #283 `internal/box/tree.go`)
 
@@ -176,6 +189,116 @@ caller cannot widen them.
 - The harness pulls or builds the image before `Make`; `Make` never pulls. An
   image the host does not hold is refused before anything is made, since
   `ImageDigest` does not pull.
+
+### Caches
+
+- `Make` resolves each cache of the ecosystems the request names (`ecosystem`
+  `ResolveCacheDir`, or the `ResolveCache` a test gives) and records it in the
+  manifest's `Caches`, in clone and rw mode, before the container is made. A
+  record gives the ecosystem, the cache's name and access, its host directory
+  (`HostDir`, `HostMissing` when it does not exist yet), the container path
+  the place sees it at (`PlacePath`, as `ecosystem.Member` states it) and the
+  variable that names it (`Env`).
+- A cache is never in the manifest's `Mounts`, so a rerun's one-shot, which
+  mounts only `Mounts`, never has one. The place's container takes the caches
+  (`makeCaches`, in `cachemount.go`), each as it is recorded:
+  - a per-place cache is a directory under the place's state directory
+    (`caches/<ecosystem>-<name>`, mode 0700), bound read-write at its place, and
+    `Dir` names it;
+  - a shared cache with `overlay` is an overlay volume over its host directory,
+    mounted read-write at its place, with no metacopy; `Volume` names it. When
+    the host directory is missing, the overlay's lower is an empty directory
+    under `caches/<ecosystem>-<name>-lower`, which `Dir` names. The volume's upper
+    and work directories are under the place's overlays directory, so removing the
+    overlays removes them;
+  - a shared cache without `overlay` is a read-only bind of its host directory,
+    and is skipped (`Skipped`) when that directory is missing.
+- Overlays need dockerd running as root on this machine. Where they are not
+  available (rw mode checks it for its caches; clone mode has already failed
+  without them), an overlay cache is a read-only bind of its host directory
+  instead: `Fallback` gives the reason, and the Make's notes say the cache is
+  read-only in the place. A missing host directory is skipped then.
+- A cache under a home (`under`, cargo's registry and git under `CARGO_HOME`) is
+  mounted at its place below that home. The home gets a tmpfs first, mode 1777,
+  so docker does not make the home's directory root-owned, and the cache mounts
+  come after it. The tmpfs is not in the manifest's `Tmpfs`: a rerun mounts no
+  caches, so it has no use for it.
+- The place's variables are set for the container and the after-fetch steps
+  (`cacheEnv`): each recorded ecosystem's offline variables, with `{home}`
+  expanded, and each mounted cache's variable (`Env`) set to its place path. A
+  cache under a home sets no variable of its own, since its variable names the
+  home that the offline variables set. A variable that two of these set to
+  different values, or that the maker's environment sets to another value, fails
+  the Make before any container is made, and names both sources.
+- The place can read whatever the shared caches hold (private modules, URLs with
+  tokens), read-only.
+- What a fetch brought into a staged cache is planned on the host
+  (`planIngest`, in `ingest.go`) and packed as one tar stream
+  (`writeIngestTar`). The planner takes only the caches the place mounts
+  writable (a per-place cache or an overlay; a read-only fallback or a skipped
+  cache is left out), and walks each one's staged directory `staging/<name>`
+  alone, through an `os.Root`. The staging directory itself is never walked,
+  and a staged cache that is a link or not a directory brings nothing and is
+  marked incomplete. The rules:
+  - nothing is followed. Every entry is checked with `Lstat`; a link is kept as
+    a link, its target read with `Readlink` and its content never read. An
+    absolute target `/fetch/staging/<name>`, or one under it, is rewritten to
+    the same path under the cache's place; any other target is kept as it is.
+  - only regular files, directories and links come in. A FIFO, a socket or a
+    device is left out, and a name with a control character or invalid UTF-8
+    too; either marks the cache incomplete with a note. A file is opened with
+    `O_NOFOLLOW|O_NONBLOCK` and must be the regular file that was checked.
+  - modes are forced: a directory is 0755; a file is 0755 when any execute bit
+    is set, else 0644. Every entry is owned by 0:0 with no user or group name,
+    since the in-place step runs as the place's user.
+  - bounds: 8 GiB of file content and 500000 entries (directories, files and
+    links) across the plan, counted before anything is written. Past one, the
+    ingest is refused with the cache and the bound named, and nothing is brought.
+  - `replace` patterns name the paths an ingest overwrites rather than merges.
+    `**` matches zero or more path elements, so `index/**` names `index` too,
+    and any other element matches one element by `path.Match`. Cargo's
+    `index/**`, uv's `simple-v*/**` and npm's `_cacache/index-v5/**` are the
+    shipped ones. Every other entry is kept, and written only when absent in
+    the place.
+  - one tar per cache (`writeIngestCacheTar`): `entries`, one line `k <path>`
+    (keep) or `r <path>` (replace) per entry in walk order (parents first, each
+    subtree contiguous at every depth), and `data/<path>` for each entry. The
+    cache's place is not an entry. A file whose size changed after the plan is
+    an error.
+  - the in-place step that applies it is `IngestScript` (`ingest_place.go`),
+    run in the place with the cache's place path and a random token. It never
+    follows a link; see its doc for the rules. A fetch runs it (see Fetch).
+- The host side refuses a directory that is the root, holds the home directory,
+  or overlaps the location, the state directory, the lock directory or a
+  planned mount's host source. A directory that exists is also checked by
+  `container.CheckSource`. A missing one is checked by its path alone. A
+  directory inside the home or under `/tmp` is fine on the host side.
+- The place side refuses a path that is the root, holds the place's home
+  (`/home/agent`), is or lies in `/tmp` or a system tree, overlaps a planned
+  mount's container target, or overlaps another recorded cache's place. A
+  path inside the place's home is fine.
+- A cache that does not resolve, or that a check refuses, is recorded with its
+  reason in `Skipped`. `Make` never fails because of a cache, and each skipped
+  cache gets a note in both modes: `cache <ecosystem>/<name> is not mounted: <reason>`.
+- A cache holds no work, so it is removed at every end of its place, whatever
+  else is kept: a return or an abandon (clone and rw, and the abandon of an rw
+  place whose work is not packed), a sweep that finishes either, a rerun, and a
+  failed Make (`unmake`). `removeCaches` (`cacheremove.go`) does it once the
+  container is gone, before any overlay is judged. For each cache it removes the
+  overlay volume the record names (`docker volume rm`; one already gone is not an
+  error), the upper and work directories of that overlay, and the cache's own
+  directory (`Dir`: a per-place cache, or an overlay's empty lower). A shared
+  host directory is never removed. The record's volume must be named after the
+  place's container, and its directory under the place's `caches`, or nothing is
+  removed for it. In rw mode the caches are removed after the safety scan (the
+  identity check and the disabling of the session's git entries), and a removal
+  failure is reported for a retry.
+- So a cache is never kept with work: a return or an abandon that keeps its
+  state directory, or an outside overlay with unsaved work, keeps no cache
+  volume, upper or directory. `Removed` is set in the manifest, so a second
+  removal does nothing for a cache already removed.
+- A cache is never in `Discards`: a place's discards list its outside overlay
+  alone, and no cache overlay is that overlay.
 
 ## Host git
 
@@ -335,11 +458,82 @@ the top of the repository that holds it.
 - **Result.** `Ran` is whether the fetch's commands ran. When one exits
   non-zero, `Failed` names it with its exit status, and nothing is brought back.
   `Output` is the last `fetch.MaxOutput` bytes.
-- **Caches are not brought in yet.** A request that names caches leaves its
-  staged caches in the place's scratch directory (`scratch/fetch-*`), for the
-  step that brings caches into the place. Until that step exists, a shared
-  cache is not updated and a place's own cache is not filled, so a later
-  fetch does not see what an earlier one staged.
+- **Caches are brought in when the fetch landed.** After the files come back,
+  and before the after-fetch steps, each cache the request named is brought
+  into the live place by `IngestScript`, run through the container's `Exec` from
+  `/`, as the place's user, with the cache's staged tar on standard input and a
+  fresh token, within `IngestTimeout` (10 minutes by default). A cache the place
+  does not mount writable (read-only, removed or skipped) is refused with its
+  reason when the fetch staged something for it; with nothing staged it gets a
+  note and no error, and the other caches are still brought. A failed step, or a refused cache, sets
+  `Failed` to `bringing caches in: ...` (`the image has no tar` for exit 3),
+  keeps the files brought back, runs no after-fetch step, and the caches
+  brought before it stay. The cache's tar ends with an empty `end` entry after
+  all its data, and the in-place step (exit 6) installs nothing from a stream
+  that lacks it, so a cut-off stream brings no entries. A retry is a new fetch, which stages and brings its
+  caches again; nothing a failed fetch staged is kept, since its scratch
+  directory is removed on every path.
+
+## Reaching a place
+
+A harness that runs a command in a made place over stdio asks the maker for
+the command line: `ExecArgv(ctx, id, ExecRequest{Argv, Dir, Env, Interactive})`
+returns the `docker exec` argv, which the harness starts itself.
+
+- **What the line runs.** The command runs in the place's live container as
+  the place's user, with the place's environment (the maker's and the
+  caches' variables, and HOME) and the image's PATH, as an after-fetch step
+  gets them. Its directory is the place's workdir unless `Dir` names one. A
+  relative `Dir` is taken from the workdir, and an absolute one is kept; a
+  directory outside the workdir's tree is refused, relative or absolute.
+- **Env and stdin.** `Env` entries are added after the place's. An entry that
+  names a variable the place sets is refused, naming the variable only. The
+  standard input is open (`docker exec -i`) only when `Interactive` is set;
+  there is no terminal either way.
+- **Refused.** An id that is not a place's form, an unknown place, a place
+  that has ended, is being returned or was not made, a place whose container is
+  not running, and a request with no argv.
+- **Locks.** The place's turn is held only while the manifest is read and the
+  container is checked, not for the life of the process, so the caller runs the
+  argv after the call returns.
+- **Ownership.** The argv names the host's docker, so a program keeps it in
+  process and never offers it over a wire. The caller owns the process it
+  starts: `Return` and `Abandon` end it with the container.
+
+## Persistent places
+
+A place made with `MakeRequest.Persistent` lives across sessions, where the
+default place is made per session and swept at the next start. Its manifest
+records `persistent`, and `Made.Persistent` reports it. `Sweep` leaves a
+persistent place whose container runs alone: it is listed `kept` with no
+error, and nothing is attached, ended or packed. A persistent place whose
+container is stopped or gone is finished as any place is: rerun when its
+container is gone, returned or abandoned when its own call was. `Return`,
+`Abandon`, `Status` and `Fetch` work on it as on any place.
+`DockerMaker.Persistent(ctx, location)` finds the running persistent place
+over a location, through a symlink to it too, and takes it into the maker, as
+`Make` does. It returns false, with no error, when none runs, and an error
+naming both places when two do. Until it is returned or abandoned, `Make`
+refuses a place over its location, persistent or not, and a persistent `Make`
+is refused over a place that is not persistent: the overlap is
+`rwOverlap`'s, which names the place to clear, and says `Return, Abandon or
+Sweep` for a persistent place whose container is stopped (Sweep clears it),
+and `Return or Abandon` for one that runs.
+
+A found place is the recorded Made: `Make` writes what it returned into the
+manifest (`recorded`) when it finishes, and `Persistent` returns that, with
+the same place statement (the tmpfs mounts and allowed hosts included), the
+descriptor, the repositories, the notes and the workdir. Nothing is read from
+the person's repositories, and the container is only checked to run, so a
+repository in an unfinished merge is found too. A place made before the
+record was kept has none, and `Persistent` refuses it, naming Return or
+Abandon.
+
+One holder at a time: the place's state directory is locked for the process
+that holds it, so a second process that finds the place gets `ErrLocked`
+until the first one exits or ends the place. The found place keeps the mode,
+network and image it was made with; a caller compares them with what it
+wants before it uses the place.
 
 ## Recovery
 
@@ -416,7 +610,7 @@ lands; resume from a `From` branch fast-forwards and an agent-made
 that moved meanwhile. P4: the agent's `git init` inside a repo does not
 refuse its return; a detached worktree's commits come back.
 
-## rw mode (planned)
+## rw mode
 
 rw mode gives the agent the person's own repositories to write. `Make`,
 `Return`, `Abandon` and `Sweep` build it (`rwmake.go` and `rwreturn.go`,
@@ -608,26 +802,39 @@ before anything is written. Then:
   `HEAD`, `objects` and `refs`, and its `HEAD`'s content, read as data); a
   return whose state differs notes the directory as changed and not disabled.
 - The work lands as `workspace/<id>/<branch>`, or `workspace/<id>/HEAD-<short>`
-  for a detached start.
+  for a detached start. The one exception is rw mode's start branch, below.
 - What the place's own HEAD names decides where HEAD moves, for each of the
   person's worktrees (the main checkout and each linked one). The place's HEAD
   is read from its state directory as plain data, never by git: a file holding
   exactly `ref: refs/heads/<name>` or a full commit id. Anything else (a link,
   another ref namespace, other text, a missing file) leaves HEAD, with a note
-  that says why. A branch the place's HEAD names moves the person's HEAD of
-  that worktree to `workspace/<id>/<branch>`, the branch it landed on, when it
-  has new work. A branch with no new work leaves HEAD alone, and the note says
-  the place ended there with no new work, unless it is the start branch. A
-  commit the place's HEAD is detached at moves a detached start's HEAD to that
-  commit, when a detached head landed there. The first landed branch is never
-  picked: a linked worktree's commit, or a commit on a new branch the agent
-  switched back from, leaves the main checkout's HEAD where it was.
-- HEAD moves only when it still names the start, the index has no staged
-  changes (submodule pointers included, whatever `.gitmodules` says), and no
-  merge, cherry-pick, revert or rebase is in progress. The index is then reset
-  without refreshing its stat information, so no clean filter runs on the
-  agent's files. Otherwise HEAD stays, and a note gives the commands that move
-  it.
+  that says why.
+- When the place's HEAD names the start branch, and the work it landed is a
+  fast-forward of that branch, the branch itself moves to the work and HEAD
+  stays on it: `update-ref` from the start commit, compare-and-swap, so a branch
+  that moved since Make is not overwritten. The workspace branch the work landed
+  on is then removed, and the note says the branch "moved to" the landed commit,
+  a fast-forward. It needs HEAD still on the branch, the branch still at the
+  start commit, the start commit an ancestor of the landed one, and nothing
+  blocking HEAD (below). When one of those fails, the workspace branch is kept
+  and HEAD moves to it as for any other branch, and the note gives the reason,
+  for example `main moved since the place was made, so the work is on
+  workspace/<id>/main`. A return tried again finds the branch already at the
+  landed commit and says nothing.
+- Any other branch the place's HEAD names moves the person's HEAD of that
+  worktree to `workspace/<id>/<branch>`, the branch it landed on, when it has
+  new work. A branch with no new work leaves HEAD alone, and the note says the
+  place ended there with no new work, unless it is the start branch. A commit
+  the place's HEAD is detached at moves a detached start's HEAD to that commit,
+  when a detached head landed there. The first landed branch is never picked: a
+  linked worktree's commit, or a commit on a new branch the agent switched back
+  from, leaves the main checkout's HEAD where it was.
+- HEAD (or the start branch) moves only when it still names the start, the
+  index has no staged changes (submodule pointers included, whatever
+  `.gitmodules` says), and no merge, cherry-pick, revert or rebase is in
+  progress. The index is then reset without refreshing its stat information, so
+  no clean filter runs on the agent's files. Otherwise HEAD stays, and a note
+  gives the commands that move it.
 
 Stashes. A `git stash` made in the place writes the place's own `refs/stash`,
 so the person's uncommitted changes can sit there, out of their live tree. The

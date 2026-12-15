@@ -157,6 +157,34 @@ func TestExecArgv(t *testing.T) {
 	}
 }
 
+// TestExecArgvStdin: the stdin flag sets -i alone; ExecArgv is the flag set, and
+// the checks are the same without it.
+func TestExecArgvStdin(t *testing.T) {
+	c := typical()
+	got, err := c.ExecArgvStdin([]string{"ls"}, []string{"A=b"}, "/work/sub", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	argvEqual(t, got, []string{"docker", "exec", "--user", "1000:1000", "-w", "/work/sub", "-e", "A=b", "aw-place", "ls"})
+	on, err := c.ExecArgvStdin([]string{"ls"}, nil, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := c.ExecArgv([]string{"ls"}, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	argvEqual(t, on, want)
+	if _, err := c.ExecArgvStdin(nil, nil, "", false); err == nil {
+		t.Error("ExecArgvStdin with no argv gave argv")
+	}
+	bad := typical()
+	bad.User = "0:0"
+	if _, err := bad.ExecArgvStdin([]string{"ls"}, nil, "", false); err == nil {
+		t.Error("ExecArgvStdin as root gave argv")
+	}
+}
+
 // TestExecArgvChecksNameAndUser: ExecArgv refuses a container name and a user
 // that Validate refuses, by the same rules, and gives argv for the valid ones.
 func TestExecArgvChecksNameAndUser(t *testing.T) {

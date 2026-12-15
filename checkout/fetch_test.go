@@ -174,7 +174,10 @@ func TestDockerFetchRunsAfterFetchInThePlace(t *testing.T) {
 	if !strings.Contains(res.Output, "ERR boom") {
 		t.Errorf("Output = %q, want the step's output", res.Output)
 	}
-	requireCalls(t, f.docker, "npm install --offline", true)
+	steps := requireCalls(t, f.docker, "npm install --offline", true)
+	if argvAt(steps[0], "-e", "npm_config_offline=true") < 0 {
+		t.Errorf("the after-fetch step lacks the npm offline variable: %s", steps[0])
+	}
 	if calls != 1 {
 		t.Errorf("the fetch's commands ran %d times, want once", calls)
 	}
@@ -245,6 +248,7 @@ func fetchFixture(t *testing.T, runner fetch.Runner, names ...string) *dockerFix
 		})
 	}
 	f.m = makerOver(t, f, ecos, runner, f.docker)
+	f.m.o.ResolveCache = keptCaches(t)
 	return f
 }
 
@@ -264,13 +268,14 @@ func answeredDocker(f *dockerFixture) *sweepDocker {
 func makerOver(t *testing.T, f *dockerFixture, ecos []ecosystem.Ecosystem, runner fetch.Runner, d container.Docker) *DockerMaker {
 	t.Helper()
 	m, err := NewDocker(DockerOptions{
-		StateDir:    f.state,
-		LockDir:     filepath.Join(filepath.Dir(f.state), "lock"),
-		User:        currentUser(),
-		Docker:      d,
-		Git:         f.g,
-		Ecosystems:  ecos,
-		FetchRunner: runner,
+		StateDir:     f.state,
+		LockDir:      filepath.Join(filepath.Dir(f.state), "lock"),
+		User:         currentUser(),
+		Docker:       d,
+		Git:          f.g,
+		Ecosystems:   ecos,
+		FetchRunner:  runner,
+		ResolveCache: resolveTo(nil),
 	})
 	if err != nil {
 		t.Fatal(err)

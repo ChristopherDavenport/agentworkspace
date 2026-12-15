@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ChristopherDavenport/agentworkspace"
 	"github.com/ChristopherDavenport/agentworkspace/container"
@@ -48,9 +49,28 @@ const offeringPath = "/usr/local/bin/workspace-offer"
 // enforces it through DockerOptions.MaxBundle.
 const defaultMaxBundle = 2 << 30
 
+// defaultIngestTimeout bounds one cache's in-place step (IngestScript), which
+// DockerOptions.IngestTimeout takes when it is zero.
+const defaultIngestTimeout = 10 * time.Minute
+
 // defaultLimits are the limits a request takes for each field it leaves zero,
 // when DockerOptions.Limits does not name one: 2 CPUs, 4 GiB and 1024 processes.
 var defaultLimits = agentworkspace.MakeLimits{CPUs: 2, MemoryBytes: 4 << 30, PIDs: 1024}
+
+// overCeiling is the first limit in l that is over its ceiling in ceil, named
+// with its value and the ceiling, in the order cpus, memory_bytes, pids. A zero
+// ceiling is none. It returns "" when no limit is over.
+func overCeiling(l, ceil agentworkspace.MakeLimits) string {
+	switch {
+	case ceil.CPUs > 0 && l.CPUs > ceil.CPUs:
+		return fmt.Sprintf("limit cpus %v is over the ceiling %v", l.CPUs, ceil.CPUs)
+	case ceil.MemoryBytes > 0 && l.MemoryBytes > ceil.MemoryBytes:
+		return fmt.Sprintf("limit memory_bytes %d is over the ceiling %d", l.MemoryBytes, ceil.MemoryBytes)
+	case ceil.PIDs > 0 && l.PIDs > ceil.PIDs:
+		return fmt.Sprintf("limit pids %d is over the ceiling %d", l.PIDs, ceil.PIDs)
+	}
+	return ""
+}
 
 // The limits of a clone's ignored entries, as dax's prepare.go sets them: at
 // most maxOverlays directories are overlays for the whole place, and a file
@@ -100,8 +120,15 @@ type DockerOptions struct {
 	// LockDir holds the containers' locks, which container.New takes. Default:
 	// container.DefaultLockDir().
 	LockDir string
-	// Network is the network every place runs on. Default: none.
-	Network container.Network
+	// Networks are the network modes, none and allow, a request may name for its
+	// place. A request for a mode not listed is refused before anything is written,
+	// and a request that names no network takes none, which must then be listed.
+	// Default: none alone.
+	Networks []string
+	// PlaceProxy is the egress sidecar an allow place's container goes through, as
+	// container.Config.Proxy takes it. It is required when Networks names allow, and
+	// refused otherwise. Default: none.
+	PlaceProxy *container.ProxySidecar
 	// User is the uid:gid, in decimal, the place's processes run as. Its uid must
 	// be this process's own uid, since the clones are this process's files, and
 	// neither its uid nor its gid may be 0: NewDocker refuses any other user.
@@ -114,6 +141,11 @@ type DockerOptions struct {
 	// Limits are the resource limits a request takes for each field it leaves
 	// zero. Default: 2 CPUs, 4 GiB of memory and 1024 processes.
 	Limits agentworkspace.MakeLimits
+	// MaxLimits are the ceilings on the limits a request may ask for: a request
+	// asking for more in a field is refused before anything is written. A zero
+	// field is no ceiling, and the default Limits may not exceed a ceiling.
+	// Default: none.
+	MaxLimits agentworkspace.MakeLimits
 	// Env are NAME=value entries added to every place's environment.
 	Env []string
 	// Offering is a host path of a binary mounted read-only at
@@ -122,6 +154,9 @@ type DockerOptions struct {
 	// MaxBundle is the largest bundle a return may write, in bytes, used by
 	// Return. Default: 2 GiB.
 	MaxBundle int64
+	// IngestTimeout bounds the in-place step that brings one staged cache into a
+	// place, a fetch's last step before its after-fetch steps. Default: 10 minutes.
+	IngestTimeout time.Duration
 	// Docker is the seam that runs the docker CLI. Default: the real CLI,
 	// container.CLI{}.
 	Docker container.Docker
@@ -140,6 +175,11 @@ type DockerOptions struct {
 	// their hosts through, as container.Config.Proxy takes it. Default: none, so
 	// the default runner refuses a fetch that names a host.
 	FetchProxy *container.ProxySidecar
+	// ResolveCache resolves an ecosystem cache's host directory, as
+	// ecosystem.ResolveCacheDir does. Make calls it for each cache of the
+	// ecosystems a request names. Default: ecosystem.ResolveCacheDir; a test gives
+	// its own.
+	ResolveCache func(context.Context, ecosystem.Cache, ecosystem.ResolveOptions) (ecosystem.CacheLocation, error)
 }
 
 // DockerMaker makes places with the docker seam in its options. Make calls for
@@ -208,11 +248,32 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 	if opts.MaxBundle < 0 {
 		return nil, fmt.Errorf("checkout: max bundle %d is negative", opts.MaxBundle)
 	}
+	if opts.IngestTimeout < 0 {
+		return nil, fmt.Errorf("checkout: ingest timeout %v is negative", opts.IngestTimeout)
+	}
 	if len(opts.Ecosystems) > 0 && opts.FetchRunner == nil && opts.FetchProxy == nil {
 		return nil, errors.New("checkout: ecosystems need a FetchRunner or a FetchProxy, or no fetch could reach its hosts")
 	}
-	if opts.Network.Mode == "" {
-		opts.Network.Mode = container.NetworkNone
+	if len(opts.Networks) == 0 {
+		opts.Networks = []string{string(container.NetworkNone)}
+	}
+	listedNet := map[string]bool{}
+	for _, n := range opts.Networks {
+		switch container.NetworkMode(n) {
+		case container.NetworkNone, container.NetworkAllow:
+		default:
+			return nil, fmt.Errorf("checkout: network %q is not none or allow", n)
+		}
+		if listedNet[n] {
+			return nil, fmt.Errorf("checkout: network %q is listed twice", n)
+		}
+		listedNet[n] = true
+	}
+	switch {
+	case listedNet[string(container.NetworkAllow)] && opts.PlaceProxy == nil:
+		return nil, errors.New("checkout: network allow needs a PlaceProxy, or no place could reach its hosts")
+	case !listedNet[string(container.NetworkAllow)] && opts.PlaceProxy != nil:
+		return nil, errors.New("checkout: a PlaceProxy is for network allow, which the networks do not list")
 	}
 	if opts.User == "" {
 		if os.Getuid() == 0 {
@@ -228,12 +289,11 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 	if n, _ := strconv.ParseUint(uid, 10, 32); n != uint64(os.Getuid()) {
 		return nil, fmt.Errorf("checkout: user %q is uid %d, but this process is uid %d: the clones would not be writable by this process", opts.User, n, os.Getuid())
 	}
-	switch opts.Runtime {
-	case "":
+	switch {
+	case opts.Runtime == "":
 		opts.Runtime = agentworkspace.RuntimeRunsc
-	case agentworkspace.RuntimeRunc, agentworkspace.RuntimeRunsc, agentworkspace.RuntimeKata:
-	default:
-		return nil, fmt.Errorf("checkout: runtime %q is not runc, runsc or kata", opts.Runtime)
+	case agentworkspace.RuntimeFamily(string(opts.Runtime)) == "":
+		return nil, fmt.Errorf("checkout: runtime %q is not a runc, runsc or kata runtime name", opts.Runtime)
 	}
 	if opts.Limits.CPUs == 0 {
 		opts.Limits.CPUs = defaultLimits.CPUs
@@ -247,11 +307,23 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 	if !(opts.Limits.CPUs > 0) || math.IsInf(opts.Limits.CPUs, 0) || opts.Limits.MemoryBytes < 0 || opts.Limits.PIDs < 0 {
 		return nil, fmt.Errorf("checkout: limits cpus %v, memory %d bytes and pids %d are not positive", opts.Limits.CPUs, opts.Limits.MemoryBytes, opts.Limits.PIDs)
 	}
+	if !(opts.MaxLimits.CPUs >= 0) || math.IsInf(opts.MaxLimits.CPUs, 0) || opts.MaxLimits.MemoryBytes < 0 || opts.MaxLimits.PIDs < 0 {
+		return nil, fmt.Errorf("checkout: ceilings cpus %v, memory %d bytes and pids %d are negative or not finite", opts.MaxLimits.CPUs, opts.MaxLimits.MemoryBytes, opts.MaxLimits.PIDs)
+	}
+	if over := overCeiling(opts.Limits, opts.MaxLimits); over != "" {
+		return nil, fmt.Errorf("checkout: the default limits: %s; lower the default or raise the ceiling", over)
+	}
 	if opts.MaxBundle == 0 {
 		opts.MaxBundle = defaultMaxBundle
 	}
+	if opts.IngestTimeout == 0 {
+		opts.IngestTimeout = defaultIngestTimeout
+	}
 	if opts.Docker == nil {
 		opts.Docker = container.CLI{}
+	}
+	if opts.ResolveCache == nil {
+		opts.ResolveCache = ecosystem.ResolveCacheDir
 	}
 	if opts.Git == nil {
 		g, err := NewGit()
@@ -274,6 +346,7 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 	}
 	opts.Ecosystems = slices.Clone(opts.Ecosystems)
 	opts.Env = slices.Clone(opts.Env)
+	opts.Networks = slices.Clone(opts.Networks)
 	return &DockerMaker{o: opts}, nil
 }
 
@@ -335,6 +408,10 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	if cerr := req.Check(); cerr != nil {
 		return agentworkspace.Made{}, fmt.Errorf("checkout: the request is refused: %w", cerr)
 	}
+	netw, err := m.placeNetwork(req.Network)
+	if err != nil {
+		return agentworkspace.Made{}, err
+	}
 	hosts, err := m.fetchHostsFor(req.Ecosystems)
 	if err != nil {
 		return agentworkspace.Made{}, err
@@ -352,6 +429,11 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	}
 	if req.Limits.PIDs == 0 {
 		req.Limits.PIDs = m.o.Limits.PIDs
+	}
+	// The ceilings are checked on the limits the place would run with, before
+	// anything is written.
+	if over := overCeiling(req.Limits, m.o.MaxLimits); over != "" {
+		return agentworkspace.Made{}, fmt.Errorf("checkout: the request is refused: %s", over)
 	}
 
 	// Step 2: the location, the directories it must stay clear of, and the
@@ -391,7 +473,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	defer func() { err = errors.Join(err, stateLock.Unlock()) }()
 	// One rw place per tree: an rw location may not overlap any un-ended place, and
 	// no location may overlap an un-ended rw place (rwOverlap).
-	if err := rwOverlap(stateDir, location, req.Mode == agentworkspace.ModeRW); err != nil {
+	if err := m.rwOverlap(ctx, stateDir, location, req.Mode == agentworkspace.ModeRW, req.Persistent); err != nil {
 		return agentworkspace.Made{}, err
 	}
 	if err := container.CheckLocalEndpoint(ctx, m.o.Docker); err != nil {
@@ -420,7 +502,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		return agentworkspace.Made{}, fmt.Errorf("checkout: the image %s: %w", req.Image, err)
 	}
 	if req.Mode == agentworkspace.ModeRW {
-		return m.makeRW(ctx, req, location, stateDir, lockDir, imageID, hosts, stateLock)
+		return m.makeRW(ctx, req, location, stateDir, lockDir, imageID, hosts, netw, stateLock)
 	}
 
 	// Step 3: the place's id and directory, its lock, and the manifest, written
@@ -466,6 +548,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	if err = WriteManifest(dir, Manifest{
 		ID:            id,
 		Location:      location,
+		Persistent:    req.Persistent,
 		ContainerName: name,
 		ImageID:       imageID,
 		ImagePath:     imagePath,
@@ -475,6 +558,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		Tmpfs:         tmpfs,
 		Ecosystems:    slices.Clone(req.Ecosystems),
 		FetchHosts:    hosts,
+		Network:       placeNetworkRecord(netw),
 	}); err != nil {
 		return agentworkspace.Made{}, err
 	}
@@ -751,10 +835,31 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 			unclonable = append(unclonable, filepath.Join(location, r.Path))
 		}
 	}
+	// The caches are resolved and checked against the mounts, then made: each one's
+	// volume or directory, and the mounts it takes, which join the place's mounts
+	// here but never mf.Mounts. Their variables are checked before the manifest and
+	// the container, so a conflict fails the Make before any container exists.
+	var caches []ManifestCache
+	caches, err = m.placeCaches(ctx, req.Ecosystems, cachePlan{location: location, stateDir: stateDir, lockDir: lockDir, mounts: mounts})
+	if err != nil {
+		return agentworkspace.Made{}, err
+	}
+	st.caches = caches
+	cm, err := m.makeCaches(ctx, cacheSetup{docker: m.o.Docker, lockDir: lockDir, id: id, name: name, dir: dir, overlays: st.overlays, next: &overlayNo, mounts: mounts}, caches)
+	if err != nil {
+		return agentworkspace.Made{}, err
+	}
+	mounts = append(mounts, cm.mounts...)
+	notes = append(notes, cm.notes...)
+	cacheVars, err := m.cacheEnv(req.Ecosystems, caches, m.o.Env)
+	if err != nil {
+		return agentworkspace.Made{}, err
+	}
 	if err = UpdateManifest(dir, func(mf *Manifest) {
 		mf.Mounts = append(mf.Mounts, recs...)
 		mf.Ignored = tree.Ignored
 		mf.Unclonable = unclonable
+		mf.Caches = caches
 	}); err != nil {
 		return agentworkspace.Made{}, err
 	}
@@ -782,16 +887,19 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	if m.o.Offering != "" {
 		mounts = append(mounts, container.Mount{Source: m.o.Offering, Target: offeringPath, ReadOnly: true})
 	}
+	crt, crtName := containerRuntime(req.Runtime)
 	c, err := container.New(ctx, container.Config{
-		Image:   req.Image,
-		Runtime: container.Runtime(req.Runtime),
-		Name:    name,
-		User:    m.o.User,
-		WorkDir: filepath.Join(location, req.Workdir),
-		Env:     placeEnv(m.o.Env),
-		Mounts:  mounts,
-		Tmpfs:   containerTmpfs(tmpfs),
-		Network: m.o.Network,
+		Image:       req.Image,
+		Runtime:     crt,
+		RuntimeName: crtName,
+		Name:        name,
+		User:        m.o.User,
+		WorkDir:     filepath.Join(location, req.Workdir),
+		Env:         placeEnv(slices.Concat(m.o.Env, cacheVars)),
+		Mounts:      mounts,
+		Tmpfs:       append(containerTmpfs(tmpfs), cm.tmpfs...),
+		Network:     netw,
+		Proxy:       m.placeProxy(netw),
 		Limits: container.Limits{
 			CPUs:        req.Limits.CPUs,
 			MemoryBytes: req.Limits.MemoryBytes,
@@ -808,7 +916,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	if desc.Ref != imageID {
 		return agentworkspace.Made{}, fmt.Errorf("checkout: the image %s changed while the place was made: its id was %s and the container runs %s", req.Image, imageID, desc.Ref)
 	}
-	if err = UpdateManifest(dir, func(mf *Manifest) { mf.ContainerID = c.ID() }); err != nil {
+	if err = UpdateManifest(dir, func(mf *Manifest) { mf.ContainerID, mf.Workdir = c.ID(), req.Workdir }); err != nil {
 		return agentworkspace.Made{}, err
 	}
 
@@ -839,10 +947,8 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		return agentworkspace.Made{}, err
 	}
 
-	// Step 10: the place is made.
-	if err = UpdateManifest(dir, func(mf *Manifest) { mf.Made = true }); err != nil {
-		return agentworkspace.Made{}, err
-	}
+	// Step 10: the place is made. What Make returns is recorded with it, so a
+	// persistent place found later is this same Made.
 	repos := make([]agentworkspace.Repo, 0, len(tree.Repos))
 	for i, r := range tree.Repos {
 		if r.Unclonable == "" {
@@ -851,9 +957,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		}
 		repos = append(repos, r)
 	}
-	m.keep(id, &livePlace{c: c, lock: lock})
-	kept = true
-	return agentworkspace.Made{
+	statement := agentworkspace.Made{
 		ID:         id,
 		Workdir:    req.Workdir,
 		Descriptor: desc,
@@ -862,7 +966,14 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		DeepDirs:   tree.DeepDirs,
 		FetchHosts: hosts,
 		Notes:      notes,
-	}, nil
+		Persistent: req.Persistent,
+	}
+	if err = UpdateManifest(dir, func(mf *Manifest) { mf.Made, mf.Recorded = true, &statement }); err != nil {
+		return agentworkspace.Made{}, err
+	}
+	m.keep(id, &livePlace{c: c, lock: lock})
+	kept = true
+	return statement, nil
 }
 
 // placeDir is the state directory of the place id, under the resolved state
@@ -1002,7 +1113,9 @@ type makeState struct {
 	id, name, image string
 	dir, overlays   string
 	container       *container.Container
-	cloned          []string // the path of each repository cloned, whose pins are unpinned
+	// caches are the place's caches as Make recorded them, removed by unmake.
+	caches []ManifestCache
+	cloned []string // the path of each repository cloned, whose pins are unpinned
 }
 
 // unmake removes what a failed Make made: the container, the overlay volumes
@@ -1016,6 +1129,10 @@ func (m *DockerMaker) unmake(ctx context.Context, st *makeState) error {
 		if err := st.container.Close(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("checkout: end the container: %w", err))
 		}
+	}
+	// The caches go with the container, before the overlays (removeCaches).
+	if err := removeCaches(ctx, m.o.Docker, st.dir, &Manifest{ContainerName: st.name, ImageID: st.image, Caches: st.caches}); err != nil {
+		errs = append(errs, err)
 	}
 	if err := RemoveOverlays(ctx, m.o.Docker, st.id, st.name, st.image, st.overlays); err != nil {
 		errs = append(errs, err)

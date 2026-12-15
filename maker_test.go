@@ -168,6 +168,14 @@ func TestMakeRequestCheck(t *testing.T) {
 		{name: "runtime kata", edit: func(r *MakeRequest) { r.Runtime = RuntimeKata }},
 		{name: "runtime none is not offered", edit: func(r *MakeRequest) { r.Runtime = RuntimeNone }, wantErr: true},
 		{name: "unknown runtime", edit: func(r *MakeRequest) { r.Runtime = "docker" }, wantErr: true},
+		{name: "docker name of a kata runtime", edit: func(r *MakeRequest) { r.Runtime = "io.containerd.kata.v2" }},
+		{name: "docker name kata-qemu", edit: func(r *MakeRequest) { r.Runtime = "kata-qemu" }},
+		{name: "docker name runsc-kvm", edit: func(r *MakeRequest) { r.Runtime = "runsc-kvm" }},
+		{name: "docker name io.containerd.runc.v2", edit: func(r *MakeRequest) { r.Runtime = "io.containerd.runc.v2" }},
+		{name: "runtime name with a space", edit: func(r *MakeRequest) { r.Runtime = "kata qemu" }, wantErr: true},
+		{name: "runtime name with a slash", edit: func(r *MakeRequest) { r.Runtime = "kata/qemu" }, wantErr: true},
+		{name: "runtime name with a newline", edit: func(r *MakeRequest) { r.Runtime = "kata\n" }, wantErr: true},
+		{name: "runtime name of no family", edit: func(r *MakeRequest) { r.Runtime = "io.containerd.gvisor.v1" }, wantErr: true},
 		{name: "workdir in a subdirectory", edit: func(r *MakeRequest) { r.Workdir = "svc/api" }},
 		{name: "workdir the location itself", edit: func(r *MakeRequest) { r.Workdir = "." }},
 		{name: "workdir absolute", edit: func(r *MakeRequest) { r.Workdir = "/etc" }, wantErr: true},
@@ -193,6 +201,40 @@ func TestMakeRequestCheck(t *testing.T) {
 				t.Errorf("errors.Is(err, ErrModeUnsupported) = %v, want %v (err %v)", got, tc.unsupported, err)
 			}
 		})
+	}
+}
+
+// TestRuntimeFamily is the table of docker runtime names and the family each
+// belongs to; a name of no family, or with a character outside [A-Za-z0-9._-],
+// has none.
+func TestRuntimeFamily(t *testing.T) {
+	tests := []struct {
+		name string
+		want Runtime
+	}{
+		{"runc", RuntimeRunc},
+		{"io.containerd.runc.v2", RuntimeRunc},
+		{"runsc", RuntimeRunsc},
+		{"runsc-kvm", RuntimeRunsc},
+		{"runsc-ptrace", RuntimeRunsc},
+		{"io.containerd.runsc.v1", RuntimeRunsc},
+		{"kata", RuntimeKata},
+		{"kata-qemu", RuntimeKata},
+		{"kata-fc", RuntimeKata},
+		{"io.containerd.kata.v2", RuntimeKata},
+		{"", ""},
+		{"docker", ""},
+		{"runcx", ""},
+		{"io.containerd.gvisor.v1", ""},
+		{"kata qemu", ""},
+		{"kata/qemu", ""},
+		{"kata\n", ""},
+		{"kataé", ""},
+	}
+	for _, tc := range tests {
+		if got := RuntimeFamily(tc.name); got != tc.want {
+			t.Errorf("RuntimeFamily(%q) = %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }
 

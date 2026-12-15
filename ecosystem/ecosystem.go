@@ -12,8 +12,9 @@
 //   - Caches: directories the place needs. The host copy of a shared cache is
 //     never written by a place; inside it is read-only, or an overlay where the
 //     language writes into it. A place's own cache is writable and kept to that
-//     place. The maker resolves where a cache lives on the host and puts it in
-//     the place, except a cache mounted under a home directory (Cache.Under).
+//     place. The maker resolves where a cache lives on the host with
+//     ResolveCacheDir and puts it in the place, except a cache mounted under a
+//     home directory (Cache.Under).
 //   - Offline: the variables that keep the toolchain from reaching out. They
 //     are set inside.
 //   - Dependencies: a fetch.Request that adds or resolves packages. It runs
@@ -48,6 +49,15 @@
 // ObservedWarm turn an ecosystem into the place statement's members (package
 // agentworkspace's Ecosystem), and import the root package, which imports
 // nothing of this one.
+//
+// Resolving a cache's host directory. A literal Dir is cleaned. A command Dir
+// is run by the maker, never by a language, under ResolveCacheDir's rules: in a
+// fresh empty temporary directory, with a minimal environment (HOME and PATH from
+// the maker, plus the offline variables above) and a PATH without the project's
+// own directory, killed at a timeout, and it must print one absolute line. The
+// result is refused when it is a credential or a whole home, whatever the
+// command says it is. A command's output is checked, not trusted, and it runs
+// on the host, so it is the only host code a cache entry runs.
 //
 // FromConfig is the generic implementation, from JSON. Detect and Shipped
 // give the shipped languages, which are config, not code.
@@ -152,7 +162,10 @@ type Cache struct {
 	Replace []string `json:"replace,omitempty"`
 	// ReadRoot makes the cache a read root of the place's tools: read, grep and
 	// glob may follow a dependency into it, and never write it. Only a shared
-	// cache may be one.
+	// cache may be one. The root is the cache's place in the place, the path
+	// Member states for it, never Dir: what a place brings in is in its own layer,
+	// not in the host's copy. Member does not state read roots, and nothing in this
+	// package consumes ReadRoot yet; a maker that makes one reads it from here.
 	ReadRoot bool `json:"read_root,omitempty"`
 }
 

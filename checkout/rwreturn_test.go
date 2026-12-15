@@ -422,14 +422,20 @@ func TestRWRefreshMovesHEADOnlyWhenSafe(t *testing.T) {
 			LandedRefs: []LandedRef{{Name: "refs/heads/main", Branch: "workspace/" + id + "/main", New: landed}}}
 	}
 
-	t.Run("clean: HEAD names the landed branch and the status is empty", func(t *testing.T) {
+	t.Run("clean: main fast-forwards to the landed work, HEAD stays on it, and the status is empty", func(t *testing.T) {
 		g, app, dir, start, landed := setup(t)
 		notes := rwRefresh(ctx, g, dir, mr(app, start, landed))
-		if len(notes) != 1 || !strings.Contains(notes[0], "HEAD now names workspace/"+id+"/main") {
+		if len(notes) != 1 || !strings.Contains(notes[0], "main moved to "+shortOID(landed)) || !strings.Contains(notes[0], "a fast-forward") {
 			t.Fatalf("notes = %q", notes)
 		}
-		if got := gitRun(t, g, app, "symbolic-ref", "HEAD"); got != "refs/heads/workspace/"+id+"/main" {
-			t.Errorf("HEAD = %s", got)
+		if got := gitRun(t, g, app, "symbolic-ref", "HEAD"); got != "refs/heads/main" {
+			t.Errorf("HEAD = %s, want main", got)
+		}
+		if got := gitRun(t, g, app, "rev-parse", "main"); got != landed {
+			t.Errorf("main = %s, want the landed %s", got, landed)
+		}
+		if refs := gitRun(t, g, app, "for-each-ref", "--format=%(refname)", "refs/heads/workspace/"+id+"/main"); refs != "" {
+			t.Errorf("the workspace branch remains: %q", refs)
 		}
 		if st := gitRun(t, g, app, "status", "--porcelain"); st != "" {
 			t.Errorf("status = %q, want empty", st)

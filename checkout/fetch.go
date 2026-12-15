@@ -457,11 +457,13 @@ var errIngestDone = errors.New("the in-place step has ended")
 // sets res.Caches to what each one brought, in the order names gives them (the
 // caches the fetch named). A cache the place mounts writable (a per-place cache, or
 // an overlay that is not a fallback) is planned by planIngest and brought by
-// IngestScript; a cache it does not mount writable has an Err, and so does one that
-// is removed or not mounted. A planning failure, or any Err, sets res.Failed and
-// brings nothing. A step that fails sets res.Failed and stops the rest: the caches
-// brought before it stay. The files brought back into the clone are kept either way.
-// A host error, such as no token to be read, is returned.
+// IngestScript. A cache the place does not mount writable (read-only, removed or not
+// mounted) has an Err only when the fetch staged something for it; with nothing
+// staged it has a Note and no Err, and the others are still brought. A planning
+// failure, or any Err, sets res.Failed and brings nothing. A step that fails sets
+// res.Failed and stops the rest: the caches brought before it stay. The files
+// brought back into the clone are kept either way. A host error, such as no token
+// to be read, is returned.
 func (m *DockerMaker) bringCaches(ctx context.Context, lp *livePlace, mf Manifest, eco ecosystem.Ecosystem, staging string, names []string, res *agentworkspace.FetchResult) error {
 	caches := make([]agentworkspace.FetchCache, len(names))
 	ingests := make([]ingestCache, len(names))
@@ -469,19 +471,27 @@ func (m *DockerMaker) bringCaches(ctx context.Context, lp *livePlace, mf Manifes
 		caches[k].Name = name
 		ingests[k] = ingestCache{Name: name, StagingName: name}
 		mc, ok := manifestCache(mf, eco.Name(), name)
+		var why string // why the place does not mount the cache writable
 		switch {
 		case !ok:
 			caches[k].Err = "the place records no cache " + name
+			continue
 		case mc.Removed:
-			caches[k].Err = "the cache is removed from the place"
+			why = "the cache is removed from the place"
 		case mc.Skipped != "":
-			caches[k].Err = "the cache is not mounted in the place: " + mc.Skipped
+			why = "the cache is not mounted in the place: " + mc.Skipped
 		case mc.Fallback == "" && (mc.Access == "per-place" || mc.Overlay):
 			ingests[k].Writable = true
 			ingests[k].PlacePath = mc.PlacePath
 			ingests[k].Replace = cacheReplace(eco, name)
+			continue
 		default:
-			caches[k].Err = "the cache is read-only in this place"
+			why = "the cache is read-only in this place"
+		}
+		if stagedFor(staging, name) {
+			caches[k].Err = why
+		} else {
+			caches[k].Notes = []string{why + "; nothing was staged for it"}
 		}
 	}
 	res.Caches = caches
@@ -522,6 +532,21 @@ func (m *DockerMaker) bringCaches(ctx context.Context, lp *livePlace, mf Manifes
 		}
 	}
 	return nil
+}
+
+// stagedFor reports whether a fetch staged something for the cache name in staging:
+// a directory with at least one entry. A name it cannot be told about (an error
+// other than its absence) counts as staged, so the cache reports an Err.
+func stagedFor(staging, name string) bool {
+	fi, err := os.Lstat(filepath.Join(staging, name))
+	if errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	if err != nil || !fi.IsDir() {
+		return true
+	}
+	ents, err := os.ReadDir(filepath.Join(staging, name))
+	return err != nil || len(ents) > 0
 }
 
 // bringCacheIn runs IngestScript in the place lp for cache j of plan. The cache's

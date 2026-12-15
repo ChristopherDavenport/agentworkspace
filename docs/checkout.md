@@ -448,7 +448,8 @@ the top of the repository that holds it.
   `/`, as the place's user, with the cache's staged tar on standard input and a
   fresh token, within `IngestTimeout` (10 minutes by default). A cache the place
   does not mount writable (read-only, removed or skipped) is refused with its
-  reason and nothing is brought. A failed step, or a refused cache, sets
+  reason when the fetch staged something for it; with nothing staged it gets a
+  note and no error, and the other caches are still brought. A failed step, or a refused cache, sets
   `Failed` to `bringing caches in: ...` (`the image has no tar` for exit 3),
   keeps the files brought back, runs no after-fetch step, and the caches
   brought before it stay. A retry is a new fetch, which stages and brings its

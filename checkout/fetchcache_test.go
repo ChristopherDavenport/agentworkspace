@@ -238,3 +238,57 @@ func TestDockerFetchRefusesAReadOnlyStagedCache(t *testing.T) {
 		t.Errorf("the fetch left work directories behind: %v", left)
 	}
 }
+
+// TestDockerFetchBringsAWritableCacheAndNotesAReadOnlyOne: the uv ecosystem's cache
+// is shared with an overlay, so it is writable, and its python cache is shared with
+// no overlay, so it is read-only. A fetch that stages only cache brings it in, notes
+// python as read-only with nothing staged for it, and fails nothing.
+func TestDockerFetchBringsAWritableCacheAndNotesAReadOnlyOne(t *testing.T) {
+	runner := fetch.RunnerFunc(func(ctx context.Context, job fetch.Job) (fetch.Result, error) {
+		writeFile(t, filepath.Join(job.Staging, "cache", "f.txt"), "fetched")
+		return fetch.Result{Ran: len(job.Commands)}, nil
+	})
+	f := fetchFixture(t, runner, "uv")
+	commit(t, f.g, filepath.Join(f.ws, "a"), "uv.lock", "start\n")
+	id := makeWithEcosystem(t, f, "uv")
+
+	res, err := f.m.Fetch(context.Background(), id, agentworkspace.FetchRequest{Ecosystem: "uv", Dir: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Failed != "" {
+		t.Fatalf("Failed = %q, want nothing failed", res.Failed)
+	}
+	cache := fetchedCache(t, res.Caches, "cache")
+	if cache.Err != "" || cache.Brought != 1 {
+		t.Errorf("cache = %+v, want one entry brought and no error", cache)
+	}
+	python := fetchedCache(t, res.Caches, "python")
+	if python.Err != "" || len(python.Notes) != 1 || !strings.Contains(python.Notes[0], "read-only in this place; nothing was staged for it") {
+		t.Errorf("python cache = %+v, want no error and a note that it is read-only with nothing staged", python)
+	}
+}
+
+// TestDockerFetchSucceedsWithASkippedCacheNothingStaged: the build cache is not
+// mounted (its resolver gives no directory), and the fetch stages nothing in it. The
+// fetch succeeds: mod is brought, and build has a note and no error.
+func TestDockerFetchSucceedsWithASkippedCacheNothingStaged(t *testing.T) {
+	f := stagedCacheFixture(t, stagesGoCache(t), nil)
+	f.m.o.ResolveCache = resolveTo(map[string]string{"mod": keptDir(t)})
+	id := makeWithEcosystem(t, f, "go")
+
+	res, err := f.m.Fetch(context.Background(), id, agentworkspace.FetchRequest{Ecosystem: "go", Dir: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Ran || res.Failed != "" {
+		t.Fatalf("Fetch = %+v, want ran and nothing failed", res)
+	}
+	if mod := fetchedCache(t, res.Caches, "mod"); mod.Err != "" || mod.Brought != 2 {
+		t.Errorf("mod cache = %+v, want two entries brought", mod)
+	}
+	build := fetchedCache(t, res.Caches, "build")
+	if build.Err != "" || build.Brought != 0 || len(build.Notes) != 1 || !strings.Contains(build.Notes[0], "not mounted in the place") {
+		t.Errorf("build cache = %+v, want no error and a note that it is not mounted", build)
+	}
+}

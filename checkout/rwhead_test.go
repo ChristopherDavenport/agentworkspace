@@ -392,7 +392,13 @@ func TestRWBlockedCatchesAStagedSubmoduleChangeIgnoredByConfig(t *testing.T) {
 	gitRun(t, g, app, "add", ".gitmodules")
 	gitRun(t, g, app, "commit", "-q", "-m", "add the submodule")
 	commit(t, g, filepath.Join(app, "sub"), "more.txt", "more\n")
-	gitRun(t, g, app, "add", "sub")
+	// update-index stages the new pointer on any git: a newer git's add
+	// honors ignore = all and stages nothing.
+	moved := gitRun(t, g, filepath.Join(app, "sub"), "rev-parse", "HEAD")
+	gitRun(t, g, app, "update-index", "--cacheinfo", "160000,"+moved+",sub")
+	if gitRun(t, g, app, "diff", "--cached", "--name-only", "--ignore-submodules=none") != "sub" {
+		t.Fatal("the submodule's new pointer is not staged")
+	}
 
 	if _, err := g.Run(ctx, app, "diff", "--cached", "--quiet"); err != nil {
 		t.Skipf("git shows the staged pointer without the flag here, so the config does not hide it: nothing to catch (%v)", err)

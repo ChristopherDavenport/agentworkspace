@@ -7,6 +7,11 @@ versions may break the API.
 
 ## Unreleased
 
+- Added: persistent places. `MakeRequest.Persistent` makes a place that lives
+  across sessions (`Made.Persistent`, and the manifest's `persistent`): `Sweep`
+  leaves a running one `kept`, and `DockerMaker.Persistent(location)` finds it
+  again by its location. A place over a location a live persistent place holds
+  is refused, persistent or not.
 - Added: `ecosystem.ResolveCacheDir`, which resolves a cache's host
   directory for the maker. A literal directory is cleaned; a command's
   directory runs in a fresh empty directory, with a minimal environment
@@ -18,6 +23,11 @@ versions may break the API.
 - Changed: the shipped Go module cache is an overlay, so the place writes
   its own layer over the host's copy, which is never written; npm's cache
   replaces its `_cacache/index-v5` index on ingest rather than merging it.
+- Changed: an rw return whose place ended on the start branch fast-forwards
+  that branch to the work it landed, and HEAD stays on it; the
+  `workspace/<id>/<branch>` branch is removed. It is kept, with HEAD moved to
+  it as before, when the branch moved since Make, the work is not a
+  fast-forward, or HEAD is blocked, and the note says why.
 - Added: package `container`, in the root module and standard library
   only: a container as a place over the docker CLI. It has a `Config`
   (image, runtime and its docker name, user, name, work directory,
@@ -249,6 +259,7 @@ versions may break the API.
   the index is reset without refreshing its stat information, and the staged
   check sees submodule pointers `.gitmodules` ignores. A bare-looking directory
   in the person's tree at Make keeps its HEAD at the return.
+- Changed (breaking): `checkout.DockerOptions.Network` is replaced by `Networks` (the modes a request may name) and `PlaceProxy` (the egress sidecar an allow place goes through); a request names its network in `MakeRequest.Network`.
 
 ## v0.0.15 - 2026-12-11
 

@@ -300,9 +300,13 @@ func saveDisabled(dir string, mf *Manifest) error {
 // included. What the place's HEAD of it names is read from the state directory as
 // data (rwPlaceHead), never by git in the place's git directory, and the person's
 // HEAD moves only to work the return landed:
-//   - a branch the place's HEAD names moves the person's HEAD to the branch that
-//     branch landed on (workspace/<id>/<branch>). A branch that did not land has no
-//     work to move to: HEAD stays, with a note unless it is the start branch.
+//   - the start branch, when the place's HEAD names it and its landing is a
+//     fast-forward of it, moves to the landed work itself and HEAD stays on it
+//     (rwFastForward); the workspace branch the work landed on is removed.
+//   - any other branch the place's HEAD names moves the person's HEAD to the
+//     branch that branch landed on (workspace/<id>/<branch>). A branch that did not
+//     land has no work to move to: HEAD stays, with a note unless it is the start
+//     branch.
 //   - a commit the place's HEAD is detached at moves a detached start's HEAD to
 //     that commit, when a detached head of the bundle landed at it.
 //
@@ -377,8 +381,11 @@ func isFullOID(s string) bool {
 	return (len(s) == 40 || len(s) == 64) && strings.Trim(s, "0123456789abcdef") == ""
 }
 
-// rwRefreshBranch is rwRefresh for a place whose HEAD names the branch ref. The
-// person's HEAD moves to the branch the return landed ref on, when ref landed.
+// rwRefreshBranch is rwRefresh for a place whose HEAD names the branch ref. When
+// ref is the start branch and its landing fast-forwards it, the start branch moves
+// to the landed work and HEAD stays on it (rwFastForward). Otherwise the person's
+// HEAD moves to the branch ref landed on, when ref landed; a start branch that
+// cannot fast-forward takes that move, with the reason added to its note.
 func rwRefreshBranch(ctx context.Context, g *Git, mr ManifestRepo, ref string) []string {
 	var landed *LandedRef
 	for i := range mr.LandedRefs {
@@ -392,7 +399,122 @@ func rwRefreshBranch(ctx context.Context, g *Git, mr ManifestRepo, ref string) [
 		}
 		return []string{fmt.Sprintf("checkout: %s: HEAD is left as it is, because the place ended on %s with no new work", shellQuote(mr.Path), shellQuote(strings.TrimPrefix(ref, "refs/heads/")))}
 	}
+	if ref == mr.StartBranch {
+		notes, why := rwFastForward(ctx, g, mr, *landed)
+		if why == "" {
+			return notes
+		}
+		notes = rwMoveHead(ctx, g, mr, "refs/heads/"+landed.Branch, "")
+		if len(notes) == 1 {
+			notes[0] += fmt.Sprintf("; %s, so the work is on %s", why, landed.Branch)
+		}
+		return notes
+	}
 	return rwMoveHead(ctx, g, mr, "refs/heads/"+landed.Branch, "")
+}
+
+// rwFastForward moves the person's start branch to the work the return landed on
+// it, when that is a fast-forward and nothing blocks HEAD, and removes the
+// workspace branch the work landed on. It moves only when HEAD still names the
+// start branch, the branch still holds the start commit, the index has no staged
+// changes, no merge, cherry-pick, revert or rebase is in progress, and the start
+// commit is an ancestor of the landed one. The branch moves by compare-and-swap
+// from the start commit, and the index is reset without refreshing its stat
+// information, as rwMoveHead does. A branch already at the landed commit, as a
+// return tried again finds it, is done, and says nothing.
+//
+// The result is the notes, when the branch moved or was already there. When it
+// did not move, why is the reason and the caller moves HEAD to the workspace
+// branch instead.
+func rwFastForward(ctx context.Context, g *Git, mr ManifestRepo, lr LandedRef) (notes []string, why string) {
+	short := strings.TrimPrefix(mr.StartBranch, "refs/heads/")
+	cur, err := symbolicHead(ctx, g, mr.Path)
+	if err != nil {
+		return nil, "git could not read HEAD: " + strconv.Quote(err.Error())
+	}
+	if cur != mr.StartBranch {
+		return nil, "HEAD moved since the place was made"
+	}
+	tip, err := gitText(ctx, g, mr.Path, "rev-parse", "--verify", "-q", mr.StartBranch)
+	if err != nil {
+		return nil, "git could not read " + short + ": " + strconv.Quote(err.Error())
+	}
+	if tip == lr.New {
+		if err := rwDropLanded(ctx, g, mr, lr); err != nil {
+			return []string{fmt.Sprintf("checkout: %s: %s is at the work the return landed, but the workspace branch %s was not removed: %s", shellQuote(mr.Path), short, lr.Branch, strconv.Quote(err.Error()))}, ""
+		}
+		return nil, ""
+	}
+	if tip != mr.StartHead {
+		return nil, short + " moved since the place was made"
+	}
+	if w, err := rwBlocked(ctx, g, mr.Path); err != nil {
+		return nil, "git could not check the index and the repository's state: " + strconv.Quote(err.Error())
+	} else if w != "" {
+		return nil, w
+	}
+	ff, err := isAncestor(ctx, g, mr.Path, mr.StartHead, lr.New)
+	if err != nil {
+		return nil, "git could not compare " + short + " with the work: " + strconv.Quote(err.Error())
+	}
+	if !ff {
+		return nil, "the work is not a fast-forward of " + short
+	}
+	if _, err := g.Run(ctx, mr.Path, "update-ref", mr.StartBranch, lr.New, mr.StartHead); err != nil {
+		return nil, "git could not move " + short + ": " + strconv.Quote(err.Error())
+	}
+
+	// The branch has moved, so from here the result is the notes, not a fallback.
+	notes = []string{fmt.Sprintf("checkout: %s: %s moved to %s, the work the return landed (a fast-forward)", shellQuote(mr.Path), short, shortOID(lr.New))}
+	if _, err := g.Run(ctx, mr.Path, "reset", "--no-refresh", "--quiet"); err != nil {
+		notes = append(notes, fmt.Sprintf("checkout: %s: %s moved to the work the return landed, but its index was not reset: run in %s: git reset --no-refresh --quiet (%s)", shellQuote(mr.Path), short, shellQuote(mr.Path), strconv.Quote(err.Error())))
+	}
+	if err := rwDropLanded(ctx, g, mr, lr); err != nil {
+		notes = append(notes, fmt.Sprintf("checkout: %s: %s moved, but the workspace branch %s was not removed: %s", shellQuote(mr.Path), short, lr.Branch, strconv.Quote(err.Error())))
+	}
+	return notes, ""
+}
+
+// rwDropLanded removes the workspace branch lr landed on. A branch that is absent
+// is done. One that holds the landed commit is deleted; one at another commit is
+// not the landed work, so it is kept, and that is an error.
+func rwDropLanded(ctx context.Context, g *Git, mr ManifestRepo, lr LandedRef) error {
+	ref := "refs/heads/" + lr.Branch
+	out, err := g.Run(ctx, mr.Path, "rev-parse", "--verify", "-q", ref)
+	if exitStatus(err) == 1 {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if at := strings.TrimSpace(string(out)); at != lr.New {
+		return fmt.Errorf("%s is at %s, not the landed commit", lr.Branch, shortOID(at))
+	}
+	_, err = g.Run(ctx, mr.Path, "update-ref", "-d", ref, lr.New)
+	return err
+}
+
+// isAncestor is whether commit ancestor is an ancestor of descendant in repo, or
+// an error when git could not say (its exit status is neither 0 nor 1).
+func isAncestor(ctx context.Context, g *Git, repo, ancestor, descendant string) (bool, error) {
+	_, err := g.Run(ctx, repo, "merge-base", "--is-ancestor", ancestor, descendant)
+	switch {
+	case err == nil:
+		return true, nil
+	case exitStatus(err) == 1:
+		return false, nil
+	default:
+		return false, err
+	}
+}
+
+// shortOID is the first twelve digits of a commit id, or the whole id when it is
+// shorter.
+func shortOID(oid string) string {
+	if len(oid) > 12 {
+		return oid[:12]
+	}
+	return oid
 }
 
 // rwRefreshDetached is rwRefresh for a place whose HEAD is detached at commit. A
@@ -636,9 +758,11 @@ func rwLeftNotes(mr ManifestRepo) []string {
 
 // rwReportHead is where a return's report says repository mr's HEAD is, when the
 // person's HEAD moved to work the return landed: the branch it moved to and the
-// commit it names, or, for a detached HEAD that landed, the commit alone. When it
-// did not move, the start branch's landing is named if it landed. ok is false
-// otherwise, and the report keeps what landed.
+// commit it names, or, for a detached HEAD that landed, the commit alone. When the
+// start branch fast-forwarded to its landing (rwFastForward), HEAD names the start
+// branch at the landed commit, which is what is reported. When it did not move,
+// the start branch's landing is named if it landed. ok is false otherwise, and the
+// report keeps what landed.
 func rwReportHead(ctx context.Context, g *Git, mr ManifestRepo) (branch, head string, ok bool) {
 	if !mr.Landed || mr.Err != "" {
 		return "", "", false
@@ -651,6 +775,14 @@ func rwReportHead(ctx context.Context, g *Git, mr ManifestRepo) (branch, head st
 		for _, lr := range mr.LandedRefs {
 			if "refs/heads/"+lr.Branch == cur {
 				return lr.Branch, lr.New, true
+			}
+		}
+		if cur == mr.StartBranch {
+			at, err := gitText(ctx, g, mr.Path, "rev-parse", "--verify", "-q", "HEAD")
+			for _, lr := range mr.LandedRefs {
+				if err == nil && lr.Name == mr.StartBranch && lr.New == at {
+					return strings.TrimPrefix(cur, "refs/heads/"), at, true
+				}
 			}
 		}
 	} else if head, err := gitText(ctx, g, mr.Path, "rev-parse", "--verify", "-q", "HEAD"); err == nil {

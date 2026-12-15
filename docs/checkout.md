@@ -48,12 +48,17 @@ type MakeRequest struct {
                                  // the offering's working directory in the place
 }
 // Check refuses: a Location not absolute and clean; an unknown mode; negative or
-// non-finite limits; a Runtime other than "", runc, runsc or kata; a From or
+// non-finite limits; a Runtime that is not "" or a docker runtime name of the
+// family runc, runsc or kata (RuntimeFamily; the name's characters are letters,
+// digits, '.', '_' and '-'); a From or
 // Workdir path not local and clean; an empty or repeated ecosystem. A caller
 // started inside a repository resolves its top as the Location (and shows the
 // person that wider grant), passing the subdirectory as Workdir.
 // Path relative to Location. Each is validated against the person's repo
 // (the branch exists there) before anything is made.
+// DockerOptions.MaxLimits are the maker's ceilings on a request's limits: a request
+// asking for more in a field is refused, naming the limit, before anything is written;
+// a zero field is no ceiling, and NewDocker refuses a default Limits over a ceiling.
 type ResumeFrom struct{ Path, Branch string }
 
 type Made struct {
@@ -138,9 +143,17 @@ type Maker interface {
 }
 ```
 
-Network, user, env and the read-only offering binary are options of the docker
-maker's constructor, not request fields, so a request stays serialisable and a
-caller cannot widen them.
+Network is a request field, `MakeRequest.Network`: none, or allow with hosts.
+The request's network must be one the docker maker's `Networks` lists (none
+alone by default), or the request is refused before anything is written. An
+allow network needs the maker's `PlaceProxy`, the egress sidecar the place's
+container goes through, and the maker refuses an allow network it was given no
+sidecar for. The place's network is recorded in the manifest and in the place
+statement. A rerun's one-shot container is always network none, whatever the
+place's network was, and a fetch reaches its hosts through its own runner,
+never through the place's network. User, env and the read-only offering binary
+stay options of the docker maker's constructor, not request fields, so a
+request stays serialisable and a caller cannot widen them.
 
 ## The walk (port of dax #283 `internal/box/tree.go`)
 
@@ -461,6 +474,67 @@ the top of the repository that holds it.
   caches again; nothing a failed fetch staged is kept, since its scratch
   directory is removed on every path.
 
+## Reaching a place
+
+A harness that runs a command in a made place over stdio asks the maker for
+the command line: `ExecArgv(ctx, id, ExecRequest{Argv, Dir, Env, Interactive})`
+returns the `docker exec` argv, which the harness starts itself.
+
+- **What the line runs.** The command runs in the place's live container as
+  the place's user, with the place's environment (the maker's and the
+  caches' variables, and HOME) and the image's PATH, as an after-fetch step
+  gets them. Its directory is the place's workdir unless `Dir` names one. A
+  relative `Dir` is taken from the workdir, and an absolute one is kept; a
+  directory outside the workdir's tree is refused, relative or absolute.
+- **Env and stdin.** `Env` entries are added after the place's. An entry that
+  names a variable the place sets is refused, naming the variable only. The
+  standard input is open (`docker exec -i`) only when `Interactive` is set;
+  there is no terminal either way.
+- **Refused.** An id that is not a place's form, an unknown place, a place
+  that has ended, is being returned or was not made, a place whose container is
+  not running, and a request with no argv.
+- **Locks.** The place's turn is held only while the manifest is read and the
+  container is checked, not for the life of the process, so the caller runs the
+  argv after the call returns.
+- **Ownership.** The argv names the host's docker, so a program keeps it in
+  process and never offers it over a wire. The caller owns the process it
+  starts: `Return` and `Abandon` end it with the container.
+
+## Persistent places
+
+A place made with `MakeRequest.Persistent` lives across sessions, where the
+default place is made per session and swept at the next start. Its manifest
+records `persistent`, and `Made.Persistent` reports it. `Sweep` leaves a
+persistent place whose container runs alone: it is listed `kept` with no
+error, and nothing is attached, ended or packed. A persistent place whose
+container is stopped or gone is finished as any place is: rerun when its
+container is gone, returned or abandoned when its own call was. `Return`,
+`Abandon`, `Status` and `Fetch` work on it as on any place.
+`DockerMaker.Persistent(ctx, location)` finds the running persistent place
+over a location, through a symlink to it too, and takes it into the maker, as
+`Make` does. It returns false, with no error, when none runs, and an error
+naming both places when two do. Until it is returned or abandoned, `Make`
+refuses a place over its location, persistent or not, and a persistent `Make`
+is refused over a place that is not persistent: the overlap is
+`rwOverlap`'s, which names the place to clear, and says `Return, Abandon or
+Sweep` for a persistent place whose container is stopped (Sweep clears it),
+and `Return or Abandon` for one that runs.
+
+A found place is the recorded Made: `Make` writes what it returned into the
+manifest (`recorded`) when it finishes, and `Persistent` returns that, with
+the same place statement (the tmpfs mounts and allowed hosts included), the
+descriptor, the repositories, the notes and the workdir. Nothing is read from
+the person's repositories, and the container is only checked to run, so a
+repository in an unfinished merge is found too. A place made before the
+record was kept has none, and `Persistent` refuses it, naming Return or
+Abandon.
+
+One holder at a time: the place's state directory is locked for the process
+that holds it, so a second process that finds the place gets `ErrLocked`
+until the first one exits or ends the place. The found place keeps the mode,
+network and image it was made with; a caller compares them with what it
+wants before it uses the place.
+
 ## Recovery
 
 - The manifest is written first, with fsync, under the state directory, and
@@ -536,7 +610,7 @@ lands; resume from a `From` branch fast-forwards and an agent-made
 that moved meanwhile. P4: the agent's `git init` inside a repo does not
 refuse its return; a detached worktree's commits come back.
 
-## rw mode (planned)
+## rw mode
 
 rw mode gives the agent the person's own repositories to write. `Make`,
 `Return`, `Abandon` and `Sweep` build it (`rwmake.go` and `rwreturn.go`,
@@ -728,26 +802,39 @@ before anything is written. Then:
   `HEAD`, `objects` and `refs`, and its `HEAD`'s content, read as data); a
   return whose state differs notes the directory as changed and not disabled.
 - The work lands as `workspace/<id>/<branch>`, or `workspace/<id>/HEAD-<short>`
-  for a detached start.
+  for a detached start. The one exception is rw mode's start branch, below.
 - What the place's own HEAD names decides where HEAD moves, for each of the
   person's worktrees (the main checkout and each linked one). The place's HEAD
   is read from its state directory as plain data, never by git: a file holding
   exactly `ref: refs/heads/<name>` or a full commit id. Anything else (a link,
   another ref namespace, other text, a missing file) leaves HEAD, with a note
-  that says why. A branch the place's HEAD names moves the person's HEAD of
-  that worktree to `workspace/<id>/<branch>`, the branch it landed on, when it
-  has new work. A branch with no new work leaves HEAD alone, and the note says
-  the place ended there with no new work, unless it is the start branch. A
-  commit the place's HEAD is detached at moves a detached start's HEAD to that
-  commit, when a detached head landed there. The first landed branch is never
-  picked: a linked worktree's commit, or a commit on a new branch the agent
-  switched back from, leaves the main checkout's HEAD where it was.
-- HEAD moves only when it still names the start, the index has no staged
-  changes (submodule pointers included, whatever `.gitmodules` says), and no
-  merge, cherry-pick, revert or rebase is in progress. The index is then reset
-  without refreshing its stat information, so no clean filter runs on the
-  agent's files. Otherwise HEAD stays, and a note gives the commands that move
-  it.
+  that says why.
+- When the place's HEAD names the start branch, and the work it landed is a
+  fast-forward of that branch, the branch itself moves to the work and HEAD
+  stays on it: `update-ref` from the start commit, compare-and-swap, so a branch
+  that moved since Make is not overwritten. The workspace branch the work landed
+  on is then removed, and the note says the branch "moved to" the landed commit,
+  a fast-forward. It needs HEAD still on the branch, the branch still at the
+  start commit, the start commit an ancestor of the landed one, and nothing
+  blocking HEAD (below). When one of those fails, the workspace branch is kept
+  and HEAD moves to it as for any other branch, and the note gives the reason,
+  for example `main moved since the place was made, so the work is on
+  workspace/<id>/main`. A return tried again finds the branch already at the
+  landed commit and says nothing.
+- Any other branch the place's HEAD names moves the person's HEAD of that
+  worktree to `workspace/<id>/<branch>`, the branch it landed on, when it has
+  new work. A branch with no new work leaves HEAD alone, and the note says the
+  place ended there with no new work, unless it is the start branch. A commit
+  the place's HEAD is detached at moves a detached start's HEAD to that commit,
+  when a detached head landed there. The first landed branch is never picked: a
+  linked worktree's commit, or a commit on a new branch the agent switched back
+  from, leaves the main checkout's HEAD where it was.
+- HEAD (or the start branch) moves only when it still names the start, the
+  index has no staged changes (submodule pointers included, whatever
+  `.gitmodules` says), and no merge, cherry-pick, revert or rebase is in
+  progress. The index is then reset without refreshing its stat information, so
+  no clean filter runs on the agent's files. Otherwise HEAD stays, and a note
+  gives the commands that move it.
 
 Stashes. A `git stash` made in the place writes the place's own `refs/stash`,
 so the person's uncommitted changes can sit there, out of their live tree. The

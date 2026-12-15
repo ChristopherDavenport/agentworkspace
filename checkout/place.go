@@ -300,6 +300,18 @@ func (m *DockerMaker) sweepPlace(ctx context.Context, id string) (sweepOutcome, 
 	case mf.Ended || mf.Abandoned:
 		return sweepDone(lock, sweepKept, nil), true
 	}
+	// A persistent place whose container runs is left as it is: it was made to outlive
+	// its session, so nothing is attached or ended. One that is being returned or
+	// abandoned, or was rerun, is finished as any place is.
+	if mf.Persistent && !mf.Returning && !mf.Abandoning && !mf.Rerun {
+		running, rerr := m.containerRunning(ctx, mf.ContainerID)
+		if rerr != nil {
+			return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: nothing is touched: %w", id, rerr)), true
+		}
+		if running {
+			return sweepDone(lock, sweepKept, nil), true
+		}
+	}
 	// The place's container is recorded. Its lock is given back, since the place
 	// is taken again, and then it is returned or, when its container is gone, rerun.
 	if err := lock.Unlock(); err != nil {

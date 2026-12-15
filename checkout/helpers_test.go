@@ -50,12 +50,15 @@ func newUnborn(t *testing.T, g *Git, dir string) {
 	gitRun(t, g, dir, "config", "user.email", "test@example.com")
 }
 
-// commit writes file under dir with content and commits it alone.
+// commit writes file under dir with content and commits it alone. It names an
+// identity itself, as a submodule's clone has none of its own and a CI runner no
+// global one.
 func commit(t *testing.T, g *Git, dir, file, content string) {
 	t.Helper()
 	writeFile(t, filepath.Join(dir, file), content)
 	gitRun(t, g, dir, "add", "--", file)
-	gitRun(t, g, dir, "commit", "--quiet", "-m", "add "+file)
+	gitRun(t, g, dir, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+		"commit", "--quiet", "-m", "add "+file)
 }
 
 // upstream makes a repository under a new temporary directory with two

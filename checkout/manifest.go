@@ -52,6 +52,11 @@ type Manifest struct {
 	Runtime agentworkspace.Runtime `json:"runtime,omitempty"`
 	// User is the user the place's processes run as.
 	User string `json:"user,omitempty"`
+	// Workdir is the directory the place starts in, relative to the Location, as
+	// Made.Workdir gives it: the container's working directory is the Location
+	// joined with it. "" is the Location itself, which a place made before this was
+	// recorded also takes.
+	Workdir string `json:"workdir,omitempty"`
 	// Limits are the resource limits the place was made with.
 	Limits agentworkspace.MakeLimits `json:"limits"`
 	// Mounts are every mount the place has, object directories included, in
@@ -84,6 +89,10 @@ type Manifest struct {
 	// request names are cut to the ones recorded for its ecosystem, so a config
 	// change after Make cannot widen the place.
 	FetchHosts map[string][]string `json:"fetch_hosts,omitempty"`
+	// Network is the network the place was made on, as the request named it: its
+	// mode, and the hosts an allow network reaches. A place made before this was
+	// recorded has none, which is network none.
+	Network *agentworkspace.PlaceNetwork `json:"network,omitempty"`
 	// Caches are the ecosystem caches of the place's ecosystems, as Make resolved
 	// them, in the order the request names the ecosystems. They are recorded
 	// before the container is made and are never in Mounts: a cache is mounted
@@ -134,6 +143,16 @@ type Manifest struct {
 	// sets it when it keeps the state directory for the work kept in it, so a
 	// later Sweep leaves that work alone. An abandoned place is ended too.
 	Ended bool `json:"ended,omitempty"`
+	// Persistent is whether the place outlives its session. Sweep leaves a
+	// persistent place whose container runs alone, and DockerMaker.Persistent finds
+	// it by its location.
+	Persistent bool `json:"persistent,omitempty"`
+	// Recorded is the Made Make returned for the place, written when Make finished.
+	// DockerMaker.Persistent returns it as it is, so a found place has the place
+	// statement, descriptor, repositories and notes it was made with. It is nil for
+	// a place Make did not finish, and for a persistent place made before this was
+	// recorded.
+	Recorded *agentworkspace.Made `json:"recorded,omitempty"`
 	// Version is the format version, which is 1.
 	Version int `json:"version"`
 }

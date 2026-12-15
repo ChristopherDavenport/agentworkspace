@@ -66,6 +66,13 @@ func (c Config) runArgs(via netip.AddrPort) ([]string, error) {
 // checked here (it needs no host paths), so a caller that wants all of it
 // checked calls Validate first.
 func (c Config) ExecArgv(argv []string, env []string, dir string) ([]string, error) {
+	return c.ExecArgvStdin(argv, env, dir, true)
+}
+
+// ExecArgvStdin is ExecArgv with the command's standard input open only when
+// stdin is set: docker exec -i when it is, and no -i when it is not, so the
+// command reads nothing from its caller. Its checks are ExecArgv's.
+func (c Config) ExecArgvStdin(argv []string, env []string, dir string, stdin bool) ([]string, error) {
 	if len(argv) == 0 {
 		return nil, errors.New("container: a command needs an argv, and this one is empty")
 	}
@@ -83,7 +90,11 @@ func (c Config) ExecArgv(argv []string, env []string, dir string) ([]string, err
 	if dir == "" {
 		dir = c.WorkDir
 	}
-	args := []string{"docker", "exec", "-i", "--user", c.User, "-w", dir}
+	args := []string{"docker", "exec"}
+	if stdin {
+		args = append(args, "-i")
+	}
+	args = append(args, "--user", c.User, "-w", dir)
 	for _, e := range env {
 		args = append(args, "-e", e)
 	}

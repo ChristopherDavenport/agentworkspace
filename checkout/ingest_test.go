@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -511,18 +512,98 @@ func TestWriteIngestTarRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Cache 0 is c: its entries in walk order, each kept or replaced as planned.
 	var buf bytes.Buffer
-	if err := writeIngestTar(&buf, plan); err != nil {
+	if err := writeIngestCacheTar(&buf, plan, 0); err != nil {
 		t.Fatal(err)
 	}
-
-	type tarEntry struct {
-		hdr  *tar.Header
-		data []byte
+	got, order := ingReadTar(t, &buf)
+	wantOrder := []string{"entries", "data/", "data/index/", "data/index/x", "data/ln", "data/plain", "data/rel", "data/sub/", "data/sub/run.sh"}
+	if !slices.Equal(order, wantOrder) {
+		t.Fatalf("cache 0's entries = %v, want %v", order, wantOrder)
 	}
-	got := map[string]tarEntry{}
+	wantFiles := map[string]string{
+		"entries":         "r index\nr index/x\nk ln\nk plain\nk rel\nk sub\nk sub/run.sh\n",
+		"data/index/x":    "idx",
+		"data/plain":      "p",
+		"data/sub/run.sh": "#!/bin/sh\n",
+	}
+	for name, want := range wantFiles {
+		if string(got[name].data) != want {
+			t.Errorf("%s = %q, want %q", name, got[name].data, want)
+		}
+	}
+	wantHeaders := map[string]struct {
+		typ  byte
+		mode int64
+		link string
+	}{
+		"data/":           {tar.TypeDir, 0o755, ""},
+		"data/index/":     {tar.TypeDir, 0o755, ""},
+		"data/index/x":    {tar.TypeReg, 0o644, ""},
+		"data/ln":         {tar.TypeSymlink, 0o777, "/home/agent/.cache/c/plain"},
+		"data/plain":      {tar.TypeReg, 0o644, ""},
+		"data/rel":        {tar.TypeSymlink, 0o777, "plain"},
+		"data/sub/":       {tar.TypeDir, 0o755, ""},
+		"data/sub/run.sh": {tar.TypeReg, 0o755, ""},
+	}
+	for name, want := range wantHeaders {
+		e, ok := got[name]
+		if !ok {
+			t.Errorf("no entry %s", name)
+			continue
+		}
+		if e.hdr.Typeflag != want.typ || e.hdr.Mode != want.mode || e.hdr.Linkname != want.link {
+			t.Errorf("%s: type %q mode %o link %q, want type %q mode %o link %q",
+				name, e.hdr.Typeflag, e.hdr.Mode, e.hdr.Linkname, want.typ, want.mode, want.link)
+		}
+	}
+
+	// Cache 1 is d: one kept file. Cache 2 is e: nothing staged, so no entries and
+	// no data.
+	buf.Reset()
+	if err := writeIngestCacheTar(&buf, plan, 1); err != nil {
+		t.Fatal(err)
+	}
+	got, order = ingReadTar(t, &buf)
+	if want := []string{"entries", "data/", "data/z"}; !slices.Equal(order, want) {
+		t.Errorf("cache 1's entries = %v, want %v", order, want)
+	}
+	if e := string(got["entries"].data); e != "k z\n" {
+		t.Errorf("cache 1's entries file = %q, want %q", e, "k z\n")
+	}
+	if e := string(got["data/z"].data); e != "z" {
+		t.Errorf("cache 1's data/z = %q, want %q", e, "z")
+	}
+	buf.Reset()
+	if err := writeIngestCacheTar(&buf, plan, 2); err != nil {
+		t.Fatal(err)
+	}
+	got, order = ingReadTar(t, &buf)
+	if want := []string{"entries", "data/"}; !slices.Equal(order, want) {
+		t.Errorf("cache 2's entries = %v, want %v", order, want)
+	}
+	if e := got["entries"].data; len(e) != 0 {
+		t.Errorf("cache 2's entries file = %q, want none", e)
+	}
+	if err := writeIngestCacheTar(io.Discard, plan, 3); err == nil {
+		t.Error("cache 3 of a 3-cache plan was written, want an error")
+	}
+}
+
+// ingTarEntry is one entry of a tar stream read back: its header and content.
+type ingTarEntry struct {
+	hdr  *tar.Header
+	data []byte
+}
+
+// ingReadTar reads a tar stream to its end: its entries by name, and their names in
+// stream order. Every entry must be owned by 0:0 with no names.
+func ingReadTar(t *testing.T, r io.Reader) (map[string]ingTarEntry, []string) {
+	t.Helper()
+	got := map[string]ingTarEntry{}
 	var order []string
-	tr := tar.NewReader(&buf)
+	tr := tar.NewReader(r)
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
@@ -538,65 +619,49 @@ func TestWriteIngestTarRoundTrip(t *testing.T) {
 		if h.Uid != 0 || h.Gid != 0 || h.Uname != "" || h.Gname != "" {
 			t.Errorf("%s: owner %d:%d %q:%q, want 0:0 with no names", h.Name, h.Uid, h.Gid, h.Uname, h.Gname)
 		}
-		got[h.Name] = tarEntry{h, data}
+		got[h.Name] = ingTarEntry{h, data}
 		order = append(order, h.Name)
 	}
-	if len(order) == 0 || order[0] != "caches" {
-		t.Fatalf("the first entry is %v, want caches", order)
-	}
+	return got, order
+}
 
-	wantFiles := map[string]string{
-		"caches":             "0\t/home/agent/.cache/c\n1\t/home/agent/.cache/d\n2\t/home/agent/.cache/e\n",
-		"c0/keep":            "ln\x00plain\x00rel\x00sub\x00sub/run.sh\x00",
-		"c0/replace":         "index\x00index/x\x00",
-		"c1/keep":            "z\x00",
-		"c1/replace":         "",
-		"c2/keep":            "",
-		"c2/replace":         "",
-		"c0/data/index/x":    "idx",
-		"c0/data/plain":      "p",
-		"c0/data/sub/run.sh": "#!/bin/sh\n",
-		"c1/data/z":          "z",
+// TestIngestEntriesAreParentsFirstAndContiguous holds the walk to the order the
+// in-place step needs at every depth: each entry's parent comes before it, and the
+// entries under each directory are one run right after it.
+func TestIngestEntriesAreParentsFirstAndContiguous(t *testing.T) {
+	staging := t.TempDir()
+	for _, rel := range []string{"a/1", "a/2/3", "a/2/4/5", "a/z", "b/x/y/z", "b.txt", "b/w", "c/x/y", "c/q"} {
+		ingWrite(t, staging, "t/"+rel, "x")
 	}
-	for name, want := range wantFiles {
-		e, ok := got[name]
-		if !ok {
-			t.Errorf("no entry %s; entries %v", name, order)
-			continue
-		}
-		if string(e.data) != want {
-			t.Errorf("%s = %q, want %q", name, e.data, want)
-		}
+	plan, err := ingPlanBounded(t, staging, []ingestCache{
+		{Name: "t", StagingName: "t", PlacePath: "/p/t", Writable: true},
+	}, ingestBounds{})
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	wantHeaders := map[string]struct {
-		typ  byte
-		mode int64
-		link string
-	}{
-		"c0/data/index/":     {tar.TypeDir, 0o755, ""},
-		"c0/data/index/x":    {tar.TypeReg, 0o644, ""},
-		"c0/data/ln":         {tar.TypeSymlink, 0o777, "/home/agent/.cache/c/plain"},
-		"c0/data/plain":      {tar.TypeReg, 0o644, ""},
-		"c0/data/rel":        {tar.TypeSymlink, 0o777, "plain"},
-		"c0/data/sub/":       {tar.TypeDir, 0o755, ""},
-		"c0/data/sub/run.sh": {tar.TypeReg, 0o755, ""},
-		"c1/data/z":          {tar.TypeReg, 0o644, ""},
+	entries := plan.Caches[0].Entries
+	index := map[string]int{}
+	for i, e := range entries {
+		index[e.Rel] = i
 	}
-	for name, want := range wantHeaders {
-		e, ok := got[name]
-		if !ok {
-			t.Errorf("no entry %s", name)
-			continue
-		}
-		if e.hdr.Typeflag != want.typ || e.hdr.Mode != want.mode || e.hdr.Linkname != want.link {
-			t.Errorf("%s: type %q mode %o link %q, want type %q mode %o link %q",
-				name, e.hdr.Typeflag, e.hdr.Mode, e.hdr.Linkname, want.typ, want.mode, want.link)
-		}
+	if len(entries) != 17 {
+		t.Fatalf("%d entries, want 17: %v", len(entries), ingRels(plan.Caches[0]))
 	}
-	for name := range got {
-		if strings.HasPrefix(name, "c2/data") {
-			t.Errorf("the empty cache has data entry %s", name)
+	for i, e := range entries {
+		if p := path.Dir(e.Rel); p != "." {
+			if j, ok := index[p]; !ok || j > i {
+				t.Errorf("%s comes at %d, before its parent %s", e.Rel, i, p)
+			}
+		}
+		end := i + 1
+		for end < len(entries) && strings.HasPrefix(entries[end].Rel, e.Rel+"/") {
+			end++
+		}
+		for j := end; j < len(entries); j++ {
+			if strings.HasPrefix(entries[j].Rel, e.Rel+"/") {
+				t.Errorf("the entries under %s are not one run: %v", e.Rel, ingRels(plan.Caches[0]))
+				break
+			}
 		}
 	}
 }
@@ -620,7 +685,7 @@ func TestWriteIngestTarRefusesAFileThatChanged(t *testing.T) {
 	f.Close()
 
 	var buf bytes.Buffer
-	err = writeIngestTar(&buf, plan)
+	err = writeIngestCacheTar(&buf, plan, 0)
 	if err == nil || !strings.Contains(err.Error(), "changed after it was planned") {
 		t.Fatalf("err = %v, want a file that changed after it was planned", err)
 	}

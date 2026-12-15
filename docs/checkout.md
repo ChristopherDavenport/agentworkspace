@@ -247,14 +247,15 @@ caller cannot widen them.
     `index/**`, uv's `simple-v*/**` and npm's `_cacache/index-v5/**` are the
     shipped ones. Every other entry is kept, and written only when absent in
     the place.
-  - the tar has `caches`, one line `<i>\t<PlacePath>` per cache; per cache `i`,
-    `c<i>/keep` and `c<i>/replace`, NUL-separated relative paths; and
-    `c<i>/data/<path>`, the entries in walk order (parents first). The entries
-    under each first path component are contiguous, so one can be renamed whole
-    when its destination is absent. The cache's place is not an entry. A file
-    whose size changed after the plan is an error.
-  - the in-place step that applies this stream is the next part; until it
-    exists nothing is brought into a place.
+  - one tar per cache (`writeIngestCacheTar`): `entries`, one line `k <path>`
+    (keep) or `r <path>` (replace) per entry in walk order (parents first, each
+    subtree contiguous at every depth), and `data/<path>` for each entry. The
+    cache's place is not an entry. A file whose size changed after the plan is
+    an error.
+  - the in-place step that applies it is `IngestScript` (`ingest_place.go`),
+    run in the place with the cache's place path and a random token. It never
+    follows a link; see its doc for the rules. Until the fetch runs it (the
+    next part), nothing is brought into a place.
 - The host side refuses a directory that is the root, holds the home directory,
   or overlaps the location, the state directory, the lock directory or a
   planned mount's host source. A directory that exists is also checked by

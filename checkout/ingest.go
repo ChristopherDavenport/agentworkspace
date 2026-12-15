@@ -1,12 +1,13 @@
 package checkout
 
 // The host side of a fetch's staged caches: planIngest walks each cache the fetch
-// staged and the place mounts writable, and says what is brought in; writeIngestTar
-// carries the plan as one tar stream for the in-place step (the next part), which
-// applies it inside the place's container. Nothing here runs in a place. The
-// staged files are the fetch's, written by a command that may be hostile, so a
-// walk never follows a link, never blocks on a FIFO or a device, and never reads a
-// file it did not first check to be regular.
+// staged and the place mounts writable, and says what is brought in;
+// writeIngestCacheTar carries one planned cache as a tar stream for the in-place
+// step, IngestScript (ingest_place.go), which applies it inside the place's
+// container. Nothing here runs in a place. The staged files are the fetch's,
+// written by a command that may be hostile, so a walk never follows a link, never
+// blocks on a FIFO or a device, and never reads a file it did not first check to
+// be regular.
 
 import (
 	"archive/tar"
@@ -454,87 +455,77 @@ func segMatch(pat, name []string) bool {
 // epoch, so a plan's stream is the same each time it is written.
 var ingestTarTime = time.Unix(0, 0)
 
-// writeIngestTar writes the plan as one tar stream, in PAX format, with every
-// entry owned by uid and gid 0 and no user or group name (the in-place step
-// extracts as the place's user, without --same-owner). Its entries are:
+// writeIngestCacheTar writes cache i of the plan as one tar stream, in PAX format,
+// for IngestScript, which reads it on its standard input. Every entry is owned by
+// uid and gid 0 with no user or group name (the script extracts as the place's
+// user). Its entries are:
 //
-//   - caches: a file of lines "<i>\t<PlacePath>", i being the cache's index in the
-//     plan;
-//   - per cache i: c<i>/keep and c<i>/replace, files of the entries' slash paths
-//     relative to the cache's root, each followed by a NUL byte (keep names the
-//     entries that are written only when absent in the place, replace those the
-//     ingest overwrites);
-//   - per cache i: c<i>/data/<rel>, each entry in walk order: a directory with a
-//     trailing slash, a file with its forced mode and content, or a link with its
-//     target. The cache's root itself is not an entry.
+//   - entries: one line per entry of the cache, "k <rel>" when the entry is kept
+//     (written only where the place has none) or "r <rel>" when it replaces what
+//     the place has, in walk order: a parent before what is under it, and each
+//     subtree contiguous, so the script can rename a subtree whole;
+//   - data/: the directory the entries are under;
+//   - data/<rel>: each entry in walk order: a directory with a trailing slash, a
+//     file with its forced mode and content, or a link with its target.
 //
-// The files are streamed from os.Root opens, checked to be regular and to have the
-// size planned, and checked to have no more bytes after it. A file that changed
-// since the plan is an error, and the stream is then incomplete.
-func writeIngestTar(w io.Writer, plan ingestPlan) error {
-	tw := tar.NewWriter(w)
-	var index strings.Builder
-	for i, c := range plan.Caches {
-		if err := checkPlacePath(c.PlacePath); err != nil {
-			return fmt.Errorf("checkout: ingest of cache %s: %w", c.Name, err)
-		}
-		fmt.Fprintf(&index, "%d\t%s\n", i, c.PlacePath)
+// The cache's place itself is not an entry. The files are streamed from os.Root
+// opens, checked to be regular and to have the size planned, and checked to have
+// no more bytes after it. A file that changed since the plan is an error, and the
+// stream is then incomplete.
+func writeIngestCacheTar(w io.Writer, plan ingestPlan, i int) error {
+	if i < 0 || i >= len(plan.Caches) {
+		return fmt.Errorf("checkout: ingest: the plan has no cache %d", i)
 	}
-	if err := writeIngestFile(tw, "caches", []byte(index.String())); err != nil {
-		return err
+	c := plan.Caches[i]
+	if err := writeCacheTar(w, c); err != nil {
+		return fmt.Errorf("checkout: ingest of cache %s: %w", c.Name, err)
 	}
-	for i, c := range plan.Caches {
-		if err := writeIngestCache(tw, i, c); err != nil {
-			return fmt.Errorf("checkout: ingest of cache %s: %w", c.Name, err)
-		}
-	}
-	return tw.Close()
+	return nil
 }
 
-// writeIngestCache writes cache i's lists and its entries.
-func writeIngestCache(tw *tar.Writer, i int, c ingestPlanCache) error {
-	var keep, replace []byte
+// writeCacheTar writes the tar stream of one planned cache, as writeIngestCacheTar
+// describes it.
+func writeCacheTar(w io.Writer, c ingestPlanCache) error {
+	tw := tar.NewWriter(w)
+	var list strings.Builder
 	for _, e := range c.Entries {
-		list := &keep
+		kind := "k"
 		if e.Replace {
-			list = &replace
+			kind = "r"
 		}
-		*list = append(*list, e.Rel...)
-		*list = append(*list, 0)
+		fmt.Fprintf(&list, "%s %s\n", kind, e.Rel)
 	}
-	prefix := fmt.Sprintf("c%d/", i)
-	if err := writeIngestFile(tw, prefix+"keep", keep); err != nil {
+	if err := writeIngestFile(tw, "entries", []byte(list.String())); err != nil {
 		return err
 	}
-	if err := writeIngestFile(tw, prefix+"replace", replace); err != nil {
+	if err := writeIngestHeader(tw, &tar.Header{Typeflag: tar.TypeDir, Name: "data/", Mode: 0o755}); err != nil {
 		return err
 	}
-	if len(c.Entries) == 0 {
-		return nil
-	}
-	root, err := os.OpenRoot(c.Root)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	for _, e := range c.Entries {
-		name := prefix + "data/" + e.Rel
-		var err error
-		switch e.Kind {
-		case ingestDir:
-			err = writeIngestHeader(tw, &tar.Header{Typeflag: tar.TypeDir, Name: name + "/", Mode: int64(e.Mode)})
-		case ingestLink:
-			err = writeIngestHeader(tw, &tar.Header{Typeflag: tar.TypeSymlink, Name: name, Linkname: e.Target, Mode: int64(e.Mode)})
-		case ingestFile:
-			err = writeIngestEntryFile(tw, root, name, e)
-		default:
-			err = fmt.Errorf("%s: an unknown kind of entry", strconv.Quote(e.Rel))
-		}
+	if len(c.Entries) > 0 {
+		root, err := os.OpenRoot(c.Root)
 		if err != nil {
 			return err
 		}
+		defer root.Close()
+		for _, e := range c.Entries {
+			name := "data/" + e.Rel
+			var err error
+			switch e.Kind {
+			case ingestDir:
+				err = writeIngestHeader(tw, &tar.Header{Typeflag: tar.TypeDir, Name: name + "/", Mode: int64(e.Mode)})
+			case ingestLink:
+				err = writeIngestHeader(tw, &tar.Header{Typeflag: tar.TypeSymlink, Name: name, Linkname: e.Target, Mode: int64(e.Mode)})
+			case ingestFile:
+				err = writeIngestEntryFile(tw, root, name, e)
+			default:
+				err = fmt.Errorf("%s: an unknown kind of entry", strconv.Quote(e.Rel))
+			}
+			if err != nil {
+				return err
+			}
+		}
 	}
-	return nil
+	return tw.Close()
 }
 
 // writeIngestEntryFile writes the regular file e, read through root.

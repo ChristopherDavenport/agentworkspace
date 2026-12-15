@@ -57,6 +57,21 @@ const defaultIngestTimeout = 10 * time.Minute
 // when DockerOptions.Limits does not name one: 2 CPUs, 4 GiB and 1024 processes.
 var defaultLimits = agentworkspace.MakeLimits{CPUs: 2, MemoryBytes: 4 << 30, PIDs: 1024}
 
+// overCeiling is the first limit in l that is over its ceiling in ceil, named
+// with its value and the ceiling, in the order cpus, memory_bytes, pids. A zero
+// ceiling is none. It returns "" when no limit is over.
+func overCeiling(l, ceil agentworkspace.MakeLimits) string {
+	switch {
+	case ceil.CPUs > 0 && l.CPUs > ceil.CPUs:
+		return fmt.Sprintf("limit cpus %v is over the ceiling %v", l.CPUs, ceil.CPUs)
+	case ceil.MemoryBytes > 0 && l.MemoryBytes > ceil.MemoryBytes:
+		return fmt.Sprintf("limit memory_bytes %d is over the ceiling %d", l.MemoryBytes, ceil.MemoryBytes)
+	case ceil.PIDs > 0 && l.PIDs > ceil.PIDs:
+		return fmt.Sprintf("limit pids %d is over the ceiling %d", l.PIDs, ceil.PIDs)
+	}
+	return ""
+}
+
 // The limits of a clone's ignored entries, as dax's prepare.go sets them: at
 // most maxOverlays directories are overlays for the whole place, and a file
 // is copied up to maxCopyFile bytes each and maxCopyTotal bytes together.
@@ -119,6 +134,11 @@ type DockerOptions struct {
 	// Limits are the resource limits a request takes for each field it leaves
 	// zero. Default: 2 CPUs, 4 GiB of memory and 1024 processes.
 	Limits agentworkspace.MakeLimits
+	// MaxLimits are the ceilings on the limits a request may ask for: a request
+	// asking for more in a field is refused before anything is written. A zero
+	// field is no ceiling, and the default Limits may not exceed a ceiling.
+	// Default: none.
+	MaxLimits agentworkspace.MakeLimits
 	// Env are NAME=value entries added to every place's environment.
 	Env []string
 	// Offering is a host path of a binary mounted read-only at
@@ -244,12 +264,11 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 	if n, _ := strconv.ParseUint(uid, 10, 32); n != uint64(os.Getuid()) {
 		return nil, fmt.Errorf("checkout: user %q is uid %d, but this process is uid %d: the clones would not be writable by this process", opts.User, n, os.Getuid())
 	}
-	switch opts.Runtime {
-	case "":
+	switch {
+	case opts.Runtime == "":
 		opts.Runtime = agentworkspace.RuntimeRunsc
-	case agentworkspace.RuntimeRunc, agentworkspace.RuntimeRunsc, agentworkspace.RuntimeKata:
-	default:
-		return nil, fmt.Errorf("checkout: runtime %q is not runc, runsc or kata", opts.Runtime)
+	case agentworkspace.RuntimeFamily(string(opts.Runtime)) == "":
+		return nil, fmt.Errorf("checkout: runtime %q is not a runc, runsc or kata runtime name", opts.Runtime)
 	}
 	if opts.Limits.CPUs == 0 {
 		opts.Limits.CPUs = defaultLimits.CPUs
@@ -262,6 +281,12 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 	}
 	if !(opts.Limits.CPUs > 0) || math.IsInf(opts.Limits.CPUs, 0) || opts.Limits.MemoryBytes < 0 || opts.Limits.PIDs < 0 {
 		return nil, fmt.Errorf("checkout: limits cpus %v, memory %d bytes and pids %d are not positive", opts.Limits.CPUs, opts.Limits.MemoryBytes, opts.Limits.PIDs)
+	}
+	if !(opts.MaxLimits.CPUs >= 0) || math.IsInf(opts.MaxLimits.CPUs, 0) || opts.MaxLimits.MemoryBytes < 0 || opts.MaxLimits.PIDs < 0 {
+		return nil, fmt.Errorf("checkout: ceilings cpus %v, memory %d bytes and pids %d are negative or not finite", opts.MaxLimits.CPUs, opts.MaxLimits.MemoryBytes, opts.MaxLimits.PIDs)
+	}
+	if over := overCeiling(opts.Limits, opts.MaxLimits); over != "" {
+		return nil, fmt.Errorf("checkout: the default limits: %s; lower the default or raise the ceiling", over)
 	}
 	if opts.MaxBundle == 0 {
 		opts.MaxBundle = defaultMaxBundle
@@ -374,6 +399,11 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	}
 	if req.Limits.PIDs == 0 {
 		req.Limits.PIDs = m.o.Limits.PIDs
+	}
+	// The ceilings are checked on the limits the place would run with, before
+	// anything is written.
+	if over := overCeiling(req.Limits, m.o.MaxLimits); over != "" {
+		return agentworkspace.Made{}, fmt.Errorf("checkout: the request is refused: %s", over)
 	}
 
 	// Step 2: the location, the directories it must stay clear of, and the
@@ -825,16 +855,18 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	if m.o.Offering != "" {
 		mounts = append(mounts, container.Mount{Source: m.o.Offering, Target: offeringPath, ReadOnly: true})
 	}
+	crt, crtName := containerRuntime(req.Runtime)
 	c, err := container.New(ctx, container.Config{
-		Image:   req.Image,
-		Runtime: container.Runtime(req.Runtime),
-		Name:    name,
-		User:    m.o.User,
-		WorkDir: filepath.Join(location, req.Workdir),
-		Env:     placeEnv(slices.Concat(m.o.Env, cacheVars)),
-		Mounts:  mounts,
-		Tmpfs:   append(containerTmpfs(tmpfs), cm.tmpfs...),
-		Network: m.o.Network,
+		Image:       req.Image,
+		Runtime:     crt,
+		RuntimeName: crtName,
+		Name:        name,
+		User:        m.o.User,
+		WorkDir:     filepath.Join(location, req.Workdir),
+		Env:         placeEnv(slices.Concat(m.o.Env, cacheVars)),
+		Mounts:      mounts,
+		Tmpfs:       append(containerTmpfs(tmpfs), cm.tmpfs...),
+		Network:     m.o.Network,
 		Limits: container.Limits{
 			CPUs:        req.Limits.CPUs,
 			MemoryBytes: req.Limits.MemoryBytes,

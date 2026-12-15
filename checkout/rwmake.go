@@ -536,16 +536,18 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 	if m.o.Offering != "" {
 		mounts = append(mounts, container.Mount{Source: m.o.Offering, Target: offeringPath, ReadOnly: true})
 	}
+	crt, crtName := containerRuntime(req.Runtime)
 	c, err := container.New(ctx, container.Config{
-		Image:   req.Image,
-		Runtime: container.Runtime(req.Runtime),
-		Name:    name,
-		User:    m.o.User,
-		WorkDir: filepath.Join(location, req.Workdir),
-		Env:     placeEnv(slices.Concat(m.o.Env, cacheVars)),
-		Mounts:  mounts,
-		Tmpfs:   append(containerTmpfs(tmpfs), cm.tmpfs...),
-		Network: m.o.Network,
+		Image:       req.Image,
+		Runtime:     crt,
+		RuntimeName: crtName,
+		Name:        name,
+		User:        m.o.User,
+		WorkDir:     filepath.Join(location, req.Workdir),
+		Env:         placeEnv(slices.Concat(m.o.Env, cacheVars)),
+		Mounts:      mounts,
+		Tmpfs:       append(containerTmpfs(tmpfs), cm.tmpfs...),
+		Network:     m.o.Network,
 		Limits: container.Limits{
 			CPUs:        req.Limits.CPUs,
 			MemoryBytes: req.Limits.MemoryBytes,

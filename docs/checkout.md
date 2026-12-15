@@ -48,12 +48,17 @@ type MakeRequest struct {
                                  // the offering's working directory in the place
 }
 // Check refuses: a Location not absolute and clean; an unknown mode; negative or
-// non-finite limits; a Runtime other than "", runc, runsc or kata; a From or
+// non-finite limits; a Runtime that is not "" or a docker runtime name of the
+// family runc, runsc or kata (RuntimeFamily; the name's characters are letters,
+// digits, '.', '_' and '-'); a From or
 // Workdir path not local and clean; an empty or repeated ecosystem. A caller
 // started inside a repository resolves its top as the Location (and shows the
 // person that wider grant), passing the subdirectory as Workdir.
 // Path relative to Location. Each is validated against the person's repo
 // (the branch exists there) before anything is made.
+// DockerOptions.MaxLimits are the maker's ceilings on a request's limits: a request
+// asking for more in a field is refused, naming the limit, before anything is written;
+// a zero field is no ceiling, and NewDocker refuses a default Limits over a ceiling.
 type ResumeFrom struct{ Path, Branch string }
 
 type Made struct {

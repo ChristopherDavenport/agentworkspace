@@ -8,7 +8,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -315,9 +317,10 @@ func tailBytes(s string) string {
 // request is the ecosystem's, built for rel with add; its preparation reads the
 // clone and the person's repository at the start head; its commands run in the
 // fetch's runner, and the files it changed come back into the clone all or
-// nothing. Then the ecosystem's after-fetch steps run in the place, from rel,
-// when the fetch landed. A refusal of the request, of its preparation or of a
-// command is a result; an error is one the runner or the maker could not meet.
+// nothing. Then the staged caches are brought into the place (bringCaches), and
+// the ecosystem's after-fetch steps run in the place, from rel, when the fetch
+// landed. A refusal of the request, of its preparation or of a command is a
+// result; an error is one the runner or the maker could not meet.
 // The caller holds the place's turn and the place lp.
 func (m *DockerMaker) fetchInto(ctx context.Context, id string, lp *livePlace, mf Manifest, eco ecosystem.Ecosystem, repo ManifestRepo, rel string, add []string) (agentworkspace.FetchResult, error) {
 	dir, err := m.placeDir(id)
@@ -339,8 +342,8 @@ func (m *DockerMaker) fetchInto(ctx context.Context, id string, lp *livePlace, m
 	}
 
 	// The work directory is the fetch's input and staging, made empty under the
-	// place's scratch directory. It is removed unless the fetch named caches: a
-	// staged cache stays there for the step that brings caches into the place.
+	// place's scratch directory. It is removed on every path, once the staged caches
+	// are brought into the place (bringCaches) or the fetch has ended.
 	scratch := filepath.Join(dir, scratchDir)
 	if err := os.MkdirAll(scratch, 0o700); err != nil {
 		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: fetch in place %s: %w", id, err)
@@ -349,11 +352,8 @@ func (m *DockerMaker) fetchInto(ctx context.Context, id string, lp *livePlace, m
 	if err != nil {
 		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: fetch in place %s: %w", id, err)
 	}
-	keep := false
 	defer func() {
-		if !keep {
-			os.RemoveAll(work)
-		}
+		os.RemoveAll(work)
 	}()
 
 	root, err := os.OpenRoot(repo.Clone)
@@ -379,7 +379,6 @@ func (m *DockerMaker) fetchInto(ctx context.Context, id string, lp *livePlace, m
 	if runErr != nil {
 		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: fetch in place %s: %w", id, runErr)
 	}
-	keep = len(fr.Caches) > 0
 
 	res := agentworkspace.FetchResult{Ran: true, Exit: out.Run.Exit, Output: out.Run.Output}
 	switch {
@@ -396,6 +395,17 @@ func (m *DockerMaker) fetchInto(ctx context.Context, id string, lp *livePlace, m
 	}
 	broughtHook(repo.Clone)
 	res.Diffs = fetchDiffs(fetchHead(ctx, m.o.Git, repo), rp, out.Brought)
+
+	// The staged caches come into the place before the after-fetch steps, which take
+	// them in. A failure keeps the files brought back and runs no step.
+	if len(fr.Caches) > 0 {
+		if err := m.bringCaches(ctx, lp, mf, eco, out.Staging, fr.Caches, &res); err != nil {
+			return agentworkspace.FetchResult{}, fmt.Errorf("checkout: fetch in place %s: %w", id, err)
+		}
+		if res.Failed != "" {
+			return res, nil
+		}
+	}
 
 	steps := eco.AfterFetch()
 	if len(steps) == 0 {
@@ -433,4 +443,142 @@ func (m *DockerMaker) fetchInto(ctx context.Context, id string, lp *livePlace, m
 		}
 	}
 	return res, nil
+}
+
+// ingestNoTar is the exit status IngestScript gives when the place's image has no
+// tar on its PATH.
+const ingestNoTar = 3
+
+// errIngestDone closes a cache's stream once its in-place step has ended. A step
+// that stops before it reads the whole stream is not a failure of the cache.
+var errIngestDone = errors.New("the in-place step has ended")
+
+// bringCaches brings the caches a fetch staged in staging into the place lp, and
+// sets res.Caches to what each one brought, in the order names gives them (the
+// caches the fetch named). A cache the place mounts writable (a per-place cache, or
+// an overlay that is not a fallback) is planned by planIngest and brought by
+// IngestScript; a cache it does not mount writable has an Err, and so does one that
+// is removed or not mounted. A planning failure, or any Err, sets res.Failed and
+// brings nothing. A step that fails sets res.Failed and stops the rest: the caches
+// brought before it stay. The files brought back into the clone are kept either way.
+// A host error, such as no token to be read, is returned.
+func (m *DockerMaker) bringCaches(ctx context.Context, lp *livePlace, mf Manifest, eco ecosystem.Ecosystem, staging string, names []string, res *agentworkspace.FetchResult) error {
+	caches := make([]agentworkspace.FetchCache, len(names))
+	ingests := make([]ingestCache, len(names))
+	for k, name := range names {
+		caches[k].Name = name
+		ingests[k] = ingestCache{Name: name, StagingName: name}
+		mc, ok := manifestCache(mf, eco.Name(), name)
+		switch {
+		case !ok:
+			caches[k].Err = "the place records no cache " + name
+		case mc.Removed:
+			caches[k].Err = "the cache is removed from the place"
+		case mc.Skipped != "":
+			caches[k].Err = "the cache is not mounted in the place: " + mc.Skipped
+		case mc.Fallback == "" && (mc.Access == "per-place" || mc.Overlay):
+			ingests[k].Writable = true
+			ingests[k].PlacePath = mc.PlacePath
+			ingests[k].Replace = cacheReplace(eco, name)
+		default:
+			caches[k].Err = "the cache is read-only in this place"
+		}
+	}
+	res.Caches = caches
+	plan, err := planIngest(staging, ingests, ingestBounds{})
+	if err != nil {
+		res.Failed = "bringing caches in: " + err.Error()
+		return nil
+	}
+	at := map[string]int{}
+	for k, c := range caches {
+		at[c.Name] = k
+	}
+	for _, pc := range plan.Caches {
+		c := &caches[at[pc.Name]]
+		c.Brought, c.Bytes, c.Incomplete, c.Notes = len(pc.Entries), pc.Bytes, pc.Incomplete, pc.Notes
+	}
+	for _, c := range caches {
+		if c.Err != "" {
+			res.Failed = "bringing caches in: " + c.Err
+			return nil
+		}
+	}
+	for j, pc := range plan.Caches {
+		msg, exit, out, err := m.bringCacheIn(ctx, lp, mf, plan, j)
+		if err != nil {
+			return err
+		}
+		if msg != "" {
+			caches[at[pc.Name]].Err = msg
+			res.Failed = "bringing caches in: " + msg
+			res.Exit = exit
+			res.Output = tailBytes(out)
+			return nil
+		}
+	}
+	return nil
+}
+
+// bringCacheIn runs IngestScript in the place lp for cache j of plan. The cache's
+// tar is the step's standard input; its place path and a fresh token are its
+// arguments. The step runs from /, as the place's user, with the image's PATH unless
+// the maker's environment sets one, and within IngestTimeout. It returns the reason
+// the cache was not brought ("" when it was), the step's exit status and its output.
+// A host error, such as no token, is returned as err.
+func (m *DockerMaker) bringCacheIn(ctx context.Context, lp *livePlace, mf Manifest, plan ingestPlan, j int) (msg string, exit int, out string, err error) {
+	token, err := ingestToken()
+	if err != nil {
+		return "", 0, "", err
+	}
+	var env []string
+	if !envNamesPATH(m.o.Env) {
+		env = []string{"PATH=" + mf.imagePATH()}
+	}
+	ctx, cancel := context.WithTimeout(ctx, m.o.IngestTimeout)
+	defer cancel()
+	argv := append([]string{"/bin/sh", "-c", IngestScript, "sh"}, IngestArgs(plan.Caches[j].PlacePath, token)...)
+	pr, pw := io.Pipe()
+	written := make(chan error, 1)
+	go func() {
+		werr := writeIngestCacheTar(pw, plan, j)
+		pw.CloseWithError(werr)
+		written <- werr
+	}()
+	so, se, code, xerr := lp.c.Exec(ctx, argv, env, "/", pr)
+	pr.CloseWithError(errIngestDone)
+	werr := <-written
+	out = string(so) + string(se)
+	if werr != nil && !errors.Is(werr, errIngestDone) && !errors.Is(werr, io.ErrClosedPipe) {
+		return fmt.Sprintf("the cache could not be written: %v", werr), code, out, nil
+	}
+	switch {
+	case xerr != nil:
+		return fmt.Sprintf("the in-place step: %v", xerr), code, out, nil
+	case code == 0:
+		return "", 0, out, nil
+	case code == ingestNoTar:
+		return "the image has no tar", code, out, nil
+	}
+	return fmt.Sprintf("the in-place step exited %d", code), code, out, nil
+}
+
+// manifestCache is the record of the cache named name of the ecosystem eco in mf.
+func manifestCache(mf Manifest, eco, name string) (ManifestCache, bool) {
+	for _, c := range mf.Caches {
+		if c.Ecosystem == eco && c.Name == name {
+			return c, true
+		}
+	}
+	return ManifestCache{}, false
+}
+
+// cacheReplace is the Replace patterns of the ecosystem's cache named name.
+func cacheReplace(eco ecosystem.Ecosystem, name string) []string {
+	for _, c := range eco.Caches() {
+		if c.Name == name {
+			return c.Replace
+		}
+	}
+	return nil
 }

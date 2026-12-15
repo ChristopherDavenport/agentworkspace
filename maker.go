@@ -271,9 +271,12 @@ type FetchResult struct {
 	// file the fetch brought that is unchanged from its start head has none.
 	// See FileDiff for the caps.
 	Diffs []FileDiff `json:"diffs,omitempty"`
-	// Caches are what the fetch brought of each cache it staged, one for each
-	// cache the request named that the place mounts writable, in the order the
-	// request named them. Nothing is brought when the fetch failed.
+	// Caches are one for each cache the request named, in the order it named them,
+	// with what the fetch brought of it: Brought, Bytes, Incomplete and Notes are the
+	// host's plan of the staged cache, and Err is why it was not brought (read-only,
+	// removed or skipped in the place, or a failed in-place step). Caches are brought
+	// only when the fetch landed; the first cache that fails stops the rest, and the
+	// caches brought before it stay. Nothing is brought when the fetch failed first.
 	Caches []FetchCache `json:"caches,omitempty"`
 }
 

@@ -254,8 +254,7 @@ caller cannot widen them.
     an error.
   - the in-place step that applies it is `IngestScript` (`ingest_place.go`),
     run in the place with the cache's place path and a random token. It never
-    follows a link; see its doc for the rules. Until the fetch runs it (the
-    next part), nothing is brought into a place.
+    follows a link; see its doc for the rules. A fetch runs it (see Fetch).
 - The host side refuses a directory that is the root, holds the home directory,
   or overlaps the location, the state directory, the lock directory or a
   planned mount's host source. A directory that exists is also checked by
@@ -443,11 +442,18 @@ the top of the repository that holds it.
 - **Result.** `Ran` is whether the fetch's commands ran. When one exits
   non-zero, `Failed` names it with its exit status, and nothing is brought back.
   `Output` is the last `fetch.MaxOutput` bytes.
-- **Caches are not brought in yet.** A request that names caches leaves its
-  staged caches in the place's scratch directory (`scratch/fetch-*`), for the
-  step that brings caches into the place. Until that step exists, a shared
-  cache is not updated and a place's own cache is not filled, so a later
-  fetch does not see what an earlier one staged.
+- **Caches are brought in when the fetch landed.** After the files come back,
+  and before the after-fetch steps, each cache the request named is brought
+  into the live place by `IngestScript`, run through the container's `Exec` from
+  `/`, as the place's user, with the cache's staged tar on standard input and a
+  fresh token, within `IngestTimeout` (10 minutes by default). A cache the place
+  does not mount writable (read-only, removed or skipped) is refused with its
+  reason and nothing is brought. A failed step, or a refused cache, sets
+  `Failed` to `bringing caches in: ...` (`the image has no tar` for exit 3),
+  keeps the files brought back, runs no after-fetch step, and the caches
+  brought before it stay. A retry is a new fetch, which stages and brings its
+  caches again; nothing a failed fetch staged is kept, since its scratch
+  directory is removed on every path.
 
 ## Recovery
 

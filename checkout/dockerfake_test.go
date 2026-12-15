@@ -31,6 +31,10 @@ type fakeDocker struct {
 	rules   []fakeRule
 	calls   []string
 	volumes []string
+	// capture, when set, names the commands whose standard input the fake reads to
+	// its end: each such input is kept in inputs, in the order the commands ran.
+	capture string
+	inputs  [][]byte
 }
 
 // newFakeDocker is a fake with the answers a local docker running a place
@@ -54,8 +58,16 @@ func newFakeDocker() *fakeDocker {
 // Run answers args as the rules say, and records the command.
 func (f *fakeDocker) Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 	joined := strings.Join(args, " ")
+	var input []byte
+	captured := f.capture != "" && stdin != nil && strings.Contains(joined, f.capture)
+	if captured {
+		input, _ = io.ReadAll(stdin)
+	}
 	f.mu.Lock()
 	f.calls = append(f.calls, joined)
+	if captured {
+		f.inputs = append(f.inputs, input)
+	}
 	var out string
 	var exit int
 	var err error
@@ -97,6 +109,19 @@ func (f *fakeDocker) find(text string) []string {
 		}
 	}
 	return got
+}
+
+// indexOf is the position of the first command the fake was asked for that
+// contains text, in the order they ran, or -1 when none does.
+func (f *fakeDocker) indexOf(text string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i, c := range f.calls {
+		if strings.Contains(c, text) {
+			return i
+		}
+	}
+	return -1
 }
 
 // volumesLeft is the volumes the fake holds: those made and not removed.

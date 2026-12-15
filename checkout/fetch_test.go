@@ -248,6 +248,7 @@ func fetchFixture(t *testing.T, runner fetch.Runner, names ...string) *dockerFix
 		})
 	}
 	f.m = makerOver(t, f, ecos, runner, f.docker)
+	f.m.o.ResolveCache = keptCaches(t)
 	return f
 }
 

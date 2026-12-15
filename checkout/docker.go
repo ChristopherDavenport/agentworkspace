@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ChristopherDavenport/agentworkspace"
 	"github.com/ChristopherDavenport/agentworkspace/container"
@@ -47,6 +48,10 @@ const offeringPath = "/usr/local/bin/workspace-offer"
 // defaultMaxBundle is the largest bundle a return may write, in bytes. Return
 // enforces it through DockerOptions.MaxBundle.
 const defaultMaxBundle = 2 << 30
+
+// defaultIngestTimeout bounds one cache's in-place step (IngestScript), which
+// DockerOptions.IngestTimeout takes when it is zero.
+const defaultIngestTimeout = 10 * time.Minute
 
 // defaultLimits are the limits a request takes for each field it leaves zero,
 // when DockerOptions.Limits does not name one: 2 CPUs, 4 GiB and 1024 processes.
@@ -122,6 +127,9 @@ type DockerOptions struct {
 	// MaxBundle is the largest bundle a return may write, in bytes, used by
 	// Return. Default: 2 GiB.
 	MaxBundle int64
+	// IngestTimeout bounds the in-place step that brings one staged cache into a
+	// place, a fetch's last step before its after-fetch steps. Default: 10 minutes.
+	IngestTimeout time.Duration
 	// Docker is the seam that runs the docker CLI. Default: the real CLI,
 	// container.CLI{}.
 	Docker container.Docker
@@ -213,6 +221,9 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 	if opts.MaxBundle < 0 {
 		return nil, fmt.Errorf("checkout: max bundle %d is negative", opts.MaxBundle)
 	}
+	if opts.IngestTimeout < 0 {
+		return nil, fmt.Errorf("checkout: ingest timeout %v is negative", opts.IngestTimeout)
+	}
 	if len(opts.Ecosystems) > 0 && opts.FetchRunner == nil && opts.FetchProxy == nil {
 		return nil, errors.New("checkout: ecosystems need a FetchRunner or a FetchProxy, or no fetch could reach its hosts")
 	}
@@ -254,6 +265,9 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 	}
 	if opts.MaxBundle == 0 {
 		opts.MaxBundle = defaultMaxBundle
+	}
+	if opts.IngestTimeout == 0 {
+		opts.IngestTimeout = defaultIngestTimeout
 	}
 	if opts.Docker == nil {
 		opts.Docker = container.CLI{}

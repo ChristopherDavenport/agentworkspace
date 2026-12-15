@@ -159,8 +159,9 @@ func TestDockerFetchBringsAStagedCacheIntoThePlace(t *testing.T) {
 		t.Errorf("the in-place step ran at call %d and the after-fetch step at %d, want the step first", at, after)
 	}
 
-	if len(f.docker.inputs) != 2 {
-		t.Fatalf("the captured inputs = %d, want one per in-place step the fake saw", len(f.docker.inputs))
+	// build brought nothing, so only mod's in-place step ran.
+	if len(f.docker.inputs) != 1 {
+		t.Fatalf("the captured inputs = %d, want one in-place step: mod's, build has nothing staged", len(f.docker.inputs))
 	}
 	entries := tarOf(t, f.docker.inputs[0])
 	if !strings.HasSuffix(entries["entries"], " pkg/f.txt\n") {

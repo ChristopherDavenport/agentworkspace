@@ -505,6 +505,10 @@ func (m *DockerMaker) bringCaches(ctx context.Context, lp *livePlace, mf Manifes
 		}
 	}
 	for j, pc := range plan.Caches {
+		if len(pc.Entries) == 0 {
+			// Nothing staged for this cache: it brought nothing, and no in-place step runs.
+			continue
+		}
 		msg, exit, out, err := m.bringCacheIn(ctx, lp, mf, plan, j)
 		if err != nil {
 			return err

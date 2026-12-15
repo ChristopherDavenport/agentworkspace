@@ -167,6 +167,21 @@ func TestDockerRWLinkedWorktreeMovesOnlyItsHEAD(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if p.runtime == agentworkspace.RuntimeKata {
+		// On kata the generated .git file would empty the person's wt/.git, so
+		// Make is refused before anything is made, and the file is as it was.
+		_, merr := p.m.Make(p.ctx, agentworkspace.MakeRequest{Location: p.repo, Image: p.image, Runtime: p.runtime, Mode: agentworkspace.ModeRW})
+		if want := fmt.Sprintf("rw mode on kata would empty %q", filepath.Join(p.evalRepo, "wt", ".git")); merr == nil || !strings.Contains(merr.Error(), want) {
+			t.Fatalf("Make on kata = %v, want the refusal %q", merr, want)
+		}
+		if got, err := os.ReadFile(filepath.Join(wt, ".git")); err != nil || string(got) != string(gitFileBefore) {
+			t.Errorf("the person's wt/.git after the refused Make = %q, %v; want its content before, %q", got, err, gitFileBefore)
+		}
+		if left := p.containersLeft(); left != "" {
+			t.Errorf("docker ps left %q behind", left)
+		}
+		return
+	}
 	p.make(agentworkspace.MakeRequest{Mode: agentworkspace.ModeRW})
 	// Make only mounts a generated .git file over the person's; the person's own
 	// file is not written, so it reads the same after Make as before.

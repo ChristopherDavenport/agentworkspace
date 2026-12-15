@@ -224,7 +224,7 @@ versions may break the API.
   lands the work as `workspace/<id>/<branch>` and moves HEAD only when that is
   safe. An rw place whose container cannot be stopped or is gone, with unpacked
   work, has no rerun recovery: it is not recovered, and everything is kept
-  (`docs/checkout.md`, rw mode). `Fetch` in rw mode is not built yet.
+  (`docs/checkout.md`, rw mode). `Fetch` in rw mode is not built yet. rw mode is refused on kata when a file would be mounted over a file in a writable directory, which kata would empty on the host.
 - Fixed: `checkout`'s round 9: a rerun pins the commits of lost detached
   worktrees and removes an earlier one-shot container first; `LostWorktrees`
   are remembered across returns; a read-only directory is removed with the

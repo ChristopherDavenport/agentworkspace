@@ -175,6 +175,11 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 		}
 		files = append(files, f)
 	}
+	// On kata, a mount that would empty a host file is refused before anything is
+	// written (rwkata.go).
+	if err := rwKataCheck(location, plan, files, req.Runtime); err != nil {
+		return agentworkspace.Made{}, err
+	}
 
 	// Step 1: the place's id, its directory and lock, and the manifest, written
 	// before anything else is made.

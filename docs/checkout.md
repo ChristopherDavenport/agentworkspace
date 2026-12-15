@@ -530,6 +530,15 @@ before anything is written. Then:
   (below).
 - A failed `Make` is unmade, as clone mode's is: nothing is left in the state
   directory, and each pin is removed.
+- On kata, rw mode is refused before anything is written when a file would be
+  mounted over a file inside a writable directory: `checkout: rw mode on kata
+  would empty "<path>": ...`, naming the first such path. Kata truncates the
+  host file when the container starts (measured on kata 4.2.0, runtime-rs, over
+  virtio-fs), and a linked worktree's or submodule's `.git` file, or a
+  read-only path that is a file, is such a mount inside the location. runsc and
+  runc keep the file, and so does a directory over a directory or a file under a
+  read-only parent. Clone mode mounts no file over a file in a writable
+  directory, so it has no such refusal.
 
 **Return in rw mode (`rwreturn.go`, built).** Return runs in this order:
 

@@ -23,6 +23,11 @@ versions may break the API.
   so husky's installer does not fail on the read-only directory. The maker's
   `HUSKY` wins, and so does a command's in `ExecArgv`.
 - Added: `checkout.RWPlan.Husky`, the husky directories a plan holds.
+- Changed: `checkout.PlanRW` takes the repositories rw does not clone, after the
+  cloned ones.
+- Fixed: rw mode said a repository it does not clone (shallow, unborn and so
+  on) was read-only, but held only its `.git`, so its hooks could be written.
+  It is now read-only whole, and a cloned repository inside one refuses rw mode.
 - Fixed: rw `Make` failed on a container path given twice when
   `core.hooksPath` was inside `.git`, when an include file lay in the hooks
   directory, or when a repository lay in it.

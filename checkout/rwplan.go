@@ -390,12 +390,13 @@ type RWPlan struct {
 	// GitFiles are the .git files of a cloned repository or inside one, a
 	// linked worktree's or a submodule's: a generated file is mounted over each.
 	GitFiles []GitEntry
-	// ReadOnly are the other git entries (a repository deep in a dependency
-	// folder, an unborn, conflicted or bare one, a .git file no clone holds),
-	// the paths the configuration names, each cloned repository's .husky, and
-	// the empty directories of the submodules a clone holds but has not checked
-	// out. Each is mounted read-only over itself. A path that another of them
-	// holds, with no covered directory between, is left out.
+	// ReadOnly are each repository rw does not clone, whole, the other git
+	// entries (a repository past the walk's depth, a bare one, a .git file no
+	// clone holds), the paths the configuration names, each cloned
+	// repository's .husky, and the empty directories of the submodules a clone
+	// holds but has not checked out. Each is mounted read-only over itself. A
+	// path that another of them holds, with no covered directory between, is
+	// left out.
 	ReadOnly []string
 	// MountPoints are the directories from the root down to each path above,
 	// the root excluded, parent first. Each must be a mount point of its own,
@@ -418,18 +419,21 @@ type RWPlan struct {
 }
 
 // PlanRW plans rw mode over the tree at root. cloned are the repositories the
-// clone plan would clone, relative to root ("." or "" for the root itself).
-// It finds the git entries with FindGitDirs, each clone's .husky at its top,
-// the paths the configuration of each clone names with EffectiveConfigPaths,
-// and the gitlinks of each clone that are not checked out. What it cannot make
-// safe goes into Refuse rather than into an error: a symbolic link named .git,
-// a .git file over 4 KiB, a cloned repository with no .git, a .husky or a
-// configured path that crosses a symbolic link, a configured path that does not
-// exist yet, husky's hooks at the top of the root or of the repository whose
-// configuration names them, a submodule with no folder, a path both covered and read-only, and
-// any walk or git call that fails. Only a cancelled context is an error. Host
-// git runs in the clones only, never in a place.
-func PlanRW(ctx context.Context, g *Git, root string, cloned []string) (RWPlan, error) {
+// clone plan would clone, and unclonable those it would not, both relative to
+// root ("." or "" for the root itself). Each unclonable one is held read-only
+// whole, its .git included, so a .git file in it gets no generated file; one
+// that is the root, or that holds a cloned one, is a refusal. It finds the git
+// entries with FindGitDirs, each clone's .husky at its top, the paths the
+// configuration of each clone names with EffectiveConfigPaths, and the
+// gitlinks of each clone that are not checked out. What it cannot make safe
+// goes into Refuse rather than into an error: a symbolic link named .git, a
+// .git file over 4 KiB, a cloned repository with no .git, a .husky or a
+// configured path that crosses a symbolic link, a configured path that does
+// not exist yet, husky's hooks at the top of the root or of the repository
+// whose configuration names them, a submodule with no folder, a path both
+// covered and read-only, and any walk or git call that fails. Only a cancelled
+// context is an error. Host git runs in the clones only, never in a place.
+func PlanRW(ctx context.Context, g *Git, root string, cloned, unclonable []string) (RWPlan, error) {
 	var plan RWPlan
 	abs, err := filepath.Abs(root)
 	if err != nil {
@@ -456,6 +460,26 @@ func PlanRW(ctx context.Context, g *Git, root string, cloned []string) (RWPlan, 
 	covered := map[string]bool{}
 	gitFiles := map[string]GitEntry{}
 	ro := map[string]bool{}
+	// A repository rw does not clone is held whole, as clone mode holds it: its
+	// hooks, its .husky and the paths its configuration names lie in it.
+	whole := map[string]bool{}
+	for _, u := range unclonable {
+		u = cleanRel(u)
+		if u == "." {
+			refuse("the repository at the location is not one rw clones, and rw cannot hold the whole location read-only")
+			continue
+		}
+		for _, c := range clones {
+			if c == u || strings.HasPrefix(c, u+"/") {
+				refuse("the repository %s lies in %s, which rw does not clone and holds read-only: use clone mode", c, u)
+			}
+		}
+		if err := checkTreePath(abs, u); err != nil {
+			refuse("the repository %s, which rw does not clone: %v", u, err)
+			continue
+		}
+		whole[u], ro[u] = true, true
+	}
 	byPath := map[string]GitEntry{}
 	for _, e := range entries {
 		byPath[e.Path] = e
@@ -486,7 +510,7 @@ func PlanRW(ctx context.Context, g *Git, root string, cloned []string) (RWPlan, 
 				refuse("the .git file at %s is %d bytes, over %d: not a git pointer", e.Path, e.Size, maxGitFile)
 				continue
 			}
-			if insideClone(path.Dir(e.Path), clones) {
+			if dir := path.Dir(e.Path); insideClone(dir, clones) && !atOrUnder(dir, whole) {
 				gitFiles[e.Path] = e
 			} else {
 				ro[e.Path] = true

@@ -629,10 +629,10 @@ the person's tree before any place exists, with no docker:
   read with host git through the safe runner. When `core.hooksPath` ends in
   an element `_`, as husky's does, it names the directory above too, wherever
   that lies.
-- `PlanRW(ctx, g, root, cloned)` returns an `RWPlan`: `Covered` (the cloned
-  repositories' `.git` directories), `GitFiles` (the `.git` files of a
-  clone or inside one, a generated file goes over each), `ReadOnly` (every
-  other git entry, each configured path, each clone's `.husky`, and the
+- `PlanRW(ctx, g, root, cloned, unclonable)` returns an `RWPlan`: `Covered`
+  (the cloned repositories' `.git` directories), `GitFiles` (the `.git` files
+  of a clone or inside one, a generated file goes over each), `ReadOnly` (each
+  repository rw does not clone, whole, every other git entry, each configured path, each clone's `.husky`, and the
   empty folders of submodules not checked out), `MountPoints` (each
   ancestor, parent first, so a rename cannot move a covered path), `Husky`
   (the husky directories held), `Identity` and `Refuse`. A symlinked `.git`
@@ -640,7 +640,14 @@ the person's tree before any place exists, with no docker:
   `_` whose parent is the location or the top of the repository that names it
   (husky's hooks would be at the top, which cannot be held alone), a submodule
   with no folder (`git submodule update --init` makes it), a `.git` file over
-  4 KiB and any failed walk or git call are refusals, not errors.
+  4 KiB, a repository not cloned that is the location or holds a cloned one,
+  and any failed walk or git call are refusals, not errors.
+- A repository rw does not clone (shallow, unborn, unmerged and the rest of
+  what clone mode binds read-only) is read-only whole, its `.git` included, so
+  its `.husky` and its `core.hooksPath` are held, and a `.git` file in it gets
+  no generated file. A cloned repository inside one refuses rw mode: use clone
+  mode. A `.git` entry the walk did not list as a repository, past its depth,
+  has only its `.git` held.
 - No mount is given twice. A read-only path inside another read-only path is
   left out, such as an include file in a hooks directory. A covered `.git`
   inside a read-only path keeps its own writable mount over it, as does a
@@ -665,11 +672,15 @@ where there is none.
   an `ExecArgv` command's. Hooks are off in a place anyway.
 - What breaks: a checkout, switch, stash, merge, pull or rebase in the place
   that changes a file in `.husky` fails with a read-only error. So does an
-  edit to a hook.
+  edit to a hook. So does any write in a repository rw does not clone. A linked
+  worktree or submodule among those keeps its own `.git` file, which names a
+  directory the place's git directory does not have: git fails in it, and for a
+  submodule of a cloned repository `git status` and `git add` fail in that
+  repository too.
 - What stays open: other hook managers' files that a hook reads from the tree
   (`lefthook.yml`, `.lefthook`, `.pre-commit-config.yaml`), and the scripts and
-  files a hook calls, such as `package.json` scripts. A repository the place
-  does not clone has only its `.git` held, not its `.husky`. A person who needs
+  files a hook calls, such as `package.json` scripts. A repository past the
+  walk's depth has only its `.git` held, not its `.husky`. A person who needs
   these closed uses clone mode.
 - A persistent place keeps the mounts and the environment it was made with. A
   place made before rw held `.husky` does not get it: return it and make a new
@@ -736,7 +747,7 @@ unchanged.
 
 **Make in rw mode (`rwmake.go`, built).** A request in rw mode takes no
 resume branch, and its checks are clone mode's. The plan runs over the
-repositories clone mode would clone. Anything it refuses (a symbolic link
+repositories clone mode would clone, and holds those it would not. Anything it refuses (a symbolic link
 named `.git`, a configured path that does not exist, a `.git` file whose
 owner has no git directory of its own) returns
 `checkout: rw mode is refused for <location>: <reasons>; clone mode is the way`

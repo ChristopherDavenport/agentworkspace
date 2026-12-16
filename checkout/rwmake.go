@@ -3,10 +3,10 @@ package checkout
 // Make in rw mode. The place mounts the person's own repositories writable: the
 // location at its own path, a git directory built on the host for each cloned
 // repository mounted over its .git, a generated .git file over each linked
-// worktree's and submodule's, and every other git entry, configured path and
-// mount point of the plan read-only or as a mount point of its own. Nothing is
-// cloned and nothing is overlaid. The design is docs/checkout.md, "rw mode". The
-// plan is PlanRW; the git directories are BuildPlaceGitDir, AddPlaceWorktree and
+// worktree's and submodule's, and every repository it does not clone, other git
+// entry, configured path and mount point of the plan read-only or as a mount
+// point of its own. Nothing is cloned and nothing is overlaid. The design is
+// docs/checkout.md, "rw mode". The plan is PlanRW; the git directories are BuildPlaceGitDir, AddPlaceWorktree and
 // AddPlaceModule; the alternates are FinishForPlace's.
 
 import (
@@ -200,18 +200,21 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 		return agentworkspace.Made{}, errors.New("checkout: rw mode takes no resume branch: the person's own checkout is the work; clone mode resumes a branch")
 	}
 
-	// The repositories clone mode would clone, and the plan over them.
+	// The repositories clone mode would clone, those it would not, which the
+	// plan holds whole, and the plan over them.
 	tree, err := Walk(ctx, m.o.Git, location)
 	if err != nil {
 		return agentworkspace.Made{}, err
 	}
-	var clones []string
+	var clones, held []string
 	for _, r := range tree.Repos {
 		if r.Unclonable == "" {
 			clones = append(clones, cleanRel(r.Path))
+		} else {
+			held = append(held, cleanRel(r.Path))
 		}
 	}
-	plan, err := PlanRW(ctx, m.o.Git, location, clones)
+	plan, err := PlanRW(ctx, m.o.Git, location, clones, held)
 	if err != nil {
 		return agentworkspace.Made{}, err
 	}

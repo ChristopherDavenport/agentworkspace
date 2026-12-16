@@ -257,7 +257,7 @@ func TestPlanRWHoldsHusky(t *testing.T) {
 			g := rwGit(t)
 			root := resolvedTemp(t)
 			tc.build(t, g, root)
-			plan, err := PlanRW(context.Background(), g, root, tc.cloned)
+			plan, err := PlanRW(context.Background(), g, root, tc.cloned, tc.unclonable)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -379,6 +379,16 @@ func TestMakeInRWModeMountsHusky(t *testing.T) {
 			want: []string{". rw", ".git rw", ".husky ro", ".husky/dep/.git rw"},
 		},
 		{
+			name: "a repository rw does not clone is held whole",
+			build: func(t *testing.T, g *Git, app string) {
+				commit(t, g, app, ".gitignore", "vendor/\n")
+				dep := filepath.Join(app, "vendor", "x")
+				newUnborn(t, g, dep)
+				writeFile(t, filepath.Join(dep, ".husky", "pre-commit"), "exit 0\n")
+			},
+			want: []string{". rw", ".git rw", "vendor rw", "vendor/x ro"},
+		},
+		{
 			name: "a submodule inside .husky",
 			build: func(t *testing.T, g *Git, app string) {
 				commit(t, g, app, ".husky/pre-commit", "#!/bin/sh\n")
@@ -453,7 +463,7 @@ func TestRWKataCheckWithHusky(t *testing.T) {
 			root := resolvedTemp(t)
 			newRepo(t, g, root)
 			tc.build(t, g, root)
-			plan, err := PlanRW(context.Background(), g, root, []string{"."})
+			plan, err := PlanRW(context.Background(), g, root, []string{"."}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -368,7 +368,13 @@ func (noFiles) Open(name string) (fs.File, error) {
 // Start makes a container of the starter's configuration and runs cmd in it
 // with pipes to its standard input and output, and returns when the process
 // runs. Its standard error goes to cmd.Stream, or nowhere; a Stream whose Write
-// fails is not written again, and the process is not held up.
+// fails is not written again, and the process is not held up. While the process
+// runs a slow Stream slows it. Once its end begins, or it has exited, the Stream
+// has a few seconds in all to be written in (time it is idle does not count), and
+// what it has not taken by then is discarded; a Write that has not returned may
+// still be running after Wait or Close has returned. Output discarded so from a
+// process that ended by itself is an error from Wait that is
+// workspace.ErrCutShort, beside the exit status (Local's Wait reports none).
 //
 // The container's environment is the starter's Env with cmd.Env over it, name
 // by name, and its work directory is cmd.Dir below the root. The program is
@@ -454,8 +460,15 @@ func (s *Starter) Start(ctx context.Context, cmd workspace.Command) (workspace.P
 // ExitCode -1 and TimedOut and no error; the end of ctx is an Output with
 // ExitCode -1 and Interrupted beside ctx.Err(); the starter's Close is an Output
 // with ExitCode -1 and neither flag beside an error that is fs.ErrClosed. Of
-// two causes the first is the one. Whatever the command left
-// running ended with its container, so ErrCutShort cannot happen.
+// two causes the first is the one.
+//
+// Whatever the command left running ended with its container, so what can cut
+// the output short is a Stream: once the command's end begins, or it has exited,
+// the Stream has a few seconds in all to be written in (time it is idle does not
+// count), and what it has not taken by then is discarded. A command that ended
+// by itself is then its Output, with its status, beside an error that is
+// workspace.ErrCutShort; a timeout, a context and a Close keep what they return.
+// A Write that has not returned may still be running after Exec has returned.
 func (s *Starter) Exec(ctx context.Context, cmd workspace.Command) (*workspace.Output, error) {
 	if cmd.Terminal != nil {
 		return nil, fmt.Errorf("container: Exec gives standard output and standard error apart; a terminal is Start's, and this starter has none: %w", errors.ErrUnsupported)
@@ -500,12 +513,25 @@ func (s *Starter) Exec(ctx context.Context, cmd workspace.Command) (*workspace.O
 		out.ExitCode = -1
 		return out, errors.Join(errStarterClosed, cerr)
 	case endNone:
+		if errors.Is(werr, workspace.ErrCutShort) {
+			return out, joinErr(werr, cerr)
+		}
 		if werr != nil {
 			return nil, errors.Join(werr, cerr)
 		}
 	}
 	return out, cerr
 }
+
+// cutOutput is the error of a command that ended by itself whose Stream was not
+// given all of its output in time: it is workspace.ErrCutShort.
+type cutOutput struct{ prog string }
+
+func (e cutOutput) Error() string {
+	return fmt.Sprintf("container: %s: Command.Stream did not take all the output in time, and the rest was discarded", e.prog)
+}
+
+func (cutOutput) Unwrap() error { return workspace.ErrCutShort }
 
 // errStarterClosed is what an Exec the starter's Close ended returns: it is
 // fs.ErrClosed, as a Start or an Exec after the Close is.
@@ -611,40 +637,38 @@ func (st streams) drop() {
 	}
 }
 
-// copyWait is how long a process's end waits, once docker start has returned,
-// for what a Stream was given to be written: the time a slow Stream has, as
-// Local's waitDelay is. A variable for the tests.
+// copyWait is how long a process's end waits for a Stream. Once the end has
+// begun (the timeout, the context, a Close) or docker start has returned, the
+// Stream has copyWait in all to be written in: the time its Write takes counts,
+// the time it is idle does not. Once docker start has returned, the rest of the
+// output is also waited for a copyWait at most. A variable for the tests.
 var copyWait = waitDelay
 
-// drain is a Stream: once a write fails it is not written again, but what it
-// is given is still taken, so the process is never blocked on a full pipe.
-type drain struct {
-	mu     sync.Mutex
-	w      io.Writer
-	failed bool
-	// abandoned is set when the copy into it was given up on, as it is held in a
-	// Write that does not return: what comes after is dropped, not written.
-	abandoned atomic.Bool
-}
-
-func (d *drain) Write(p []byte) (int, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if !d.failed && !d.abandoned.Load() {
-		if _, err := d.w.Write(p); err != nil {
-			d.failed = true
-		}
-	}
-	return len(p), nil
-}
-
-// pump copies a pipe into a Stream, in a goroutine of its own, so that a Stream
-// whose Write blocks holds up that goroutine alone: docker is given w, a file,
-// and os/exec has nothing to wait for.
+// pump copies a pipe into a Stream, in two goroutines of its own: read takes
+// from the pipe and hands each piece to write, which calls the Stream's Write.
+// docker is given w, a file, so os/exec has nothing to wait for. While the
+// process runs, read waits for write, so a slow Stream slows the process. Once
+// the end has begun and the Stream has used its copyWait, the output is cut:
+// read discards what it reads, so docker's client is never blocked by the
+// Stream, and a Write that has not returned keeps write's goroutine alone.
 type pump struct {
-	r, w   *os.File
-	d      *drain
-	copied chan struct{} // closed when the copy has ended
+	r, w    *os.File
+	s       io.Writer
+	pieces  chan []byte   // from read to write
+	cut     chan struct{} // closed when the Stream is given nothing more
+	cutOnce sync.Once
+	written chan struct{} // closed when write has ended: every piece read was written or discarded
+
+	failed  atomic.Bool // a Write failed: the Stream is not written again
+	dropped atomic.Bool // output was discarded because the Stream was out of time
+
+	// mu guards the fields below.
+	mu      sync.Mutex
+	ending  bool          // the process's end has begun
+	writing bool          // a Write is under way
+	left    time.Duration // what the Stream has left, once ending
+	since   time.Time     // when the Write under way began to count
+	timer   *time.Timer   // cuts the output when left is used up, while a Write counts
 }
 
 // newPump starts the copy of a new pipe into the Stream w.
@@ -653,27 +677,157 @@ func newPump(w io.Writer) (*pump, error) {
 	if err != nil {
 		return nil, err
 	}
-	pm := &pump{r: r, w: pw, d: &drain{w: w}, copied: make(chan struct{})}
-	go func() {
-		defer close(pm.copied)
-		io.Copy(pm.d, r)
-	}()
+	pm := &pump{r: r, w: pw, s: w, pieces: make(chan []byte), cut: make(chan struct{}), written: make(chan struct{})}
+	go pm.read()
+	go pm.write()
 	return pm, nil
 }
 
-// finish ends the pump once docker start has returned: its write end is closed,
-// so the copy sees the end of the output, and the copy is waited for a copyWait
-// at most. A copy still held in the Stream's Write then is abandoned: the read
-// end is closed, what the Stream is given after is dropped, and the goroutine
-// ends when the Write returns. It reports whether the copy ended in time.
-func (pm *pump) finish() bool {
-	pm.w.Close()
-	ok := closedWithin(pm.copied, copyWait)
-	if !ok {
-		pm.d.abandoned.Store(true)
+// read reads the pipe to its end, or until it is closed, handing what it reads
+// to write. It has two buffers: the one write was last given is not read into.
+func (pm *pump) read() {
+	defer close(pm.pieces)
+	bufs := [2][]byte{make([]byte, 32<<10), make([]byte, 32<<10)}
+	for i := 0; ; {
+		n, err := pm.r.Read(bufs[i])
+		if n > 0 && pm.hand(bufs[i][:n]) {
+			i = 1 - i
+		}
+		if err != nil {
+			return
+		}
 	}
+}
+
+// hand gives piece to write, waiting until it takes it, unless the output is
+// cut, and reports whether it was taken.
+func (pm *pump) hand(piece []byte) bool {
+	if !pm.isCut() {
+		select {
+		case pm.pieces <- piece:
+			return true
+		case <-pm.cut:
+		}
+	}
+	pm.dropped.Store(true)
+	return false
+}
+
+// write gives the Stream each piece, until a Write fails.
+func (pm *pump) write() {
+	defer close(pm.written)
+	for piece := range pm.pieces {
+		if pm.failed.Load() {
+			continue
+		}
+		if !pm.enter() {
+			pm.dropped.Store(true)
+			continue
+		}
+		if _, err := pm.s.Write(piece); err != nil {
+			pm.failed.Store(true)
+		}
+		pm.leave()
+	}
+}
+
+// enter begins a Write, unless the output is cut.
+func (pm *pump) enter() bool {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	if pm.isCut() {
+		return false
+	}
+	pm.writing = true
+	if pm.ending {
+		pm.count()
+	}
+	return true
+}
+
+// leave ends a Write, taking the time it counted from what the Stream has left.
+func (pm *pump) leave() {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	pm.writing = false
+	if !pm.ending {
+		return
+	}
+	pm.timer.Stop()
+	if pm.left -= time.Since(pm.since); pm.left <= 0 {
+		pm.stop()
+	}
+}
+
+// count starts counting the Write under way. mu is held.
+func (pm *pump) count() {
+	pm.since = time.Now()
+	pm.timer = time.AfterFunc(pm.left, pm.stop)
+}
+
+// end says the process's end has begun: from here the Stream has copyWait of
+// writing left. Only the first call counts.
+func (pm *pump) end() {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	if pm.ending {
+		return
+	}
+	pm.ending, pm.left = true, copyWait
+	if pm.writing {
+		pm.count()
+	}
+}
+
+// stop cuts the output.
+func (pm *pump) stop() { pm.cutOnce.Do(func() { close(pm.cut) }) }
+
+func (pm *pump) isCut() bool {
+	select {
+	case <-pm.cut:
+		return true
+	default:
+		return false
+	}
+}
+
+func (pm *pump) inWrite() bool {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	return pm.writing
+}
+
+// finish ends the pump once docker start has returned: its write end is closed,
+// so read sees the end of the output, and what is left is waited for a copyWait
+// at most, and no longer than the Stream has time. It reports whether the output
+// was cut short: the Stream was not given all of it, and no failed Write is why.
+// A Write still under way then keeps its goroutine, which ends when it returns.
+func (pm *pump) finish() (short bool) {
+	pm.end()
+	pm.w.Close()
+	t := time.NewTimer(copyWait)
+	defer t.Stop()
+	select {
+	case <-pm.written:
+	case <-pm.cut:
+		// The Stream is out of time, and read is not held up by it: unless write
+		// is held in a Write, it is about to end.
+		if !pm.inWrite() {
+			select {
+			case <-pm.written:
+			case <-t.C:
+			}
+		}
+	case <-t.C:
+	}
+	select {
+	case <-pm.written:
+	default:
+		short = true
+	}
+	pm.stop()
 	pm.r.Close()
-	return ok
+	return !pm.failed.Load() && (short || pm.dropped.Load())
 }
 
 // closeWrite closes the pipe's write end, as docker start has returned and
@@ -682,26 +836,9 @@ func (pm *pump) closeWrite() { pm.w.Close() }
 
 // drop ends a pump nothing was run with, or whose output no one wants.
 func (pm *pump) drop() {
-	pm.d.abandoned.Store(true)
+	pm.stop()
 	pm.w.Close()
 	pm.r.Close()
-}
-
-// closedWithin reports whether ch is closed within d.
-func closedWithin(ch <-chan struct{}, d time.Duration) bool {
-	select {
-	case <-ch:
-		return true
-	default:
-	}
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ch:
-		return true
-	case <-t.C:
-		return false
-	}
 }
 
 // launch makes the container of cmd, runs the command in it and returns its
@@ -832,6 +969,7 @@ func (s *Starter) launch(ctx context.Context, cmd workspace.Command, st streams)
 	}
 
 	p = newProcess(s, id, name, f, eg, st)
+	p.prog = cmd.Args[0]
 	args := []string{"start", "-a"}
 	if st.input {
 		args = append(args, "-i")

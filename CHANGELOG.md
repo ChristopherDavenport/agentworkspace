@@ -45,6 +45,17 @@ versions may break the API.
   signal docker says it did not deliver is not counted as sent, so an exit of
   130, 143 or 137 that is the program's own is kept); a process
   is not seen to exit until its output has been read or `Close` is called. A
+  `Command.Stream` slows the process as it is slow while the process runs; once
+  the process's end begins (its `Timeout`, its context, `Close`) or it has
+  exited, the Stream has a few seconds in all to be written in (time it is idle
+  does not count), and the rest of the output is discarded, so a `Write` that
+  does not return holds up neither the end nor the removal, and may still be
+  running after `Exec` or `Close` has returned. Output discarded so from a
+  command that ended by itself is `ErrCutShort`: `Exec` returns it beside the
+  `Output` and the status, and `Process.Wait` beside the status (`Local`'s
+  `Wait` reports none, and `Local`'s `Exec` waits for a blocked `Write`); a
+  timeout, a context and a `Close` keep their own results, and a `Write` that
+  fails is no error, the Stream just not written again. A
   process's `Wait` is -1 for a signal the starter sent, and for 137 once any was
   sent (kata ends a process asked to terminate with SIGKILL). The
   real-docker tests are `TestDockerStarter...`, run on the image of

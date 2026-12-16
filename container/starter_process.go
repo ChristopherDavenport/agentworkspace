@@ -87,6 +87,8 @@ type containerProcess struct {
 	eg     *egress  // an allow network's sidecar, or nil
 	stdin  io.WriteCloser
 	stdout io.ReadCloser
+	prog   string  // the command's program, as it was given
+	pumps  []*pump // the copies into a Stream
 
 	startCtx    context.Context // docker start's own context: only this starter ends the client
 	startCancel context.CancelFunc
@@ -115,6 +117,7 @@ type containerProcess struct {
 
 	started   chan struct{} // closed once docker start has returned
 	copied    chan struct{} // closed once the output of a Stream has been written, or given up on
+	cutShort  bool          // a Stream was not given all its output, set before copied closes
 	read      chan struct{} // closed once finish has read the final state, before it removes the container
 	state     containerState
 	stateErr  error // state and stateErr are set before read closes
@@ -139,7 +142,7 @@ var _ workspace.Process = (*containerProcess)(nil)
 func newProcess(s *Starter, id, name string, lock *os.File, eg *egress, st streams) *containerProcess {
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &containerProcess{
-		s: s, id: id, name: name, lock: lock, eg: eg,
+		s: s, id: id, name: name, lock: lock, eg: eg, pumps: st.pumps,
 		startCtx: ctx, startCancel: cancel,
 		sent:    map[int]bool{},
 		started: make(chan struct{}), copied: make(chan struct{}), read: make(chan struct{}), done: make(chan struct{}),
@@ -160,7 +163,9 @@ func (p *containerProcess) Stdout() io.ReadCloser { return p.stdout }
 
 // Wait waits until the container is removed and returns the program's exit
 // status: -1 when a signal this starter sent ended it, and the context's error
-// when the context or the timeout did.
+// when the context or the timeout did. A program that ended by itself whose
+// Stream was not given all of its output is its status beside an error that is
+// workspace.ErrCutShort.
 func (p *containerProcess) Wait() (int, error) {
 	<-p.done
 	return p.status, p.err
@@ -212,9 +217,18 @@ func (p *containerProcess) runStart(args []string, st streams) {
 	// The end of the process waits for what the Stream was given a copyWait at
 	// most: a Stream whose Write blocks is abandoned, and holds nothing up.
 	for _, pm := range st.pumps {
-		pm.finish()
+		if pm.finish() {
+			p.cutShort = true
+		}
 	}
 	close(p.copied)
+}
+
+// endStreams starts the time each Stream has left: the process's end has begun.
+func (p *containerProcess) endStreams() {
+	for _, pm := range p.pumps {
+		pm.end()
+	}
 }
 
 // containerState is the part of docker inspect's State a process reads.
@@ -317,6 +331,7 @@ func errSuffix(err error) string {
 // removed, and finish then ends the sidecar and the lock file. The error is
 // cause with what could not be removed.
 func (p *containerProcess) abort(cause error) error {
+	p.endStreams()
 	p.remove()
 	<-p.done
 	return joinErr(cause, p.rmErr, p.endErr)
@@ -389,6 +404,11 @@ func (p *containerProcess) finish() {
 	p.mu.Lock()
 	if p.ending != nil && err == nil {
 		err = p.ending
+	}
+	// Only a process that ended by itself: an end of the starter's keeps its
+	// own error.
+	if p.endKind == endNone && err == nil && p.cutShort {
+		err = cutOutput{p.prog}
 	}
 	p.mu.Unlock()
 	p.status, p.err = status, err
@@ -464,9 +484,11 @@ func (p *containerProcess) watch(ctx context.Context, cancel context.CancelFunc)
 		} else {
 			p.begin(endCtx, ctx.Err())
 		}
+		p.endStreams()
 		p.climb(false)
 	case <-p.closing:
 		p.begin(endClosed, nil)
+		p.endStreams()
 		p.climb(true)
 	case <-p.done:
 	}

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os/exec"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -89,8 +91,8 @@ func TestStarterABlockedStreamHoldsNothingUp(t *testing.T) {
 		var status int
 		var werr error
 		boundedly(t, bound, "Wait", func() { status, werr = p.Wait() })
-		if status != 0 || werr != nil {
-			t.Errorf("Wait = %d, %v", status, werr)
+		if status != 0 || !errors.Is(werr, workspace.ErrCutShort) {
+			t.Errorf("Wait = %d, %v; want 0 and ErrCutShort", status, werr)
 		}
 		boundedly(t, bound, "Close", func() { p.Close() })
 		noTrace(t, h, lockDir)
@@ -105,8 +107,8 @@ func TestStarterABlockedStreamHoldsNothingUp(t *testing.T) {
 		boundedly(t, bound, "Exec", func() {
 			out, err = s.Exec(context.Background(), workspace.Command{Args: []string{"sh", "-c", "echo x; echo y >&2"}, Stream: bs})
 		})
-		if err != nil || out.ExitCode != 0 {
-			t.Errorf("Exec = %+v, %v", out, err)
+		if !errors.Is(err, workspace.ErrCutShort) || !errors.Is(err, exec.ErrWaitDelay) || out == nil || out.ExitCode != 0 {
+			t.Errorf("Exec = %+v, %v; want status 0 and ErrCutShort", out, err)
 		}
 		noTrace(t, h, lockDir)
 	})
@@ -200,6 +202,174 @@ func TestStarterASlowStreamLosesNothing(t *testing.T) {
 	}
 	if len(got) != len("line1\nerr1\n")*5 {
 		t.Errorf("the stream got %d bytes, want %d: %q", len(got), len("line1\nerr1\n")*5, got)
+	}
+	noTrace(t, h, lockDir)
+}
+
+// slowFirst takes d over its first Write, and keeps what it is given.
+type slowFirst struct {
+	d     time.Duration
+	first sync.Once
+	keeping
+}
+
+func (s *slowFirst) Write(p []byte) (int, error) {
+	s.first.Do(func() { time.Sleep(s.d) })
+	return s.keeping.Write(p)
+}
+
+// keeping is a Stream that keeps what it is given.
+type keeping struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (k *keeping) Write(p []byte) (int, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.buf.Write(p)
+}
+
+func (k *keeping) text() string {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.buf.String()
+}
+
+// TestStarterOutputASlowStreamMissedIsCutShort: a Write that takes longer than
+// the wait for the output leaves what came after it unwritten, which Exec and
+// Wait say with ErrCutShort beside the command's status.
+func TestStarterOutputASlowStreamMissedIsCutShort(t *testing.T) {
+	const script = "echo one >&2; sleep 0.2; echo two >&2; exit 3"
+	for _, how := range []string{"Exec", "Start"} {
+		t.Run(how, func(t *testing.T) {
+			shortCopyWait(t)
+			h := newHostDocker(t)
+			s, lockDir := openStarter(t, h, starterConfig(resolvedTempDir(t), hostPath()))
+			ss := &slowFirst{d: 2 * time.Second}
+			cmd := workspace.Command{Args: []string{"sh", "-c", script}, Stream: ss}
+			var status int
+			var err error
+			if how == "Exec" {
+				var out *workspace.Output
+				boundedly(t, 15*time.Second, "Exec", func() { out, err = s.Exec(context.Background(), cmd) })
+				if out == nil {
+					t.Fatalf("Exec = nil, %v", err)
+				}
+				status = out.ExitCode
+			} else {
+				p, serr := s.Start(context.Background(), cmd)
+				if serr != nil {
+					t.Fatal(serr)
+				}
+				boundedly(t, 15*time.Second, "Wait", func() { status, err = p.Wait() })
+				p.Close()
+			}
+			if status != 3 || !errors.Is(err, workspace.ErrCutShort) || !errors.Is(err, exec.ErrWaitDelay) {
+				t.Errorf("%s = %d, %v; want 3 and ErrCutShort", how, status, err)
+			}
+			if got := ss.text(); strings.Contains(got, "two") {
+				t.Errorf("the stream got %q: the second line was to be cut", got)
+			}
+			noTrace(t, h, lockDir)
+		})
+	}
+}
+
+// failingStream fails every Write.
+type failingStream struct{}
+
+func (failingStream) Write([]byte) (int, error) { return 0, errors.New("no more") }
+
+// TestStarterAFailedStreamIsNotCutShort: a Stream whose Write fails is not
+// written again, and what it then misses is no error of the Exec's.
+func TestStarterAFailedStreamIsNotCutShort(t *testing.T) {
+	h := newHostDocker(t)
+	s, lockDir := openStarter(t, h, starterConfig(resolvedTempDir(t), hostPath()))
+	out, err := s.Exec(context.Background(), workspace.Command{
+		Args:   []string{"sh", "-c", "echo one >&2; sleep 0.2; echo two >&2"},
+		Stream: failingStream{},
+	})
+	if err != nil || out.ExitCode != 0 {
+		t.Errorf("Exec = %+v, %v", out, err)
+	}
+	noTrace(t, h, lockDir)
+}
+
+// TestStarterABlockedStreamUnderOutputHoldsNoEndUp: a Stream whose Write never
+// returns, under output that does not stop, holds up neither Close nor a
+// Timeout: the output is discarded once the Stream is out of time, so docker's
+// client is not blocked on a full pipe, and the container is removed.
+func TestStarterABlockedStreamUnderOutputHoldsNoEndUp(t *testing.T) {
+	// The fake's removal of a container whose client is blocked takes five
+	// seconds, more than either bound.
+	const flood = "trap '' INT TERM; while :; do head -c 100000 /dev/zero >&2; sleep 0.05; done"
+	t.Run("Close", func(t *testing.T) {
+		shortCopyWait(t)
+		shortGrace(t)
+		h := newHostDocker(t)
+		s, lockDir := openStarter(t, h, starterConfig(resolvedTempDir(t), hostPath()))
+		bs := newBlockingStream(t)
+		p, err := s.Start(context.Background(), workspace.Command{Args: []string{"sh", "-c", flood}, Stream: bs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bs.held(t)
+		time.Sleep(300 * time.Millisecond) // the pipe fills
+		var cerr error
+		boundedly(t, 3*time.Second, "Close", func() { cerr = p.Close() })
+		if cerr != nil {
+			t.Errorf("Close = %v", cerr)
+		}
+		if status, err := p.Wait(); status != -1 || err != nil {
+			t.Errorf("Wait = %d, %v; want -1 and no error", status, err)
+		}
+		noTrace(t, h, lockDir)
+	})
+	t.Run("Timeout", func(t *testing.T) {
+		shortCopyWait(t)
+		shortGrace(t)
+		h := newHostDocker(t)
+		s, lockDir := openStarter(t, h, starterConfig(resolvedTempDir(t), hostPath()))
+		bs := newBlockingStream(t)
+		var out *workspace.Output
+		var err error
+		boundedly(t, 4*time.Second, "Exec", func() {
+			out, err = s.Exec(context.Background(), workspace.Command{Args: []string{"sh", "-c", flood}, Stream: bs, Timeout: 500 * time.Millisecond})
+		})
+		if err != nil || out == nil || !out.TimedOut || out.ExitCode != -1 {
+			t.Errorf("Exec = %+v, %v; want TimedOut and no error", out, err)
+		}
+		noTrace(t, h, lockDir)
+	})
+}
+
+// TestStarterAHealthyStreamGetsTheLaddersOutput: a Stream that takes what it is
+// given gets everything the program writes while the ladder ends it, however
+// much longer the ladder is than the wait for a Stream.
+func TestStarterAHealthyStreamGetsTheLaddersOutput(t *testing.T) {
+	const script = "trap 'echo int >&2' INT; trap 'echo term >&2' TERM; echo ready >&2; while :; do sleep 0.05; done"
+	shortCopyWait(t)
+	old := grace
+	grace = 500 * time.Millisecond // SIGTERM comes after the wait for a Stream
+	t.Cleanup(func() { grace = old })
+	h := newHostDocker(t)
+	s, lockDir := openStarter(t, h, starterConfig(resolvedTempDir(t), hostPath()))
+	k := &keeping{}
+	p, err := s.Start(context.Background(), workspace.Command{Args: []string{"sh", "-c", script}, Stream: k})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for start := time.Now(); !strings.Contains(k.text(), "ready"); time.Sleep(10 * time.Millisecond) {
+		if time.Since(start) > 20*time.Second {
+			t.Fatal("the program never said it was ready")
+		}
+	}
+	boundedly(t, 15*time.Second, "Close", func() { p.Close() })
+	for _, want := range []string{"int\n", "term\n"} {
+		if got := k.text(); !strings.Contains(got, want) {
+			t.Errorf("the stream got %q, lacks %q", got, want)
+		}
 	}
 	noTrace(t, h, lockDir)
 }

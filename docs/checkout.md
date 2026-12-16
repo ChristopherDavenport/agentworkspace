@@ -646,8 +646,9 @@ the person's tree before any place exists, with no docker:
   and any failed walk or git call are refusals, not errors.
 - A repository rw does not clone (shallow, unborn, unmerged and the rest of
   what clone mode binds read-only) is read-only whole, its `.git` included, so
-  its `.husky` and its `core.hooksPath` are held, and a `.git` file in it gets
-  no generated file. A cloned repository inside one refuses rw mode: use clone
+  its `.husky` and its `core.hooksPath` are held. A linked worktree or submodule
+  among those gets a generated file over its `.git` file, as a cloned one does,
+  so git still reads it. A cloned repository inside one refuses rw mode: use clone
   mode. A `.git` entry the walk did not list as a repository, past its depth,
   has only its `.git` held.
 - No mount is given twice. A read-only path inside another read-only path is
@@ -683,11 +684,8 @@ person sets `HUSKY=0` (`--no-verify` skips only some hooks) or uses clone mode.
   alone, a command's `HUSKY` wins. Hooks are off in a place anyway.
 - What breaks: a checkout, switch, stash, merge, pull or rebase in the place
   that changes a file in `.husky` fails with a read-only error. So does an
-  edit to a hook. So does any write in a repository rw does not clone. A linked
-  worktree or submodule among those keeps its own `.git` file, which names a
-  directory the place's git directory does not have: git fails in it, and for a
-  submodule of a cloned repository `git status` and `git add` fail in that
-  repository too. On kata, a `.husky` that is a plain file refuses rw mode, as
+  edit to a hook. So does any
+  write in a repository rw does not clone. On kata, a `.husky` that is a plain file refuses rw mode, as
   any read-only file in a writable directory does. The directory above a
   hooks directory `_` is read-only whole, however much it holds: a submodule,
   or a large directory such as `tools` for `tools/_`.

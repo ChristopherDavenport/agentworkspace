@@ -437,7 +437,7 @@ func TestPlanRW(t *testing.T) {
 			mounts:     []string{"vendor"},
 		},
 		{
-			name: "a .git file in a repository rw does not clone gets no generated file",
+			name: "a submodule rw does not clone is held whole, with a generated .git file over its own",
 			build: func(t *testing.T, g *Git, root string) {
 				newRepo(t, g, root)
 				addSubmodule(t, g, root, "sub")
@@ -445,6 +445,7 @@ func TestPlanRW(t *testing.T) {
 			cloned:     []string{"."},
 			unclonable: []string{"sub"},
 			covered:    []string{".git"},
+			gitFiles:   []string{"sub/.git"},
 			readOnly:   []string{"sub"},
 		},
 		{

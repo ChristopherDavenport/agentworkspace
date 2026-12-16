@@ -213,7 +213,15 @@ func (p *containerProcess) awaitRunning(ctx context.Context) error {
 		var err error
 		final := p.exited()
 		if !final {
-			if st, err = readState(ctx, p.s.docker, p.id); err != nil && p.exited() {
+			// An inspect that does not answer is bounded, as the whole wait is
+			// not enough: a hung docker must not hold the launch up.
+			rctx, cancel := context.WithTimeout(ctx, removeWait)
+			st, err = readState(rctx, p.s.docker, p.id)
+			if err != nil && ctx.Err() == nil && rctx.Err() != nil {
+				err = fmt.Errorf("docker inspect did not answer within %s", removeWait)
+			}
+			cancel()
+			if err != nil && p.exited() {
 				final = true
 			}
 		}
@@ -258,11 +266,8 @@ func errSuffix(err error) string {
 
 // abort ends a process that was never returned to the caller: its container is
 // removed, and finish then ends the sidecar and the lock file. The error is
-// cause, which is ctx's error when ctx ended, with what could not be removed.
-func (p *containerProcess) abort(ctx context.Context, cause error) error {
-	if e := ctx.Err(); e != nil {
-		cause = e
-	}
+// cause with what could not be removed.
+func (p *containerProcess) abort(cause error) error {
 	p.remove()
 	<-p.done
 	return joinErr(cause, p.rmErr, p.endErr)
@@ -518,7 +523,9 @@ func (s *Starter) findProgram(ctx context.Context, id, prog, dir string, env []s
 // there but is no program; err when docker could not tell. "Could not find the
 // file", "no such file" and "not a directory" mean p is not there.
 func (s *Starter) programAt(ctx context.Context, id, p string) (ok bool, why, err error) {
-	cctx, cancel := context.WithCancel(ctx)
+	// The command is bounded: a docker that does not answer must not hold the
+	// launch up. It is ended by cancel as well once the header is read.
+	cctx, cancel := context.WithTimeout(ctx, removeWait)
 	defer cancel()
 	pr, pw := io.Pipe()
 	var se capture
@@ -551,6 +558,9 @@ func (s *Starter) programAt(ctx context.Context, id, p string) (ok bool, why, er
 		return false, nil, e
 	}
 	if r.err != nil {
+		if errors.Is(r.err, context.DeadlineExceeded) {
+			return false, nil, fmt.Errorf("container: looking up %s: docker cp did not answer within %s", p, removeWait)
+		}
 		return false, nil, fmt.Errorf("container: looking up %s: %w", p, r.err)
 	}
 	msg := strings.ToLower(se.text())

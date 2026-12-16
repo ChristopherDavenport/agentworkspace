@@ -61,6 +61,14 @@ type Starter struct {
 	// returned, which Close waits for before it ends the registered processes,
 	// so none is left running past it.
 	inflight sync.WaitGroup
+	// base is the context every launch's docker commands also end with: Close
+	// cancels it, so a launch stuck in a hung docker command is ended, not
+	// waited for.
+	base   context.Context
+	stop   context.CancelFunc
+	closer sync.Once // the first Close does the work, and a later one waits for it
+	// shutErr is the first Close's result.
+	shutErr error
 }
 
 var (
@@ -132,10 +140,12 @@ func NewStarter(ctx context.Context, cfg Config, opts ...Option) (*Starter, erro
 	if err != nil {
 		return nil, err
 	}
+	base, stop := context.WithCancel(context.Background())
 	s := &Starter{
 		cfg: cfg, docker: o.docker, image: image, host: dockerHostName(endpoint),
 		lockDir: dir, owner: owner, instance: instance, labels: labels,
 		procs: map[*containerProcess]struct{}{},
+		base:  base, stop: stop,
 	}
 	if m, ok := cfg.workDirBind(); ok {
 		src, err := m.source()
@@ -393,20 +403,24 @@ func (s *Starter) Exec(ctx context.Context, cmd workspace.Command) (*workspace.O
 }
 
 // Close ends every process at once, not one after another, then closes the
-// files. A launch that began before it is refused with fs.ErrClosed or ended
-// here; Start and Exec after it are fs.ErrClosed. A process whose container
-// could not be removed makes Close return its error, its lock file kept for
-// Sweep. Close more than once does nothing.
+// files. A launch that began before it is ended, its docker commands cancelled,
+// and refused with fs.ErrClosed, or its process ended here; Start and Exec after
+// it are fs.ErrClosed. A process whose container could not be removed makes
+// Close return its error, its lock file kept for Sweep. Close more than once
+// waits for the first and returns what it did.
 func (s *Starter) Close() error {
+	s.closer.Do(func() { s.shutErr = s.shutdown() })
+	return s.shutErr
+}
+
+func (s *Starter) shutdown() error {
 	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return nil
-	}
 	s.closed = true
 	s.mu.Unlock()
 	// A launch under way registers its process, or is refused, now that the
-	// starter is closed; none is left once they have returned.
+	// starter is closed; its docker commands are cancelled, so none is held up
+	// by a hung one, and none is left once they have returned.
+	s.stop()
 	s.inflight.Wait()
 	s.mu.Lock()
 	procs := make([]*containerProcess, 0, len(s.procs))
@@ -607,6 +621,12 @@ func (s *Starter) launch(ctx context.Context, cmd workspace.Command, st streams)
 		return nil, err
 	}
 	defer s.inflight.Done()
+	// The launch's docker commands end with the caller's context and with the
+	// starter's Close, which cancels base. The process itself is not ended by
+	// them once it runs: its lifetime is ctx's, and Close ends it by its ladder.
+	lctx, cancelLaunch := context.WithCancel(ctx)
+	defer cancelLaunch()
+	defer context.AfterFunc(s.base, cancelLaunch)()
 
 	name, err := randomName(procPrefix)
 	if err != nil {
@@ -622,16 +642,14 @@ func (s *Starter) launch(ctx context.Context, cmd workspace.Command, st streams)
 	if run.Network.Mode == NetworkAllow {
 		// The sidecar takes the configuration without the owner label, which it
 		// adds itself.
-		if eg, err = startEgress(ctx, s.docker, run, s.owner, s.lockDir); err != nil {
+		if eg, err = startEgress(lctx, s.docker, run, s.owner, s.lockDir); err != nil {
 			return nil, errors.Join(err, endRun(s.lockDir, name, f, !errors.Is(err, errEgressKept)))
 		}
 	}
 	run.Labels = s.labels
 	var id string // the container's, once made; "" while only its name is known
 	cleanup := func(cause error) error {
-		if e := ctx.Err(); e != nil {
-			cause = e
-		}
+		cause = s.launchCause(ctx, cause)
 		var rerr error
 		if id != "" {
 			rerr = removeNamed(s.docker, id)
@@ -662,7 +680,7 @@ func (s *Starter) launch(ctx context.Context, cmd workspace.Command, st streams)
 		// docker's init passes a signal to the process's whole group.
 		args = append(args, "-e", "TINI_KILL_PROCESS_GROUP=1", "--entrypoint", entry, s.image)
 		args = append(args, cmd.Args[1:]...)
-		out, err := dockerOutputEnv(ctx, s.docker, denv, args, nil)
+		out, err := dockerOutputEnv(lctx, s.docker, denv, args, nil)
 		if err != nil {
 			return err
 		}
@@ -675,7 +693,7 @@ func (s *Starter) launch(ctx context.Context, cmd workspace.Command, st streams)
 		id = ""
 		return nil, cleanup(err)
 	}
-	abs, pin, err := s.findProgram(ctx, id, cmd.Args[0], dir, env)
+	abs, pin, err := s.findProgram(lctx, id, cmd.Args[0], dir, env)
 	if err != nil {
 		return nil, cleanup(err)
 	}
@@ -701,11 +719,11 @@ func (s *Starter) launch(ctx context.Context, cmd workspace.Command, st streams)
 	}
 	go p.runStart(append(args, id), st)
 	go p.finish()
-	if err := p.awaitRunning(ctx); err != nil {
-		return nil, p.abort(ctx, err)
+	if err := p.awaitRunning(lctx); err != nil {
+		return nil, p.abort(s.launchCause(ctx, err))
 	}
 	if err := s.register(p); err != nil {
-		return nil, p.abort(ctx, err)
+		return nil, p.abort(s.launchCause(ctx, err))
 	}
 	// The timeout counts from the moment the process runs: making a container
 	// takes longer than a short timeout, and is not the process's time.
@@ -715,6 +733,19 @@ func (s *Starter) launch(ctx context.Context, cmd workspace.Command, st streams)
 	}
 	go p.watch(wctx, cancel)
 	return p, nil
+}
+
+// launchCause is the error a launch that failed with cause returns: the caller's
+// context's error when it ended, fs.ErrClosed when the starter's Close cancelled
+// the launch's docker commands, and cause otherwise.
+func (s *Starter) launchCause(ctx context.Context, cause error) error {
+	switch {
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case s.base.Err() != nil && errors.Is(cause, context.Canceled):
+		return fs.ErrClosed
+	}
+	return cause
 }
 
 // checkEnv refuses an entry that is not NAME=value, one that sets a variable

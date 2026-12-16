@@ -89,6 +89,7 @@ type hostBox struct {
 
 	mu         sync.Mutex
 	started    bool
+	removed    bool // docker rm -f was run: a program that starts after it is killed
 	running    bool
 	exit       int
 	errText    string // State.Error
@@ -392,6 +393,12 @@ func (h *hostDocker) start(ctx context.Context, k hostKnobs, args []string, stdi
 	}
 	b.mu.Lock()
 	b.local, b.proc, b.running, b.startedAt = local, proc, true, time.Now().UTC()
+	if b.removed {
+		// docker rm -f came while the program was starting: the container's end
+		// takes it.
+		b.lastSignal = int(syscall.SIGKILL)
+		proc.Signal(syscall.SIGKILL)
+	}
 	b.mu.Unlock()
 
 	go watchBox(b)
@@ -536,6 +543,9 @@ func (h *hostDocker) rm(k hostKnobs, args []string, stderr io.Writer) (int, erro
 		io.WriteString(stderr, k.rmFail+"\n")
 		return 1, nil
 	}
+	b.mu.Lock()
+	b.removed = true
+	b.mu.Unlock()
 	b.kill(syscall.SIGKILL)
 	reapBox(b.id)
 	b.wait(5 * time.Second)

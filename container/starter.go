@@ -40,6 +40,13 @@ import (
 // volume, a tmpfs or the image's own has no files this side can read: FS,
 // WriteFile and Remove return errors that are errors.ErrUnsupported.
 //
+// A bind source is held to what NewStarter saw: before each create the starter
+// compares it with a fresh Lstat, and a source gone, or replaced (a directory
+// renamed away and another put at its path, or a link), refuses the start with
+// an error naming the path. A small window remains between that check and
+// docker's own resolve of the path at its create, in which a replacement is not
+// seen; a source that someone else can swap is not safe to mount.
+//
 // It is safe for concurrent use.
 type Starter struct {
 	cfg      Config // validated, with Name unused: each process names its own
@@ -52,6 +59,7 @@ type Starter struct {
 	labels   map[string]string // cfg.Labels and the owner label
 	files    *workspace.Local  // the WorkDir's bind source, never used to run anything; nil without files
 	readOnly bool              // the bind mount of the files is read-only
+	binds    []bindSource      // each bind source as NewStarter saw it, checked again before every create
 
 	// mu guards closed and procs. It is never held across a docker call.
 	mu     sync.Mutex
@@ -140,24 +148,108 @@ func NewStarter(ctx context.Context, cfg Config, opts ...Option) (*Starter, erro
 	if err != nil {
 		return nil, err
 	}
+	binds, err := cfg.bindSources()
+	if err != nil {
+		return nil, err
+	}
 	base, stop := context.WithCancel(context.Background())
 	s := &Starter{
 		cfg: cfg, docker: o.docker, image: image, host: dockerHostName(endpoint),
-		lockDir: dir, owner: owner, instance: instance, labels: labels,
+		lockDir: dir, owner: owner, instance: instance, labels: labels, binds: binds,
 		procs: map[*containerProcess]struct{}{},
 		base:  base, stop: stop,
 	}
 	if m, ok := cfg.workDirBind(); ok {
 		src, err := m.source()
 		if err != nil {
+			closeBinds(binds)
 			return nil, err
 		}
 		if s.files, err = workspace.NewLocal(src, nil); err != nil {
+			closeBinds(binds)
 			return nil, fmt.Errorf("container: the files of %s: %w", cfg.WorkDir, err)
 		}
 		s.readOnly = m.ReadOnly
 	}
 	return s, nil
+}
+
+// bindSource is a bind mount's resolved source and what NewStarter saw there:
+// the directory (or file) itself, so a later start can tell it was replaced.
+// The starter holds the source open, when it can be opened (a socket cannot),
+// so its inode is not freed and cannot be given to the object that replaces it:
+// without that, a directory removed and another made could take the same inode
+// number, and os.SameFile would call them one.
+type bindSource struct {
+	path string
+	info os.FileInfo
+	held *os.File
+}
+
+// bindSources reads each bind mount's resolved source, with the Lstat of it (the
+// source is no link, so it is the object itself).
+func (c Config) bindSources() ([]bindSource, error) {
+	var out []bindSource
+	for _, m := range c.Mounts {
+		if m.Volume {
+			continue
+		}
+		src, err := m.source()
+		if err != nil {
+			return nil, err
+		}
+		fi, err := os.Lstat(src)
+		if err != nil {
+			closeBinds(out)
+			return nil, fmt.Errorf("container: bind source %s: %w", src, err)
+		}
+		// Only a directory or a regular file is opened (a FIFO would block, a
+		// socket cannot be); one that is not, or cannot be, is checked by its
+		// Lstat alone. What was opened must be what Lstat saw.
+		var held *os.File
+		if t := fi.Mode().Type(); t == 0 || t == fs.ModeDir {
+			if f, err := os.Open(src); err == nil {
+				if hi, err := f.Stat(); err == nil && os.SameFile(fi, hi) {
+					held = f
+				} else {
+					f.Close()
+				}
+			}
+		}
+		out = append(out, bindSource{src, fi, held})
+	}
+	return out, nil
+}
+
+// closeBinds releases the sources a starter held open.
+func closeBinds(bs []bindSource) {
+	for _, b := range bs {
+		if b.held != nil {
+			b.held.Close()
+		}
+	}
+}
+
+// checkBindsUnchanged refuses a start when a bind source is no longer what
+// NewStarter saw: gone, or another file or directory at the path (one renamed
+// away and another put in its place, or a link). The starter's files are the
+// first directory, held by its descriptor, while docker resolves each source's
+// path again at every create, so a replaced source would split the two views.
+// A small window remains: a source replaced between this check and the moment
+// docker itself resolves the path at its create is not seen; the check narrows
+// the window, it does not close it, and a source a person or a box can swap
+// at will is not a safe one.
+func (s *Starter) checkBindsUnchanged() error {
+	for _, b := range s.binds {
+		fi, err := os.Lstat(b.path)
+		if err != nil {
+			return fmt.Errorf("container: bind source %s is not there now (%v): it was replaced since the starter was made; make a new starter", b.path, err)
+		}
+		if !os.SameFile(b.info, fi) || b.info.Mode().Type() != fi.Mode().Type() {
+			return fmt.Errorf("container: bind source %s was replaced since the starter was made (it is another file or directory now); make a new starter", b.path)
+		}
+	}
+	return nil
 }
 
 // workDirBind is the bind mount whose target is exactly WorkDir, if there is
@@ -451,6 +543,7 @@ func (s *Starter) shutdown() error {
 		wg.Go(func() { errs[i] = p.Close() })
 	}
 	wg.Wait()
+	closeBinds(s.binds)
 	if s.files != nil {
 		errs = append(errs, s.files.Close())
 	}
@@ -623,6 +716,12 @@ func (s *Starter) launch(ctx context.Context, cmd workspace.Command, st streams)
 	if len(cmd.Args) == 0 || cmd.Args[0] == "" {
 		return nil, errors.New("container: no command")
 	}
+	// A replaced bind source is refused first, before the lock, a sidecar or any
+	// container is made, and again before each create, as the path is resolved
+	// once more by every docker command that takes it.
+	if err := s.checkBindsUnchanged(); err != nil {
+		return nil, err
+	}
 	dir, err := s.commandDir(cmd.Dir)
 	if err != nil {
 		return nil, err
@@ -688,6 +787,9 @@ func (s *Starter) launch(ctx context.Context, cmd workspace.Command, st streams)
 		return nil, cleanup(err)
 	}
 	create := func(entry string) error {
+		if err := s.checkBindsUnchanged(); err != nil {
+			return err
+		}
 		args := []string{"create"}
 		if st.input {
 			args = append(args, "-i")

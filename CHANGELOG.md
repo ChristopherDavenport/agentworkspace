@@ -46,6 +46,14 @@ versions may break the API.
   sent (kata ends a process asked to terminate with SIGKILL). The
   real-docker tests are `TestDockerStarter...`, run on the image of
   `AGENTWORKSPACE_STARTER_IMAGE`.
+- Added: a `Starter` keeps what each bind source was when `NewStarter` made it
+  (the source held open, so its inode cannot be reused, and its `Lstat`), and
+  before each `docker create` refuses the start, with an error naming the path
+  and saying it was replaced since the starter was made, when the source is
+  gone or is another file or directory (renamed away and replaced, removed and
+  made again, a link). Without it the starter's files, held by descriptor,
+  and the container's, resolved by path at each create, could differ. A small
+  window remains between the check and docker's own resolve of the path.
 - Changed: `workspacetest`'s Exec table no longer holds a backend whose reach
   is `all` to a cut-short error when what left the command's group holds its
   output (the two `setsid` cases): its container ends with the command, so it

@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.17 - 2026-12-16
 
 - Added: `container.Config.SecretEnv`, the names of variables whose values are
   secret. An environment entry of `Env`, or of a command's env, with a listed

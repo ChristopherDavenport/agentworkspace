@@ -85,12 +85,39 @@ jobs:
       - name: Every nested module builds against the versions it requires
         run: make extracted
 
+  # The tests behind the docker build tag, on real docker: package
+  # container's, under runc, the one runtime the runner has (gVisor's and
+  # Kata's subtests skip). The ecosystem table skips too, as it needs an
+  # image with every toolchain. A test skips when docker or its image is
+  # missing, so the first step fails the job there instead.
+  docker:
+    name: Docker (runc)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          # The root has no go.sum (it needs nothing); the nested modules'
+          # are what to cache.
+          cache-dependency-path: "**/go.sum"
+      - name: Docker runs runc and has the test image
+        run: |
+          docker version
+          docker info --format '{{json .Runtimes}}' | grep '"runc"'
+          docker pull -q busybox:latest
+      - name: Test package container on docker
+        run: go test -tags docker -run '^TestDocker' -v -timeout 15m ./container
+      - name: No container is left
+        run: test -z "$(docker ps -aq)" || { docker ps -a; exit 1; }
+
   # Single required status check for branch protection; it fails if any job
   # above failed, was cancelled or was skipped.
   checks:
     name: Checks
     if: always()
-    needs: [test, lint, extracted]
+    needs: [test, lint, extracted, docker]
     runs-on: ubuntu-latest
     steps:
       - name: Verify every job succeeded

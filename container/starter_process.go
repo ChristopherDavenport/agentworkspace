@@ -65,8 +65,11 @@ type containerProcess struct {
 	ending error
 
 	started   chan struct{} // closed once docker start has returned
-	startExit int           // docker start's exit code, set before started closes
-	startErr  error         // docker start's error, set before started closes
+	read      chan struct{} // closed once finish has read the final state, before it removes the container
+	state     containerState
+	stateErr  error // state and stateErr are set before read closes
+	startExit int   // docker start's exit code, set before started closes
+	startErr  error // docker start's error, set before started closes
 
 	rmOnce sync.Once
 	rmErr  error // the container's removal, set by remove
@@ -89,7 +92,7 @@ func newProcess(s *Starter, id, name string, lock *os.File, eg *egress, st strea
 		s: s, id: id, name: name, lock: lock, eg: eg,
 		startCtx: ctx, startCancel: cancel,
 		sent:    map[int]bool{},
-		started: make(chan struct{}), done: make(chan struct{}),
+		started: make(chan struct{}), read: make(chan struct{}), done: make(chan struct{}),
 		closing: make(chan struct{}), ended: make(chan struct{}),
 	}
 	// A nil interface stays nil: Exec has no pipes.
@@ -190,9 +193,22 @@ func (p *containerProcess) awaitRunning(ctx context.Context) error {
 		if p.s.isClosed() {
 			return fs.ErrClosed
 		}
-		// Read before the state: a state read after docker start returned is final.
-		finished := p.exited()
-		st, err := readState(ctx, p.s.docker, p.id)
+		// Once docker start has returned, finish has read the container's state
+		// and then removes the container, so that state is the final one, and
+		// the container may be gone: a program that ends at once is a process
+		// that already exited, not a failed start.
+		var st containerState
+		var err error
+		final := p.exited()
+		if !final {
+			if st, err = readState(ctx, p.s.docker, p.id); err != nil && p.exited() {
+				final = true
+			}
+		}
+		if final {
+			<-p.read
+			st, err = p.state, p.stateErr
+		}
 		switch {
 		case ctx.Err() != nil:
 			return ctx.Err()
@@ -200,7 +216,7 @@ func (p *containerProcess) awaitRunning(ctx context.Context) error {
 			return fmt.Errorf("container: %q: %w", p.name, err)
 		case st.Running:
 			return nil
-		case finished:
+		case final:
 			if st.ran() {
 				return nil
 			}
@@ -262,6 +278,8 @@ func (p *containerProcess) finish() {
 	rctx, cancel := context.WithTimeout(context.Background(), removeWait)
 	st, serr := readState(rctx, p.s.docker, p.id)
 	cancel()
+	p.state, p.stateErr = st, serr
+	close(p.read)
 	status, err := -1, error(nil)
 	switch {
 	case serr != nil && noSuchContainer(serr):

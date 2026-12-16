@@ -184,6 +184,19 @@ func TestStarterStatus(t *testing.T) {
 	s, _ := openStarter(t, newHostDocker(t), starterConfig(dir, []string{"PATH=" + os.Getenv("PATH")}))
 	ctx := context.Background()
 
+	// A program that ends at once is a process that exited, not a failed start,
+	// however soon its container is removed.
+	for range 20 {
+		q, err := s.Start(ctx, workspace.Command{Args: []string{"true"}})
+		if err != nil {
+			t.Fatalf("Start of a program that ends at once: %v", err)
+		}
+		if status, err := waitFor(t, q); status != 0 || err != nil {
+			t.Fatalf("Wait = %d, %v", status, err)
+		}
+		q.Close()
+	}
+
 	p, err := s.Start(ctx, workspace.Command{Args: []string{"sh", "-c", "exit 143"}})
 	if err != nil {
 		t.Fatal(err)

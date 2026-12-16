@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	workspace "github.com/ChristopherDavenport/agentworkspace"
 )
@@ -316,17 +318,28 @@ func (s *Starter) Start(ctx context.Context, cmd workspace.Command) (workspace.P
 		return nil, err
 	}
 	st := streams{
-		input: true, stdin: inR, stdout: outW, stderr: drained(cmd.Stream),
+		input: true, stdin: inR, stdout: outW,
 		inW: inW, outR: outR,
 		// The starter's ends are closed once docker start has returned, so the
 		// reader of the output sees its end then and a write to the input fails.
 		after: []io.Closer{inR, outW},
+	}
+	if cmd.Stream != nil {
+		pm, err := newPump(cmd.Stream)
+		if err != nil {
+			for _, c := range []io.Closer{inR, inW, outR, outW} {
+				c.Close()
+			}
+			return nil, err
+		}
+		st.stderr, st.pumps = pm.w, []*pump{pm}
 	}
 	p, err := s.launch(ctx, cmd, st)
 	if err != nil {
 		for _, c := range []io.Closer{inR, inW, outR, outW} {
 			c.Close()
 		}
+		st.drop()
 		return nil, err
 	}
 	return p, nil
@@ -346,14 +359,19 @@ func (s *Starter) Exec(ctx context.Context, cmd workspace.Command) (*workspace.O
 	var so, se bytes.Buffer
 	st := streams{stdout: &so, stderr: &se}
 	if cmd.Stream != nil {
-		w := drained(cmd.Stream)
-		st.stdout, st.stderr = w, w
+		// One pipe for both, so the stream gets them in their order.
+		pm, err := newPump(cmd.Stream)
+		if err != nil {
+			return nil, err
+		}
+		st.stdout, st.stderr, st.pumps = pm.w, pm.w, []*pump{pm}
 	}
 	if cmd.Stdin != nil {
 		st.input, st.stdin = true, bytes.NewReader(cmd.Stdin)
 	}
 	p, err := s.launch(ctx, cmd, st)
 	if err != nil {
+		st.drop()
 		return nil, err
 	}
 	status, werr := p.Wait()
@@ -454,7 +472,25 @@ type streams struct {
 	outR io.ReadCloser
 	// after are closed when docker start returns.
 	after []io.Closer
+	// pumps are the copies of a pipe into a Stream that docker's output goes
+	// through: docker is given the pipe's write end, an *os.File, so os/exec
+	// copies nothing and a Stream whose Write blocks cannot hold docker's
+	// command, and so the process's end, up.
+	pumps []*pump
 }
+
+// drop closes the pipes of the pumps, when the launch failed before docker
+// start was run.
+func (st streams) drop() {
+	for _, pm := range st.pumps {
+		pm.drop()
+	}
+}
+
+// copyWait is how long a process's end waits, once docker start has returned,
+// for what a Stream was given to be written: the time a slow Stream has, as
+// Local's waitDelay is. A variable for the tests.
+var copyWait = waitDelay
 
 // drain is a Stream: once a write fails it is not written again, but what it
 // is given is still taken, so the process is never blocked on a full pipe.
@@ -462,12 +498,15 @@ type drain struct {
 	mu     sync.Mutex
 	w      io.Writer
 	failed bool
+	// abandoned is set when the copy into it was given up on, as it is held in a
+	// Write that does not return: what comes after is dropped, not written.
+	abandoned atomic.Bool
 }
 
 func (d *drain) Write(p []byte) (int, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if !d.failed {
+	if !d.failed && !d.abandoned.Load() {
 		if _, err := d.w.Write(p); err != nil {
 			d.failed = true
 		}
@@ -475,13 +514,70 @@ func (d *drain) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// drained is w as a writer whose failure never reaches the process, or nil when
-// w is nil.
-func drained(w io.Writer) io.Writer {
-	if w == nil {
-		return nil
+// pump copies a pipe into a Stream, in a goroutine of its own, so that a Stream
+// whose Write blocks holds up that goroutine alone: docker is given w, a file,
+// and os/exec has nothing to wait for.
+type pump struct {
+	r, w   *os.File
+	d      *drain
+	copied chan struct{} // closed when the copy has ended
+}
+
+// newPump starts the copy of a new pipe into the Stream w.
+func newPump(w io.Writer) (*pump, error) {
+	r, pw, err := os.Pipe()
+	if err != nil {
+		return nil, err
 	}
-	return &drain{w: w}
+	pm := &pump{r: r, w: pw, d: &drain{w: w}, copied: make(chan struct{})}
+	go func() {
+		defer close(pm.copied)
+		io.Copy(pm.d, r)
+	}()
+	return pm, nil
+}
+
+// finish ends the pump once docker start has returned: its write end is closed,
+// so the copy sees the end of the output, and the copy is waited for a copyWait
+// at most. A copy still held in the Stream's Write then is abandoned: the read
+// end is closed, what the Stream is given after is dropped, and the goroutine
+// ends when the Write returns. It reports whether the copy ended in time.
+func (pm *pump) finish() bool {
+	pm.w.Close()
+	ok := closedWithin(pm.copied, copyWait)
+	if !ok {
+		pm.d.abandoned.Store(true)
+	}
+	pm.r.Close()
+	return ok
+}
+
+// closeWrite closes the pipe's write end, as docker start has returned and
+// nothing more is written to it.
+func (pm *pump) closeWrite() { pm.w.Close() }
+
+// drop ends a pump nothing was run with, or whose output no one wants.
+func (pm *pump) drop() {
+	pm.d.abandoned.Store(true)
+	pm.w.Close()
+	pm.r.Close()
+}
+
+// closedWithin reports whether ch is closed within d.
+func closedWithin(ch <-chan struct{}, d time.Duration) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-t.C:
+		return false
+	}
 }
 
 // launch makes the container of cmd, runs the command in it and returns its

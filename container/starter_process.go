@@ -65,6 +65,7 @@ type containerProcess struct {
 	ending error
 
 	started   chan struct{} // closed once docker start has returned
+	copied    chan struct{} // closed once the output of a Stream has been written, or given up on
 	read      chan struct{} // closed once finish has read the final state, before it removes the container
 	state     containerState
 	stateErr  error // state and stateErr are set before read closes
@@ -92,7 +93,7 @@ func newProcess(s *Starter, id, name string, lock *os.File, eg *egress, st strea
 		s: s, id: id, name: name, lock: lock, eg: eg,
 		startCtx: ctx, startCancel: cancel,
 		sent:    map[int]bool{},
-		started: make(chan struct{}), read: make(chan struct{}), done: make(chan struct{}),
+		started: make(chan struct{}), copied: make(chan struct{}), read: make(chan struct{}), done: make(chan struct{}),
 		closing: make(chan struct{}), ended: make(chan struct{}),
 	}
 	// A nil interface stays nil: Exec has no pipes.
@@ -153,7 +154,18 @@ func (p *containerProcess) runStart(args []string, st streams) {
 	for _, c := range st.after {
 		c.Close()
 	}
+	// Nothing more is written to the pipes of a Stream, so its copy sees the end
+	// of the output.
+	for _, pm := range st.pumps {
+		pm.closeWrite()
+	}
 	close(p.started)
+	// The end of the process waits for what the Stream was given a copyWait at
+	// most: a Stream whose Write blocks is abandoned, and holds nothing up.
+	for _, pm := range st.pumps {
+		pm.finish()
+	}
+	close(p.copied)
 }
 
 // containerState is the part of docker inspect's State a process reads.
@@ -275,6 +287,7 @@ func (p *containerProcess) remove() error {
 // not be removed), and sets what Wait returns.
 func (p *containerProcess) finish() {
 	<-p.started
+	<-p.copied
 	rctx, cancel := context.WithTimeout(context.Background(), removeWait)
 	st, serr := readState(rctx, p.s.docker, p.id)
 	cancel()

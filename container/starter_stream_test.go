@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"os/exec"
 	"strings"
 	"sync"
@@ -346,6 +347,50 @@ func TestStarterABlockedStreamUnderOutputHoldsNoEndUp(t *testing.T) {
 		}
 		noTrace(t, h, lockDir)
 	})
+}
+
+// TestStarterCloseDuringAStartDoesNotWaitForOutput: the starter's Close during a
+// Start whose program writes continuously, to standard output nobody reads or to
+// a Stream whose Write never returns, ends the launch at once: nothing will read
+// that output, so it does not hold up the container's removal.
+func TestStarterCloseDuringAStartDoesNotWaitForOutput(t *testing.T) {
+	for _, tt := range []struct {
+		name, script string
+		stream       bool
+	}{
+		{"standard output", "while :; do head -c 100000 /dev/zero; sleep 0.05; done", false},
+		{"a blocked Stream", "while :; do head -c 100000 /dev/zero >&2; sleep 0.05; done", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHostDocker(t)
+			s, lockDir := openStarter(t, h, starterConfig(resolvedTempDir(t), hostPath()))
+			cmd := workspace.Command{Args: []string{"sh", "-c", tt.script}}
+			if tt.stream {
+				cmd.Stream = newBlockingStream(t)
+			}
+			// The launch is held at its first look at the container's state, so the
+			// program runs and the Start has not returned.
+			hd := h.holdNext("inspect")
+			res := make(chan error, 1)
+			go func() {
+				_, err := s.Start(context.Background(), cmd)
+				res <- err
+			}()
+			hd.arrived(t)
+			time.Sleep(500 * time.Millisecond) // the pipes fill
+			// Under the five seconds the fake's removal of a container whose
+			// client is blocked takes, and under copyWait.
+			var cerr error
+			boundedly(t, 3*time.Second, "the starter's Close", func() { cerr = s.Close() })
+			if cerr != nil {
+				t.Errorf("Close = %v", cerr)
+			}
+			if err := <-res; !errors.Is(err, fs.ErrClosed) {
+				t.Errorf("Start = %v, want fs.ErrClosed", err)
+			}
+			noTrace(t, h, lockDir)
+		})
+	}
 }
 
 // TestStarterAHealthyStreamGetsTheLaddersOutput: a Stream that takes what it is

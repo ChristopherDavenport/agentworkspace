@@ -340,10 +340,18 @@ func errSuffix(err error) string {
 }
 
 // abort ends a process that was never returned to the caller: its container is
-// removed, and finish then ends the sidecar and the lock file. The error is
-// cause with what could not be removed.
+// removed, and finish then ends the sidecar and the lock file. Nothing will read
+// its output, so first each Stream's copy is cut at once, what it reads
+// discarded, and the starter's end of standard output closed: docker's client is
+// then not blocked writing either while docker rm -f runs. The error is cause
+// with what could not be removed.
 func (p *containerProcess) abort(cause error) error {
-	p.endStreams()
+	for _, pm := range p.pumps {
+		pm.stop()
+	}
+	if p.stdout != nil {
+		p.stdout.Close()
+	}
 	p.remove()
 	<-p.done
 	return joinErr(cause, p.rmErr, p.endErr)

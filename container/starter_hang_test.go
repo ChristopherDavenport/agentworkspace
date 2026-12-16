@@ -11,13 +11,13 @@ import (
 	workspace "github.com/ChristopherDavenport/agentworkspace"
 )
 
-// removeWaitFor sets removeWait, the bound of the docker commands a launch
-// probes with, for a test.
-func removeWaitFor(t *testing.T, d time.Duration) {
+// probeWaitFor sets probeWait, the bound of the docker inspect and docker cp a
+// launch makes, for a test.
+func probeWaitFor(t *testing.T, d time.Duration) {
 	t.Helper()
-	old := removeWait
-	removeWait = d
-	t.Cleanup(func() { removeWait = old })
+	old := probeWait
+	probeWait = d
+	t.Cleanup(func() { probeWait = old })
 }
 
 // TestStarterAHungDockerCommandDoesNotHoldCloseUp: a docker create that does not
@@ -27,7 +27,7 @@ func removeWaitFor(t *testing.T, d time.Duration) {
 func TestStarterAHungDockerCommandDoesNotHoldCloseUp(t *testing.T) {
 	for _, sub := range []string{"create", "cp", "inspect"} {
 		t.Run(sub, func(t *testing.T) {
-			removeWaitFor(t, 30*time.Second)
+			probeWaitFor(t, 30*time.Second)
 			dir := resolvedTempDir(t)
 			h := newHostDocker(t)
 			s, lockDir := openStarter(t, h, starterConfig(dir, hostPath()))
@@ -65,7 +65,7 @@ func TestStarterAHungDockerCommandDoesNotHoldCloseUp(t *testing.T) {
 func TestStarterAHungProbeIsBounded(t *testing.T) {
 	for _, sub := range []string{"cp", "inspect"} {
 		t.Run(sub, func(t *testing.T) {
-			removeWaitFor(t, 300*time.Millisecond)
+			probeWaitFor(t, 300*time.Millisecond)
 			dir := resolvedTempDir(t)
 			h := newHostDocker(t)
 			s, lockDir := openStarter(t, h, starterConfig(dir, hostPath()))

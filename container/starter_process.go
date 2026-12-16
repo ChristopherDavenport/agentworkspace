@@ -28,6 +28,12 @@ import (
 // SIGTERM, before it is killed. A variable for the tests.
 var grace = lifetime.Grace
 
+// probeWait bounds each docker inspect and docker cp a launch makes: more than
+// removeWait, as docker inspect waits for a container that a slow runtime (gVisor,
+// Kata) is still starting, and the wait for it to run is startWait's. A variable
+// for the tests.
+var probeWait = startWait
+
 // ladder is how a process and what it started are ended, Local's: SIGINT, then
 // SIGTERM, then SIGKILL.
 var ladder = [...]syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGKILL}
@@ -258,10 +264,10 @@ func (p *containerProcess) awaitRunning(ctx context.Context) error {
 		if !final {
 			// An inspect that does not answer is bounded, as the whole wait is
 			// not enough: a hung docker must not hold the launch up.
-			rctx, cancel := context.WithTimeout(ctx, removeWait)
+			rctx, cancel := context.WithTimeout(ctx, probeWait)
 			st, err = readState(rctx, p.s.docker, p.id)
 			if err != nil && ctx.Err() == nil && rctx.Err() != nil {
-				err = fmt.Errorf("docker inspect did not answer within %s", removeWait)
+				err = fmt.Errorf("docker inspect did not answer within %s", probeWait)
 			}
 			cancel()
 			if err != nil && p.exited() {
@@ -592,7 +598,7 @@ func (s *Starter) findProgram(ctx context.Context, id, prog, dir string, env []s
 func (s *Starter) programAt(ctx context.Context, id, p string) (ok bool, why, err error) {
 	// The command is bounded: a docker that does not answer must not hold the
 	// launch up. It is ended by cancel as well once the header is read.
-	cctx, cancel := context.WithTimeout(ctx, removeWait)
+	cctx, cancel := context.WithTimeout(ctx, probeWait)
 	defer cancel()
 	pr, pw := io.Pipe()
 	var se capture
@@ -626,7 +632,7 @@ func (s *Starter) programAt(ctx context.Context, id, p string) (ok bool, why, er
 	}
 	if r.err != nil {
 		if errors.Is(r.err, context.DeadlineExceeded) {
-			return false, nil, fmt.Errorf("container: looking up %s: docker cp did not answer within %s", p, removeWait)
+			return false, nil, fmt.Errorf("container: looking up %s: docker cp did not answer within %s", p, probeWait)
 		}
 		return false, nil, fmt.Errorf("container: looking up %s: %w", p, r.err)
 	}

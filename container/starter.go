@@ -1,0 +1,670 @@
+package container
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/netip"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+
+	workspace "github.com/ChristopherDavenport/agentworkspace"
+)
+
+// Starter is a workspace whose every process runs in a container of its own,
+// made from one Config. It is an agentworkspace.Starter: Start makes a
+// container, runs the command in it with pipes to its standard input and
+// output, and removes the container when the command ends; Exec does the same
+// for a command that runs to its end.
+//
+// A container lives exactly as long as its process, so ending the process (its
+// Close, its context, its Timeout, or the Starter's Close) ends everything the
+// process started, whatever group or session it moved to, with docker's init as
+// the container's first process; the image needs no shell, and nothing is
+// signalled from inside. The consequence is that two processes share only what
+// is mounted, never a tmpfs, a process table, a network or a file the image
+// holds: a file one writes outside a mount is not there for the next.
+//
+// A Starter's files are the host directory its WorkDir mounts, when WorkDir is
+// exactly the target of a bind mount (FS, WriteFile and Remove act on that
+// directory on this machine, and Root is WorkDir). A Starter whose WorkDir is a
+// volume, a tmpfs or the image's own has no files this side can read: FS,
+// WriteFile and Remove return errors that are errors.ErrUnsupported.
+//
+// It is safe for concurrent use.
+type Starter struct {
+	cfg      Config // validated, with Name unused: each process names its own
+	docker   Docker
+	image    string // the content id of the image every container is made from
+	host     string // the remote docker endpoint's host name, or ""
+	lockDir  string
+	owner    string
+	labels   map[string]string // cfg.Labels and the owner label
+	files    *workspace.Local  // the WorkDir's bind source, never used to run anything; nil without files
+	readOnly bool              // the bind mount of the files is read-only
+
+	// mu guards closed and procs. It is never held across a docker call.
+	mu     sync.Mutex
+	closed bool
+	procs  map[*containerProcess]struct{} // registered and not yet closed
+	// inflight counts the launches that passed the closed check and have not
+	// returned, which Close waits for before it ends the registered processes,
+	// so none is left running past it.
+	inflight sync.WaitGroup
+}
+
+var (
+	_ workspace.Workspace = (*Starter)(nil)
+	_ workspace.Starter   = (*Starter)(nil)
+)
+
+// NewStarter makes the Starter of cfg. cfg.Name is ignored, as Run ignores it:
+// each container is named agentworkspace-proc- and random digits, a name New
+// refuses and Sweep removes as a one-shot's, so a program that crashed leaves
+// nothing a Sweep does not find. It checks cfg (Validate), its labels, the
+// docker endpoint (a bind mount needs a local docker) and its bind mounts
+// before anything is made, and resolves the image to its content id, which
+// every container is made from, with no pull: an image that is not on the
+// docker host is an error that says to pull it. A variable of cfg.Env named by
+// cfg.SecretEnv needs a Docker that is an EnvDocker, and is refused before
+// anything is made otherwise. A mount or tmpfs under WorkDir is refused when
+// WorkDir is the target of a bind mount, as it would make the files this side
+// reads differ from the ones the process sees.
+//
+// A network allow starts the egress sidecar for each process, before its
+// container, and ends it after.
+func NewStarter(ctx context.Context, cfg Config, opts ...Option) (*Starter, error) {
+	cfg = cfg.clone()
+	name, err := randomName(procPrefix)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Name = name
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	o := newOptions(opts)
+	if err := cfg.checkEnvDocker(o.docker, cfg.Env); err != nil {
+		return nil, err
+	}
+	dir, owner, err := o.scope()
+	if err != nil {
+		return nil, err
+	}
+	labels, err := withOwner(cfg.Labels, owner)
+	if err != nil {
+		return nil, err
+	}
+	endpoint, err := dockerEndpoint(ctx, o.docker)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEndpoint(cfg, endpoint); err != nil {
+		return nil, err
+	}
+	if err := checkBinds(cfg, dir); err != nil {
+		return nil, err
+	}
+	if err := cfg.checkFilesLayout(); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("container: lock directory: %w", err)
+	}
+	image, err := ImageDigest(ctx, o.docker, cfg.Image)
+	if err != nil {
+		if strings.Contains(err.Error(), "No such image") || strings.Contains(err.Error(), "No such object") {
+			return nil, fmt.Errorf("container: image %q is not on the docker host, and a starter never pulls: docker pull it first: %w", cfg.Image, err)
+		}
+		return nil, err
+	}
+	s := &Starter{
+		cfg: cfg, docker: o.docker, image: image, host: dockerHostName(endpoint),
+		lockDir: dir, owner: owner, labels: labels,
+		procs: map[*containerProcess]struct{}{},
+	}
+	if m, ok := cfg.workDirBind(); ok {
+		src, err := m.source()
+		if err != nil {
+			return nil, err
+		}
+		if s.files, err = workspace.NewLocal(src, nil); err != nil {
+			return nil, fmt.Errorf("container: the files of %s: %w", cfg.WorkDir, err)
+		}
+		s.readOnly = m.ReadOnly
+	}
+	return s, nil
+}
+
+// workDirBind is the bind mount whose target is exactly WorkDir, if there is
+// one: the starter's files are its source.
+func (c Config) workDirBind() (Mount, bool) {
+	for _, m := range c.Mounts {
+		if !m.Volume && m.Target == c.WorkDir {
+			return m, true
+		}
+	}
+	return Mount{}, false
+}
+
+// checkFilesLayout refuses a mount or tmpfs under WorkDir when WorkDir is the
+// target of a bind mount: the files this side reads are the bind's source, which
+// would not be what the process sees under the other mount.
+func (c Config) checkFilesLayout() error {
+	if _, ok := c.workDirBind(); !ok {
+		return nil
+	}
+	for _, t := range slices.Concat(mountTargets(c.Mounts), tmpfsPaths(c.Tmpfs)) {
+		if t != c.WorkDir && within(t, c.WorkDir) {
+			return fmt.Errorf("container: %q is mounted under the work directory %q, which is a bind mount whose files this side reads: the two views would differ; mount it elsewhere", t, c.WorkDir)
+		}
+	}
+	return nil
+}
+
+func mountTargets(ms []Mount) []string {
+	out := make([]string, len(ms))
+	for i, m := range ms {
+		out[i] = m.Target
+	}
+	return out
+}
+
+func tmpfsPaths(ts []Tmpfs) []string {
+	out := make([]string, len(ts))
+	for i, t := range ts {
+		out[i] = t.Path
+	}
+	return out
+}
+
+// Root is the work directory, where a process starts: absolute, as the
+// container sees it.
+func (s *Starter) Root() string { return s.cfg.WorkDir }
+
+// Env is the environment every process starts with, as cfg gave it: a copy.
+// A name in cfg.SecretEnv is part of it; its value is passed to docker as the
+// container is made, never in a command line.
+func (s *Starter) Env() []string { return slices.Clone(s.cfg.Env) }
+
+// Descriptor is kind container, the image's content id as its ref, the work
+// directory as its root, and the host name of a remote docker endpoint as its
+// host. Its instance is empty: every process has a file system of its own.
+func (s *Starter) Descriptor() workspace.Descriptor {
+	return workspace.Descriptor{Kind: workspace.KindContainer, Ref: s.image, Root: s.cfg.WorkDir, Host: s.host}
+}
+
+// Reach is ReachAll: a process's container ends with it, and every process in
+// the container with it.
+func (s *Starter) Reach() workspace.Reach { return workspace.ReachAll }
+
+// FS is the starter's files, the bind mount of its work directory read on this
+// machine; see Starter. Without files, every Open is an error that is
+// errors.ErrUnsupported.
+func (s *Starter) FS() fs.FS {
+	if s.files == nil {
+		return noFiles{}
+	}
+	return s.files.FS()
+}
+
+// WriteFile writes into the starter's files. A read-only mount refuses it with
+// fs.ErrPermission; without files it is errors.ErrUnsupported.
+func (s *Starter) WriteFile(ctx context.Context, name string, data []byte, perm fs.FileMode) error {
+	if err := s.writable("write", name); err != nil {
+		return err
+	}
+	return s.files.WriteFile(ctx, name, data, perm)
+}
+
+// Remove deletes from the starter's files. A read-only mount refuses it with
+// fs.ErrPermission; without files it is errors.ErrUnsupported.
+func (s *Starter) Remove(ctx context.Context, name string) error {
+	if err := s.writable("remove", name); err != nil {
+		return err
+	}
+	return s.files.Remove(ctx, name)
+}
+
+func (s *Starter) writable(op, name string) error {
+	switch {
+	case s.files == nil:
+		return &fs.PathError{Op: op, Path: name, Err: errNoFiles}
+	case s.readOnly:
+		return &fs.PathError{Op: op, Path: name, Err: fs.ErrPermission}
+	}
+	return nil
+}
+
+// errNoFiles is what a starter with no files says; it is errors.ErrUnsupported.
+var errNoFiles = fmt.Errorf("container: the work directory is not a bind mount, so this side has no files to reach: %w", errors.ErrUnsupported)
+
+// noFiles is the FS of a starter with no files.
+type noFiles struct{}
+
+func (noFiles) Open(name string) (fs.File, error) {
+	return nil, &fs.PathError{Op: "open", Path: name, Err: errNoFiles}
+}
+
+// Start makes a container of the starter's configuration and runs cmd in it
+// with pipes to its standard input and output, and returns when the process
+// runs. Its standard error goes to cmd.Stream, or nowhere; a Stream whose Write
+// fails is not written again, and the process is not held up.
+//
+// The container's environment is the starter's Env with cmd.Env over it, name
+// by name, and its work directory is cmd.Dir below the root. The program is
+// looked up inside the created container before anything runs (docker cp), on
+// the PATH of that environment, skipping empty and relative entries: one that
+// is not found is an error that is fs.ErrNotExist, and nothing runs. A program
+// in a tmpfs is not seen by the lookup, as docker cp does not see tmpfs mounts.
+// A bare name is passed to the container as given, except when that PATH holds
+// an empty or relative entry, which the container's own lookup would take
+// another file from: the process then gets the absolute path found as argv[0].
+//
+// The process, and everything it started, is ended by Process.Close, the end of
+// ctx, cmd.Timeout and the starter's Close, each by the ladder: the input is
+// closed, then SIGINT, SIGTERM and SIGKILL a grace apart, each sent with docker
+// kill, and docker rm -f -v ends it if docker kill does not. The timeout counts
+// from the moment the process runs, not from the start of the call, as making a
+// container takes longer than a short timeout. Wait is -1 when a
+// signal this starter sent ended it; a program that exits 143 by itself is 143.
+// Command.Terminal is errors.ErrUnsupported; a container is never reused for a
+// second process.
+func (s *Starter) Start(ctx context.Context, cmd workspace.Command) (workspace.Process, error) {
+	switch {
+	case cmd.Stdin != nil:
+		return nil, errors.New("container: Start takes no Command.Stdin; write to Process.Stdin")
+	case cmd.Terminal != nil:
+		return nil, fmt.Errorf("container: a starter that makes a container for each process has no terminal: %w", errors.ErrUnsupported)
+	}
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		inR.Close()
+		inW.Close()
+		return nil, err
+	}
+	st := streams{
+		input: true, stdin: inR, stdout: outW, stderr: drained(cmd.Stream),
+		inW: inW, outR: outR,
+		// The starter's ends are closed once docker start has returned, so the
+		// reader of the output sees its end then and a write to the input fails.
+		after: []io.Closer{inR, outW},
+	}
+	p, err := s.launch(ctx, cmd, st)
+	if err != nil {
+		for _, c := range []io.Closer{inR, inW, outR, outW} {
+			c.Close()
+		}
+		return nil, err
+	}
+	return p, nil
+}
+
+// Exec runs cmd in a container of its own, as Start does, to its end, with its
+// input from cmd.Stdin and its output kept (cmd.Stream, when set, gets standard
+// output and standard error interleaved instead and the Output holds neither).
+// Its output is not bounded, as Local's is not. A timeout is an Output with
+// ExitCode -1 and TimedOut and no error; the end of ctx is an Output with
+// ExitCode -1 and Interrupted beside ctx.Err(). Whatever the command left
+// running ended with its container, so ErrCutShort cannot happen.
+func (s *Starter) Exec(ctx context.Context, cmd workspace.Command) (*workspace.Output, error) {
+	if cmd.Terminal != nil {
+		return nil, fmt.Errorf("container: Exec gives standard output and standard error apart; a terminal is Start's, and this starter has none: %w", errors.ErrUnsupported)
+	}
+	var so, se bytes.Buffer
+	st := streams{stdout: &so, stderr: &se}
+	if cmd.Stream != nil {
+		w := drained(cmd.Stream)
+		st.stdout, st.stderr = w, w
+	}
+	if cmd.Stdin != nil {
+		st.input, st.stdin = true, bytes.NewReader(cmd.Stdin)
+	}
+	p, err := s.launch(ctx, cmd, st)
+	if err != nil {
+		return nil, err
+	}
+	status, werr := p.Wait()
+	cerr := p.Close()
+	out := &workspace.Output{ExitCode: status}
+	if cmd.Stream == nil {
+		out.Stdout, out.Stderr = so.Bytes(), se.Bytes()
+	}
+	switch {
+	case werr != nil && ctx.Err() != nil:
+		out.ExitCode, out.Interrupted = -1, true
+		return out, errors.Join(ctx.Err(), cerr)
+	case errors.Is(werr, context.DeadlineExceeded):
+		out.ExitCode, out.TimedOut = -1, true
+	case werr != nil:
+		return nil, errors.Join(werr, cerr)
+	}
+	return out, cerr
+}
+
+// Close ends every process at once, not one after another, then closes the
+// files. A launch that began before it is refused with fs.ErrClosed or ended
+// here; Start and Exec after it are fs.ErrClosed. A process whose container
+// could not be removed makes Close return its error, its lock file kept for
+// Sweep. Close more than once does nothing.
+func (s *Starter) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	s.mu.Unlock()
+	// A launch under way registers its process, or is refused, now that the
+	// starter is closed; none is left once they have returned.
+	s.inflight.Wait()
+	s.mu.Lock()
+	procs := make([]*containerProcess, 0, len(s.procs))
+	for p := range s.procs {
+		procs = append(procs, p)
+	}
+	s.mu.Unlock()
+	errs := make([]error, len(procs))
+	var wg sync.WaitGroup
+	for i, p := range procs {
+		wg.Go(func() { errs[i] = p.Close() })
+	}
+	wg.Wait()
+	if s.files != nil {
+		errs = append(errs, s.files.Close())
+	}
+	return errors.Join(errs...)
+}
+
+// begin counts a launch in, or refuses it when the starter is closed.
+func (s *Starter) begin() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return fs.ErrClosed
+	}
+	s.inflight.Add(1)
+	return nil
+}
+
+func (s *Starter) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+// register keeps p for Close, unless the starter is closed already.
+func (s *Starter) register(p *containerProcess) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return fs.ErrClosed
+	}
+	s.procs[p] = struct{}{}
+	return nil
+}
+
+func (s *Starter) forget(p *containerProcess) {
+	s.mu.Lock()
+	delete(s.procs, p)
+	s.mu.Unlock()
+}
+
+// streams is where a process's input and output go.
+type streams struct {
+	input  bool      // the process reads standard input (create and start with -i)
+	stdin  io.Reader // docker's standard input, nil for none
+	stdout io.Writer
+	stderr io.Writer // nil discards
+	// inW and outR are the ends Process.Stdin and Process.Stdout give, nil for
+	// Exec.
+	inW  io.WriteCloser
+	outR io.ReadCloser
+	// after are closed when docker start returns.
+	after []io.Closer
+}
+
+// drain is a Stream: once a write fails it is not written again, but what it
+// is given is still taken, so the process is never blocked on a full pipe.
+type drain struct {
+	mu     sync.Mutex
+	w      io.Writer
+	failed bool
+}
+
+func (d *drain) Write(p []byte) (int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.failed {
+		if _, err := d.w.Write(p); err != nil {
+			d.failed = true
+		}
+	}
+	return len(p), nil
+}
+
+// drained is w as a writer whose failure never reaches the process, or nil when
+// w is nil.
+func drained(w io.Writer) io.Writer {
+	if w == nil {
+		return nil
+	}
+	return &drain{w: w}
+}
+
+// launch makes the container of cmd, runs the command in it and returns its
+// process once it runs. In order: the refusals of Start; the environment; the
+// name's lock; an allow network's sidecar; docker create (the only command
+// given a secret's value); the program's lookup in the created container, with
+// a second create when its spelling must change; docker start in a goroutine;
+// a wait until the container runs or docker start has returned. Whatever it
+// made is removed again when a step fails, a lock file whose container or
+// sidecar could not be removed kept, free, for Sweep.
+func (s *Starter) launch(ctx context.Context, cmd workspace.Command, st streams) (p *containerProcess, err error) {
+	if len(cmd.Args) == 0 || cmd.Args[0] == "" {
+		return nil, errors.New("container: no command")
+	}
+	dir, err := s.commandDir(cmd.Dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	env := processEnv(s.cfg.Env, cmd.Env)
+	if err := s.checkEnv(env); err != nil {
+		return nil, err
+	}
+	if err := s.begin(); err != nil {
+		return nil, err
+	}
+	defer s.inflight.Done()
+
+	name, err := randomName(procPrefix)
+	if err != nil {
+		return nil, err
+	}
+	f, err := tryLock(lockPath(s.lockDir, name), true)
+	if err != nil {
+		return nil, fmt.Errorf("container: lock %q: %w", name, err)
+	}
+	run := s.cfg
+	run.Name, run.Env, run.WorkDir = name, env, dir
+	var eg *egress
+	if run.Network.Mode == NetworkAllow {
+		// The sidecar takes the configuration without the owner label, which it
+		// adds itself.
+		if eg, err = startEgress(ctx, s.docker, run, s.owner, s.lockDir); err != nil {
+			return nil, errors.Join(err, endRun(s.lockDir, name, f, !errors.Is(err, errEgressKept)))
+		}
+	}
+	run.Labels = s.labels
+	var id string // the container's, once made; "" while only its name is known
+	cleanup := func(cause error) error {
+		if e := ctx.Err(); e != nil {
+			cause = e
+		}
+		var rerr error
+		if id != "" {
+			rerr = removeNamed(s.docker, id)
+		} else {
+			rerr = removeOwnNamed(s.docker, name, s.owner)
+		}
+		serr := eg.stop()
+		return joinErr(cause, rerr, serr, endRun(s.lockDir, name, f, rerr == nil && serr == nil))
+	}
+	var via netip.AddrPort
+	if eg != nil {
+		via = eg.addr
+	}
+	if err := run.checkFor(via); err != nil {
+		return nil, cleanup(err)
+	}
+	shared, denv, err := run.specArgs(via)
+	if err != nil {
+		return nil, cleanup(err)
+	}
+	create := func(entry string) error {
+		args := []string{"create"}
+		if st.input {
+			args = append(args, "-i")
+		}
+		args = append(args, "--init", "--pull", "never", "--name", name)
+		args = append(args, shared...)
+		// docker's init passes a signal to the process's whole group.
+		args = append(args, "-e", "TINI_KILL_PROCESS_GROUP=1", "--entrypoint", entry, s.image)
+		args = append(args, cmd.Args[1:]...)
+		out, err := dockerOutputEnv(ctx, s.docker, denv, args, nil)
+		if err != nil {
+			return err
+		}
+		if id = strings.TrimSpace(string(out)); id == "" {
+			return errors.New("container: docker create gave no container id")
+		}
+		return nil
+	}
+	if err := create(cmd.Args[0]); err != nil {
+		id = ""
+		return nil, cleanup(err)
+	}
+	abs, pin, err := s.findProgram(ctx, id, cmd.Args[0], dir, env)
+	if err != nil {
+		return nil, cleanup(err)
+	}
+	if pin {
+		old := id
+		if err := removeNamed(s.docker, old); err != nil {
+			return nil, cleanup(err)
+		}
+		id = ""
+		if err := create(abs); err != nil {
+			id = ""
+			return nil, cleanup(err)
+		}
+	}
+	if s.isClosed() {
+		return nil, cleanup(fs.ErrClosed)
+	}
+
+	p = newProcess(s, id, name, f, eg, st)
+	args := []string{"start", "-a"}
+	if st.input {
+		args = append(args, "-i")
+	}
+	go p.runStart(append(args, id), st)
+	go p.finish()
+	if err := p.awaitRunning(ctx); err != nil {
+		return nil, p.abort(ctx, err)
+	}
+	if err := s.register(p); err != nil {
+		return nil, p.abort(ctx, err)
+	}
+	// The timeout counts from the moment the process runs: making a container
+	// takes longer than a short timeout, and is not the process's time.
+	wctx, cancel := ctx, context.CancelFunc(func() {})
+	if cmd.Timeout > 0 {
+		wctx, cancel = context.WithTimeout(ctx, cmd.Timeout)
+	}
+	go p.watch(wctx, cancel)
+	return p, nil
+}
+
+// checkEnv refuses an entry that is not NAME=value, one that sets a variable
+// the proxy of an allow network sets, and a secret the Docker cannot carry. Its
+// errors name a variable, never its value.
+func (s *Starter) checkEnv(env []string) error {
+	for i, e := range env {
+		if !envEntryValid(e) {
+			return errors.New("container: " + envEntryError(i, e))
+		}
+		if name, _, _ := strings.Cut(e, "="); s.cfg.Network.Mode == NetworkAllow && proxyEnvName[name] {
+			return fmt.Errorf("container: an environment entry sets %s, which the proxy sets for a network allow", name)
+		}
+	}
+	return s.cfg.checkEnvDocker(s.docker, env)
+}
+
+// commandDir is the container path a command with the directory dir (relative
+// to the root) runs in. With files it is checked there, as Local's is: a name
+// that leaves is ErrOutside, a missing one fs.ErrNotExist, one that is not a
+// directory fs.ErrInvalid. Without files only "" and "." are known.
+func (s *Starter) commandDir(dir string) (string, error) {
+	if dir == "" {
+		return s.cfg.WorkDir, nil
+	}
+	if !filepath.IsLocal(dir) {
+		return "", fmt.Errorf("%w: %s", workspace.ErrOutside, dir)
+	}
+	if s.files == nil {
+		if dir == "." {
+			return s.cfg.WorkDir, nil
+		}
+		return "", fmt.Errorf("container: the directory %q cannot be checked: %w", dir, errNoFiles)
+	}
+	fi, err := fs.Stat(s.files.FS(), dir)
+	if err != nil {
+		return "", err
+	}
+	if !fi.IsDir() {
+		return "", fmt.Errorf("%s is not a directory: %w", dir, fs.ErrInvalid)
+	}
+	return path.Join(s.cfg.WorkDir, dir), nil
+}
+
+// processEnv is the environment a process starts with: the starter's, with the
+// command's over it name by name, each name once, where it first appears, with
+// the last value given it (Local's rule).
+func processEnv(base, over []string) []string {
+	env := make([]string, 0, len(base)+len(over))
+	at := make(map[string]int, len(base)+len(over))
+	for _, kv := range slices.Concat(base, over) {
+		name, _, _ := strings.Cut(kv, "=")
+		if i, ok := at[name]; ok {
+			env[i] = kv
+			continue
+		}
+		at[name] = len(env)
+		env = append(env, kv)
+	}
+	return env
+}
+
+// joinErr is cause when none of the others is an error, and all of them joined
+// otherwise.
+func joinErr(cause error, others ...error) error {
+	if rest := errors.Join(others...); rest != nil {
+		return errors.Join(cause, rest)
+	}
+	return cause
+}

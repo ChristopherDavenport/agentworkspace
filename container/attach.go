@@ -51,7 +51,12 @@ type dockerInspect struct {
 // it. It refuses a container that is not ours: one with no OwnerLabel, or
 // another owner's. It returns ErrNotRunning for a container that is stopped, or
 // that docker no longer has. Its configuration is read back from docker inspect
-// (see attachedConfig for what is not read back). Close ends the container and,
+// (see attachedConfig for what is not read back). Config.SecretEnv is not: an
+// attached container does not know which variable names are secret, so its
+// Exec passes every env entry in the command line, a secret's value too, where
+// ps shows it to this machine's users and docker's logs may keep it. Give an
+// attached container's Exec no secret; make the container with New, which keeps
+// SecretEnv, when a command needs one. Close ends the container and,
 // when it has one, its egress sidecar and network, and releases the lock, which
 // stays as New's does.
 func Attach(ctx context.Context, id string, opts ...Option) (*Container, error) {

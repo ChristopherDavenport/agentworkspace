@@ -22,6 +22,18 @@ versions may break the API.
   variables added to its environment, and `CLI.RunEnv`, which `CLI.Run` now
   calls with none. A configuration with a secret entry on a `Docker` that is
   not an `EnvDocker` is refused before anything is made.
+- Added: `container.NewStarter` and `container.Starter`, an
+  `agentworkspace.Starter` over docker (reach all). Every `Start` and every
+  `Exec` makes a container of the configuration of its own, named
+  `agentworkspace-proc-` and random digits, which ends with the process and so
+  ends everything the process started; two processes share only what is
+  mounted. The program is looked up in the created container before anything
+  runs (a missing one is `fs.ErrNotExist`), the work directory's files are the
+  host directory its bind mount names (none, as `errors.ErrUnsupported`, for a
+  volume, a tmpfs or the image's own), a secret's value goes to `docker create`
+  alone, and an allow network's sidecar is made before the container and ended
+  after it. A terminal is `errors.ErrUnsupported`. The name prefix is reserved:
+  `New` refuses it, and `Sweep` and `Remove` treat a leftover as a one-shot's.
 - Changed: no error of package `container` holds an environment value. An
   invalid entry is named by what comes before its `=`, and an entry with no `=`
   by its position (`Validate`, `ExecArgv`, `ExecArgvStdin`, `ImageEnv`), where

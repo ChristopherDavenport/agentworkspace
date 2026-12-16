@@ -48,10 +48,17 @@ const runPrefix = "agentworkspace-run-"
 // before Sweep removes it.
 const fetchPrefix = "agentworkspace-fetch-"
 
-// oneShotName reports whether name is a one-shot run's or a fetch's container
-// name, the names whose containers keep no work to take back.
+// procPrefix starts the name of every container a Starter makes, one for each
+// process it starts or Exec it runs. Like a run's, its container keeps no work
+// to take back: its lock file goes with it, and no recover runs before Sweep
+// removes a leftover of a program that crashed.
+const procPrefix = "agentworkspace-proc-"
+
+// oneShotName reports whether name is a one-shot run's, a fetch's or a
+// starter's container name, the names whose containers keep no work to take
+// back.
 func oneShotName(name string) bool {
-	return strings.HasPrefix(name, runPrefix) || strings.HasPrefix(name, fetchPrefix)
+	return strings.HasPrefix(name, runPrefix) || strings.HasPrefix(name, fetchPrefix) || strings.HasPrefix(name, procPrefix)
 }
 
 // Timings of the start and of Run's removal, vars so a test can shorten them.
@@ -445,8 +452,8 @@ func newContainer(ctx context.Context, cfg Config, opts []Option, allowFetch boo
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	if strings.HasPrefix(cfg.Name, runPrefix) || (strings.HasPrefix(cfg.Name, fetchPrefix) && !allowFetch) {
-		return nil, fmt.Errorf("container: the name prefixes %q and %q are reserved for one-shot runs and fetches; choose another name", runPrefix, fetchPrefix)
+	if strings.HasPrefix(cfg.Name, runPrefix) || strings.HasPrefix(cfg.Name, procPrefix) || (strings.HasPrefix(cfg.Name, fetchPrefix) && !allowFetch) {
+		return nil, fmt.Errorf("container: the name prefixes %q, %q and %q are reserved for one-shot runs, fetches and a starter's processes; choose another name", runPrefix, fetchPrefix, procPrefix)
 	}
 	o := newOptions(opts)
 	// A secret needs a Docker that carries it: refused before any docker call,
@@ -817,7 +824,7 @@ func Run(ctx context.Context, cfg Config, argv []string, stdin io.Reader, opts .
 // it, and the lock file goes only when the container and the sidecar were both
 // removed.
 func RunStream(ctx context.Context, cfg Config, argv []string, stdin io.Reader, stdout, stderr io.Writer, opts ...Option) (int, error) {
-	name, err := randomName()
+	name, err := randomName(runPrefix)
 	if err != nil {
 		return -1, err
 	}
@@ -1250,11 +1257,12 @@ func rows(out []byte) []string {
 	return rs
 }
 
-// randomName is a fresh name for a one-shot run.
-func randomName() (string, error) {
+// randomName is a fresh name for a one-shot run or a starter's process: prefix
+// and 16 random hex digits.
+func randomName(prefix string) (string, error) {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return "", fmt.Errorf("container: a run's name: %w", err)
+		return "", fmt.Errorf("container: a container's name: %w", err)
 	}
-	return runPrefix + hex.EncodeToString(b[:]), nil
+	return prefix + hex.EncodeToString(b[:]), nil
 }

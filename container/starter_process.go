@@ -1,0 +1,521 @@
+package container
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	workspace "github.com/ChristopherDavenport/agentworkspace"
+	"github.com/ChristopherDavenport/agentworkspace/internal/lifetime"
+)
+
+// grace is how long a process's end waits at each step of the ladder, Local's
+// value: for the process to exit after its input closes, after SIGINT, and after
+// SIGTERM, before it is killed.
+const grace = lifetime.Grace
+
+// ladder is how a process and what it started are ended, Local's: SIGINT, then
+// SIGTERM, then SIGKILL.
+var ladder = [...]syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGKILL}
+
+// containerProcess is a process of a Starter, in a container of its own that
+// lives exactly as long. Start returns it as an agentworkspace.Process, and Exec
+// runs one to its end.
+//
+// Four things share it. The goroutine of docker start (runStart) sets
+// startExit and startErr and then closes started. finish waits for started,
+// reads the container's state, removes the container, its sidecar and its lock
+// file, and then closes done after setting status and err. watch ends the
+// process when its context ends or Close is called. Its callers use the
+// channels; mu guards what two goroutines write.
+type containerProcess struct {
+	s      *Starter
+	id     string // the container's
+	name   string
+	lock   *os.File // the name's lock, held until the container is removed
+	eg     *egress  // an allow network's sidecar, or nil
+	stdin  io.WriteCloser
+	stdout io.ReadCloser
+
+	startCtx    context.Context // docker start's own context: only this starter ends the client
+	startCancel context.CancelFunc
+
+	// mu guards sent and ending.
+	mu sync.Mutex
+	// sent are the signal numbers this starter sent the process, so an exit
+	// code of 128 plus one of them is known to be a signal's end, and not the
+	// program's own exit.
+	sent map[int]bool
+	// ending is the context's error, once the context began ending the process
+	// before docker start returned.
+	ending error
+
+	started   chan struct{} // closed once docker start has returned
+	startExit int           // docker start's exit code, set before started closes
+	startErr  error         // docker start's error, set before started closes
+
+	rmOnce sync.Once
+	rmErr  error // the container's removal, set by remove
+
+	done   chan struct{} // closed once the container is removed and status and err are set
+	status int
+	err    error
+	endErr error // the sidecar's and the lock file's end, set before done closes
+
+	closing   chan struct{} // closed by Close
+	closeOnce sync.Once
+	ended     chan struct{} // closed once watch has finished
+}
+
+var _ workspace.Process = (*containerProcess)(nil)
+
+func newProcess(s *Starter, id, name string, lock *os.File, eg *egress, st streams) *containerProcess {
+	ctx, cancel := context.WithCancel(context.Background())
+	p := &containerProcess{
+		s: s, id: id, name: name, lock: lock, eg: eg,
+		startCtx: ctx, startCancel: cancel,
+		sent:    map[int]bool{},
+		started: make(chan struct{}), done: make(chan struct{}),
+		closing: make(chan struct{}), ended: make(chan struct{}),
+	}
+	// A nil interface stays nil: Exec has no pipes.
+	if st.inW != nil {
+		p.stdin = st.inW
+	}
+	if st.outR != nil {
+		p.stdout = st.outR
+	}
+	return p
+}
+
+func (p *containerProcess) Stdin() io.WriteCloser { return p.stdin }
+func (p *containerProcess) Stdout() io.ReadCloser { return p.stdout }
+
+// Wait waits until the container is removed and returns the program's exit
+// status: -1 when a signal this starter sent ended it, and the context's error
+// when the context or the timeout did.
+func (p *containerProcess) Wait() (int, error) {
+	<-p.done
+	return p.status, p.err
+}
+
+// exited reports whether docker start has returned.
+func (p *containerProcess) exited() bool {
+	select {
+	case <-p.started:
+		return true
+	default:
+		return false
+	}
+}
+
+// exitsWithin reports whether docker start returns within d.
+func (p *containerProcess) exitsWithin(d time.Duration) bool {
+	select {
+	case <-p.started:
+		return true
+	default:
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-p.started:
+		return true
+	case <-t.C:
+		return false
+	}
+}
+
+// runStart is docker start, attached, on a context of its own: the caller's
+// context ends the process by the ladder, never by killing the docker client.
+// When it returns it closes the ends the starter kept of the pipes the client
+// held.
+func (p *containerProcess) runStart(args []string, st streams) {
+	defer p.startCancel()
+	p.startExit, p.startErr = p.s.docker.Run(p.startCtx, args, st.stdin, st.stdout, st.stderr)
+	for _, c := range st.after {
+		c.Close()
+	}
+	close(p.started)
+}
+
+// containerState is the part of docker inspect's State a process reads.
+type containerState struct {
+	Running   bool
+	ExitCode  int
+	Error     string
+	StartedAt string
+}
+
+// ran reports whether the container ever started: docker's zero time is
+// 0001-01-01.
+func (s containerState) ran() bool {
+	return s.StartedAt != "" && !strings.HasPrefix(s.StartedAt, "0001-01-01")
+}
+
+func readState(ctx context.Context, d Docker, id string) (containerState, error) {
+	out, err := dockerOutput(ctx, d, []string{"inspect", "-f", "{{json .State}}", id}, nil)
+	if err != nil {
+		return containerState{}, err
+	}
+	var st containerState
+	if err := json.Unmarshal(bytes.TrimSpace(out), &st); err != nil {
+		return containerState{}, fmt.Errorf("container: the state of %s: %w", id, err)
+	}
+	return st, nil
+}
+
+// awaitRunning polls the container's state until it runs, or until docker start
+// has returned: a container that ran and ended meanwhile is a process that
+// already exited; one with no start time did not run, and the error says what
+// docker held against it. It gives up when ctx ends, the starter closes, or
+// startWait passes.
+func (p *containerProcess) awaitRunning(ctx context.Context) error {
+	deadline := time.Now().Add(startWait)
+	for {
+		if p.s.isClosed() {
+			return fs.ErrClosed
+		}
+		// Read before the state: a state read after docker start returned is final.
+		finished := p.exited()
+		st, err := readState(ctx, p.s.docker, p.id)
+		switch {
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case err != nil:
+			return fmt.Errorf("container: %q: %w", p.name, err)
+		case st.Running:
+			return nil
+		case finished:
+			if st.ran() {
+				return nil
+			}
+			if st.Error != "" {
+				return fmt.Errorf("container: the program did not start: %s", st.Error)
+			}
+			return fmt.Errorf("container: the program did not start: docker start exited with code %d%s", p.startExit, errSuffix(p.startErr))
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("container: %q did not run within %s", p.name, startWait)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-p.started:
+		case <-time.After(pollEvery):
+		}
+	}
+}
+
+func errSuffix(err error) string {
+	if err == nil {
+		return ""
+	}
+	return ": " + err.Error()
+}
+
+// abort ends a process that was never returned to the caller: its container is
+// removed, and finish then ends the sidecar and the lock file. The error is
+// cause, which is ctx's error when ctx ended, with what could not be removed.
+func (p *containerProcess) abort(ctx context.Context, cause error) error {
+	if e := ctx.Err(); e != nil {
+		cause = e
+	}
+	p.remove()
+	<-p.done
+	return joinErr(cause, p.rmErr, p.endErr)
+}
+
+// remove removes the container with docker rm -f -v on a context of its own,
+// once, and ends the docker client with it. A container already gone is
+// removed.
+func (p *containerProcess) remove() error {
+	p.rmOnce.Do(func() {
+		if err := removeNamed(p.s.docker, p.id); err != nil {
+			p.rmErr = fmt.Errorf("container: removing %q: %w", p.name, err)
+		}
+		p.startCancel()
+	})
+	return p.rmErr
+}
+
+// finish is the end of the process: once docker start has returned it reads the
+// container's state, removes the container, then the sidecar, then the lock
+// file (which stays, free, for Sweep when the container or the sidecar could
+// not be removed), and sets what Wait returns.
+func (p *containerProcess) finish() {
+	<-p.started
+	rctx, cancel := context.WithTimeout(context.Background(), removeWait)
+	st, serr := readState(rctx, p.s.docker, p.id)
+	cancel()
+	status, err := -1, error(nil)
+	switch {
+	case serr != nil && noSuchContainer(serr):
+		// Removed by force: the ladder's last resort, or an abort.
+	case serr != nil:
+		err = fmt.Errorf("container: the exit status of %q is unknown: %w", p.name, serr)
+	case st.Running:
+		err = fmt.Errorf("container: docker start ended while %q still ran%s; the container was removed", p.name, errSuffix(p.startErr))
+	default:
+		status = st.ExitCode
+		// Docker's init gives a signal's death as 128 plus its number, and a
+		// program may exit with such a number by itself: only a signal this
+		// starter sent counts.
+		p.mu.Lock()
+		if status > 128 && p.sent[status-128] {
+			status = -1
+		}
+		p.mu.Unlock()
+	}
+	rerr := p.remove()
+	serr = p.eg.stop()
+	p.endErr = errors.Join(serr, endRun(p.s.lockDir, p.name, p.lock, rerr == nil && serr == nil))
+	p.mu.Lock()
+	if p.ending != nil && err == nil {
+		err = p.ending
+	}
+	p.mu.Unlock()
+	p.status, p.err = status, err
+	close(p.done)
+}
+
+// Signal sends sig to the process and, through docker's init, to its group, with
+// docker kill. A signal that is not a syscall.Signal is errors.ErrUnsupported;
+// os.ErrProcessDone once the process has exited.
+func (p *containerProcess) Signal(sig os.Signal) error {
+	s, ok := sig.(syscall.Signal)
+	if !ok || s <= 0 || s > 64 {
+		return fmt.Errorf("container: cannot send %v: %w", sig, errors.ErrUnsupported)
+	}
+	if p.exited() {
+		return os.ErrProcessDone
+	}
+	return p.kill(s)
+}
+
+// kill is docker kill -s of the signal's number. The signal is recorded first,
+// so an exit it causes is known to be its.
+func (p *containerProcess) kill(sig syscall.Signal) error {
+	p.mu.Lock()
+	p.sent[int(sig)] = true
+	p.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), removeWait)
+	defer cancel()
+	_, err := dockerOutput(ctx, p.s.docker, []string{"kill", "-s", strconv.Itoa(int(sig)), p.id}, nil)
+	if err != nil && (noSuchContainer(err) || strings.Contains(err.Error(), "is not running")) {
+		return os.ErrProcessDone
+	}
+	return err
+}
+
+// Close ends the process, if it still runs, and everything it started: it
+// closes the input and gives the process a grace to exit, then climbs the ladder
+// (SIGINT, SIGTERM, SIGKILL, a grace apart), and docker rm -f -v ends it if
+// docker kill did not. It returns once the container is removed, with the error
+// of a removal that failed, the lock file then kept for Sweep. It may be called
+// more than once.
+func (p *containerProcess) Close() error {
+	p.closeOnce.Do(func() { close(p.closing) })
+	<-p.ended
+	<-p.done
+	if p.stdin != nil {
+		p.stdin.Close()
+	}
+	if p.stdout != nil {
+		p.stdout.Close()
+	}
+	p.s.forget(p)
+	return errors.Join(p.rmErr, p.endErr)
+}
+
+// watch ends the process when ctx ends or Close is called, whichever is first,
+// and does nothing once the process has ended by itself.
+func (p *containerProcess) watch(ctx context.Context, cancel context.CancelFunc) {
+	defer close(p.ended)
+	defer cancel()
+	select {
+	case <-ctx.Done():
+		p.mu.Lock()
+		if !p.exited() {
+			p.ending = ctx.Err()
+		}
+		p.mu.Unlock()
+		p.climb(false)
+	case <-p.closing:
+		p.climb(true)
+	case <-p.done:
+	}
+}
+
+// climb ends the process: politely first, by closing its input and waiting a
+// grace, when Close asked; then the ladder; and a removal when the container
+// outlives its SIGKILL.
+func (p *containerProcess) climb(polite bool) {
+	if polite {
+		if p.stdin != nil {
+			p.stdin.Close()
+		}
+		if p.exitsWithin(grace) {
+			<-p.done
+			return
+		}
+	}
+	for i, sig := range ladder {
+		p.kill(sig)
+		if i == len(ladder)-1 {
+			break
+		}
+		if p.exitsWithin(grace) {
+			<-p.done
+			return
+		}
+	}
+	if !p.exitsWithin(grace) {
+		// docker kill did not end it: removing the container does.
+		p.remove()
+	}
+	<-p.done
+}
+
+// notFound is a program the lookup did not find: fs.ErrNotExist, as every
+// backend's is, and exec.ErrNotFound as Local's is.
+type notFound struct{ msg string }
+
+func (e *notFound) Error() string { return e.msg }
+func (e *notFound) Is(target error) bool {
+	return target == fs.ErrNotExist || target == exec.ErrNotFound
+}
+
+// findProgram looks prog up in the created container id, as execvp(3) would
+// on the PATH of env, before anything runs: a name with a slash is that path,
+// relative to dir; a bare name is looked for in each absolute entry of PATH, in
+// order, and an empty or relative entry is skipped. It returns the absolute path
+// found and whether the container must be made again with it as its entrypoint:
+// a bare name, when PATH holds an empty or relative entry, which the
+// container's own lookup would take another file from.
+func (s *Starter) findProgram(ctx context.Context, id, prog, dir string, env []string) (abs string, pin bool, err error) {
+	if strings.Contains(prog, "/") {
+		p := prog
+		if !path.IsAbs(p) {
+			p = path.Join(dir, p)
+		}
+		ok, why, err := s.programAt(ctx, id, p)
+		switch {
+		case err != nil:
+			return "", false, err
+		case why != nil:
+			return "", false, fmt.Errorf("container: %s: %w", prog, why)
+		case !ok:
+			return "", false, &notFound{"container: " + prog + ": no such file in the container"}
+		}
+		return p, false, nil
+	}
+	var list string
+	havePath := false
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "PATH="); ok {
+			list, havePath = v, true
+		}
+	}
+	var cands []string
+	relative := false
+	for _, d := range filepath.SplitList(list) {
+		if !path.IsAbs(d) {
+			relative = true
+			continue
+		}
+		cands = append(cands, path.Join(d, prog))
+	}
+	type found struct {
+		ok  bool
+		err error
+	}
+	results := make([]found, len(cands))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	for i, c := range cands {
+		sem <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-sem }()
+			ok, _, err := s.programAt(ctx, id, c)
+			results[i] = found{ok, err}
+		})
+	}
+	wg.Wait()
+	for i, r := range results {
+		switch {
+		case r.err != nil:
+			return "", false, r.err
+		case r.ok:
+			return cands[i], relative, nil
+		}
+	}
+	if !havePath {
+		return "", false, &notFound{"container: " + prog + ": executable file not found: Env sets no PATH, and a bare name is looked up on the PATH of Env alone (ImageEnv reads the image's, to put in Env)"}
+	}
+	return "", false, &notFound{"container: " + prog + ": executable file not found in the PATH of Env"}
+}
+
+// programAt reports whether p in the created container id is a regular file with
+// an execute bit, as docker cp -L (which follows links) says, by reading the
+// first header of the tar it writes and then ending it. why is set when p is
+// there but is no program; err when docker could not tell. "Could not find the
+// file", "no such file" and "not a directory" mean p is not there.
+func (s *Starter) programAt(ctx context.Context, id, p string) (ok bool, why, err error) {
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	pr, pw := io.Pipe()
+	var se capture
+	type result struct {
+		exit int
+		err  error
+	}
+	res := make(chan result, 1)
+	go func() {
+		exit, err := s.docker.Run(cctx, []string{"cp", "-L", id + ":" + p, "-"}, nil, pw, &se)
+		pw.Close()
+		res <- result{exit, err}
+	}()
+	hdr, rerr := tar.NewReader(pr).Next()
+	// What follows the header is not read: the copy is ended, and its failure
+	// from here on is expected.
+	pr.Close()
+	cancel()
+	r := <-res
+	if rerr == nil {
+		switch {
+		case hdr.Typeflag != tar.TypeReg:
+			return false, fmt.Errorf("not a regular file: %w", fs.ErrInvalid), nil
+		case hdr.Mode&0o111 == 0:
+			return false, fmt.Errorf("not executable: %w", fs.ErrPermission), nil
+		}
+		return true, nil, nil
+	}
+	if e := ctx.Err(); e != nil {
+		return false, nil, e
+	}
+	if r.err != nil {
+		return false, nil, fmt.Errorf("container: looking up %s: %w", p, r.err)
+	}
+	msg := strings.ToLower(se.text())
+	for _, missing := range []string{"could not find the file", "no such file", "not a directory"} {
+		if strings.Contains(msg, missing) {
+			return false, nil, nil
+		}
+	}
+	return false, nil, fmt.Errorf("container: looking up %s: %w", p, &dockerFailure{sub: "cp", exit: r.exit, msg: lastLines(se.text(), 5)})
+}

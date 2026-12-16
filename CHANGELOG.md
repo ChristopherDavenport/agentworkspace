@@ -22,8 +22,9 @@ versions may break the API.
   the scripts a hook calls stay writable too; clone mode closes all of these. A
   place already made keeps its mounts: return it and make a new one.
 - Changed: an rw place with a husky directory has `HUSKY=0` in its environment,
-  so husky's installer does not fail on the read-only directory. The maker's
-  `HUSKY` wins, and so does a command's in `ExecArgv`.
+  so husky's installer does not fail on the read-only directory. A `HUSKY` in
+  the maker's environment is kept instead, and an `ExecArgv` command that gives
+  `HUSKY` is then refused; with the default alone, a command's `HUSKY` wins.
 - Added: `checkout.RWPlan.Husky`, the husky directories a plan holds.
 - Changed: `checkout.PlanRW` takes the repositories rw does not clone, after the
   cloned ones.

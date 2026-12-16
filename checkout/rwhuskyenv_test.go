@@ -79,7 +79,8 @@ func huskyEntries(args []string) []string {
 }
 
 // TestExecArgvHusky: a command in an rw place with a husky directory gets
-// HUSKY=0, unless the command or the maker sets HUSKY. A place whose manifest
+// HUSKY=0, unless the command or the maker sets HUSKY. A HUSKY the maker sets
+// is one the place sets, so a command that gives one is refused. A place whose manifest
 // records no husky directory, as one made by an earlier release, gets none.
 func TestExecArgvHusky(t *testing.T) {
 	for _, tc := range []struct {
@@ -88,10 +89,12 @@ func TestExecArgvHusky(t *testing.T) {
 		req     []string
 		earlier bool // the manifest is as an earlier release wrote it
 		want    []string
+		refuse  string // ExecArgv's error contains it; "" when there is none
 	}{
 		{name: "the default", want: []string{"HUSKY=0"}},
 		{name: "the command's wins", req: []string{"HUSKY=1"}, want: []string{"HUSKY=1"}},
 		{name: "the maker's wins", maker: []string{"HUSKY=2"}, want: []string{"HUSKY=2"}},
+		{name: "a command cannot replace the maker's", maker: []string{"HUSKY=2"}, req: []string{"HUSKY=1"}, refuse: "sets HUSKY"},
 		{name: "a place from an earlier release", earlier: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -114,6 +117,12 @@ func TestExecArgvHusky(t *testing.T) {
 				}
 			}
 			argv, err := m.ExecArgv(context.Background(), made.ID, ExecRequest{Argv: []string{"true"}, Env: tc.req})
+			if tc.refuse != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.refuse) {
+					t.Errorf("ExecArgv = %v, want an error containing %q", err, tc.refuse)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}

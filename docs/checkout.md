@@ -487,11 +487,12 @@ returns the `docker exec` argv, which the harness starts itself.
   relative `Dir` is taken from the workdir, and an absolute one is kept; a
   directory outside the workdir's tree is refused, relative or absolute.
 - **Env and stdin.** `Env` entries are added after the place's. An entry that
-  names a variable the place sets is refused, naming the variable only. `HUSKY`
-  is the exception: an rw place with husky has `HUSKY=0` by default (rw mode,
-  below), and an entry's `HUSKY` replaces it. The standard input is open
-  (`docker exec -i`) only when `Interactive` is set; there is no terminal
-  either way.
+  names a variable the place sets is refused, naming the variable only. The
+  `HUSKY=0` an rw place with husky has by default (rw mode, below) is not one
+  of those: an entry's `HUSKY` replaces it. A `HUSKY` in the maker's
+  environment is one, so an entry that gives `HUSKY` is then refused. The
+  standard input is open (`docker exec -i`) only when `Interactive` is set;
+  there is no terminal either way.
 - **Refused.** An id that is not a place's form, an unknown place, a place
   that has ended, is being returned or was not made, a place whose container is
   not running, and a request with no argv.
@@ -677,20 +678,30 @@ that holds husky says so in `Made.Notes`. For git commands on their machine the
 person sets `HUSKY=0` (`--no-verify` skips only some hooks) or uses clone mode.
 - A place with such a directory has `HUSKY=0` in its environment, because
   husky's installer, which `npm install` runs, writes into `.husky/_` and
-  would fail. `HUSKY` in the maker's environment wins, and so does `HUSKY` in
-  an `ExecArgv` command's. Hooks are off in a place anyway.
+  would fail. A `HUSKY` in the maker's environment is kept instead, and an
+  `ExecArgv` command that gives `HUSKY` is then refused. With the default
+  alone, a command's `HUSKY` wins. Hooks are off in a place anyway.
 - What breaks: a checkout, switch, stash, merge, pull or rebase in the place
   that changes a file in `.husky` fails with a read-only error. So does an
   edit to a hook. So does any write in a repository rw does not clone. A linked
   worktree or submodule among those keeps its own `.git` file, which names a
   directory the place's git directory does not have: git fails in it, and for a
   submodule of a cloned repository `git status` and `git add` fail in that
-  repository too.
+  repository too. On kata, a `.husky` that is a plain file refuses rw mode, as
+  any read-only file in a writable directory does. The directory above a
+  hooks directory `_` is read-only whole, however much it holds: a submodule,
+  or a large directory such as `tools` for `tools/_`.
 - What stays open: other hook managers' files that a hook reads from the tree
   (`lefthook.yml`, `.lefthook`, `.pre-commit-config.yaml`), and the scripts and
   files a hook calls, such as `package.json` scripts. A repository past the
-  walk's depth has only its `.git` held, not its `.husky`. A person who needs
-  these closed uses clone mode.
+  walk's depth has only its `.git` held, not its `.husky`. Where there is no
+  `.husky` and no `core.hooksPath`, the place can make a `.husky`, whose hooks
+  run only once the person installs husky. A hook changed through git plumbing
+  lands in a commit, as clone mode's work does: the return writes no file in
+  the tree, so it runs once the person checks that file out. A
+  `core.hooksPath` that a conditional include sets is read only where its
+  condition holds when the place is made, such as the branch then checked out.
+  A person who needs these closed uses clone mode.
 - A persistent place keeps the mounts and the environment it was made with. A
   place made before rw held `.husky` does not get it: return it and make a new
   one.

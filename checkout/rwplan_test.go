@@ -416,7 +416,9 @@ func TestPlanRW(t *testing.T) {
 			cloned:   []string{"."},
 			covered:  []string{".git"},
 			readOnly: []string{".git/hooks"},
-			mounts:   []string{".git"},
+			// .git is covered, a mount already: a second one at it is refused
+			// by the container.
+			mounts: nil,
 		},
 		{
 			name: "an unborn repository deep in a folder no clone holds is read-only",

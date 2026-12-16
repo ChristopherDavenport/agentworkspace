@@ -681,9 +681,8 @@ The starter's docker tests, `TestDockerStarterConformance` (`RunStarter` and `Ru
 `TestDockerStarterServerProvider`, `TestDockerStarterSweepsALeftover` and
 `TestDockerStarterAllow` (runc), run under `go test -tags docker ./container/
 -run DockerStarter` on each of runc, runsc and kata that docker lists (on kata
-`Run` is skipped: a container takes about seven seconds there to make, run and
-remove, which the Exec table's two-second bound on a backend that reaches all
-and reports no error cannot allow). A process's `Wait` is -1 when a signal the
+`Run` takes a couple of minutes: a container takes about seven seconds there to
+make, run and remove). A process's `Wait` is -1 when a signal the
 starter sent ended it, and so is 137 once any signal was sent, since kata ends
 a process asked to terminate with SIGKILL. They run
 the image named by `AGENTWORKSPACE_STARTER_IMAGE`, `busybox:latest` when it is

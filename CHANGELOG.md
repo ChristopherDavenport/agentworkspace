@@ -50,7 +50,14 @@ versions may break the API.
   is `all` to a cut-short error when what left the command's group holds its
   output (the two `setsid` cases): its container ends with the command, so it
   has none to report, and it must still return inside the grace when it returns
-  no error. Every other backend is held to what it was.
+  no error. Every other backend is held to what it was. That bound is now
+  measured from the script's first output (a file it makes, seen by the test),
+  not from the start of the Exec, so a slow container start or removal no
+  longer fails it, and the leftover is a script that beats into a file: a
+  backend that returns no error while it still beats fails. The interrupted
+  Exec's "kept" case cancels a second after the command has run, not a second
+  after the Exec began, so a runtime that takes seconds to start (kata) meets
+  the table; the real-docker `Run` table runs on kata too.
 - Changed: no error of package `container` holds an environment value. An
   invalid entry is named by what comes before its `=`, and an entry with no `=`
   by its position (`Validate`, `ExecArgv`, `ExecArgvStdin`, `ImageEnv`), where

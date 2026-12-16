@@ -222,15 +222,6 @@ func TestDockerStarterConformance(t *testing.T) {
 			})
 		})
 		t.Run("Run", func(t *testing.T) {
-			if rt == RuntimeKata {
-				// A kata container takes about seven seconds to make, run and
-				// remove, and the Exec table holds a backend that reaches all and
-				// returns no error to returning inside its two-second grace, from
-				// the start of the Exec: this runtime cannot meet that bound,
-				// whatever the starter does. RunStarter, which has no such bound,
-				// does run.
-				t.Skip("kata's container start and removal take longer than the Exec table's grace")
-			}
 			workspacetest.Run(t, workspacetest.Backend{
 				Name:  "container starter on " + string(rt),
 				Links: true,

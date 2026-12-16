@@ -34,6 +34,21 @@ versions may break the API.
   alone, and an allow network's sidecar is made before the container and ended
   after it. A terminal is `errors.ErrUnsupported`. The name prefix is reserved:
   `New` refuses it, and `Sweep` and `Remove` treat a leftover as a one-shot's.
+  Its `Descriptor` carries an instance, 16 random hex digits made once, which
+  names the starter: every process's container is gone with its process, and
+  what lasts is what is mounted. `Close` of a process whose program has ended,
+  while docker's client is blocked writing output nobody reads, closes that
+  output instead of climbing the ladder, so its exit status is kept; a process
+  is not seen to exit until its output has been read or `Close` is called. A
+  process's `Wait` is -1 for a signal the starter sent, and for 137 once any was
+  sent (kata ends a process asked to terminate with SIGKILL). The
+  real-docker tests are `TestDockerStarter...`, run on the image of
+  `AGENTWORKSPACE_STARTER_IMAGE`.
+- Changed: `workspacetest`'s Exec table no longer holds a backend whose reach
+  is `all` to a cut-short error when what left the command's group holds its
+  output (the two `setsid` cases): its container ends with the command, so it
+  has none to report, and it must still return inside the grace when it returns
+  no error. Every other backend is held to what it was.
 - Changed: no error of package `container` holds an environment value. An
   invalid entry is named by what comes before its `=`, and an entry with no `=`
   by its position (`Validate`, `ExecArgv`, `ExecArgvStdin`, `ImageEnv`), where

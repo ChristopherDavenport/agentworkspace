@@ -133,8 +133,13 @@ jobs:
           cache-dependency-path: "**/go.sum"
       - name: Docker has the place's image
         run: docker pull -q "$AGENTWORKSPACE_CHECKOUT_IMAGE"
+      # A test skips when docker or its image is missing, and a run of skips
+      # passes, so the husky case is looked for by name in the output.
       - name: Test package checkout's rw mode on docker
-        run: go test -tags docker -run '^TestDockerRW' -v -timeout 10m ./checkout
+        run: |
+          set -o pipefail
+          go test -tags docker -run '^TestDockerRW' -v -timeout 10m ./checkout 2>&1 | tee "$RUNNER_TEMP/docker-rw.log"
+          grep -q '^--- PASS: TestDockerRWHuskyIsReadOnly ' "$RUNNER_TEMP/docker-rw.log"
       - name: No container is left
         run: test -z "$(docker ps -aq)" || { docker ps -a; exit 1; }
 

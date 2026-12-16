@@ -5,6 +5,16 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Fixed: `checkout`'s `DockerMaker.Sweep` could mistake a place that another
+  `Make` was starting, between its directory and its manifest, for a dead one,
+  and lock or remove its directory, so that `Make` failed. It now waits for that
+  `Make`, by the state lock, and reports the place busy. A place whose directory
+  is gone by the time the sweep reaches it is no longer reported failed.
+- Fixed: `remote`'s server frees an `Exec`'s key before it sends the last frame,
+  so a cancel after the reply is `no_process`, not a success that did nothing.
+
 ## v0.0.18 - 2026-12-16
 
 - Changed: `checkout`'s rw mode holds `.husky` read-only. Before, a place

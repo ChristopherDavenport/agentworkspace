@@ -384,11 +384,16 @@ func syncDir(dir string) error {
 	return nil
 }
 
+// manifestFile is the path of dir's manifest.
+func manifestFile(dir string) string {
+	return filepath.Join(dir, "manifest.json")
+}
+
 // ReadManifest reads dir/manifest.json. It refuses a manifest whose version is
 // not the one this package reads, so an older or newer format is never taken
 // for this one. A leftover temporary file in dir is ignored.
 func ReadManifest(dir string) (Manifest, error) {
-	file := filepath.Join(dir, "manifest.json")
+	file := manifestFile(dir)
 	data, err := os.ReadFile(file)
 	if err != nil {
 		return Manifest{}, fmt.Errorf("checkout: read the manifest: %w", err)

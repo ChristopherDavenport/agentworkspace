@@ -72,8 +72,9 @@ versions may break the API.
   files, held by descriptor, and the container's, resolved by path by docker,
   could differ. Docker resolves a mount's path at `docker start`, so a window
   remains from the check before the start to that resolve: a replacement seen
-  after the start is refused, but the program may have run for that moment, and
-  a source swapped and swapped back between two checks is not seen.
+  after the start is refused, but the program may have run for that moment, a
+  short command even to its end, and a source swapped and swapped back between
+  two checks is not seen.
 - Added: `container.SecretEnvLabel`. `New` records the names of `Config.SecretEnv`,
   never a value, in that label, on every container, empty when there are none
   (a container inherits its image's labels, so an image's value is always

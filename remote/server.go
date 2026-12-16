@@ -832,6 +832,9 @@ func (h *Handler) exec(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	defer context.AfterFunc(h.ctx, cancel)()
+	// ended frees the key, once: before the last frame, so a client that has read
+	// it finds the key free, and on a panic.
+	ended := func() {}
 	if req.Key != "" {
 		k := execKey{principalOf(r).Name, req.Key}
 		h.mu.Lock()
@@ -844,11 +847,12 @@ func (h *Handler) exec(w http.ResponseWriter, r *http.Request) {
 			writeError(w, wireError{Code: codeInvalid, Message: "an exec is running under that key"})
 			return
 		}
-		defer func() {
+		ended = sync.OnceFunc(func() {
 			h.mu.Lock()
 			delete(h.execs, k)
 			h.mu.Unlock()
-		}()
+		})
+		defer ended()
 	}
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	fr := &frames{enc: json.NewEncoder(w), rc: http.NewResponseController(w)}
@@ -861,6 +865,7 @@ func (h *Handler) exec(w http.ResponseWriter, r *http.Request) {
 		cmd.Stream = fr
 	}
 	out, err := h.ws.Exec(ctx, cmd)
+	ended()
 	// Output held past the wait for it is the output so far, and its
 	// kind beside it in the same frame.
 	cut := err != nil && out != nil && errors.Is(err, agentworkspace.ErrCutShort)

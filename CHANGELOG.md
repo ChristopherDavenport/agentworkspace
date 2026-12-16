@@ -12,6 +12,8 @@ versions may break the API.
   and lock or remove its directory, so that `Make` failed. It now waits for that
   `Make`, by the state lock, and reports the place busy. A place whose directory
   is gone by the time the sweep reaches it is no longer reported failed.
+- Fixed: `remote`'s server frees an `Exec`'s key before it sends the last frame,
+  so a cancel after the reply is `no_process`, not a success that did nothing.
 
 ## v0.0.18 - 2026-12-16
 

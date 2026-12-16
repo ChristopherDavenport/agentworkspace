@@ -30,6 +30,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -530,7 +531,7 @@ func execTable(t *testing.T, dir string, ws Execer, env []string) {
 		_, err := ws.Exec(ctx, c)
 		return err
 	})
-	execCutShort(t, ws)
+	execCutShort(t, dir, ws)
 	// A Dir that is there but is not a directory is invalid, before
 	// anything runs (RFC 0001 §5).
 	if err := os.WriteFile(filepath.Join(dir, "file.txt"), []byte("x"), 0o644); err != nil {
@@ -547,7 +548,7 @@ func execTable(t *testing.T, dir string, ws Execer, env []string) {
 	if _, err := ws.Exec(cctx, agentworkspace.Command{Args: []string{"sleep", "5"}}); err == nil {
 		t.Error("a cancelled context ran the command to the end")
 	}
-	execInterrupted(t, ws)
+	execInterrupted(t, dir, ws)
 	execEndsWhatLeftItsGroup(t, dir, ws)
 }
 
@@ -557,26 +558,91 @@ func execTable(t *testing.T, dir string, ws Execer, env []string) {
 // backend may instead end what a command left as the command exits, as
 // mcpworkspace's composed Exec does a background job in its group: it
 // then returns at once, with no error. One that left the group (setsid)
-// is held over on every backend whose end reaches no orphan.
-func execCutShort(t *testing.T, ws Execer) {
+// is held over on every backend whose end reaches no orphan, and may
+// end it at the command's exit only when its reach is all, as a
+// container's is: its container ends with the command, whatever group
+// or session its children moved to, so it has no cut-short to report.
+// Such a backend that returns no error still returns within the grace of
+// the command's first output, and what it left is dead by then: the
+// leftover beats into a file, and a backend that claims to end it but
+// returns while it lives fails. The time is measured from the script's
+// first output (a file it makes, seen from here), so the container
+// start and the program's lookup are not counted; what the backend does
+// after the command exits is, a container's removal included, as Exec
+// returns after it. A cut short cannot come sooner than the backend's wait for
+// the output to close, the grace's own two seconds, so a no-error
+// return inside it is no cut short in disguise.
+func execCutShort(t *testing.T, dir string, ws Execer) {
 	ctx := context.Background()
+	reachesAll := reachOf(ws) == agentworkspace.ReachAll
+	ready := filepath.Join(dir, "ready")
+	// beatsFirst starts the leftover (setsid when it must leave the
+	// group), waits for its first beat so it is really running, then
+	// makes ready: the first output.
+	beatsFirst := func(setsid bool) string {
+		start := "sh beat.sh"
+		if setsid {
+			start = "setsid sh beat.sh"
+		}
+		return start + " & while [ ! -e beat ]; do sleep 0.05; done; "
+	}
 	check := func(t *testing.T, script string, status int, mayEnd bool) {
+		for _, name := range []string{"ready", "beat", "beat.tmp", "stop"} {
+			os.Remove(filepath.Join(dir, name))
+		}
+		if err := os.WriteFile(filepath.Join(dir, "beat.sh"), []byte(beatScript), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Whatever happens, what the script left is stopped for the
+		// next one, which clears the files.
+		defer func() {
+			os.WriteFile(filepath.Join(dir, "stop"), nil, 0o644)
+			time.Sleep(300 * time.Millisecond)
+		}()
 		var out *agentworkspace.Output
 		var err error
+		var seen atomic.Int64
+		finished := make(chan struct{})
+		go func() {
+			for {
+				if _, err := os.Stat(ready); err == nil {
+					seen.Store(time.Now().UnixNano())
+					return
+				}
+				select {
+				case <-finished:
+					return
+				case <-time.After(5 * time.Millisecond):
+				}
+			}
+		}()
 		start := time.Now()
-		within(t, 15*time.Second, "the Exec", func() {
+		within(t, 30*time.Second, "the Exec", func() {
 			out, err = ws.Exec(ctx, agentworkspace.Command{Args: []string{"sh", "-c", script}})
 		})
-		ended := mayEnd && err == nil && time.Since(start) < grace
+		returned := time.Now()
+		close(finished)
+		// Not seen before the return: it came too late to tell, and the
+		// time since it is no more than the return's own.
+		since := time.Duration(0)
+		if n := seen.Load(); n != 0 {
+			since = returned.Sub(time.Unix(0, n))
+		} else if _, serr := os.Stat(ready); serr != nil {
+			t.Errorf("the script never reached its first output, after %v (err = %v)", returned.Sub(start), err)
+		}
+		ended := mayEnd && err == nil && since < grace
 		if !ended && (!errors.Is(err, agentworkspace.ErrCutShort) || !errors.Is(err, exec.ErrWaitDelay)) {
-			t.Errorf("err = %v after %v, want ErrCutShort and exec.ErrWaitDelay", err, time.Since(start))
+			t.Errorf("err = %v, %v after the script's first output, want ErrCutShort and exec.ErrWaitDelay", err, since)
+		}
+		if ended && beating(t, dir) {
+			t.Errorf("the Exec returned with no error while what the command left was still running: a backend that ends it must have ended it")
 		}
 		if out == nil || string(out.Stdout) != "hi\n" || out.ExitCode != status || out.Interrupted || out.TimedOut {
 			t.Errorf("Output = %+v, want what it wrote, hi, and status %d", out, status)
 		}
 	}
 	t.Run("output held by what the command left", func(t *testing.T) {
-		check(t, "sleep 10 & echo hi", 0, true)
+		check(t, beatsFirst(false)+": > ready; echo hi", 0, true)
 	})
 	t.Run("output held by what left the group", func(t *testing.T) {
 		if _, err := exec.LookPath("setsid"); err != nil {
@@ -584,14 +650,14 @@ func execCutShort(t *testing.T, ws Execer) {
 		}
 		// The pause lets setsid leave the group before the shell exits,
 		// which would otherwise end it with the group.
-		check(t, "setsid sleep 10 & sleep 0.5; echo hi", 0, false)
+		check(t, beatsFirst(true)+"sleep 0.5; : > ready; echo hi", 0, reachesAll)
 	})
 	// Whatever its status: cut-short comes beside the result.
 	t.Run("output held, a status other than zero", func(t *testing.T) {
 		if _, err := exec.LookPath("setsid"); err != nil {
 			t.Skip("no setsid here")
 		}
-		check(t, "setsid sleep 10 & sleep 0.5; echo hi; exit 3", 3, false)
+		check(t, beatsFirst(true)+"sleep 0.5; : > ready; echo hi; exit 3", 3, reachesAll)
 	})
 }
 
@@ -678,10 +744,15 @@ func beating(t *testing.T, dir string) bool {
 // it started, and returns what it wrote until then, with ExitCode -1
 // and Interrupted, beside the context's error: given to a Stream as it
 // came, or kept in the Output.
-func execInterrupted(t *testing.T, ws Execer) {
+func execInterrupted(t *testing.T, dir string, ws Execer) {
 	// The pause keeps the two in order over a wire that carries them
 	// apart, whose stream is given each as it arrives.
-	cmd := agentworkspace.Command{Args: []string{"sh", "-c", "echo started; sleep 0.2; echo also >&2; sleep 30 & sleep 30"}}
+	// The script makes the file ran once it has written both lines, and
+	// "kept" cancels a pause after it is seen, so a host that is slow to
+	// start the command (a container that takes seconds) is cancelled
+	// when the command has run, as a fast one is.
+	ran := filepath.Join(dir, "ran")
+	cmd := agentworkspace.Command{Args: []string{"sh", "-c", "echo started; sleep 0.2; echo also >&2; : > ran; sleep 30 & sleep 30"}}
 	check := func(what string, out *agentworkspace.Output, err error) {
 		t.Helper()
 		if !errors.Is(err, context.Canceled) {
@@ -695,10 +766,23 @@ func execInterrupted(t *testing.T, ws Execer) {
 	t.Run("kept", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		time.AfterFunc(time.Second, cancel)
+		os.Remove(ran)
+		go func() {
+			for {
+				if _, err := os.Stat(ran); err == nil {
+					time.AfterFunc(time.Second, cancel)
+					return
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(5 * time.Millisecond):
+				}
+			}
+		}()
 		var out *agentworkspace.Output
 		var err error
-		within(t, 10*time.Second, "the interrupted Exec", func() { out, err = ws.Exec(ctx, cmd) })
+		withinOfCancel(t, ctx, "the interrupted Exec", func() { out, err = ws.Exec(ctx, cmd) })
 		check("kept", out, err)
 		if out != nil && (string(out.Stdout) != "started\n" || string(out.Stderr) != "also\n") {
 			t.Errorf("kept: the output so far = %q, %q", out.Stdout, out.Stderr)
@@ -711,9 +795,10 @@ func execInterrupted(t *testing.T, ws Execer) {
 		stream := &cancelAt{want: "started\nalso\n", cancel: cancel}
 		c := cmd
 		c.Stream = stream
+		os.Remove(ran)
 		var out *agentworkspace.Output
 		var err error
-		within(t, 10*time.Second, "the interrupted Exec", func() { out, err = ws.Exec(ctx, c) })
+		withinOfCancel(t, ctx, "the interrupted Exec", func() { out, err = ws.Exec(ctx, c) })
 		check("streamed", out, err)
 		if got := stream.String(); got != "started\nalso\n" {
 			t.Errorf("streamed: the stream got %q", got)
@@ -722,6 +807,32 @@ func execInterrupted(t *testing.T, ws Execer) {
 			t.Errorf("streamed: the Output kept %q, %q", out.Stdout, out.Stderr)
 		}
 	})
+}
+
+// withinOfCancel runs f, a call whose context ctx the test cancels, and fails
+// the test when f has not returned 10 seconds after the cancel. The cancel
+// comes once the command has run, so the start of a slow host is not counted;
+// a call that has neither returned nor been cancelled after 30 seconds fails
+// too.
+func withinOfCancel(t *testing.T, ctx context.Context, what string, f func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f()
+	}()
+	select {
+	case <-done:
+		return
+	case <-ctx.Done():
+	case <-time.After(30 * time.Second):
+		t.Fatalf("%s: the command had not run after 30s", what)
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s did not return within 10s of the cancel", what)
+	}
 }
 
 // cancelAt is a Stream that calls cancel once it has been given want.

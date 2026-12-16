@@ -632,6 +632,72 @@ each box it removes, and also for a box with no container and a free lock whose
 sidecar or network is left. A sidecar is found by its label, the box's name as
 its value, never by its name, and `List` reports boxes only.
 
+`NewStarter` makes an `agentworkspace.Starter` over a `Config`, and a
+`Workspace`: `Start` and `Exec` each make a container of the configuration of
+their own, named `agentworkspace-proc-` and random digits, and the container
+ends with its process. So ending a process (its `Close`, its context, its
+timeout or the starter's `Close`) ends everything it started, whatever group or
+session it moved to, and the image needs no shell, though the conformance
+tables run shell scripts in it. The consequence is that two processes share only
+what is mounted: a file one writes outside a mount, or in a tmpfs, is not there
+for the next, and neither sees the other's processes. The image is resolved to
+its content id once, when the starter is made, and every container is made from
+that id with no pull: an image that is not on the docker host is an error that
+says to pull it. `Descriptor` is kind container, that id as its ref and the work
+directory as its root; its instance, 16 random hex digits, names the starter
+(every process's container is gone with its process, and what lasts is what is
+mounted), so a new starter is a new instance. Its reach is `all`.
+
+The starter's files are the host directory its work directory mounts, when the
+work directory is exactly the target of a bind mount: `FS`, `WriteFile` and
+`Remove` act on that directory on this machine, and a read-only mount refuses
+writes with `fs.ErrPermission`. A mount or a tmpfs under such a work directory is
+refused, since the files this side reads would differ from the ones the process
+sees. When the work directory is a volume, a tmpfs or the image's own, the
+starter has no files this side can read, and `FS`, `WriteFile` and `Remove` are
+errors that are `errors.ErrUnsupported`. A command's `Dir` is checked in the
+files when there are some, and without them only the root is known. The program
+is looked up in the created container before anything runs, with `docker cp`,
+on the `PATH` of the starter's `Env` with the command's over it, and a name
+that is not found is `fs.ErrNotExist`: the image's own `PATH` is not used, so a
+`Config.Env` that sets no `PATH` finds no bare name, and `ImageEnv` reads the
+image's variables to put in `Env`. A program in a tmpfs is not seen by the
+lookup. A terminal is `errors.ErrUnsupported`.
+
+A secret goes in by name. `Config.SecretEnv` names variables whose values are
+secret: an entry of `Env`, or of a command's env, with a listed name is given to
+docker as `-e NAME` and its value is put in the environment of the one docker
+process that makes the container (`EnvDocker`, which `CLI` is), so it is in no
+command line that `ps` shows. It is still visible to `docker inspect`, to
+anyone who can use the docker socket, and to the container's own processes. A
+secret with a `Docker` that is not an `EnvDocker` is refused before anything is
+made. `Sweep` removes what a program that crashed left, as it does a one-shot
+run's, without a recover, since `New` refuses the prefix. `New` records the
+names of `SecretEnv` (never a value) in a container label, `SecretEnvLabel`, set
+empty when there are none so an image's own label is never read for it, and
+`Attach` reads them back, so an attached container's `Exec` passes a listed name
+as `-e NAME` with its value in docker's own environment, as one `New` made does;
+a malformed label is an error from `Attach`. An `Exec` whose env has no entry of
+a listed name passes nothing for it: the container's own environment holds what
+`New` gave it. `agentworkspace.Offer`
+over a starter runs each server in a container of its own, its secrets given by
+name and the filter reading its output.
+
+The starter's docker tests, `TestDockerStarterConformance` (`RunStarter` and `Run`),
+`TestDockerStarterSecrets`, `TestDockerStarterOffer`,
+`TestDockerStarterServerProvider`, `TestDockerStarterSweepsALeftover`,
+`TestDockerStarterRefusesAReplacedBindSource` and
+`TestDockerStarterAllow` (runc), run under `go test -tags docker ./container/
+-run DockerStarter` on each of runc, runsc and kata that docker lists (on kata
+`Run` takes a couple of minutes: a container takes about seven seconds there to
+make, run and remove). A process's `Wait` is -1 when a signal the
+starter sent ended it, and so is 137 once any signal was sent, since kata ends
+a process asked to terminate with SIGKILL. They run
+the image named by `AGENTWORKSPACE_STARTER_IMAGE`, `busybox:latest` when it is
+unset, which must be on the docker host already and hold `sh`, `setsid` and the
+common utilities the tables use (`cat`, `sleep`, `pwd`, `env`, `head`, `grep`,
+`mv`, and `wget` or `curl` for the allow test).
+
 `FetchRunner` is a `fetch.Runner` over a container: `Config` is its template
 (image, runtime, user, limits, labels, tmpfs, environment and `Proxy`), and each
 job makes a fresh container from it, named `agentworkspace-fetch-` and random
@@ -670,7 +736,6 @@ the fetch needs that language's hosts reachable from this machine.
 ## Planned
 
 - `Container`: a remote workspace whose server runs in a container.
-- A starter over `container`'s lifecycle (`Exec` with pipes).
 - The built-in tools over a `Workspace` (`tools/`), when a second
   product wants them, and a persistent shell built on `Start`.
 

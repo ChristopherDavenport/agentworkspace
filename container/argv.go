@@ -9,6 +9,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 )
 
 // label is the label every container this package makes carries, so a
@@ -20,7 +21,9 @@ const label = "io.github.christopherdavenport.agentworkspace.container"
 // limits, network and mounts of the configuration. The tools run in the
 // processes docker exec starts (ExecArgv). It refuses a configuration that
 // Validate refuses, one whose bind mounts cannot be resolved, and a network
-// allow, which needs the sidecar's address: RunArgsVia gives those.
+// allow, which needs the sidecar's address: RunArgsVia gives those. It also
+// refuses a Config.Env entry whose name Config.SecretEnv lists, which
+// arguments alone cannot carry: New does.
 func (c Config) RunArgs() ([]string, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
@@ -28,7 +31,8 @@ func (c Config) RunArgs() ([]string, error) {
 	if c.Network.Mode == NetworkAllow {
 		return nil, errors.New("container: a network allow needs the proxy's address: call RunArgsVia")
 	}
-	return c.runArgs(netip.AddrPort{})
+	args, env, err := c.runArgs(netip.AddrPort{})
+	return argsOnly("RunArgs", args, env, err)
 }
 
 // RunArgsVia is RunArgs for a network allow: the same command line, with the
@@ -39,19 +43,120 @@ func (c Config) RunArgsVia(proxyAddr netip.AddrPort) ([]string, error) {
 	if err := c.checkVia(proxyAddr); err != nil {
 		return nil, err
 	}
-	return c.runArgs(proxyAddr)
+	args, env, err := c.runArgs(proxyAddr)
+	return argsOnly("RunArgsVia", args, env, err)
 }
 
 // runArgs is RunArgs' command line, with via as the proxy's address for an
-// allow network (zero for none).
-func (c Config) runArgs(via netip.AddrPort) ([]string, error) {
-	shared, err := c.specArgs(via)
+// allow network (zero for none), and the environment of the docker process
+// that takes it: the NAME=value entries of the secret variables.
+func (c Config) runArgs(via netip.AddrPort) (args, env []string, err error) {
+	shared, env, err := c.specArgs(via)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	args := []string{"run", "-d", "--init", "--name", c.Name}
+	args = []string{"run", "-d", "--init", "--name", c.Name}
 	args = append(args, shared...)
-	return append(args, "--entrypoint", "sleep", c.Image, "infinity"), nil
+	return append(args, "--entrypoint", "sleep", c.Image, "infinity"), env, nil
+}
+
+// checkedRunArgs is RunArgs, or RunArgsVia for a network allow at via, with
+// the docker environment its command needs besides: the checks of the
+// exported builder, none of its refusal of a secret. New uses it.
+func (c Config) checkedRunArgs(via netip.AddrPort) (args, env []string, err error) {
+	if err := c.checkFor(via); err != nil {
+		return nil, nil, err
+	}
+	return c.runArgs(via)
+}
+
+// checkedOneShotArgs is OneShotArgs, or OneShotArgsVia for a network allow at
+// via, with the docker environment its command needs besides, as
+// checkedRunArgs is RunArgs'. Run uses it.
+func (c Config) checkedOneShotArgs(via netip.AddrPort, argv []string) (args, env []string, err error) {
+	if err := c.checkFor(via); err != nil {
+		return nil, nil, err
+	}
+	return c.oneShotArgs(via, argv)
+}
+
+// checkFor is the check the exported builders make before their command line:
+// Validate, and for a network allow the address of the proxy (checkVia). For
+// any other network, via is not used.
+func (c Config) checkFor(via netip.AddrPort) error {
+	if c.Network.Mode == NetworkAllow {
+		return c.checkVia(via)
+	}
+	return c.Validate()
+}
+
+// argsOnly is the result of an exported builder, whose caller gets arguments
+// and no docker environment: args when the builder's command line needs none,
+// and an error naming the secret variables when it does, since a command line
+// without their values would have docker copy the host's variable of that
+// name, or none. fn is the builder's name. A builder's own error comes first.
+func argsOnly(fn string, args, env []string, err error) ([]string, error) {
+	switch {
+	case err != nil:
+		return nil, err
+	case len(env) > 0:
+		return nil, fmt.Errorf("container: %s cannot carry the secret variable(s) %s: a command line holds no value, and the lifecycle (New, Run, RunStream, Exec and ExecStream) passes it in docker's environment", fn, strings.Join(envNames(env), ", "))
+	}
+	return args, nil
+}
+
+// envNames are the names of the NAME=value entries, in order.
+func envNames(entries []string) []string {
+	names := make([]string, len(entries))
+	for i, e := range entries {
+		names[i], _, _ = strings.Cut(e, "=")
+	}
+	return names
+}
+
+// secretNames is the set of c.SecretEnv.
+func (c Config) secretNames() map[string]bool {
+	set := make(map[string]bool, len(c.SecretEnv))
+	for _, n := range c.SecretEnv {
+		set[n] = true
+	}
+	return set
+}
+
+// envFlags are the -e flags that give docker the NAME=value entries, and the
+// environment of the docker process that takes them. An entry whose name is
+// secret is passed as -e NAME, once however often it is given, and its entry
+// goes to env, the last value given a name winning; every other entry is
+// passed whole, in place. env is nil when no entry is secret.
+func (c Config) envFlags(entries []string) (flags, env []string) {
+	secret := c.secretNames()
+	at := make(map[string]int)
+	for _, e := range entries {
+		name, _, _ := strings.Cut(e, "=")
+		if !secret[name] {
+			flags = append(flags, "-e", e)
+			continue
+		}
+		if i, ok := at[name]; ok {
+			env[i] = e
+			continue
+		}
+		at[name] = len(env)
+		env = append(env, e)
+		flags = append(flags, "-e", name)
+	}
+	return flags, env
+}
+
+// hasSecret reports whether one of the NAME=value entries has a secret's name.
+func (c Config) hasSecret(entries []string) bool {
+	secret := c.secretNames()
+	for _, name := range envNames(entries) {
+		if secret[name] {
+			return true
+		}
+	}
+	return false
 }
 
 // ExecArgv is the command line that runs argv in the container, as a process
@@ -64,42 +169,52 @@ func (c Config) runArgs(via netip.AddrPort) ([]string, error) {
 // Validate applies to them, so a command never names a container or a user
 // the configuration could not have made; the rest of the configuration is not
 // checked here (it needs no host paths), so a caller that wants all of it
-// checked calls Validate first.
+// checked calls Validate first. An env entry whose name Config.SecretEnv lists
+// is refused, as arguments alone cannot carry its value: Container.Exec does.
 func (c Config) ExecArgv(argv []string, env []string, dir string) ([]string, error) {
-	return c.ExecArgvStdin(argv, env, dir, true)
+	args, denv, err := c.execArgv(argv, env, dir, true)
+	return argsOnly("ExecArgv", args, denv, err)
 }
 
 // ExecArgvStdin is ExecArgv with the command's standard input open only when
 // stdin is set: docker exec -i when it is, and no -i when it is not, so the
 // command reads nothing from its caller. Its checks are ExecArgv's.
 func (c Config) ExecArgvStdin(argv []string, env []string, dir string, stdin bool) ([]string, error) {
+	args, denv, err := c.execArgv(argv, env, dir, stdin)
+	return argsOnly("ExecArgvStdin", args, denv, err)
+}
+
+// execArgv is ExecArgvStdin's command line, and the environment of the docker
+// process that takes it: the NAME=value entries of env whose names are secret,
+// which the command line names as -e NAME alone.
+func (c Config) execArgv(argv []string, env []string, dir string, stdin bool) (args, denv []string, err error) {
 	if len(argv) == 0 {
-		return nil, errors.New("container: a command needs an argv, and this one is empty")
+		return nil, nil, errors.New("container: a command needs an argv, and this one is empty")
 	}
-	for _, e := range env {
+	for i, e := range env {
 		if !envEntryValid(e) {
-			return nil, errors.New("container: environment entry " + strconv.Quote(e) + " is not NAME=value")
+			return nil, nil, errors.New("container: " + envEntryError(i, e))
 		}
 	}
 	if err := nameError(c.Name); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := userError(c.User); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if dir == "" {
 		dir = c.WorkDir
 	}
-	args := []string{"docker", "exec"}
+	args = []string{"docker", "exec"}
 	if stdin {
 		args = append(args, "-i")
 	}
 	args = append(args, "--user", c.User, "-w", dir)
-	for _, e := range env {
-		args = append(args, "-e", e)
-	}
+	var flags []string
+	flags, denv = c.envFlags(env)
+	args = append(args, flags...)
 	args = append(args, c.Name)
-	return append(args, argv...), nil
+	return append(args, argv...), denv, nil
 }
 
 // OneShotArgs are docker's arguments that run argv once in a fresh container
@@ -111,7 +226,9 @@ func (c Config) ExecArgvStdin(argv []string, env []string, dir string, stdin boo
 // limits, network, mounts and labels are the same as RunArgs'. It refuses an
 // empty argv, an empty argv[0], a configuration that Validate refuses, one
 // whose bind mounts cannot be resolved, and a network allow, which needs the
-// sidecar's address: OneShotArgsVia gives those.
+// sidecar's address: OneShotArgsVia gives those. It also refuses a Config.Env
+// entry whose name Config.SecretEnv lists, which arguments alone cannot carry:
+// Run does.
 func (c Config) OneShotArgs(argv []string) ([]string, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
@@ -119,7 +236,8 @@ func (c Config) OneShotArgs(argv []string) ([]string, error) {
 	if c.Network.Mode == NetworkAllow {
 		return nil, errors.New("container: a network allow needs the proxy's address: call OneShotArgsVia")
 	}
-	return c.oneShotArgs(netip.AddrPort{}, argv)
+	args, env, err := c.oneShotArgs(netip.AddrPort{}, argv)
+	return argsOnly("OneShotArgs", args, env, err)
 }
 
 // OneShotArgsVia is OneShotArgs for a network allow: the same command line,
@@ -129,23 +247,25 @@ func (c Config) OneShotArgsVia(proxyAddr netip.AddrPort, argv []string) ([]strin
 	if err := c.checkVia(proxyAddr); err != nil {
 		return nil, err
 	}
-	return c.oneShotArgs(proxyAddr, argv)
+	args, env, err := c.oneShotArgs(proxyAddr, argv)
+	return argsOnly("OneShotArgsVia", args, env, err)
 }
 
 // oneShotArgs is OneShotArgs' command line, with via as the proxy's address
-// for an allow network (zero for none). argv is checked here.
-func (c Config) oneShotArgs(via netip.AddrPort, argv []string) ([]string, error) {
+// for an allow network (zero for none), and the environment of the docker
+// process that takes it. argv is checked here.
+func (c Config) oneShotArgs(via netip.AddrPort, argv []string) (args, env []string, err error) {
 	if len(argv) == 0 || argv[0] == "" {
-		return nil, errors.New("container: a command needs an argv, and its first word is empty or missing")
+		return nil, nil, errors.New("container: a command needs an argv, and its first word is empty or missing")
 	}
-	shared, err := c.specArgs(via)
+	shared, env, err := c.specArgs(via)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	args := []string{"run", "--rm", "-i", "--init", "--name", c.Name}
+	args = []string{"run", "--rm", "-i", "--init", "--name", c.Name}
 	args = append(args, shared...)
 	args = append(args, "--entrypoint", argv[0], c.Image)
-	return append(args, argv[1:]...), nil
+	return append(args, argv[1:]...), env, nil
 }
 
 // specArgs are the arguments RunArgs and OneShotArgs have in common: the
@@ -155,12 +275,16 @@ func (c Config) oneShotArgs(via netip.AddrPort, argv []string) ([]string, error)
 // configuration's own environment, set to via, and joins the container to its
 // own internal network (NetworkName). A bind mount's source is the resolved
 // path its check (Mount.source) gives, so a mount that check refuses has no
-// arguments.
-func (c Config) specArgs(via netip.AddrPort) ([]string, error) {
+// arguments. An environment entry whose name is secret is passed as -e NAME,
+// and env is the environment the docker process that takes the arguments
+// needs, holding those entries' NAME=value (see envFlags). A caller that makes
+// a container with these arguments, such as docker create, passes env to a
+// Docker that is an EnvDocker (dockerOutputEnv does).
+func (c Config) specArgs(via netip.AddrPort) (args, env []string, err error) {
 	if c.Network.Mode == NetworkAllow && !via.IsValid() {
-		return nil, errors.New("container: a network allow needs the proxy's address")
+		return nil, nil, errors.New("container: a network allow needs the proxy's address")
 	}
-	args := []string{"--label", label + "=1"}
+	args = []string{"--label", label + "=1"}
 	for _, k := range slices.Sorted(maps.Keys(c.Labels)) {
 		args = append(args, "--label", k+"="+c.Labels[k])
 	}
@@ -177,9 +301,9 @@ func (c Config) specArgs(via netip.AddrPort) ([]string, error) {
 	for _, t := range c.Tmpfs {
 		args = append(args, "--tmpfs", t.flag())
 	}
-	for _, e := range c.Env {
-		args = append(args, "-e", e)
-	}
+	var flags []string
+	flags, env = c.envFlags(c.Env)
+	args = append(args, flags...)
 	if c.Network.Mode == NetworkAllow {
 		for _, e := range proxyEnv(via) {
 			args = append(args, "-e", e)
@@ -210,11 +334,11 @@ func (c Config) specArgs(via netip.AddrPort) ([]string, error) {
 		"--network", c.networkArg(),
 	)
 	for _, m := range c.Mounts {
-		flags, err := m.flags()
+		mflags, err := m.flags()
 		if err != nil {
-			return nil, fmt.Errorf("container: mount %q: %w", m.Target, err)
+			return nil, nil, fmt.Errorf("container: mount %q: %w", m.Target, err)
 		}
-		args = append(args, flags...)
+		args = append(args, mflags...)
 	}
 	args = append(args, "-w", c.WorkDir)
 	if !c.Runtime.hostKernel() {
@@ -225,7 +349,7 @@ func (c Config) specArgs(via netip.AddrPort) ([]string, error) {
 		pids := strconv.FormatInt(c.Limits.PIDs, 10)
 		args = append(args, "--ulimit", "nproc="+pids+":"+pids)
 	}
-	return args, nil
+	return args, env, nil
 }
 
 // networkArg is the value of docker's --network: none, or for an allow

@@ -52,8 +52,8 @@ func TestImageEnv(t *testing.T) {
 		{name: "output that is an object", out: `{"PATH":"/usr/bin"}`, wantErr: "not a list of strings"},
 		{name: "output that is empty", out: "", wantErr: "not a list of strings"},
 		{name: "a list of numbers", out: `[1,2]`, wantErr: "not a list of strings"},
-		{name: "an entry with no equals sign", out: `["NOEQUALS"]`, wantErr: `environment entry "NOEQUALS" is not NAME=value`},
-		{name: "an entry with a bad name", out: `["1BAD=x"]`, wantErr: `environment entry "1BAD=x" is not NAME=value`},
+		{name: "an entry with no equals sign", out: `["NOEQUALS"]`, wantErr: `environment entry 0 has no '=', so it is not NAME=value`},
+		{name: "an entry with a bad name", out: `["1BAD=x"]`, wantErr: `environment entry named "1BAD" is not NAME=value`},
 		{name: "docker exits with an error", exit: 1, stderr: "Error: No such image\n", wantErr: "No such image"},
 		{name: "docker cannot run", err: errors.New("no docker here"), wantErr: "no docker here"},
 	}

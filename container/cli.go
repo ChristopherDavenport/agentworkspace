@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -29,10 +30,25 @@ type CLI struct{}
 // its own that holds them cannot keep Run waiting.
 const waitDelay = 5 * time.Second
 
+// CLI is an EnvDocker.
+var _ EnvDocker = CLI{}
+
 // Run runs docker with args and stdin (nil is an empty input), writing what
 // it prints to stdout and stderr (nil discards it).
-func (CLI) Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+func (c CLI) Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	return c.RunEnv(ctx, nil, args, stdin, stdout, stderr)
+}
+
+// RunEnv is Run with env, NAME=value entries, added to the environment docker
+// runs in: the process's own environment (os.Environ) with env over it, so an
+// entry takes the place of a variable of the same name. docker copies a
+// variable named by -e NAME from that environment, so a secret's value reaches
+// the container without being in the command line.
+func (CLI) RunEnv(ctx context.Context, env, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 	cmd := exec.CommandContext(ctx, "docker", args...)
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
 	cmd.Stdin = stdin
 	cmd.Stdout = orDiscard(stdout)
 	cmd.Stderr = orDiscard(stderr)

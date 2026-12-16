@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -33,6 +34,40 @@ var ErrLocked = errors.New("container: the lock is held")
 // gives, so two lock directories never touch each other's containers.
 const OwnerLabel = "io.github.christopherdavenport.agentworkspace.container.owner"
 
+// SecretEnvLabel is the label New puts on every container it makes: the names
+// of its configuration's SecretEnv, comma-separated, never a value, and empty
+// when there are none. It is set even then because a container inherits its
+// image's labels, and an image's value must not be read as this container's.
+// Attach reads it back, so an attached container's Exec carries those names as
+// New's does; an empty value is none.
+const SecretEnvLabel = label + ".secret-env"
+
+// secretEnvLabel is the value of SecretEnvLabel for names: the names alone.
+func secretEnvLabel(names []string) string { return strings.Join(names, ",") }
+
+// parseSecretEnvLabel reads the names back from a SecretEnvLabel value, with the
+// rules Validate gives SecretEnv: each a variable name, none twice, none that
+// would change the docker command itself. A value that breaks them is an error.
+// The label holds names alone, so a value that is not one may be a secret put
+// there by mistake: an entry that is not a name is reported by its position and
+// the value is never quoted.
+func parseSecretEnvLabel(v string) ([]string, error) {
+	names := strings.Split(v, ",")
+	seen := make(map[string]bool, len(names))
+	for i, n := range names {
+		switch {
+		case !envName.MatchString(n):
+			return nil, fmt.Errorf("container: the label %s is malformed: entry %d is not a variable name", SecretEnvLabel, i)
+		case seen[n]:
+			return nil, fmt.Errorf("container: the label %s is malformed: %q is given twice", SecretEnvLabel, n)
+		case reservedSecretName(n):
+			return nil, fmt.Errorf("container: the label %s is malformed: %q would change the docker command itself, so it cannot be a secret", SecretEnvLabel, n)
+		}
+		seen[n] = true
+	}
+	return names, nil
+}
+
 // ownerFile is the file in a lock directory that holds its owner ID.
 const ownerFile = "owner"
 
@@ -47,10 +82,17 @@ const runPrefix = "agentworkspace-run-"
 // before Sweep removes it.
 const fetchPrefix = "agentworkspace-fetch-"
 
-// oneShotName reports whether name is a one-shot run's or a fetch's container
-// name, the names whose containers keep no work to take back.
+// procPrefix starts the name of every container a Starter makes, one for each
+// process it starts or Exec it runs. Like a run's, its container keeps no work
+// to take back: its lock file goes with it, and no recover runs before Sweep
+// removes a leftover of a program that crashed.
+const procPrefix = "agentworkspace-proc-"
+
+// oneShotName reports whether name is a one-shot run's, a fetch's or a
+// starter's container name, the names whose containers keep no work to take
+// back.
 func oneShotName(name string) bool {
-	return strings.HasPrefix(name, runPrefix) || strings.HasPrefix(name, fetchPrefix)
+	return strings.HasPrefix(name, runPrefix) || strings.HasPrefix(name, fetchPrefix) || strings.HasPrefix(name, procPrefix)
 }
 
 // Timings of the start and of Run's removal, vars so a test can shorten them.
@@ -154,7 +196,7 @@ func ownerOf(dir string) (string, error) {
 // makeOwnerFile writes a new owner ID to a temporary file in dir and links it
 // to file. A file already there, another process's, is left as it is.
 func makeOwnerFile(dir, file string) error {
-	id, err := newOwnerID()
+	id, err := newHexID()
 	if err != nil {
 		return err
 	}
@@ -176,11 +218,12 @@ func makeOwnerFile(dir, file string) error {
 	return nil
 }
 
-// newOwnerID is a random owner ID: 16 lowercase hex digits.
-func newOwnerID() (string, error) {
+// newHexID is a random identifier of 16 lowercase hex digits: an owner ID, a
+// starter's instance.
+func newHexID() (string, error) {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return "", fmt.Errorf("container: owner ID: %w", err)
+		return "", fmt.Errorf("container: random identifier: %w", err)
 	}
 	return hex.EncodeToString(b[:]), nil
 }
@@ -204,6 +247,7 @@ func withOwner(labels map[string]string, owner string) (map[string]string, error
 // change apart.
 func (c Config) clone() Config {
 	c.Env = slices.Clone(c.Env)
+	c.SecretEnv = slices.Clone(c.SecretEnv)
 	c.Mounts = slices.Clone(c.Mounts)
 	c.Tmpfs = slices.Clone(c.Tmpfs)
 	c.Network.Hosts = slices.Clone(c.Network.Hosts)
@@ -428,7 +472,10 @@ func resolvedAncestor(p string) string {
 // container New makes is removed again when it does not start, and only when
 // this owner made it. The lock is released by Close, or when New fails. A
 // network allow's egress sidecar and network are started before the container
-// and ended with it (startEgress).
+// and ended with it (startEgress). An entry of cfg.Env whose name
+// cfg.SecretEnv lists is given to docker in its environment, never in the
+// command line, which needs a Docker that is an EnvDocker (the CLI is): any
+// other is refused before anything is made.
 func New(ctx context.Context, cfg Config, opts ...Option) (*Container, error) {
 	return newContainer(ctx, cfg, opts, false)
 }
@@ -440,10 +487,15 @@ func newContainer(ctx context.Context, cfg Config, opts []Option, allowFetch boo
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	if strings.HasPrefix(cfg.Name, runPrefix) || (strings.HasPrefix(cfg.Name, fetchPrefix) && !allowFetch) {
-		return nil, fmt.Errorf("container: the name prefixes %q and %q are reserved for one-shot runs and fetches; choose another name", runPrefix, fetchPrefix)
+	if strings.HasPrefix(cfg.Name, runPrefix) || strings.HasPrefix(cfg.Name, procPrefix) || (strings.HasPrefix(cfg.Name, fetchPrefix) && !allowFetch) {
+		return nil, fmt.Errorf("container: the name prefixes %q, %q and %q are reserved for one-shot runs, fetches and a starter's processes; choose another name", runPrefix, fetchPrefix, procPrefix)
 	}
 	o := newOptions(opts)
+	// A secret needs a Docker that carries it: refused before any docker call,
+	// the lock, the sidecar or the container.
+	if err := cfg.checkEnvDocker(o.docker, cfg.Env); err != nil {
+		return nil, err
+	}
 	dir, owner, err := o.scope()
 	if err != nil {
 		return nil, err
@@ -533,18 +585,20 @@ func (c *Container) start(ctx context.Context, owner string) (gone bool, err err
 	if err != nil {
 		return true, err
 	}
+	// Only the names: Attach reads them back, so that container's Exec names a
+	// secret as New's does. Set when empty too, over the image's own label.
+	labels[SecretEnvLabel] = secretEnvLabel(c.cfg.SecretEnv)
 	run := c.cfg
 	run.Labels = labels
-	var runArgs []string
+	var via netip.AddrPort
 	if c.egress != nil {
-		runArgs, err = run.RunArgsVia(c.egress.addr)
-	} else {
-		runArgs, err = run.RunArgs()
+		via = c.egress.addr
 	}
+	runArgs, denv, err := run.checkedRunArgs(via)
 	if err != nil {
 		return true, err
 	}
-	out, err := dockerOutput(ctx, c.docker, runArgs, nil)
+	out, err := dockerOutputEnv(ctx, c.docker, denv, runArgs, nil)
 	if err != nil {
 		// The failed run may have left a container under the name. Only one
 		// this owner made is removed, and by its id.
@@ -666,6 +720,15 @@ func (c *Container) ExecArgv(argv, env []string, dir string) ([]string, error) {
 	return cfg.ExecArgv(argv, env, dir)
 }
 
+// execArgv is ExecArgv with the docker environment the command needs besides:
+// the NAME=value entries of env whose names the configuration's SecretEnv
+// lists, which the command line names as -e NAME alone. ExecStream uses it.
+func (c *Container) execArgv(argv, env []string, dir string) (args, denv []string, err error) {
+	cfg := c.cfg
+	cfg.Name = c.id
+	return cfg.execArgv(argv, env, dir, true)
+}
+
 // Exec runs argv in the container as one process, with env added to its
 // environment and dir as its directory (the work directory when empty),
 // feeding it stdin when stdin is not nil. It returns what the command wrote
@@ -675,7 +738,10 @@ func (c *Container) ExecArgv(argv, env []string, dir string) ([]string, error) {
 // (docker failed, the context ended, or the container is closed). A command a
 // caller starts that keeps running after argv exits is ended at Close.
 // Cancelling ctx ends only the docker client: the command keeps running in the
-// container until Close removes it.
+// container until Close removes it. An env entry whose name the configuration's
+// SecretEnv lists is given to docker in its environment, never in the command
+// line, which needs a Docker that is an EnvDocker: any other is an error, and
+// the command is not run.
 func (c *Container) Exec(ctx context.Context, argv, env []string, dir string, stdin io.Reader) (stdout, stderr []byte, exit int, err error) {
 	var so, se capture
 	exit, err = c.ExecStream(ctx, argv, env, dir, stdin, &so, &se)
@@ -689,12 +755,13 @@ func (c *Container) ExecStream(ctx context.Context, argv, env []string, dir stri
 	if err := c.checkOpen(); err != nil {
 		return -1, err
 	}
-	// ExecArgv starts with "docker", which the Docker seam does not take.
-	full, err := c.ExecArgv(argv, env, dir)
+	// The command line starts with "docker", which the Docker seam does not
+	// take. A secret's value is in denv, which only an EnvDocker carries.
+	full, denv, err := c.execArgv(argv, env, dir)
 	if err != nil {
 		return -1, err
 	}
-	return c.docker.Run(ctx, full[1:], stdin, stdout, stderr)
+	return runEnv(ctx, c.docker, denv, full[1:], stdin, stdout, stderr)
 }
 
 // Close ends the container with docker rm -f -v, by its id, then its egress
@@ -774,6 +841,7 @@ func (c *Container) releaseLocked() error {
 // and its exit code. The container gets a random name of its own (cfg.Name
 // is ignored), so runs do not collide, and it carries OwnerLabel. Its name's
 // lock is held for the run; see RunStream for a run whose output is streamed.
+// A secret of cfg (SecretEnv) is carried as New carries it.
 func Run(ctx context.Context, cfg Config, argv []string, stdin io.Reader, opts ...Option) (stdout, stderr []byte, exit int, err error) {
 	var so, se capture
 	exit, err = RunStream(ctx, cfg, argv, stdin, &so, &se, opts...)
@@ -794,11 +862,16 @@ func Run(ctx context.Context, cfg Config, argv []string, stdin io.Reader, opts .
 // it, and the lock file goes only when the container and the sidecar were both
 // removed.
 func RunStream(ctx context.Context, cfg Config, argv []string, stdin io.Reader, stdout, stderr io.Writer, opts ...Option) (int, error) {
-	name, err := randomName()
+	name, err := randomName(runPrefix)
 	if err != nil {
 		return -1, err
 	}
 	o := newOptions(opts)
+	// A secret needs a Docker that carries it: refused before any docker call,
+	// the lock or the sidecar.
+	if err := cfg.checkEnvDocker(o.docker, cfg.Env); err != nil {
+		return -1, err
+	}
 	dir, owner, err := o.scope()
 	if err != nil {
 		return -1, err
@@ -811,12 +884,7 @@ func RunStream(ctx context.Context, cfg Config, argv []string, stdin io.Reader, 
 	// The run is checked before anything is made. An allow run's arguments need
 	// its sidecar's address, which is known only once the sidecar runs, so they
 	// are checked here with a stand-in address and made after it.
-	if cfg.Network.Mode == NetworkAllow {
-		_, err = cfg.OneShotArgsVia(anyProxyAddr, argv)
-	} else {
-		_, err = cfg.OneShotArgs(argv)
-	}
-	if err != nil {
+	if _, _, err = cfg.checkedOneShotArgs(anyProxyAddr, argv); err != nil {
 		return -1, err
 	}
 	endpoint, err := dockerEndpoint(ctx, o.docker)
@@ -846,17 +914,16 @@ func RunStream(ctx context.Context, cfg Config, argv []string, stdin io.Reader, 
 		}
 	}
 	cfg.Labels = labels
-	var oneShot []string
+	via := anyProxyAddr
 	if eg != nil {
-		oneShot, err = cfg.OneShotArgsVia(eg.addr, argv)
-	} else {
-		oneShot, err = cfg.OneShotArgs(argv)
+		via = eg.addr
 	}
+	oneShot, denv, err := cfg.checkedOneShotArgs(via, argv)
 	if err != nil {
 		serr := eg.stop()
 		return -1, errors.Join(err, serr, endRun(dir, name, f, serr == nil))
 	}
-	exit, err := d.Run(ctx, oneShot, stdin, stdout, stderr)
+	exit, err := runEnv(ctx, d, denv, oneShot, stdin, stdout, stderr)
 	// A run that ended on its own with exit 0 was removed by --rm. Any other
 	// end may leave the container running, so it is removed by name on a
 	// context of its own.
@@ -1180,8 +1247,16 @@ func findNamed(ctx context.Context, d Docker, name string) (*named, error) {
 // is an error: a dockerFailure for the code, which carries the last lines of
 // its standard error, where the error is.
 func dockerOutput(ctx context.Context, d Docker, args []string, stdin io.Reader) ([]byte, error) {
+	return dockerOutputEnv(ctx, d, nil, args, stdin)
+}
+
+// dockerOutputEnv is dockerOutput with env, NAME=value entries, added to the
+// docker process's environment: d must be an EnvDocker then, and any other is
+// an error with docker not run. A command made from specArgs passes the env
+// it returns.
+func dockerOutputEnv(ctx context.Context, d Docker, env, args []string, stdin io.Reader) ([]byte, error) {
 	var so, se capture
-	exit, err := d.Run(ctx, args, stdin, &so, &se)
+	exit, err := runEnv(ctx, d, env, args, stdin, &so, &se)
 	switch {
 	case err != nil:
 		return so.bytes(), err
@@ -1191,10 +1266,15 @@ func dockerOutput(ctx context.Context, d Docker, args []string, stdin io.Reader)
 	return so.bytes(), nil
 }
 
-// noSuchContainer reports whether docker said the container is not there.
-// Docker's inspect says "No such object" in some versions.
+// noSuchContainer reports whether docker said the container is not there, in
+// any case: "No such container", "No such object" in some versions, and Docker
+// 29's "error: no such object: <id>".
 func noSuchContainer(err error) bool {
-	return err != nil && (strings.Contains(err.Error(), "No such container") || strings.Contains(err.Error(), "No such object"))
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no such container") || strings.Contains(msg, "no such object")
 }
 
 // lines is the non-blank lines of out, trimmed.
@@ -1220,11 +1300,12 @@ func rows(out []byte) []string {
 	return rs
 }
 
-// randomName is a fresh name for a one-shot run.
-func randomName() (string, error) {
+// randomName is a fresh name for a one-shot run or a starter's process: prefix
+// and 16 random hex digits.
+func randomName(prefix string) (string, error) {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return "", fmt.Errorf("container: a run's name: %w", err)
+		return "", fmt.Errorf("container: a container's name: %w", err)
 	}
-	return runPrefix + hex.EncodeToString(b[:]), nil
+	return prefix + hex.EncodeToString(b[:]), nil
 }

@@ -5,6 +5,110 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added: `container.Config.SecretEnv`, the names of variables whose values are
+  secret. An environment entry of `Env`, or of a command's env, with a listed
+  name is given to docker as `-e NAME`, and its value goes in the environment
+  of the docker process that takes the command line, never in the command line.
+  `Validate` refuses a name that is not a variable name, one given twice, and
+  one that would change the docker command itself (`PATH`, `HOME`, `TMPDIR`, the
+  proxy variables, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `GLIBC_TUNABLES`,
+  `HOSTALIASES`, `LOCALDOMAIN`, `RES_OPTIONS` and `BASH_ENV`, and the prefixes
+  `DOCKER_`, `LD_`, `DYLD_`, `SSH_`, `XDG_` and `GODEBUG`; the list cannot be
+  complete, since a value is put in the docker command's own environment, so a
+  name that a docker wrapper reads is the caller's to avoid). `New`, `Run`, `RunStream`, `Container.Exec` and `ExecStream` carry
+  a secret; `RunArgs`, `RunArgsVia`, `OneShotArgs`, `OneShotArgsVia`,
+  `ExecArgv`, `ExecArgvStdin` and `Container.ExecArgv` return arguments alone
+  and refuse an entry with a secret's name.
+- Added: `container.EnvDocker`, a `Docker` with `RunEnv`, which runs docker with
+  variables added to its environment, and `CLI.RunEnv`, which `CLI.Run` now
+  calls with none. A configuration with a secret entry on a `Docker` that is
+  not an `EnvDocker` is refused before anything is made.
+- Added: `container.NewStarter` and `container.Starter`, an
+  `agentworkspace.Starter` over docker (reach all). Every `Start` and every
+  `Exec` makes a container of the configuration of its own, named
+  `agentworkspace-proc-` and random digits, which ends with the process and so
+  ends everything the process started; two processes share only what is
+  mounted. The program is looked up in the created container before anything
+  runs (a missing one is `fs.ErrNotExist`), the work directory's files are the
+  host directory its bind mount names (none, as `errors.ErrUnsupported`, for a
+  volume, a tmpfs or the image's own), a secret's value goes to `docker create`
+  alone, and an allow network's sidecar is made before the container and ended
+  after it. A terminal is `errors.ErrUnsupported`. The name prefix is reserved:
+  `New` refuses it, and `Sweep` and `Remove` treat a leftover as a one-shot's.
+  Its `Descriptor` carries an instance, 16 random hex digits made once, which
+  names the starter: every process's container is gone with its process, and
+  what lasts is what is mounted. `Close` of a process whose program has ended,
+  while docker's client is blocked writing output nobody reads, sends SIGINT,
+  finds from docker that the program is not running, and closes that output (a
+  signal docker says it did not deliver is not counted as sent, so an exit of
+  130, 143 or 137 that is the program's own is kept); a process
+  is not seen to exit until its output has been read or `Close` is called. A
+  `Command.Stream` slows the process as it is slow while the process runs; once
+  the process's end begins (its `Timeout`, its context, `Close`) or `docker
+  start` has returned, the Stream has a few seconds in all to be written in
+  (time it is idle does not count), and the rest of the output is discarded, so
+  a `Write` that does not return holds up neither the end nor the removal, and
+  may still be running after `Exec` or `Close` has returned. The starter notices
+  an exit when `docker start` returns: a program that exited while its Stream's
+  `Write` is blocked with more output to copy is waited for until the context,
+  the timeout or `Close`. Output discarded so from a command that ended by
+  itself is `ErrCutShort` beside `Exec`'s `Output` and status (`Local`'s `Exec`
+  waits for a blocked `Write`); `Process.Wait` does not report it, as `Local`'s
+  does not. A timeout, a context and a `Close` keep their own results, and a
+  `Write` that fails is no error, the Stream just not written again. A
+  process's `Wait` is -1 for a signal the starter sent, and for 137 once any was
+  sent (kata ends a process asked to terminate with SIGKILL). The
+  real-docker tests are `TestDockerStarter...`, run on the image of
+  `AGENTWORKSPACE_STARTER_IMAGE`.
+- Added: a `Starter` keeps what each bind source was when `NewStarter` made it
+  (the source held open, so its inode cannot be reused, and its `Lstat`), and
+  before each `docker create`, right before `docker start` and once the
+  container runs refuses the start, with an error naming the path and saying it
+  was replaced since the starter was made, when the source is gone or is another
+  file or directory (renamed away and replaced, removed and made again, a
+  link); a container made for it is ended and removed. Without it the starter's
+  files, held by descriptor, and the container's, resolved by path by docker,
+  could differ. Docker resolves a mount's path at `docker start`, so a window
+  remains from the check before the start to that resolve: a replacement seen
+  after the start is refused, but the program may have run for that moment, a
+  short command even to its end, and a source swapped and swapped back between
+  two checks is not seen.
+- Added: `container.SecretEnvLabel`. `New` records the names of `Config.SecretEnv`,
+  never a value, in that label, on every container, empty when there are none
+  (a container inherits its image's labels, so an image's value is always
+  overwritten), and `Attach` reads them back into the attached
+  `Config.SecretEnv`, so `Exec` on an attached container passes a listed name as
+  `-e NAME` with its value in docker's own environment, as on a container `New`
+  made, where it used to put every env entry, a secret's value too, in docker's
+  command line. A malformed label (an entry that is not a variable name, one
+  twice, one docker reads) is an error from `Attach`, which never quotes it. An
+  `Exec` with no env entry of a listed name passes nothing for it (the container
+  holds what `New` gave it), as on a container `New` made; a container made
+  without `SecretEnv` still has none, and its attached `Exec` passes every entry
+  in the command line.
+- Changed: `workspacetest`'s Exec table no longer holds a backend whose reach
+  is `all` to a cut-short error when what left the command's group holds its
+  output (the two `setsid` cases): its container ends with the command, so it
+  has none to report, and it must still return inside the grace when it returns
+  no error. Every other backend is held to what it was. That bound is now
+  measured from the script's first output (a file it makes, seen by the test),
+  not from the start of the Exec, so a slow container start no longer fails it
+  (a container's removal is still inside the bound, as the Exec returns after
+  it), and the leftover is a script that beats into a file: a backend that
+  returns no error while it still beats fails. The interrupted Exec's "kept"
+  case cancels a second after the command has run, not a second after the Exec
+  began, and both interrupted cases must return within 10 seconds of the
+  cancel, where they had 10 seconds from the start of the call (a cancel that
+  has not come after 30 seconds fails the case), so a runtime that takes
+  seconds to start (kata) meets the table; the real-docker `Run` table runs on
+  kata too.
+- Changed: no error of package `container` holds an environment value. An
+  invalid entry is named by what comes before its `=`, and an entry with no `=`
+  by its position (`Validate`, `ExecArgv`, `ExecArgvStdin`, `ImageEnv`), where
+  the error quoted the whole entry.
+
 ## v0.0.16 - 2026-12-15
 
 - Added: persistent places. `MakeRequest.Persistent` makes a place that lives

@@ -1276,7 +1276,8 @@ func TestRemoveLockFiles(t *testing.T) {
 		{name: fetchPrefix + "ab", ours: false, wantFile: false}, // a crashed fetch: no container left
 		{name: fetchPrefix + "cd", ours: true, wantFile: false},
 		{name: runPrefix + "ef", ours: true, wantFile: false},
-		{name: "aw-box", ours: false, wantFile: true}, // a named box with no container
+		{name: procPrefix + "gh", ours: true, wantFile: false}, // a starter's process
+		{name: "aw-box", ours: false, wantFile: true},          // a named box with no container
 		{name: "aw-boxed", ours: true, wantFile: true},
 	}
 	for _, tt := range tests {
@@ -1372,6 +1373,14 @@ func TestSweep(t *testing.T) {
 			boxes:       []sweepBox{{name: "agentworkspace-run-ab", ours: true, extra: both, lock: "free"}},
 			wantRemoved: []string{"agentworkspace-run-ab"},
 			goneLocks:   []string{"agentworkspace-run-ab"},
+		},
+		{
+			// A starter's process's container is one-shot too: a program that
+			// crashed leaves nothing a Sweep does not find.
+			name:        "a starter's process is swept without recover, its lock gone",
+			boxes:       []sweepBox{{name: procPrefix + "ab", ours: true, extra: both, lock: "free"}},
+			wantRemoved: []string{procPrefix + "ab"},
+			goneLocks:   []string{procPrefix + "ab"},
 		},
 		{
 			// A fetch's container is one-shot too: no recover, and its lock goes.

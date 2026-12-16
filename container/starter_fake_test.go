@@ -207,6 +207,12 @@ func (h *hostDocker) RunEnv(ctx context.Context, env, args []string, stdin io.Re
 		return h.rm(k, args, stderr)
 	case "ps":
 		return h.ps(args, stdout)
+	case "network":
+		// Sweep looks for the egress of a container it removes: there is none.
+		if len(args) > 1 && args[1] == "ls" {
+			return 0, nil
+		}
+		return fail("hostDocker: unknown command " + strings.Join(args, " "))
 	default:
 		return fail("hostDocker: unknown command " + strings.Join(args, " "))
 	}
@@ -533,10 +539,15 @@ func (h *hostDocker) rm(k hostKnobs, args []string, stderr io.Writer) (int, erro
 // label and the owner label), for a name filter or every container.
 func (h *hostDocker) ps(args []string, stdout io.Writer) (int, error) {
 	var name string
+	var wantLabels [][2]string // label=K or label=K=V; V is "" for any
 	for i, a := range args {
 		if a == "--filter" && i+1 < len(args) {
 			if n, ok := strings.CutPrefix(args[i+1], "name=^"); ok {
 				name = strings.TrimSuffix(n, "$")
+			}
+			if l, ok := strings.CutPrefix(args[i+1], "label="); ok {
+				k, v, _ := strings.Cut(l, "=")
+				wantLabels = append(wantLabels, [2]string{k, v})
 			}
 		}
 	}
@@ -547,6 +558,15 @@ func (h *hostDocker) ps(args []string, stdout io.Writer) (int, error) {
 	names := strings.Contains(strings.Join(args, " "), "{{.Names}}")
 	for _, b := range boxes {
 		if name != "" && b.name != name {
+			continue
+		}
+		have := true
+		for _, kv := range wantLabels {
+			if v, ok := b.labels[kv[0]]; !ok || (kv[1] != "" && v != kv[1]) {
+				have = false
+			}
+		}
+		if !have {
 			continue
 		}
 		b.mu.Lock()

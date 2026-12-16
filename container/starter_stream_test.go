@@ -91,8 +91,8 @@ func TestStarterABlockedStreamHoldsNothingUp(t *testing.T) {
 		var status int
 		var werr error
 		boundedly(t, bound, "Wait", func() { status, werr = p.Wait() })
-		if status != 0 || !errors.Is(werr, workspace.ErrCutShort) {
-			t.Errorf("Wait = %d, %v; want 0 and ErrCutShort", status, werr)
+		if status != 0 || werr != nil {
+			t.Errorf("Wait = %d, %v; want 0 and no error", status, werr)
 		}
 		boundedly(t, bound, "Close", func() { p.Close() })
 		noTrace(t, h, lockDir)
@@ -237,8 +237,8 @@ func (k *keeping) text() string {
 }
 
 // TestStarterOutputASlowStreamMissedIsCutShort: a Write that takes longer than
-// the wait for the output leaves what came after it unwritten, which Exec and
-// Wait say with ErrCutShort beside the command's status.
+// the wait for the output leaves what came after it unwritten, which Exec says
+// with ErrCutShort beside the command's status, and Wait does not report.
 func TestStarterOutputASlowStreamMissedIsCutShort(t *testing.T) {
 	const script = "echo one >&2; sleep 0.2; echo two >&2; exit 3"
 	for _, how := range []string{"Exec", "Start"} {
@@ -265,8 +265,12 @@ func TestStarterOutputASlowStreamMissedIsCutShort(t *testing.T) {
 				boundedly(t, 15*time.Second, "Wait", func() { status, err = p.Wait() })
 				p.Close()
 			}
-			if status != 3 || !errors.Is(err, workspace.ErrCutShort) || !errors.Is(err, exec.ErrWaitDelay) {
-				t.Errorf("%s = %d, %v; want 3 and ErrCutShort", how, status, err)
+			if how == "Exec" {
+				if status != 3 || !errors.Is(err, workspace.ErrCutShort) || !errors.Is(err, exec.ErrWaitDelay) {
+					t.Errorf("Exec = %d, %v; want 3 and ErrCutShort", status, err)
+				}
+			} else if status != 3 || err != nil {
+				t.Errorf("Wait = %d, %v; want 3 and no error", status, err)
 			}
 			if got := ss.text(); strings.Contains(got, "two") {
 				t.Errorf("the stream got %q: the second line was to be cut", got)

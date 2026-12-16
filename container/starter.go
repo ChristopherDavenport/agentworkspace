@@ -47,9 +47,10 @@ import (
 // an error naming the path, any container made for it removed. Docker resolves a
 // mount's path at docker start, not only at create, so a window remains from the
 // last check before the start to docker's resolve: a replacement seen after the
-// start is refused, but the program may have run for that moment, and a source
-// swapped and swapped back between two checks is not seen. A source that someone
-// else can swap is not safe to mount.
+// start is refused, but the program may have run for that moment (a short
+// command may have run to its end, its effects kept, while Exec returns only the
+// error), and a source swapped and swapped back between two checks is not seen.
+// A source that someone else can swap is not safe to mount.
 //
 // It is safe for concurrent use.
 type Starter struct {
@@ -376,12 +377,15 @@ func (noFiles) Open(name string) (fs.File, error) {
 // with pipes to its standard input and output, and returns when the process
 // runs. Its standard error goes to cmd.Stream, or nowhere; a Stream whose Write
 // fails is not written again, and the process is not held up. While the process
-// runs a slow Stream slows it. Once its end begins, or it has exited, the Stream
-// has a few seconds in all to be written in (time it is idle does not count), and
-// what it has not taken by then is discarded; a Write that has not returned may
-// still be running after Wait or Close has returned. Output discarded so from a
-// process that ended by itself is an error from Wait that is
-// workspace.ErrCutShort, beside the exit status (Local's Wait reports none).
+// runs a slow Stream slows it. Once its end begins, or docker start has
+// returned, the Stream has a few seconds in all to be written in (time it is
+// idle does not count), and what it has not taken by then is discarded; a Write
+// that has not returned may still be running after Wait or Close has returned.
+// A Stream whose Write blocks past that wait at the end misses the rest, and
+// Wait does not report it, as Local's does not. The starter notices an exit when
+// docker start returns: a program that exited while its Stream's Write is
+// blocked with more output to copy is waited for until the context, the timeout
+// or Close.
 //
 // The container's environment is the starter's Env with cmd.Env over it, name
 // by name, and its work directory is cmd.Dir below the root. The program is
@@ -470,12 +474,16 @@ func (s *Starter) Start(ctx context.Context, cmd workspace.Command) (workspace.P
 // two causes the first is the one.
 //
 // Whatever the command left running ended with its container, so what can cut
-// the output short is a Stream: once the command's end begins, or it has exited,
-// the Stream has a few seconds in all to be written in (time it is idle does not
-// count), and what it has not taken by then is discarded. A command that ended
-// by itself is then its Output, with its status, beside an error that is
+// the output short is a Stream: once the command's end begins, or docker start
+// has returned, the Stream has a few seconds in all to be written in (time it is
+// idle does not count), and what it has not taken by then is discarded. Exec
+// does report it, unlike a started process's Wait: a command that ended by
+// itself is then its Output, with its status, beside an error that is
 // workspace.ErrCutShort; a timeout, a context and a Close keep what they return.
 // A Write that has not returned may still be running after Exec has returned.
+// The starter notices an exit when docker start returns: a command that exited
+// while the Stream's Write is blocked with more output to copy is waited for
+// until the context, the timeout or Close.
 func (s *Starter) Exec(ctx context.Context, cmd workspace.Command) (*workspace.Output, error) {
 	if cmd.Terminal != nil {
 		return nil, fmt.Errorf("container: Exec gives standard output and standard error apart; a terminal is Start's, and this starter has none: %w", errors.ErrUnsupported)
@@ -520,18 +528,18 @@ func (s *Starter) Exec(ctx context.Context, cmd workspace.Command) (*workspace.O
 		out.ExitCode = -1
 		return out, errors.Join(errStarterClosed, cerr)
 	case endNone:
-		if errors.Is(werr, workspace.ErrCutShort) {
-			return out, joinErr(werr, cerr)
-		}
 		if werr != nil {
 			return nil, errors.Join(werr, cerr)
+		}
+		if short := p.cutShortErr(); short != nil {
+			return out, joinErr(short, cerr)
 		}
 	}
 	return out, cerr
 }
 
-// cutOutput is the error of a command that ended by itself whose Stream was not
-// given all of its output in time: it is workspace.ErrCutShort.
+// cutOutput is the error of an Exec whose command ended by itself and whose
+// Stream was not given all of its output in time: it is workspace.ErrCutShort.
 type cutOutput struct{ prog string }
 
 func (e cutOutput) Error() string {

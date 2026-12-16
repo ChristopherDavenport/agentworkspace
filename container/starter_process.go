@@ -164,12 +164,23 @@ func (p *containerProcess) Stdout() io.ReadCloser { return p.stdout }
 
 // Wait waits until the container is removed and returns the program's exit
 // status: -1 when a signal this starter sent ended it, and the context's error
-// when the context or the timeout did. A program that ended by itself whose
-// Stream was not given all of its output is its status beside an error that is
-// workspace.ErrCutShort.
+// when the context or the timeout did. A Stream that was not given all of the
+// output is no error of Wait's; Exec reports it (cutShortErr).
 func (p *containerProcess) Wait() (int, error) {
 	<-p.done
 	return p.status, p.err
+}
+
+// cutShortErr is the error Exec returns beside its result when the program ended
+// by itself, Wait has no error, and a Stream was not given all of the output;
+// nil otherwise. It is for a process that is over: Wait has returned.
+func (p *containerProcess) cutShortErr() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.endKind == endNone && p.err == nil && p.cutShort {
+		return cutOutput{p.prog}
+	}
+	return nil
 }
 
 // exited reports whether docker start has returned.
@@ -405,11 +416,6 @@ func (p *containerProcess) finish() {
 	p.mu.Lock()
 	if p.ending != nil && err == nil {
 		err = p.ending
-	}
-	// Only a process that ended by itself: an end of the starter's keeps its
-	// own error.
-	if p.endKind == endNone && err == nil && p.cutShort {
-		err = cutOutput{p.prog}
 	}
 	p.mu.Unlock()
 	p.status, p.err = status, err

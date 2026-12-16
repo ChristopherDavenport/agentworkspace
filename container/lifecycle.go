@@ -1229,10 +1229,15 @@ func dockerOutputEnv(ctx context.Context, d Docker, env, args []string, stdin io
 	return so.bytes(), nil
 }
 
-// noSuchContainer reports whether docker said the container is not there.
-// Docker's inspect says "No such object" in some versions.
+// noSuchContainer reports whether docker said the container is not there, in
+// any case: "No such container", "No such object" in some versions, and Docker
+// 29's "error: no such object: <id>".
 func noSuchContainer(err error) bool {
-	return err != nil && (strings.Contains(err.Error(), "No such container") || strings.Contains(err.Error(), "No such object"))
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no such container") || strings.Contains(msg, "no such object")
 }
 
 // lines is the non-blank lines of out, trimmed.

@@ -54,6 +54,37 @@ type hostKnobs struct {
 	clientDies   bool   // start -a returns an error once the program runs, leaving it running
 	noImage      bool   // image inspect says the image is not there
 	endpoint     string // docker context inspect's answer; unixEndpoint when empty
+	noSuchText   string // what a call that names a missing container says before its name; the older daemon's when empty
+}
+
+// noSuch is what docker says of a container that is not there: the daemon's
+// "No such container" as docker 28 prints it, or knobs.noSuchText, which docker
+// 29's "error: no such object: " is.
+func (h *hostDocker) noSuch(ref string) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.k.noSuchText != "" {
+		return h.k.noSuchText + ref
+	}
+	return "Error response from daemon: No such container: " + ref
+}
+
+// vanish removes the container as something outside the starter does: its
+// program is killed and it is gone from docker, with no call recorded.
+func (h *hostDocker) vanish(t *testing.T) {
+	t.Helper()
+	h.mu.Lock()
+	boxes := slices.Collect(mapValues(h.boxes))
+	h.mu.Unlock()
+	if len(boxes) != 1 {
+		t.Fatalf("%d containers, want one to remove", len(boxes))
+	}
+	b := boxes[0]
+	h.mu.Lock()
+	delete(h.boxes, b.id)
+	h.mu.Unlock()
+	b.kill(syscall.SIGKILL)
+	reapBox(b.id)
 }
 
 // set changes the knobs.
@@ -311,7 +342,7 @@ func (h *hostDocker) cp(k hostKnobs, args []string, stdout, stderr io.Writer) (i
 	}
 	id, p, _ := strings.Cut(args[2], ":")
 	if h.find(id) == nil {
-		io.WriteString(stderr, "Error response from daemon: No such container: "+id+"\n")
+		io.WriteString(stderr, h.noSuch(id)+"\n")
 		return 1, nil
 	}
 	if k.cpFail != "" {
@@ -357,7 +388,7 @@ func (h *hostDocker) start(ctx context.Context, k hostKnobs, args []string, stdi
 	attach := slices.Contains(args, "-i")
 	b := h.find(args[len(args)-1])
 	if b == nil {
-		io.WriteString(stderr, "Error response from daemon: No such container: "+args[len(args)-1]+"\n")
+		io.WriteString(stderr, h.noSuch(args[len(args)-1])+"\n")
 		return 1, nil
 	}
 	b.mu.Lock()
@@ -495,7 +526,7 @@ func (h *hostDocker) killCmd(k hostKnobs, args []string, stderr io.Writer) (int,
 	}
 	b := h.find(args[3])
 	if b == nil {
-		io.WriteString(stderr, "Error response from daemon: No such container: "+args[3]+"\n")
+		io.WriteString(stderr, h.noSuch(args[3])+"\n")
 		return 1, nil
 	}
 	var n int
@@ -510,7 +541,7 @@ func (h *hostDocker) killCmd(k hostKnobs, args []string, stderr io.Writer) (int,
 func (h *hostDocker) inspect(args []string, stdout, stderr io.Writer) (int, error) {
 	b := h.find(args[len(args)-1])
 	if b == nil {
-		io.WriteString(stderr, "Error response from daemon: No such container: "+args[len(args)-1]+"\n")
+		io.WriteString(stderr, h.noSuch(args[len(args)-1])+"\n")
 		return 1, nil
 	}
 	b.mu.Lock()
@@ -536,7 +567,7 @@ func (h *hostDocker) rm(k hostKnobs, args []string, stderr io.Writer) (int, erro
 	id := args[len(args)-1]
 	b := h.find(id)
 	if b == nil {
-		io.WriteString(stderr, "Error response from daemon: No such container: "+id+"\n")
+		io.WriteString(stderr, h.noSuch(id)+"\n")
 		return 1, nil
 	}
 	if k.rmFail != "" {

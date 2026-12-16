@@ -729,7 +729,7 @@ func (s *Starter) launch(ctx context.Context, cmd workspace.Command, st streams)
 	// takes longer than a short timeout, and is not the process's time.
 	wctx, cancel := ctx, context.CancelFunc(func() {})
 	if cmd.Timeout > 0 {
-		wctx, cancel = context.WithTimeout(ctx, cmd.Timeout)
+		wctx, cancel = context.WithTimeoutCause(ctx, cmd.Timeout, errTimeout)
 	}
 	go p.watch(wctx, cancel)
 	return p, nil

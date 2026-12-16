@@ -25,12 +25,35 @@ import (
 
 // grace is how long a process's end waits at each step of the ladder, Local's
 // value: for the process to exit after its input closes, after SIGINT, and after
-// SIGTERM, before it is killed.
-const grace = lifetime.Grace
+// SIGTERM, before it is killed. A variable for the tests.
+var grace = lifetime.Grace
 
 // ladder is how a process and what it started are ended, Local's: SIGINT, then
 // SIGTERM, then SIGKILL.
 var ladder = [...]syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGKILL}
+
+// endKind is what ended a process.
+type endKind int
+
+const (
+	endNone    endKind = iota // nothing did: the program ended by itself
+	endTimeout                // Command.Timeout, counted from when the process ran
+	endCtx                    // the caller's context
+	endClosed                 // Close, of the process or of the starter
+)
+
+// errTimeout is the cause of the context that Command.Timeout ends.
+var errTimeout = errors.New("container: the command's timeout passed")
+
+// begin records what began ending the process, unless the program has ended by
+// itself or something else began it: the first cause wins.
+func (p *containerProcess) begin(kind endKind, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.endKind == endNone && !p.exited() {
+		p.endKind, p.ending = kind, err
+	}
+}
 
 // containerProcess is a process of a Starter, in a container of its own that
 // lives exactly as long. Start returns it as an agentworkspace.Process, and Exec
@@ -54,15 +77,22 @@ type containerProcess struct {
 	startCtx    context.Context // docker start's own context: only this starter ends the client
 	startCancel context.CancelFunc
 
-	// mu guards sent and ending.
+	// mu guards sent, endKind, ending and removed.
 	mu sync.Mutex
 	// sent are the signal numbers this starter sent the process, so an exit
 	// code of 128 plus one of them is known to be a signal's end, and not the
 	// program's own exit.
 	sent map[int]bool
-	// ending is the context's error, once the context began ending the process
-	// before docker start returned.
-	ending error
+	// endKind says what began ending the process before docker start returned,
+	// the first cause only: endNone while nothing has. ending is the error Wait
+	// then gives: the context's error for the context or the timeout, nil for a
+	// Close.
+	endKind endKind
+	ending  error
+	// removed is set once the starter itself removed the container (the
+	// ladder's last resort, or an abort), so a container found gone was not
+	// removed by anything else.
+	removed bool
 
 	started   chan struct{} // closed once docker start has returned
 	copied    chan struct{} // closed once the output of a Stream has been written, or given up on
@@ -278,6 +308,9 @@ func (p *containerProcess) abort(cause error) error {
 // removed.
 func (p *containerProcess) remove() error {
 	p.rmOnce.Do(func() {
+		p.mu.Lock()
+		p.removed = true
+		p.mu.Unlock()
 		if err := removeNamed(p.s.docker, p.id); err != nil {
 			p.rmErr = fmt.Errorf("container: removing %q: %w", p.name, err)
 		}
@@ -301,7 +334,17 @@ func (p *containerProcess) finish() {
 	status, err := -1, error(nil)
 	switch {
 	case serr != nil && noSuchContainer(serr):
-		// Removed by force: the ladder's last resort, or an abort.
+		// Gone. When the starter ended the process (its context, its timeout,
+		// a Close) or removed the container itself (the ladder's last resort, an
+		// abort), that is the end it made, and what Wait gives is its cause's.
+		// When nothing of the starter's did, something outside removed it, and
+		// the program's status is unknown.
+		p.mu.Lock()
+		byUs := p.endKind != endNone || p.removed
+		p.mu.Unlock()
+		if !byUs {
+			err = fmt.Errorf("container: %q was removed by something outside the starter, so its exit status is unknown: %w", p.name, serr)
+		}
 	case serr != nil:
 		err = fmt.Errorf("container: the exit status of %q is unknown: %w", p.name, serr)
 	case st.Running:
@@ -387,13 +430,14 @@ func (p *containerProcess) watch(ctx context.Context, cancel context.CancelFunc)
 	defer cancel()
 	select {
 	case <-ctx.Done():
-		p.mu.Lock()
-		if !p.exited() {
-			p.ending = ctx.Err()
+		if errors.Is(context.Cause(ctx), errTimeout) {
+			p.begin(endTimeout, context.DeadlineExceeded)
+		} else {
+			p.begin(endCtx, ctx.Err())
 		}
-		p.mu.Unlock()
 		p.climb(false)
 	case <-p.closing:
+		p.begin(endClosed, nil)
 		p.climb(true)
 	case <-p.done:
 	}

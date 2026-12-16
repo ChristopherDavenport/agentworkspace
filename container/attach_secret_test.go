@@ -154,7 +154,6 @@ func lastExec(f *envFake) string {
 // there by mistake).
 func TestAttachRefusesAMalformedSecretLabel(t *testing.T) {
 	for name, value := range map[string]string{
-		"empty":                 "",
 		"an empty entry":        "TOKEN,,OTHER",
 		"a trailing comma":      "TOKEN,",
 		"a name given twice":    "TOKEN,TOKEN",
@@ -186,6 +185,42 @@ func TestAttachRefusesAMalformedSecretLabel(t *testing.T) {
 				t.Error("a refused Attach kept the lock")
 			}
 		})
+	}
+}
+
+// TestNewAlwaysSetsTheSecretLabel: a container inherits its image's labels, so
+// New puts SecretEnvLabel on every container, empty when there are no secret
+// names, over whatever the image says, and Attach reads an empty one as none.
+func TestNewAlwaysSetsTheSecretLabel(t *testing.T) {
+	fastPolls(t)
+	ctx := context.Background()
+
+	nf := newEnvFake(startRules())
+	_, nopts := testOpts(t, nf.fakeDocker)
+	nopts = []Option{WithDocker(nf), nopts[1]}
+	cfg := secretConfig()
+	cfg.SecretEnv = nil
+	made, err := New(ctx, cfg, nopts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer made.Close(ctx)
+	if label, ok := labelOf(nf.fakeDocker, "run -d", SecretEnvLabel); !ok || label != "" {
+		t.Errorf("New with no SecretEnv: label %s = %q (%v), want it set and empty", SecretEnvLabel, label, ok)
+	}
+
+	f := &fakeDocker{}
+	dir, opts := testOpts(t, f)
+	f.rules = attachRules(attachInspectLabels(t, ownerIn(t, dir), map[string]string{SecretEnvLabel: ""}))
+	c, err := Attach(ctx, "abc123", opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+	if got := c.Config(); len(got.SecretEnv) != 0 {
+		t.Errorf("SecretEnv = %q, want none", got.SecretEnv)
+	} else if _, ok := got.Labels[SecretEnvLabel]; ok {
+		t.Errorf("the attached labels %v keep the package's label", got.Labels)
 	}
 }
 

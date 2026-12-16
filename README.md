@@ -673,7 +673,8 @@ anyone who can use the docker socket, and to the container's own processes. A
 secret with a `Docker` that is not an `EnvDocker` is refused before anything is
 made. `Sweep` removes what a program that crashed left, as it does a one-shot
 run's, without a recover, since `New` refuses the prefix. `New` records the
-names of `SecretEnv` (never a value) in a container label, `SecretEnvLabel`, and
+names of `SecretEnv` (never a value) in a container label, `SecretEnvLabel`, set
+empty when there are none so an image's own label is never read for it, and
 `Attach` reads them back, so an attached container's `Exec` passes a listed name
 as `-e NAME` with its value in docker's own environment, as one `New` made does;
 a malformed label is an error from `Attach`. An `Exec` whose env has no entry of

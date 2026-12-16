@@ -144,9 +144,9 @@ type Config struct {
 	// New records the names, never a value, in the container's SecretEnvLabel;
 	// Attach reads them back, so an attached container's Exec passes a listed
 	// name as -e NAME with the value in docker's own environment, as one New
-	// made does. A container made with no SecretEnv has no label, and its
-	// attached Exec passes every env entry in the command line: give it no
-	// secret.
+	// made does. A container made with no SecretEnv has the label empty, set so
+	// that an image's own label is not read for it, and its attached Exec passes
+	// every env entry in the command line: give it no secret.
 	SecretEnv []string
 	// Mounts are the host paths and volumes mounted in the container.
 	Mounts []Mount

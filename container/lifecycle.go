@@ -34,9 +34,12 @@ var ErrLocked = errors.New("container: the lock is held")
 // gives, so two lock directories never touch each other's containers.
 const OwnerLabel = "io.github.christopherdavenport.agentworkspace.container.owner"
 
-// SecretEnvLabel is the label New puts on a container whose configuration has
-// SecretEnv: the names, comma-separated, never a value. Attach reads it back,
-// so an attached container's Exec carries those names as New's does.
+// SecretEnvLabel is the label New puts on every container it makes: the names
+// of its configuration's SecretEnv, comma-separated, never a value, and empty
+// when there are none. It is set even then because a container inherits its
+// image's labels, and an image's value must not be read as this container's.
+// Attach reads it back, so an attached container's Exec carries those names as
+// New's does; an empty value is none.
 const SecretEnvLabel = label + ".secret-env"
 
 // secretEnvLabel is the value of SecretEnvLabel for names: the names alone.
@@ -582,11 +585,9 @@ func (c *Container) start(ctx context.Context, owner string) (gone bool, err err
 	if err != nil {
 		return true, err
 	}
-	if len(c.cfg.SecretEnv) > 0 {
-		// Only the names: Attach reads them back, so that container's Exec names a
-		// secret as New's does.
-		labels[SecretEnvLabel] = secretEnvLabel(c.cfg.SecretEnv)
-	}
+	// Only the names: Attach reads them back, so that container's Exec names a
+	// secret as New's does. Set when empty too, over the image's own label.
+	labels[SecretEnvLabel] = secretEnvLabel(c.cfg.SecretEnv)
 	run := c.cfg
 	run.Labels = labels
 	var via netip.AddrPort

@@ -73,7 +73,9 @@ versions may break the API.
   after the start is refused, but the program may have run for that moment, and
   a source swapped and swapped back between two checks is not seen.
 - Added: `container.SecretEnvLabel`. `New` records the names of `Config.SecretEnv`,
-  never a value, in that label, and `Attach` reads them back into the attached
+  never a value, in that label, on every container, empty when there are none
+  (a container inherits its image's labels, so an image's value is always
+  overwritten), and `Attach` reads them back into the attached
   `Config.SecretEnv`, so `Exec` on an attached container passes a listed name as
   `-e NAME` with its value in docker's own environment, as on a container `New`
   made, where it used to put every env entry, a secret's value too, in docker's

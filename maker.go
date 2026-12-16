@@ -46,8 +46,10 @@ const (
 	// repositories, and the work comes back as git objects only.
 	ModeClone MakeMode = "clone"
 	// ModeRW gives the agent the person's own repositories to write, in
-	// place. The place is not isolated: the person's tree is live. A Maker
-	// that does not support it refuses it with ErrModeUnsupported.
+	// place. The place is not isolated: the person's tree is live. What git
+	// runs on the person's machine by their configuration, and husky's hook
+	// files, are read-only in it. A Maker that does not support it refuses it
+	// with ErrModeUnsupported.
 	ModeRW MakeMode = "rw"
 )
 

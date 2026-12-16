@@ -5,6 +5,28 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Changed: `checkout`'s rw mode holds `.husky` read-only. Before, a place
+  could not write `.husky/_`, which git config names, but could write the hook
+  files it runs, such as `.husky/pre-commit`, which then ran on the person's
+  machine at their next git command. An existing `.husky` at the top of each
+  cloned repository is now read-only, and so is the directory above a
+  `core.hooksPath` that ends in `_`. In the place, a checkout, stash or merge
+  that changes a file there fails with a read-only error, and a `.husky` that
+  is a symbolic link now refuses rw mode. Other hook managers' files and the
+  scripts a hook calls stay writable; clone mode closes those. A place already
+  made keeps its mounts: return it and make a new one.
+- Changed: an rw place with a husky directory has `HUSKY=0` in its environment,
+  so husky's installer does not fail on the read-only directory. The maker's
+  `HUSKY` wins, and so does a command's in `ExecArgv`.
+- Added: `checkout.RWPlan.Husky`, the husky directories a plan holds.
+- Fixed: rw `Make` failed on a container path given twice when
+  `core.hooksPath` was inside `.git`, when an include file lay in the hooks
+  directory, or when a repository lay in it.
+- Changed: the rw refusal of a submodule with no folder names `git submodule
+  update --init`.
+
 ## v0.0.17 - 2026-12-16
 
 - Added: `container.Config.SecretEnv`, the names of variables whose values are

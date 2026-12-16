@@ -487,9 +487,11 @@ returns the `docker exec` argv, which the harness starts itself.
   relative `Dir` is taken from the workdir, and an absolute one is kept; a
   directory outside the workdir's tree is refused, relative or absolute.
 - **Env and stdin.** `Env` entries are added after the place's. An entry that
-  names a variable the place sets is refused, naming the variable only. The
-  standard input is open (`docker exec -i`) only when `Interactive` is set;
-  there is no terminal either way.
+  names a variable the place sets is refused, naming the variable only. `HUSKY`
+  is the exception: an rw place with husky has `HUSKY=0` by default (rw mode,
+  below), and an entry's `HUSKY` replaces it. The standard input is open
+  (`docker exec -i`) only when `Interactive` is set; there is no terminal
+  either way.
 - **Refused.** An id that is not a place's form, an unknown place, a place
   that has ended, is being returned or was not made, a place whose container is
   not running, and a request with no argv.
@@ -624,18 +626,50 @@ the person's tree before any place exists, with no docker:
 - `EffectiveConfigPaths(ctx, g, repo)` names the tree paths the person's
   effective git configuration points at (`core.hooksPath`, `include.path`
   and `includeIf` targets, the default hook links that lead into the tree),
-  read with host git through the safe runner.
+  read with host git through the safe runner. When `core.hooksPath` ends in
+  an element `_`, as husky's does, it names the directory above too, unless
+  that is the repository's top or outside it.
 - `PlanRW(ctx, g, root, cloned)` returns an `RWPlan`: `Covered` (the cloned
   repositories' `.git` directories), `GitFiles` (the `.git` files of a
   clone or inside one, a generated file goes over each), `ReadOnly` (every
-  other git entry, each configured path, and the empty folders of
-  submodules not checked out), `MountPoints` (each ancestor, parent first,
-  so a rename cannot move a covered path), `Identity` and `Refuse`. A
-  symlinked `.git`, a configured path that is missing or a link, a `.git`
-  file over 4 KiB and any failed walk or git call are refusals, not errors.
+  other git entry, each configured path, each clone's `.husky`, and the
+  empty folders of submodules not checked out), `MountPoints` (each
+  ancestor, parent first, so a rename cannot move a covered path), `Husky`
+  (the husky directories held), `Identity` and `Refuse`. A symlinked `.git`
+  or `.husky`, a configured path that is missing or a link, a submodule with
+  no folder (`git submodule update --init` makes it), a `.git` file over
+  4 KiB and any failed walk or git call are refusals, not errors.
+- No mount is given twice. A read-only path inside another read-only path is
+  left out, such as an include file in a hooks directory. A covered `.git`
+  inside a read-only path keeps its own writable mount over it, as does a
+  generated `.git` file (read-only), and a configured path inside that
+  covered `.git` then keeps its own mount too. No mount point is made at or
+  under a read-only or covered path: it would be writable there.
 - `CheckIdentity(root, ids)` re-checks each git directory's device and
   inode and each `.git` file's content before host git runs in a
   repository again; any change or missing entry is an error that names it.
+
+**Husky.** Git runs `core.hooksPath` on the person's machine. Husky 9 sets it
+to `.husky/_`, whose small files run `.husky/<hook>`, and husky before 9 set
+it to `.husky`. So an existing `.husky` at the top of each cloned repository is
+read-only, whatever `core.hooksPath` says, and so is the directory above a
+hooks directory `_` (husky in another directory). None is made where there is
+none.
+- A place with such a directory has `HUSKY=0` in its environment, because
+  husky's installer, which `npm install` runs, writes into `.husky/_` and
+  would fail. `HUSKY` in the maker's environment wins, and so does `HUSKY` in
+  an `ExecArgv` command's. Hooks are off in a place anyway.
+- What breaks: a checkout, switch, stash, merge, pull or rebase in the place
+  that changes a file in `.husky` fails with a read-only error. So does an
+  edit to a hook.
+- What stays open: other hook managers' files that a hook reads from the tree
+  (`lefthook.yml`, `.lefthook`, `.pre-commit-config.yaml`), and the scripts and
+  files a hook calls, such as `package.json` scripts. A repository the place
+  does not clone has only its `.git` held, not its `.husky`. A person who needs
+  these closed uses clone mode.
+- A persistent place keeps the mounts and the environment it was made with. A
+  place made before rw held `.husky` does not get it: return it and make a new
+  one.
 
 Host git runs in the person's repositories and in the place's new git
 directories only. Making the place from the plan is `Make` in rw mode (below);
@@ -940,6 +974,7 @@ A submodule's stashes land in the submodule's own repository on return, as
 return's note names the landed branch the apply command uses (`stash/0`, or
 another name when that one was taken), and where the older stashes are.
 
-Not yet tested on docker, gVisor or Kata: the fake docker runs the mounts'
-arguments, not the mounts. `Status` runs the same script in the place at the
+The fake docker runs the mounts' arguments, not the mounts. CI runs rw mode's
+docker tests (`docker_rw_test.go`) under runc; rw mode is not yet tested on
+gVisor or Kata. `Status` runs the same script in the place at the
 person's paths, which the fake cannot run.

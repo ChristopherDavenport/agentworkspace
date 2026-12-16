@@ -51,14 +51,20 @@ type dockerInspect struct {
 // it. It refuses a container that is not ours: one with no OwnerLabel, or
 // another owner's. It returns ErrNotRunning for a container that is stopped, or
 // that docker no longer has. Its configuration is read back from docker inspect
-// (see attachedConfig for what is not read back). Config.SecretEnv is not: an
-// attached container does not know which variable names are secret, so its
-// Exec passes every env entry in the command line, a secret's value too, where
-// ps shows it to this machine's users and docker's logs may keep it. Give an
-// attached container's Exec no secret; make the container with New, which keeps
-// SecretEnv, when a command needs one. Close ends the container and,
-// when it has one, its egress sidecar and network, and releases the lock, which
-// stays as New's does.
+// (see attachedConfig for what is not read back). Config.SecretEnv is read back
+// as names from SecretEnvLabel, which New puts on a container made with
+// SecretEnv, so an attached container's Exec carries those names as New's does:
+// an env entry of a command with a listed name is passed as -e NAME, its value
+// in docker's own environment (the Docker must be an EnvDocker, as for New), and
+// never in the command line. The values are not read back, and need not be: the
+// container's own environment holds what New gave it, so an Exec whose env has
+// no entry of that name passes nothing for it, as an Exec on a container New
+// made does. A label that is not a list of valid names, each once, is an error
+// from Attach. A container made without SecretEnv (or by another version that
+// did not label it) has none, and its Exec passes every env entry in the
+// command line: give it no secret. Close ends the container and, when it has
+// one, its egress sidecar and network, and releases the lock, which stays as
+// New's does.
 func Attach(ctx context.Context, id string, opts ...Option) (*Container, error) {
 	o := newOptions(opts)
 	dir, owner, err := o.scope()
@@ -113,6 +119,13 @@ func Attach(ctx context.Context, id string, opts ...Option) (*Container, error) 
 		return fail(fmt.Errorf("container: the image of %q: %w", name, err))
 	}
 	cfg := attachedConfig(in, name)
+	if v, ok := in.Config.Labels[SecretEnvLabel]; ok {
+		names, err := parseSecretEnvLabel(v)
+		if err != nil {
+			return fail(fmt.Errorf("container: attaching %q: %w", name, err))
+		}
+		cfg.SecretEnv = names
+	}
 	c := &Container{
 		cfg:      cfg,
 		docker:   o.docker,
@@ -176,10 +189,10 @@ func checkAttachOwner(in *dockerInspect, owner string) error {
 // owner label, network (none, or allow), bind and volume mounts, and the
 // memory, PID and CPU limits. The CPU limit is read back from NanoCpus alone,
 // so a container limited by quota instead reports none. Not read back: the
-// environment and so SecretEnv (docker keeps the image's variables with the
-// container's, and they cannot be told apart, and a name is secret only by what
-// the configuration said), so an attached container's Exec passes every env
-// entry in the command line, a secret's value too; the tmpfs mounts, the
+// environment (docker keeps the image's variables with the container's, and they
+// cannot be told apart); SecretEnv is not read here but by Attach, from
+// SecretEnvLabel, which this drops from the labels as it does OwnerLabel; the
+// tmpfs mounts, the
 // mounts' roles (each reads as the project role), the proxy of an allow
 // network and the hosts it may reach (both live in the proxy's rules and the
 // configuration New was given).
@@ -207,6 +220,7 @@ func attachedConfig(in *dockerInspect, name string) Config {
 	}
 	if labels := maps.Clone(in.Config.Labels); labels != nil {
 		delete(labels, OwnerLabel)
+		delete(labels, SecretEnvLabel)
 		if len(labels) > 0 {
 			c.Labels = labels
 		}

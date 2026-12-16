@@ -137,9 +137,12 @@ type Config struct {
 	// DYLD_, SSH_, XDG_ or GODEBUG. A listed name with an empty value is
 	// allowed here.
 	//
-	// A container Attach returns does not have it: docker does not record
-	// which names are secret, so Attach reads none back, and that container's
-	// Exec passes every env entry in the command line, a secret's value too.
+	// New records the names, never a value, in the container's SecretEnvLabel;
+	// Attach reads them back, so an attached container's Exec passes a listed
+	// name as -e NAME with the value in docker's own environment, as one New
+	// made does. A container made with no SecretEnv has no label, and its
+	// attached Exec passes every env entry in the command line: give it no
+	// secret.
 	SecretEnv []string
 	// Mounts are the host paths and volumes mounted in the container.
 	Mounts []Mount

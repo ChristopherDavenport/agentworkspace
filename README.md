@@ -672,7 +672,13 @@ command line that `ps` shows. It is still visible to `docker inspect`, to
 anyone who can use the docker socket, and to the container's own processes. A
 secret with a `Docker` that is not an `EnvDocker` is refused before anything is
 made. `Sweep` removes what a program that crashed left, as it does a one-shot
-run's, without a recover, since `New` refuses the prefix. `agentworkspace.Offer`
+run's, without a recover, since `New` refuses the prefix. `New` records the
+names of `SecretEnv` (never a value) in a container label, `SecretEnvLabel`, and
+`Attach` reads them back, so an attached container's `Exec` passes a listed name
+as `-e NAME` with its value in docker's own environment, as one `New` made does;
+a malformed label is an error from `Attach`. An `Exec` whose env has no entry of
+a listed name passes nothing for it: the container's own environment holds what
+`New` gave it. `agentworkspace.Offer`
 over a starter runs each server in a container of its own, its secrets given by
 name and the filter reading its output.
 

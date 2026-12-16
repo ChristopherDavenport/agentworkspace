@@ -54,6 +54,17 @@ versions may break the API.
   made again, a link). Without it the starter's files, held by descriptor,
   and the container's, resolved by path at each create, could differ. A small
   window remains between the check and docker's own resolve of the path.
+- Added: `container.SecretEnvLabel`. `New` records the names of `Config.SecretEnv`,
+  never a value, in that label, and `Attach` reads them back into the attached
+  `Config.SecretEnv`, so `Exec` on an attached container passes a listed name as
+  `-e NAME` with its value in docker's own environment, as on a container `New`
+  made, where it used to put every env entry, a secret's value too, in docker's
+  command line. A malformed label (an entry that is not a variable name, one
+  twice, one docker reads) is an error from `Attach`, which never quotes it. An
+  `Exec` with no env entry of a listed name passes nothing for it (the container
+  holds what `New` gave it), as on a container `New` made; a container made
+  without `SecretEnv` still has none, and its attached `Exec` passes every entry
+  in the command line.
 - Changed: `workspacetest`'s Exec table no longer holds a backend whose reach
   is `all` to a cut-short error when what left the command's group holds its
   output (the two `setsid` cases): its container ends with the command, so it

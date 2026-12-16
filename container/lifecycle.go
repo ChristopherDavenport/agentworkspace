@@ -34,6 +34,37 @@ var ErrLocked = errors.New("container: the lock is held")
 // gives, so two lock directories never touch each other's containers.
 const OwnerLabel = "io.github.christopherdavenport.agentworkspace.container.owner"
 
+// SecretEnvLabel is the label New puts on a container whose configuration has
+// SecretEnv: the names, comma-separated, never a value. Attach reads it back,
+// so an attached container's Exec carries those names as New's does.
+const SecretEnvLabel = label + ".secret-env"
+
+// secretEnvLabel is the value of SecretEnvLabel for names: the names alone.
+func secretEnvLabel(names []string) string { return strings.Join(names, ",") }
+
+// parseSecretEnvLabel reads the names back from a SecretEnvLabel value, with the
+// rules Validate gives SecretEnv: each a variable name, none twice, none that
+// would change the docker command itself. A value that breaks them is an error.
+// The label holds names alone, so a value that is not one may be a secret put
+// there by mistake: an entry that is not a name is reported by its position and
+// the value is never quoted.
+func parseSecretEnvLabel(v string) ([]string, error) {
+	names := strings.Split(v, ",")
+	seen := make(map[string]bool, len(names))
+	for i, n := range names {
+		switch {
+		case !envName.MatchString(n):
+			return nil, fmt.Errorf("container: the label %s is malformed: entry %d is not a variable name", SecretEnvLabel, i)
+		case seen[n]:
+			return nil, fmt.Errorf("container: the label %s is malformed: %q is given twice", SecretEnvLabel, n)
+		case reservedSecretName(n):
+			return nil, fmt.Errorf("container: the label %s is malformed: %q would change the docker command itself, so it cannot be a secret", SecretEnvLabel, n)
+		}
+		seen[n] = true
+	}
+	return names, nil
+}
+
 // ownerFile is the file in a lock directory that holds its owner ID.
 const ownerFile = "owner"
 
@@ -550,6 +581,11 @@ func (c *Container) start(ctx context.Context, owner string) (gone bool, err err
 	labels, err := withOwner(c.cfg.Labels, owner)
 	if err != nil {
 		return true, err
+	}
+	if len(c.cfg.SecretEnv) > 0 {
+		// Only the names: Attach reads them back, so that container's Exec names a
+		// secret as New's does.
+		labels[SecretEnvLabel] = secretEnvLabel(c.cfg.SecretEnv)
 	}
 	run := c.cfg
 	run.Labels = labels

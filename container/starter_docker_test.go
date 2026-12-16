@@ -284,6 +284,56 @@ func TestDockerStarterSecrets(t *testing.T) {
 	})
 }
 
+// TestDockerAttachedSecrets: a container New made with SecretEnv, taken back by
+// Attach (as a recovery does after the program that made it is gone), passes a
+// listed name by name too: its Exec's value is in docker's environment and in
+// the process, and in no command line of New's or Attach's docker.
+func TestDockerAttachedSecrets(t *testing.T) {
+	const (
+		cfgSecret = "cfg-secret-2d81c7aa"
+		cmdSecret = "cmd-secret-93be10f4"
+	)
+	starterRuntimes(t, func(t *testing.T, rt Runtime) {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+		defer cancel()
+		cfg := starterDockerConfig(t, rt, t.TempDir(), []string{starterEnvPath, "CFGTOKEN=" + cfgSecret})
+		cfg.SecretEnv = []string{"CFGTOKEN", "CMDTOKEN"}
+		cfg.Name = "aw-attach-" + string(rt) + "-" + fmt.Sprint(time.Now().UnixNano())
+		lockDir := t.TempDir()
+		rec := &recordingDocker{}
+		made, err := New(ctx, cfg, WithDocker(rec), WithLockDir(lockDir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			made.Close(context.Background())
+			starterRemoveOwned(t, lockDir)
+		})
+		// The program is gone: its lock is released, the container left running.
+		made.abandon()
+		rec2 := &recordingDocker{}
+		c, err := Attach(ctx, made.ID(), WithDocker(rec2), WithLockDir(lockDir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close(context.Background()) })
+		if got := c.Config().SecretEnv; !slices.Equal(got, []string{"CFGTOKEN", "CMDTOKEN"}) {
+			t.Errorf("SecretEnv read back = %v", got)
+		}
+		out, _, exit, err := c.Exec(ctx, []string{"sh", "-c", `echo "$CFGTOKEN $CMDTOKEN"`}, []string{"CMDTOKEN=" + cmdSecret}, "", nil)
+		if want := cfgSecret + " " + cmdSecret + "\n"; err != nil || exit != 0 || string(out) != want {
+			t.Errorf("Exec: the process saw %q (exit %d), %v; want %q", out, exit, err, want)
+		}
+		rec.without(t, "the configuration's secret", cfgSecret)
+		rec.without(t, "the command's secret", cmdSecret)
+		rec2.without(t, "the configuration's secret", cfgSecret)
+		rec2.without(t, "the command's secret", cmdSecret)
+		if !rec2.gaveEnv("exec", "CMDTOKEN="+cmdSecret) {
+			t.Error("docker exec was not given the secret in its environment")
+		}
+	})
+}
+
 // secretFilter is an OutputFilter that writes each secret's value as its name in
 // brackets, a line at a time.
 func secretFilter(_ string, secrets map[string]string, r io.Reader) io.Reader {

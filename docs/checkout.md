@@ -627,8 +627,8 @@ the person's tree before any place exists, with no docker:
   effective git configuration points at (`core.hooksPath`, `include.path`
   and `includeIf` targets, the default hook links that lead into the tree),
   read with host git through the safe runner. When `core.hooksPath` ends in
-  an element `_`, as husky's does, it names the directory above too, unless
-  that is the repository's top or outside it.
+  an element `_`, as husky's does, it names the directory above too, wherever
+  that lies.
 - `PlanRW(ctx, g, root, cloned)` returns an `RWPlan`: `Covered` (the cloned
   repositories' `.git` directories), `GitFiles` (the `.git` files of a
   clone or inside one, a generated file goes over each), `ReadOnly` (every
@@ -636,8 +636,10 @@ the person's tree before any place exists, with no docker:
   empty folders of submodules not checked out), `MountPoints` (each
   ancestor, parent first, so a rename cannot move a covered path), `Husky`
   (the husky directories held), `Identity` and `Refuse`. A symlinked `.git`
-  or `.husky`, a configured path that is missing or a link, a submodule with
-  no folder (`git submodule update --init` makes it), a `.git` file over
+  or `.husky`, a configured path that is missing or a link, a hooks directory
+  `_` whose parent is the location or the top of the repository that names it
+  (husky's hooks would be at the top, which cannot be held alone), a submodule
+  with no folder (`git submodule update --init` makes it), a `.git` file over
   4 KiB and any failed walk or git call are refusals, not errors.
 - No mount is given twice. A read-only path inside another read-only path is
   left out, such as an include file in a hooks directory. A covered `.git`
@@ -653,8 +655,10 @@ the person's tree before any place exists, with no docker:
 to `.husky/_`, whose small files run `.husky/<hook>`, and husky before 9 set
 it to `.husky`. So an existing `.husky` at the top of each cloned repository is
 read-only, whatever `core.hooksPath` says, and so is the directory above a
-hooks directory `_` (husky in another directory). None is made where there is
-none.
+hooks directory `_` (husky in another directory), inside the location or
+beside the repository that names it. A hooks directory `_` whose parent is the
+location or that repository's top refuses rw mode: use clone mode. None is made
+where there is none.
 - A place with such a directory has `HUSKY=0` in its environment, because
   husky's installer, which `npm install` runs, writes into `.husky/_` and
   would fail. `HUSKY` in the maker's environment wins, and so does `HUSKY` in

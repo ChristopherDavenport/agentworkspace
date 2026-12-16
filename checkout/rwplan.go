@@ -235,8 +235,8 @@ func configRecords(ctx context.Context, g *Git, top string, extra ...string) ([]
 // EffectiveConfigPaths returns the paths, in the tree of the repository at
 // repo, that the person's git configuration names: core.hooksPath, which a
 // relative value resolves from the repository's top, and, when it ends in an
-// element "_" (husky's layout), the directory above it, unless that is the
-// repository's top or outside it; include.path and
+// element "_" (husky's layout), the directory above it, wherever that lies, the
+// repository's top (".") included; include.path and
 // includeIf path targets, which resolve from the file that names them; and
 // the symbolic links in the default hooks directory, whose targets are the
 // hooks of the tree. The configuration is read system, global and local
@@ -326,8 +326,9 @@ func EffectiveConfigPaths(ctx context.Context, g *Git, repo string) ([]string, e
 	}
 	add(hooks)
 	// Husky's hooks directory is <dir>/_, whose files run <dir>/<hook>, so <dir>
-	// holds what runs as well.
-	if filepath.Base(hooks) == "_" && holds(top, filepath.Dir(hooks)) {
+	// holds what runs as well. It is named wherever it lies: PlanRW refuses one
+	// it cannot hold.
+	if filepath.Base(hooks) == "_" {
 		add(filepath.Dir(hooks))
 	}
 	if hooks == "" {
@@ -424,7 +425,8 @@ type RWPlan struct {
 // safe goes into Refuse rather than into an error: a symbolic link named .git,
 // a .git file over 4 KiB, a cloned repository with no .git, a .husky or a
 // configured path that crosses a symbolic link, a configured path that does not
-// exist yet, a submodule with no folder, a path both covered and read-only, and
+// exist yet, husky's hooks at the top of the root or of the repository whose
+// configuration names them, a submodule with no folder, a path both covered and read-only, and
 // any walk or git call that fails. Only a cancelled context is an error. Host
 // git runs in the clones only, never in a place.
 func PlanRW(ctx context.Context, g *Git, root string, cloned []string) (RWPlan, error) {
@@ -529,6 +531,14 @@ func PlanRW(ctx context.Context, g *Git, root string, cloned []string) (RWPlan, 
 			// EffectiveConfigPaths. It may be a repository of its own, such as a
 			// submodule: it is held all the same, as .husky is.
 			above := slices.Contains(named, path.Join(p, "_"))
+			if above && (full == "." || full == c) {
+				top := full
+				if top == "." {
+					top = "the location"
+				}
+				refuse("husky's hooks are at the top of %s (the core.hooksPath of %s ends in _), which rw cannot make read-only alone: use clone mode", top, c)
+				continue
+			}
 			if full == "." || (slices.Contains(clones, full) && !above) {
 				refuse("the git configuration of %s names the top of a repository, which rw cannot make read-only alone", c)
 				continue

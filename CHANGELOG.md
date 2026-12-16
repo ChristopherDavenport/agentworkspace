@@ -12,7 +12,9 @@ versions may break the API.
   files it runs, such as `.husky/pre-commit`, which then ran on the person's
   machine at their next git command. An existing `.husky` at the top of each
   cloned repository is now read-only, and so is the directory above a
-  `core.hooksPath` that ends in `_`. In the place, a checkout, stash or merge
+  `core.hooksPath` that ends in `_`. rw mode is refused when that directory is
+  the location or the top of the repository that names it, which cannot be
+  held alone. In the place, a checkout, stash or merge
   that changes a file there fails with a read-only error, and a `.husky` that
   is a symbolic link now refuses rw mode. Other hook managers' files and the
   scripts a hook calls stay writable; clone mode closes those. A place already

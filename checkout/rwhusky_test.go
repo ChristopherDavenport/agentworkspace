@@ -116,7 +116,7 @@ func TestPlanRWHoldsHusky(t *testing.T) {
 			mounts:   []string{".config"},
 		}, husky: []string{".config/husky"}},
 		{planCase: planCase{
-			name: "a hooks directory _ at the top names nothing above it",
+			name: "a hooks directory _ at the top is refused: what it runs is at the top",
 			build: func(t *testing.T, g *Git, root string) {
 				newRepo(t, g, root)
 				mkdir(t, filepath.Join(root, "_"))
@@ -125,7 +125,49 @@ func TestPlanRWHoldsHusky(t *testing.T) {
 			cloned:   []string{"."},
 			covered:  []string{".git"},
 			readOnly: []string{"_"},
+			refuse:   "husky's hooks are at the top of the location",
 		}},
+		{planCase: planCase{
+			name: "a nested clone with core.hooksPath ./_ is refused",
+			build: func(t *testing.T, g *Git, root string) {
+				newRepo(t, g, root)
+				app := filepath.Join(root, "app")
+				newRepo(t, g, app)
+				mkdir(t, filepath.Join(app, "_"))
+				gitRun(t, g, app, "config", "core.hooksPath", "./_")
+			},
+			cloned:   []string{".", "app"},
+			covered:  []string{".git", "app/.git"},
+			readOnly: []string{"app/_"},
+			mounts:   []string{"app"},
+			refuse:   "husky's hooks are at the top of app",
+		}},
+		{planCase: planCase{
+			name: "a clone whose hooks directory _ lies in the location itself is refused",
+			build: func(t *testing.T, g *Git, root string) {
+				app := filepath.Join(root, "app")
+				newRepo(t, g, app)
+				mkdir(t, filepath.Join(root, "_"))
+				gitRun(t, g, app, "config", "core.hooksPath", "../_")
+			},
+			cloned:   []string{"app"},
+			covered:  []string{"app/.git"},
+			readOnly: []string{"_"},
+			mounts:   []string{"app"},
+			refuse:   "husky's hooks are at the top of the location",
+		}},
+		{planCase: planCase{
+			name: "husky beside a clone: the directory above _ is held",
+			build: func(t *testing.T, g *Git, root string) {
+				app := filepath.Join(root, "app")
+				newRepo(t, g, app)
+				husky9(t, g, app, "../hooks")
+			},
+			cloned:   []string{"app"},
+			covered:  []string{"app/.git"},
+			readOnly: []string{"hooks"},
+			mounts:   []string{"app"},
+		}, husky: []string{"hooks"}},
 		{planCase: planCase{
 			name: "an include file in a hooks directory is held by it",
 			build: func(t *testing.T, g *Git, root string) {
@@ -256,9 +298,9 @@ func TestEffectiveConfigPathsNamesAboveAHooksDirectoryUnderscore(t *testing.T) {
 		{"an absolute path into the tree", "TOP/.husky/_", []string{".husky", ".husky/_"}},
 		{"a trailing slash", ".husky/_/", []string{".husky", ".husky/_"}},
 		{"a deeper directory", "a/b/_", []string{"a/b", "a/b/_"}},
-		{"_ at the top: its parent is the top", "_", []string{"_"}},
-		{"_ beside the top: its parent is above it", "../_", []string{"../_"}},
-		{"a parent outside the repository", "../other/_", []string{"../other/_"}},
+		{"_ at the top: its parent is the top", "_", []string{".", "_"}},
+		{"_ beside the top: its parent is above it", "../_", []string{"..", "../_"}},
+		{"a parent outside the repository", "../other/_", []string{"../other", "../other/_"}},
 		{"a name that only ends in _", "tools/a_", []string{"tools/a_"}},
 		{"_ above the last element", "a/_/hooks", []string{"a/_/hooks"}},
 	} {

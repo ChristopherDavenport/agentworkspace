@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -148,6 +149,31 @@ func TestStarterCloseWithOutputNobodyReads(t *testing.T) {
 	}
 	if names := lockFiles(t, lockDir); len(names) != 0 {
 		t.Errorf("lock files left: %v", names)
+	}
+}
+
+// TestStarterAnExitLikeASignalsThatNoSignalCaused: a program that ended by itself
+// with 128 plus a signal's number (130, 143, 137), whose Close finds docker
+// saying it is not running, keeps its own status: the signal the starter tried
+// to send was not delivered, so it is not recorded as sent.
+func TestStarterAnExitLikeASignalsThatNoSignalCaused(t *testing.T) {
+	for _, code := range []int{130, 143, 137} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			shortGrace(t)
+			dir := resolvedTempDir(t)
+			h := newHostDocker(t)
+			s, lockDir := openStarter(t, h, starterConfig(dir, hostPath()))
+			p, err := s.Start(context.Background(), workspace.Command{Args: []string{"sh", "-c", "sleep 0.2; head -c 100000 /dev/zero; exit " + strconv.Itoa(code)}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(700 * time.Millisecond)
+			boundedly(t, 30*time.Second, "Close", func() { p.Close() })
+			if status, err := waitFor(t, p); status != code || err != nil {
+				t.Errorf("Wait = %d, %v; want the program's own %d", status, err, code)
+			}
+			noTrace(t, h, lockDir)
+		})
 	}
 }
 

@@ -37,8 +37,10 @@ versions may break the API.
   Its `Descriptor` carries an instance, 16 random hex digits made once, which
   names the starter: every process's container is gone with its process, and
   what lasts is what is mounted. `Close` of a process whose program has ended,
-  while docker's client is blocked writing output nobody reads, closes that
-  output instead of climbing the ladder, so its exit status is kept; a process
+  while docker's client is blocked writing output nobody reads, sends SIGINT,
+  finds from docker that the program is not running, and closes that output (a
+  signal docker says it did not deliver is not counted as sent, so an exit of
+  130, 143 or 137 that is the program's own is kept); a process
   is not seen to exit until its output has been read or `Close` is called. A
   process's `Wait` is -1 for a signal the starter sent, and for 137 once any was
   sent (kata ends a process asked to terminate with SIGKILL). The

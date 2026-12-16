@@ -89,6 +89,11 @@ type containerProcess struct {
 	// Close.
 	endKind endKind
 	ending  error
+	// killing is held for reading by every kill for as long as it takes, and for
+	// writing by finish while it reads sent, so the exit it reads is judged
+	// against the signals that were delivered, not ones still being tried.
+	// Taken before mu.
+	killing sync.RWMutex
 	// removed is set once the starter itself removed the container (the
 	// ladder's last resort, or an abort), so a container found gone was not
 	// removed by anything else.
@@ -356,11 +361,13 @@ func (p *containerProcess) finish() {
 		// starter sent counts. A runtime may also end a process it was sent a
 		// signal with SIGKILL in its place (kata does, for SIGTERM), so a 137
 		// after any signal was sent is a signal's end as well.
+		p.killing.Lock()
 		p.mu.Lock()
 		if status > 128 && (p.sent[status-128] || (status-128 == int(syscall.SIGKILL) && len(p.sent) > 0)) {
 			status = -1
 		}
 		p.mu.Unlock()
+		p.killing.Unlock()
 	}
 	rerr := p.remove()
 	serr = p.eg.stop()
@@ -389,8 +396,13 @@ func (p *containerProcess) Signal(sig os.Signal) error {
 }
 
 // kill is docker kill -s of the signal's number. The signal is recorded first,
-// so an exit it causes is known to be its.
+// so an exit it causes is known to be its, and the record is deleted when docker
+// says the container is not running or is gone: nothing was delivered, so an
+// exit of 128 plus its number is the program's own. killing is held for the
+// whole of it, so finish does not read the record between the two.
 func (p *containerProcess) kill(sig syscall.Signal) error {
+	p.killing.RLock()
+	defer p.killing.RUnlock()
 	p.mu.Lock()
 	p.sent[int(sig)] = true
 	p.mu.Unlock()
@@ -398,6 +410,9 @@ func (p *containerProcess) kill(sig syscall.Signal) error {
 	defer cancel()
 	_, err := dockerOutput(ctx, p.s.docker, []string{"kill", "-s", strconv.Itoa(int(sig)), p.id}, nil)
 	if err != nil && (noSuchContainer(err) || strings.Contains(err.Error(), "is not running")) {
+		p.mu.Lock()
+		delete(p.sent, int(sig))
+		p.mu.Unlock()
 		return os.ErrProcessDone
 	}
 	return err

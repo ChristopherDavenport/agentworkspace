@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.19 - 2026-12-16
 
 - Fixed: `checkout`'s `DockerMaker.Sweep` could mistake a place that another
   `Make` was starting, between its directory and its manifest, for a dead one,

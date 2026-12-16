@@ -632,8 +632,9 @@ the person's tree before any place exists, with no docker:
 - `PlanRW(ctx, g, root, cloned, unclonable)` returns an `RWPlan`: `Covered`
   (the cloned repositories' `.git` directories), `GitFiles` (the `.git` files
   of a clone or inside one, a generated file goes over each), `ReadOnly` (each
-  repository rw does not clone, whole, every other git entry, each configured path, each clone's `.husky`, and the
-  empty folders of submodules not checked out), `MountPoints` (each
+  repository rw does not clone, whole, every other git entry, each configured
+  path, each clone's `.husky`, and the empty folders of submodules not checked
+  out), `MountPoints` (each
   ancestor, parent first, so a rename cannot move a covered path), `Husky`
   (the husky directories held), `Identity` and `Refuse`. A symlinked `.git`
   or `.husky`, a configured path that is missing or a link, a hooks directory
@@ -666,6 +667,14 @@ hooks directory `_` (husky in another directory), inside the location or
 beside the repository that names it. A hooks directory `_` whose parent is the
 location or that repository's top refuses rw mode: use clone mode. None is made
 where there is none.
+
+Holding the hook files keeps them as they are. It does not make the person's
+next git command safe: husky 9 runs each hook with
+`PATH="node_modules/.bin:$PATH" sh -e .husky/<hook>`, so even `sh` is looked up
+in the tree's `node_modules/.bin`, which the place writes (an install does), and
+a hook that runs the project's tools runs what the place left there. An rw place
+that holds husky says so in `Made.Notes`. For git commands on their machine the
+person sets `HUSKY=0` (`--no-verify` skips only some hooks) or uses clone mode.
 - A place with such a directory has `HUSKY=0` in its environment, because
   husky's installer, which `npm install` runs, writes into `.husky/_` and
   would fail. `HUSKY` in the maker's environment wins, and so does `HUSKY` in

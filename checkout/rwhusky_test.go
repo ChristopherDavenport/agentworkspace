@@ -321,18 +321,21 @@ func TestEffectiveConfigPathsNamesAboveAHooksDirectoryUnderscore(t *testing.T) {
 }
 
 // TestMakeInRWModeMountsHusky makes a place over each layout and checks the
-// mounts under the location, in their order and modes. The container refuses two mounts at one target, so a Make that
-// succeeds has none.
+// mounts under the location, in their order and modes, and whether Made.Notes
+// says that husky's hooks still run what the place can write. The container
+// refuses two mounts at one target, so a Make that succeeds has none.
 func TestMakeInRWModeMountsHusky(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		build func(t *testing.T, g *Git, app string)
 		want  []string // "path mode", in mount order, the location first as "."
+		husky bool     // the place holds husky, and its notes say so
 	}{
 		{
 			name:  "husky 9",
 			build: func(t *testing.T, g *Git, app string) { husky9(t, g, app, ".husky") },
 			want:  []string{". rw", ".git rw", ".husky ro"},
+			husky: true,
 		},
 		{
 			name: "husky before 9",
@@ -340,14 +343,16 @@ func TestMakeInRWModeMountsHusky(t *testing.T) {
 				commit(t, g, app, ".husky/pre-commit", "#!/bin/sh\n")
 				gitRun(t, g, app, "config", "core.hooksPath", ".husky")
 			},
-			want: []string{". rw", ".git rw", ".husky ro"},
+			want:  []string{". rw", ".git rw", ".husky ro"},
+			husky: true,
 		},
 		{
 			name: "a .husky file",
 			build: func(t *testing.T, g *Git, app string) {
 				writeFile(t, filepath.Join(app, ".husky"), "x\n")
 			},
-			want: []string{". rw", ".git rw", ".husky ro"},
+			want:  []string{". rw", ".git rw", ".husky ro"},
+			husky: true,
 		},
 		{
 			name:  "no husky",
@@ -376,7 +381,8 @@ func TestMakeInRWModeMountsHusky(t *testing.T) {
 				commit(t, g, app, ".husky/pre-commit", "#!/bin/sh\n")
 				newRepo(t, g, filepath.Join(app, ".husky", "dep"))
 			},
-			want: []string{". rw", ".git rw", ".husky ro", ".husky/dep/.git rw"},
+			want:  []string{". rw", ".git rw", ".husky ro", ".husky/dep/.git rw"},
+			husky: true,
 		},
 		{
 			name: "a repository rw does not clone is held whole",
@@ -395,7 +401,8 @@ func TestMakeInRWModeMountsHusky(t *testing.T) {
 				addSubmodule(t, g, app, ".husky/shared")
 				gitRun(t, g, app, "commit", "-q", "-m", "add the submodule")
 			},
-			want: []string{". rw", ".git rw", ".husky ro", ".husky/shared/.git ro"},
+			want:  []string{". rw", ".git rw", ".husky ro", ".husky/shared/.git ro"},
+			husky: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -408,8 +415,12 @@ func TestMakeInRWModeMountsHusky(t *testing.T) {
 			m := makerIn(t, g, root, d)
 			req := makeRequest(app)
 			req.Mode = agentworkspace.ModeRW
-			if _, err := m.Make(context.Background(), req); err != nil {
+			made, err := m.Make(context.Background(), req)
+			if err != nil {
 				t.Fatal(err)
+			}
+			if got := slices.Contains(made.Notes, rwHuskyNote); got != tc.husky {
+				t.Errorf("the husky note is said = %v, want %v (notes %q)", got, tc.husky, made.Notes)
 			}
 			run := requireCalls(t, d, "run -d --init", true)[0]
 			var got []string

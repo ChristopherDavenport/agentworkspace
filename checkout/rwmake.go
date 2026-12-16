@@ -33,6 +33,11 @@ const rwModeName = string(agentworkspace.ModeRW)
 // the place works in is the person's own, not a copy.
 const rwNotIsolated = "rw: the person's tree is live and writable; not isolated"
 
+// rwHuskyNote is Made.Notes' note on an rw place that holds husky: the hook
+// files are read-only, but what they run from the tree is not.
+const rwHuskyNote = "rw mode: husky's hook files are read-only, but husky 9 runs them with node_modules/.bin, which this place can write, first on the PATH. " +
+	"For git commands on your machine, set HUSKY=0 (--no-verify skips only some hooks), or use clone mode"
+
 // The place's state directory holds, for an rw place, the git directory of
 // each covered repository (gitdirs/<n>) and each generated .git file
 // (gitfiles/<n>), numbered in the order they are built.
@@ -628,6 +633,9 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 	// Step 8: what Make returns. Each clone's start is its HEAD as it was.
 	repos := make([]agentworkspace.Repo, 0, len(tree.Repos))
 	notes := append([]string{"rw mode: no overlays; the tree is live"}, cm.notes...)
+	if len(plan.Husky) > 0 {
+		notes = append(notes, rwHuskyNote)
+	}
 	for _, r := range tree.Repos {
 		if r.Unclonable == "" {
 			s := starts[cleanRel(r.Path)]

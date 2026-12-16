@@ -14,11 +14,13 @@ versions may break the API.
   cloned repository is now read-only, and so is the directory above a
   `core.hooksPath` that ends in `_`. rw mode is refused when that directory is
   the location or the top of the repository that names it, which cannot be
-  held alone. In the place, a checkout, stash or merge
-  that changes a file there fails with a read-only error, and a `.husky` that
-  is a symbolic link now refuses rw mode. Other hook managers' files and the
-  scripts a hook calls stay writable; clone mode closes those. A place already
-  made keeps its mounts: return it and make a new one.
+  held alone. In the place, a checkout, stash or merge that changes a file
+  there fails with a read-only error, and a `.husky` that is a symbolic link
+  now refuses rw mode. This keeps the hook files as they are, and no more:
+  husky runs them with the tree's `node_modules/.bin`, which the place writes,
+  first on the `PATH`, and `Made.Notes` says so. Other hook managers' files and
+  the scripts a hook calls stay writable too; clone mode closes all of these. A
+  place already made keeps its mounts: return it and make a new one.
 - Changed: an rw place with a husky directory has `HUSKY=0` in its environment,
   so husky's installer does not fail on the read-only directory. The maker's
   `HUSKY` wins, and so does a command's in `ExecArgv`.

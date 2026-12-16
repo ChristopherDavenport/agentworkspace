@@ -449,6 +449,17 @@ func TestPlanRW(t *testing.T) {
 			readOnly:   []string{"sub"},
 		},
 		{
+			name: "a linked worktree rw does not clone is held whole, with no generated file",
+			build: func(t *testing.T, g *Git, root string) {
+				newRepo(t, g, root)
+				gitRun(t, g, root, "worktree", "add", "--quiet", "-b", "wt", filepath.Join(root, "wt"))
+			},
+			cloned:     []string{"."},
+			unclonable: []string{"wt"},
+			covered:    []string{".git"},
+			readOnly:   []string{"wt"},
+		},
+		{
 			name: "a cloned repository inside one rw does not clone is refused",
 			build: func(t *testing.T, g *Git, root string) {
 				newRepo(t, g, root)

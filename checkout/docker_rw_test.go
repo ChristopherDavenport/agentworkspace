@@ -119,6 +119,34 @@ func TestDockerRWHuskyIsReadOnly(t *testing.T) {
 	}
 }
 
+// TestDockerRWHoldsAShallowSubmodule makes an rw place over a repository that
+// ignores a clone with a shallow submodule, which rw does not clone. In the
+// place the submodule cannot be written, its .git file is the generated one, a
+// file mounted over a file in a read-only mount, and git works in the clone that
+// holds it. The return leaves no pin in the submodule.
+func TestDockerRWHoldsAShallowSubmodule(t *testing.T) {
+	p := newRealPlace(t, nil)
+	commit(t, p.g, p.repo, ".gitignore", "third/\n")
+	sub := shallowSubmodule(t, p.g, filepath.Join(p.repo, "third", "lib"))
+	p.make(agentworkspace.MakeRequest{Mode: agentworkspace.ModeRW})
+
+	lib := filepath.Join(p.evalRepo, "third", "lib")
+	p.run("sh", "-c", fmt.Sprintf("cd %s && if echo agent > sub/agent.txt; then exit 1; fi", lib))
+	p.run("sh", "-c", fmt.Sprintf(`cd %s && out=$(git status --porcelain) && test -z "$out" && git add -A`, lib))
+
+	ret, err := p.m.Return(p.ctx, p.id)
+	if err != nil {
+		t.Fatalf("return: %v; repos %+v; notes %q", err, ret.Repos, ret.Notes)
+	}
+	expectLanded(t, ret)
+	if pins := gitRun(t, p.g, sub, "for-each-ref", "refs/workspace-pin/"); pins != "" {
+		t.Errorf("pins left in the submodule: %s", pins)
+	}
+	if left := p.containersLeft(); left != "" {
+		t.Errorf("docker ps left %q behind", left)
+	}
+}
+
 // TestDockerRWDisablesANewRepo makes an rw place, then inside it creates a
 // repository in a new folder and a bare-looking folder, which the session made.
 // The return renames each one's HEAD out of the way and names the rename that

@@ -35,7 +35,7 @@ const rwNotIsolated = "rw: the person's tree is live and writable; not isolated"
 
 // rwHuskyNote is Made.Notes' note on an rw place that holds husky: the hook
 // files are read-only, but what they run from the tree is not.
-const rwHuskyNote = "rw mode: husky's hook files are read-only, but husky 9 runs them with node_modules/.bin, which this place can write, first on the PATH. " +
+const rwHuskyNote = "rw mode: husky's hook files are read-only, but husky 9 and later run them with node_modules/.bin, which this place can write, first on the PATH. " +
 	"For git commands on your machine, set HUSKY=0 (--no-verify skips only some hooks), or use clone mode"
 
 // The place's state directory holds, for an rw place, the git directory of
@@ -405,6 +405,13 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 			generated, err = AddPlaceModule(ctx, m.o.Git, owner, filepath.ToSlash(sub), f.name)
 			if err != nil {
 				return agentworkspace.Made{}, err
+			}
+			// A submodule held whole is not returned, so nothing would remove
+			// its pin. Its own HEAD keeps what the place reads.
+			if slices.Contains(held, path.Dir(f.entry.Path)) {
+				if err = Unpin(ctx, m.o.Git, filepath.Dir(gitFile), id); err != nil {
+					return agentworkspace.Made{}, err
+				}
 			}
 			modDst := filepath.Join(owner.Dir, "modules", f.name)
 			objects, aerr := readAlternates(modDst)

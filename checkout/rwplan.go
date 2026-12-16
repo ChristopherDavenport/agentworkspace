@@ -421,8 +421,9 @@ type RWPlan struct {
 // PlanRW plans rw mode over the tree at root. cloned are the repositories the
 // clone plan would clone, and unclonable those it would not, both relative to
 // root ("." or "" for the root itself). Each unclonable one is held read-only
-// whole, with a generated file over its own .git file when a clone holds it;
-// one that is the root, or that holds a cloned one, is a refusal. It finds the git
+// whole, with a generated file over its own .git file when it is a clone's
+// submodule; one that is the root, or that holds a cloned one, is a refusal. It
+// finds the git
 // entries with FindGitDirs, each clone's .husky at its top, the paths the
 // configuration of each clone names with EffectiveConfigPaths, and the
 // gitlinks of each clone that are not checked out. What it cannot make safe
@@ -510,11 +511,16 @@ func PlanRW(ctx context.Context, g *Git, root string, cloned, unclonable []strin
 				refuse("the .git file at %s is %d bytes, over %d: not a git pointer", e.Path, e.Size, maxGitFile)
 				continue
 			}
-			// A repository held whole keeps its generated file when a clone
-			// holds it: without one, a submodule's .git would name a directory
-			// the place lacks, and git would fail in the clone as well. What
-			// lies inside a held repository is only read.
-			if dir := path.Dir(e.Path); insideClone(dir, clones) && !atOrUnder(path.Dir(dir), whole) {
+			dir := path.Dir(e.Path)
+			generated := insideClone(dir, clones) && !atOrUnder(dir, whole)
+			// A submodule held whole keeps a generated file when a clone owns
+			// it: git in the clone reads its submodules, and fails when one's
+			// .git file names a directory the place lacks.
+			if whole[dir] && !atOrUnder(path.Dir(dir), whole) {
+				f, err := rwFileOwner(e, abs)
+				generated = err == nil && f.module && slices.Contains(clones, f.owner)
+			}
+			if generated {
 				gitFiles[e.Path] = e
 			} else {
 				ro[e.Path] = true

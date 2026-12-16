@@ -31,6 +31,8 @@ versions may break the API.
 - Fixed: rw mode said a repository it does not clone (shallow, unborn and so
   on) was read-only, but held only its `.git`, so its hooks could be written.
   It is now read-only whole, and a cloned repository inside one refuses rw mode.
+- Fixed: an rw place left its pin, a `refs/workspace-pin/` ref, for good in a
+  submodule it did not clone.
 - Fixed: rw `Make` failed on a container path given twice when
   `core.hooksPath` was inside `.git`, when an include file lay in the hooks
   directory, or when a repository lay in it.

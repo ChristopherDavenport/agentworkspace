@@ -41,6 +41,22 @@ func addSubmodule(t *testing.T, g *Git, dir, at string) {
 	gitRun(t, g, dir, append(slices.Clone(allowFile), "submodule", "add", "--quiet", sub, at)...)
 }
 
+// shallowSubmodule makes dir a repository with a shallow submodule at dir/sub,
+// committed, and returns the submodule's path. rw clones the one and not the
+// other where a repository above ignores dir.
+func shallowSubmodule(t *testing.T, g *Git, dir string) string {
+	t.Helper()
+	newRepo(t, g, dir)
+	gitRun(t, g, dir, append(slices.Clone(allowFile), "submodule", "add", "--quiet", "--depth", "1", "file://"+upstream(t, g), "sub")...)
+	gitRun(t, g, dir, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+		"commit", "-q", "-m", "add the submodule")
+	sub := filepath.Join(dir, "sub")
+	if got := gitRun(t, g, sub, "rev-parse", "--is-shallow-repository"); got != "true" {
+		t.Fatalf("the submodule is shallow = %q, want true", got)
+	}
+	return sub
+}
+
 func TestPlanRWHoldsHusky(t *testing.T) {
 	for _, tc := range []struct {
 		planCase
@@ -330,6 +346,8 @@ func TestMakeInRWModeMountsHusky(t *testing.T) {
 		build func(t *testing.T, g *Git, app string)
 		want  []string // "path mode", in mount order, the location first as "."
 		husky bool     // the place holds husky, and its notes say so
+		// unpinned is a repository Make must leave no pin in, "" for none.
+		unpinned string
 	}{
 		{
 			name:  "husky 9",
@@ -395,6 +413,18 @@ func TestMakeInRWModeMountsHusky(t *testing.T) {
 			want: []string{". rw", ".git rw", "vendor rw", "vendor/x ro"},
 		},
 		{
+			name: "a clone's shallow submodule is held whole, with a generated .git file and no pin",
+			build: func(t *testing.T, g *Git, app string) {
+				commit(t, g, app, ".gitignore", "third/\n")
+				shallowSubmodule(t, g, filepath.Join(app, "third", "lib"))
+			},
+			want: []string{
+				". rw", ".git rw", "third rw", "third/lib rw", "third/lib/.git rw",
+				"third/lib/sub ro", "third/lib/sub/.git ro",
+			},
+			unpinned: "third/lib/sub",
+		},
+		{
 			name: "a submodule inside .husky",
 			build: func(t *testing.T, g *Git, app string) {
 				commit(t, g, app, ".husky/pre-commit", "#!/bin/sh\n")
@@ -421,6 +451,11 @@ func TestMakeInRWModeMountsHusky(t *testing.T) {
 			}
 			if got := slices.Contains(made.Notes, rwHuskyNote); got != tc.husky {
 				t.Errorf("the husky note is said = %v, want %v (notes %q)", got, tc.husky, made.Notes)
+			}
+			if tc.unpinned != "" {
+				if pins := gitRun(t, g, filepath.Join(app, filepath.FromSlash(tc.unpinned)), "for-each-ref", "refs/workspace-pin/"); pins != "" {
+					t.Errorf("Make left pins in %s, which no return removes: %s", tc.unpinned, pins)
+				}
 			}
 			run := requireCalls(t, d, "run -d --init", true)[0]
 			var got []string

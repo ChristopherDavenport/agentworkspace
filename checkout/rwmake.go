@@ -3,10 +3,10 @@ package checkout
 // Make in rw mode. The place mounts the person's own repositories writable: the
 // location at its own path, a git directory built on the host for each cloned
 // repository mounted over its .git, a generated .git file over each linked
-// worktree's and submodule's, and every other git entry, configured path and
-// mount point of the plan read-only or as a mount point of its own. Nothing is
-// cloned and nothing is overlaid. The design is docs/checkout.md, "rw mode". The
-// plan is PlanRW; the git directories are BuildPlaceGitDir, AddPlaceWorktree and
+// worktree's and submodule's, and every repository it does not clone, other git
+// entry, configured path and mount point of the plan read-only or as a mount
+// point of its own. Nothing is cloned and nothing is overlaid. The design is
+// docs/checkout.md, "rw mode". The plan is PlanRW; the git directories are BuildPlaceGitDir, AddPlaceWorktree and
 // AddPlaceModule; the alternates are FinishForPlace's.
 
 import (
@@ -33,6 +33,11 @@ const rwModeName = string(agentworkspace.ModeRW)
 // the place works in is the person's own, not a copy.
 const rwNotIsolated = "rw: the person's tree is live and writable; not isolated"
 
+// rwHuskyNote is Made.Notes' note on an rw place that holds husky: the hook
+// files are read-only, but what they run from the tree is not.
+const rwHuskyNote = "rw mode: husky's hook files are read-only, but husky 9 and later run them with node_modules/.bin, which this place can write, first on the PATH. " +
+	"For git commands on your machine, set HUSKY=0 (--no-verify skips only some hooks), or use clone mode"
+
 // The place's state directory holds, for an rw place, the git directory of
 // each covered repository (gitdirs/<n>) and each generated .git file
 // (gitfiles/<n>), numbered in the order they are built.
@@ -40,6 +45,17 @@ const (
 	rwGitDirsDir  = "gitdirs"
 	rwGitFilesDir = "gitfiles"
 )
+
+// huskyEnv is env, the environment of a place made from plan, with HUSKY=0
+// added when the plan holds a husky directory and env does not set HUSKY:
+// husky's installer, which npm install runs, writes into .husky/_ and would
+// fail on a read-only .husky. plan is nil for a clone-mode place.
+func huskyEnv(env []string, plan *RWPlan) []string {
+	if plan == nil || len(plan.Husky) == 0 || envNames(env, "HUSKY") {
+		return env
+	}
+	return append(env, "HUSKY=0")
+}
 
 // rwStart is what a cloned repository's HEAD named when the place was made:
 // its commit, and the full ref of its branch, "" when detached.
@@ -189,18 +205,21 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 		return agentworkspace.Made{}, errors.New("checkout: rw mode takes no resume branch: the person's own checkout is the work; clone mode resumes a branch")
 	}
 
-	// The repositories clone mode would clone, and the plan over them.
+	// The repositories clone mode would clone, those it would not, which the
+	// plan holds whole, and the plan over them.
 	tree, err := Walk(ctx, m.o.Git, location)
 	if err != nil {
 		return agentworkspace.Made{}, err
 	}
-	var clones []string
+	var clones, held []string
 	for _, r := range tree.Repos {
 		if r.Unclonable == "" {
 			clones = append(clones, cleanRel(r.Path))
+		} else {
+			held = append(held, cleanRel(r.Path))
 		}
 	}
-	plan, err := PlanRW(ctx, m.o.Git, location, clones)
+	plan, err := PlanRW(ctx, m.o.Git, location, clones, held)
 	if err != nil {
 		return agentworkspace.Made{}, err
 	}
@@ -387,6 +406,13 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 			if err != nil {
 				return agentworkspace.Made{}, err
 			}
+			// A submodule held whole is not returned, so nothing would remove
+			// its pin. Its own HEAD keeps what the place reads.
+			if slices.Contains(held, path.Dir(f.entry.Path)) {
+				if err = Unpin(ctx, m.o.Git, filepath.Dir(gitFile), id); err != nil {
+					return agentworkspace.Made{}, err
+				}
+			}
 			modDst := filepath.Join(owner.Dir, "modules", f.name)
 			objects, aerr := readAlternates(modDst)
 			if aerr != nil {
@@ -562,7 +588,7 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 		Name:        name,
 		User:        m.o.User,
 		WorkDir:     filepath.Join(location, req.Workdir),
-		Env:         placeEnv(slices.Concat(m.o.Env, cacheVars)),
+		Env:         huskyEnv(placeEnv(slices.Concat(m.o.Env, cacheVars)), &plan),
 		Mounts:      mounts,
 		Tmpfs:       append(containerTmpfs(tmpfs), cm.tmpfs...),
 		Network:     netw,
@@ -614,6 +640,9 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 	// Step 8: what Make returns. Each clone's start is its HEAD as it was.
 	repos := make([]agentworkspace.Repo, 0, len(tree.Repos))
 	notes := append([]string{"rw mode: no overlays; the tree is live"}, cm.notes...)
+	if len(plan.Husky) > 0 {
+		notes = append(notes, rwHuskyNote)
+	}
 	for _, r := range tree.Repos {
 		if r.Unclonable == "" {
 			s := starts[cleanRel(r.Path)]

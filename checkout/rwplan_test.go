@@ -247,18 +247,19 @@ func TestEffectiveConfigPaths(t *testing.T) {
 	}
 }
 
-// planCase is one PlanRW case: the tree it builds, the clones it is given and
-// what the plan must hold. refuse is "" when the plan must refuse nothing;
+// planCase is one PlanRW case: the tree it builds, the clones and the
+// repositories not cloned it is given, and what the plan must hold. refuse is "" when the plan must refuse nothing;
 // otherwise one reason must contain it.
 type planCase struct {
-	name     string
-	build    func(t *testing.T, g *Git, root string)
-	cloned   []string
-	covered  []string
-	gitFiles []string
-	readOnly []string
-	mounts   []string
-	refuse   string
+	name       string
+	build      func(t *testing.T, g *Git, root string)
+	cloned     []string
+	unclonable []string
+	covered    []string
+	gitFiles   []string
+	readOnly   []string
+	mounts     []string
+	refuse     string
 }
 
 // allowFile is the -c option that lets a submodule be added from a local path.
@@ -416,18 +417,69 @@ func TestPlanRW(t *testing.T) {
 			cloned:   []string{"."},
 			covered:  []string{".git"},
 			readOnly: []string{".git/hooks"},
-			mounts:   []string{".git"},
+			// .git is covered, a mount already: a second one at it is refused
+			// by the container.
+			mounts: nil,
 		},
 		{
-			name: "an unborn repository deep in a folder no clone holds is read-only",
+			name: "an unborn repository, which rw does not clone, is held whole, with no mount point in it",
 			build: func(t *testing.T, g *Git, root string) {
 				newRepo(t, g, root)
-				newUnborn(t, g, filepath.Join(root, "vendor", "x"))
+				commit(t, g, root, ".gitignore", "vendor/\n")
+				dep := filepath.Join(root, "vendor", "x")
+				newUnborn(t, g, dep)
+				writeFile(t, filepath.Join(dep, ".husky", "pre-commit"), "exit 0\n")
 			},
-			cloned:   []string{"."},
-			covered:  []string{".git"},
-			readOnly: []string{"vendor/x/.git"},
-			mounts:   []string{"vendor", "vendor/x"},
+			cloned:     []string{"."},
+			unclonable: []string{"vendor/x"},
+			covered:    []string{".git"},
+			readOnly:   []string{"vendor/x"},
+			mounts:     []string{"vendor"},
+		},
+		{
+			name: "a submodule rw does not clone is held whole, with a generated .git file over its own",
+			build: func(t *testing.T, g *Git, root string) {
+				newRepo(t, g, root)
+				addSubmodule(t, g, root, "sub")
+			},
+			cloned:     []string{"."},
+			unclonable: []string{"sub"},
+			covered:    []string{".git"},
+			gitFiles:   []string{"sub/.git"},
+			readOnly:   []string{"sub"},
+		},
+		{
+			name: "a linked worktree rw does not clone is held whole, with no generated file",
+			build: func(t *testing.T, g *Git, root string) {
+				newRepo(t, g, root)
+				gitRun(t, g, root, "worktree", "add", "--quiet", "-b", "wt", filepath.Join(root, "wt"))
+			},
+			cloned:     []string{"."},
+			unclonable: []string{"wt"},
+			covered:    []string{".git"},
+			readOnly:   []string{"wt"},
+		},
+		{
+			name: "a cloned repository inside one rw does not clone is refused",
+			build: func(t *testing.T, g *Git, root string) {
+				newRepo(t, g, root)
+				dep := filepath.Join(root, "vendor", "x")
+				newRepo(t, g, dep)
+				newRepo(t, g, filepath.Join(dep, "inner"))
+			},
+			cloned:     []string{".", "vendor/x/inner"},
+			unclonable: []string{"vendor/x"},
+			covered:    []string{".git", "vendor/x/inner/.git"},
+			readOnly:   []string{"vendor/x"},
+			mounts:     []string{"vendor"},
+			refuse:     "the repository vendor/x/inner lies in vendor/x",
+		},
+		{
+			name:       "the location's own repository not cloned is refused",
+			build:      func(t *testing.T, g *Git, root string) { newRepo(t, g, root) },
+			unclonable: []string{"."},
+			readOnly:   []string{".git"},
+			refuse:     "the repository at the location",
 		},
 		{
 			name: "a default hook that links into the tree is read-only",
@@ -446,7 +498,7 @@ func TestPlanRW(t *testing.T) {
 			g := rwGit(t)
 			root := resolvedTemp(t)
 			tc.build(t, g, root)
-			plan, err := PlanRW(context.Background(), g, root, tc.cloned)
+			plan, err := PlanRW(context.Background(), g, root, tc.cloned, tc.unclonable)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -479,7 +531,7 @@ func TestCheckIdentity(t *testing.T) {
 	newRepo(t, g, root)
 	newRepo(t, g, filepath.Join(root, "sub"))
 	gitRun(t, g, root, "worktree", "add", "--quiet", "-b", "wt", filepath.Join(root, "wt"))
-	plan, err := PlanRW(ctx, g, root, []string{".", "sub", "wt"})
+	plan, err := PlanRW(ctx, g, root, []string{".", "sub", "wt"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

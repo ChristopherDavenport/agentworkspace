@@ -146,7 +146,8 @@ type DockerOptions struct {
 	// field is no ceiling, and the default Limits may not exceed a ceiling.
 	// Default: none.
 	MaxLimits agentworkspace.MakeLimits
-	// Env are NAME=value entries added to every place's environment.
+	// Env are NAME=value entries added to every place's environment. An rw
+	// place with a husky directory also has HUSKY=0, unless these set HUSKY.
 	Env []string
 	// Offering is a host path of a binary mounted read-only at
 	// /usr/local/bin/workspace-offer in every place. Default: none.

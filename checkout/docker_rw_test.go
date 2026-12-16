@@ -81,6 +81,72 @@ func TestDockerRWMakeAndReturn(t *testing.T) {
 	}
 }
 
+// TestDockerRWHuskyIsReadOnly makes an rw place over a repository with husky 9's
+// layout: core.hooksPath is .husky/_, whose hook files run those in .husky. In
+// the place no hook can be written, made, removed or moved aside, in .husky or
+// in .husky/_, the tree beside them is writable, and HUSKY is 0. The return
+// leaves the person's hook files as they were.
+func TestDockerRWHuskyIsReadOnly(t *testing.T) {
+	p := newRealPlace(t, nil)
+	husky9(t, p.g, p.repo, ".husky")
+	p.make(agentworkspace.MakeRequest{Mode: agentworkspace.ModeRW})
+
+	for _, write := range []string{
+		"echo agent > .husky/pre-commit",
+		"echo agent > .husky/pre-push",
+		"echo agent > .husky/_/h",
+		"echo agent > .husky/_/pre-commit",
+		"rm -f .husky/pre-commit",
+		"mv .husky husky-aside",
+	} {
+		p.run("sh", "-c", fmt.Sprintf("cd %s && if %s; then exit 1; fi", p.evalRepo, write))
+	}
+	p.run("sh", "-c", fmt.Sprintf(`test "$HUSKY" = 0 && echo agent > %s/beside.txt`, p.evalRepo))
+
+	ret, err := p.m.Return(p.ctx, p.id)
+	if err != nil {
+		t.Fatalf("return: %v; repos %+v; notes %q", err, ret.Repos, ret.Notes)
+	}
+	expectLanded(t, ret)
+	if got, err := os.ReadFile(filepath.Join(p.repo, ".husky", "pre-commit")); err != nil || string(got) != "exit 0\n" {
+		t.Errorf("the person's .husky/pre-commit = %q, %v; want it as it was", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(p.repo, ".husky", "pre-push")); !os.IsNotExist(err) {
+		t.Errorf("the place made a hook in the person's .husky: %v", err)
+	}
+	if left := p.containersLeft(); left != "" {
+		t.Errorf("docker ps left %q behind", left)
+	}
+}
+
+// TestDockerRWHoldsAShallowSubmodule makes an rw place over a repository that
+// ignores a clone with a shallow submodule, which rw does not clone. In the
+// place the submodule cannot be written, its .git file is the generated one, a
+// file mounted over a file in a read-only mount, and git works in the clone that
+// holds it. The return leaves no pin in the submodule.
+func TestDockerRWHoldsAShallowSubmodule(t *testing.T) {
+	p := newRealPlace(t, nil)
+	commit(t, p.g, p.repo, ".gitignore", "third/\n")
+	sub := shallowSubmodule(t, p.g, filepath.Join(p.repo, "third", "lib"))
+	p.make(agentworkspace.MakeRequest{Mode: agentworkspace.ModeRW})
+
+	lib := filepath.Join(p.evalRepo, "third", "lib")
+	p.run("sh", "-c", fmt.Sprintf("cd %s && if echo agent > sub/agent.txt; then exit 1; fi", lib))
+	p.run("sh", "-c", fmt.Sprintf(`cd %s && out=$(git status --porcelain) && test -z "$out" && git add -A`, lib))
+
+	ret, err := p.m.Return(p.ctx, p.id)
+	if err != nil {
+		t.Fatalf("return: %v; repos %+v; notes %q", err, ret.Repos, ret.Notes)
+	}
+	expectLanded(t, ret)
+	if pins := gitRun(t, p.g, sub, "for-each-ref", "refs/workspace-pin/"); pins != "" {
+		t.Errorf("pins left in the submodule: %s", pins)
+	}
+	if left := p.containersLeft(); left != "" {
+		t.Errorf("docker ps left %q behind", left)
+	}
+}
+
 // TestDockerRWDisablesANewRepo makes an rw place, then inside it creates a
 // repository in a new folder and a bare-looking folder, which the session made.
 // The return renames each one's HEAD out of the way and names the rename that

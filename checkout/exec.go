@@ -25,7 +25,9 @@ type ExecRequest struct {
 	// is; either must lie inside the workdir's tree, or it is refused.
 	Dir string
 	// Env are NAME=value entries added to the place's environment. An entry may
-	// not name a variable the place sets; one that does is refused.
+	// not name a variable the place sets; one that does is refused. HUSKY is the
+	// exception: an rw place with a husky directory sets HUSKY=0 by default, and
+	// an entry here wins over it.
 	Env []string
 	// Interactive keeps the command's standard input open (docker exec -i). There
 	// is no terminal either way.
@@ -107,6 +109,11 @@ func (m *DockerMaker) ExecArgv(ctx context.Context, id string, req ExecRequest) 
 		if name, _, _ := strings.Cut(kv, "="); names[name] {
 			return nil, fmt.Errorf("checkout: the command's environment sets %s, which the place's environment sets", name)
 		}
+	}
+	// HUSKY=0 is a default, not one of the names a command may not set: a
+	// command that sets HUSKY wins.
+	if !envNames(req.Env, "HUSKY") {
+		placed = huskyEnv(placed, mf.RW)
 	}
 
 	// The directory is the place's workdir, or a directory inside its tree.

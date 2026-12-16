@@ -234,7 +234,9 @@ func configRecords(ctx context.Context, g *Git, top string, extra ...string) ([]
 
 // EffectiveConfigPaths returns the paths, in the tree of the repository at
 // repo, that the person's git configuration names: core.hooksPath, which a
-// relative value resolves from the repository's top; include.path and
+// relative value resolves from the repository's top, and, when it ends in an
+// element "_" (husky's layout), the directory above it, wherever that lies, the
+// repository's top (".") included; include.path and
 // includeIf path targets, which resolve from the file that names them; and
 // the symbolic links in the default hooks directory, whose targets are the
 // hooks of the tree. The configuration is read system, global and local
@@ -323,6 +325,12 @@ func EffectiveConfigPaths(ctx context.Context, g *Git, repo string) ([]string, e
 		}
 	}
 	add(hooks)
+	// Husky's hooks directory is <dir>/_, whose files run <dir>/<hook>, so <dir>
+	// holds what runs as well. It is named wherever it lies: PlanRW refuses one
+	// it cannot hold.
+	if filepath.Base(hooks) == "_" {
+		add(filepath.Dir(hooks))
+	}
 	if hooks == "" {
 		// The default hooks directory is the common directory's hooks, which a
 		// linked worktree shares with its repository. Its links into the tree
@@ -382,16 +390,26 @@ type RWPlan struct {
 	// GitFiles are the .git files of a cloned repository or inside one, a
 	// linked worktree's or a submodule's: a generated file is mounted over each.
 	GitFiles []GitEntry
-	// ReadOnly are the other git entries (a repository deep in a dependency
-	// folder, an unborn, conflicted or bare one, a .git file no clone holds),
-	// the paths the configuration names, and the empty directories of the
-	// submodules a clone holds but has not checked out. Each is mounted
-	// read-only over itself.
+	// ReadOnly are each repository rw does not clone, whole, the other git
+	// entries (a repository past the walk's depth, a bare one, a .git file no
+	// clone holds), the paths the configuration names, each cloned
+	// repository's .husky, and the empty directories of the submodules a clone
+	// holds but has not checked out. Each is mounted read-only over itself. A
+	// path that another of them holds, with no covered directory between, is
+	// left out.
 	ReadOnly []string
 	// MountPoints are the directories from the root down to each path above,
 	// the root excluded, parent first. Each must be a mount point of its own,
-	// so that a rename cannot move a covered or read-only path.
+	// so that a rename cannot move a covered or read-only path. A directory that
+	// is covered or read-only, or lies under one, is not listed: it is a mount
+	// already, or cannot be renamed, or is the place's own.
 	MountPoints []string
+	// Husky are the husky directories the plan holds read-only: each cloned
+	// repository's .husky, and the directory above a core.hooksPath that ends in
+	// "_". A place with any has HUSKY=0 in its environment, unless the caller
+	// sets HUSKY. A directory here may be held by a read-only directory above it,
+	// and so not be in ReadOnly.
+	Husky []string
 	// Identity is what CheckIdentity re-checks before host git runs in a
 	// repository, at the return or after.
 	Identity []GitIdentity
@@ -401,16 +419,22 @@ type RWPlan struct {
 }
 
 // PlanRW plans rw mode over the tree at root. cloned are the repositories the
-// clone plan would clone, relative to root ("." or "" for the root itself).
-// It finds the git entries with FindGitDirs, the paths the configuration of
-// each clone names with EffectiveConfigPaths, and the gitlinks of each clone
-// that are not checked out. What it cannot make safe goes into Refuse rather
-// than into an error: a symbolic link named .git, a .git file over 4 KiB, a
-// cloned repository with no .git, a configured path that does not exist yet
-// or crosses a symbolic link, a path both covered and read-only, and any walk
-// or git call that fails. Only a cancelled context is an error. Host git runs
-// in the clones only, never in a place.
-func PlanRW(ctx context.Context, g *Git, root string, cloned []string) (RWPlan, error) {
+// clone plan would clone, and unclonable those it would not, both relative to
+// root ("." or "" for the root itself). Each unclonable one is held read-only
+// whole, with a generated file over its own .git file when it is a clone's
+// submodule; one that is the root, or that holds a cloned one, is a refusal. It
+// finds the git
+// entries with FindGitDirs, each clone's .husky at its top, the paths the
+// configuration of each clone names with EffectiveConfigPaths, and the
+// gitlinks of each clone that are not checked out. What it cannot make safe
+// goes into Refuse rather than into an error: a symbolic link named .git, a
+// .git file over 4 KiB, a cloned repository with no .git, a .husky or a
+// configured path that crosses a symbolic link, a configured path that does
+// not exist yet, husky's hooks at the top of the root or of the repository
+// whose configuration names them, a submodule with no folder, a path both
+// covered and read-only, and any walk or git call that fails. Only a cancelled
+// context is an error. Host git runs in the clones only, never in a place.
+func PlanRW(ctx context.Context, g *Git, root string, cloned, unclonable []string) (RWPlan, error) {
 	var plan RWPlan
 	abs, err := filepath.Abs(root)
 	if err != nil {
@@ -437,6 +461,26 @@ func PlanRW(ctx context.Context, g *Git, root string, cloned []string) (RWPlan, 
 	covered := map[string]bool{}
 	gitFiles := map[string]GitEntry{}
 	ro := map[string]bool{}
+	// A repository rw does not clone is held whole, as clone mode holds it: its
+	// hooks, its .husky and the paths its configuration names lie in it.
+	whole := map[string]bool{}
+	for _, u := range unclonable {
+		u = cleanRel(u)
+		if u == "." {
+			refuse("the repository at the location is not one rw clones, and rw cannot hold the whole location read-only")
+			continue
+		}
+		for _, c := range clones {
+			if c == u || strings.HasPrefix(c, u+"/") {
+				refuse("the repository %s lies in %s, which rw does not clone and holds read-only: use clone mode", c, u)
+			}
+		}
+		if err := checkTreePath(abs, u); err != nil {
+			refuse("the repository %s, which rw does not clone: %v", u, err)
+			continue
+		}
+		whole[u], ro[u] = true, true
+	}
 	byPath := map[string]GitEntry{}
 	for _, e := range entries {
 		byPath[e.Path] = e
@@ -467,7 +511,16 @@ func PlanRW(ctx context.Context, g *Git, root string, cloned []string) (RWPlan, 
 				refuse("the .git file at %s is %d bytes, over %d: not a git pointer", e.Path, e.Size, maxGitFile)
 				continue
 			}
-			if insideClone(path.Dir(e.Path), clones) {
+			dir := path.Dir(e.Path)
+			generated := insideClone(dir, clones) && !atOrUnder(dir, whole)
+			// A submodule held whole keeps a generated file when a clone owns
+			// it: git in the clone reads its submodules, and fails when one's
+			// .git file names a directory the place lacks.
+			if whole[dir] && !atOrUnder(path.Dir(dir), whole) {
+				f, err := rwFileOwner(e, abs)
+				generated = err == nil && f.module && slices.Contains(clones, f.owner)
+			}
+			if generated {
 				gitFiles[e.Path] = e
 			} else {
 				ro[e.Path] = true
@@ -479,8 +532,21 @@ func PlanRW(ctx context.Context, g *Git, root string, cloned []string) (RWPlan, 
 		}
 	}
 
-	// The paths the configuration names, and the gitlinks not checked out.
+	// Each clone's .husky, the paths the configuration names, and the gitlinks
+	// not checked out.
+	husky := map[string]bool{}
 	for _, c := range clones {
+		// The hook files husky runs are in the tree, whatever core.hooksPath
+		// says, so an existing .husky is read-only. None is made.
+		h := path.Join(c, ".husky")
+		if _, err := os.Lstat(filepath.Join(abs, filepath.FromSlash(h))); !errors.Is(err, fs.ErrNotExist) {
+			if err := checkTreePath(abs, h); err != nil {
+				refuse("the husky directory %s: %v", h, err)
+			} else {
+				ro[h], husky[h] = true, true
+			}
+		}
+
 		repo := filepath.Join(abs, filepath.FromSlash(c))
 		named, err := EffectiveConfigPaths(ctx, g, repo)
 		if err != nil {
@@ -495,7 +561,19 @@ func PlanRW(ctx context.Context, g *Git, root string, cloned []string) (RWPlan, 
 			if full == ".." || strings.HasPrefix(full, "../") {
 				continue // outside the root: not in the tree
 			}
-			if full == "." || slices.Contains(clones, full) {
+			// The directory above a hooks directory "_" is husky's, named by
+			// EffectiveConfigPaths. It may be a repository of its own, such as a
+			// submodule: it is held all the same, as .husky is.
+			above := slices.Contains(named, path.Join(p, "_"))
+			if above && (full == "." || full == c) {
+				top := full
+				if top == "." {
+					top = "the location"
+				}
+				refuse("husky's hooks are at the top of %s (the core.hooksPath of %s ends in _), which rw cannot make read-only alone: use clone mode", top, c)
+				continue
+			}
+			if full == "." || (slices.Contains(clones, full) && !above) {
 				refuse("the git configuration of %s names the top of a repository, which rw cannot make read-only alone", c)
 				continue
 			}
@@ -504,6 +582,9 @@ func PlanRW(ctx context.Context, g *Git, root string, cloned []string) (RWPlan, 
 				continue
 			}
 			ro[full] = true
+			if above {
+				husky[full] = true
+			}
 		}
 		links, err := gitlinks(ctx, g, repo)
 		if err != nil {
@@ -515,6 +596,10 @@ func PlanRW(ctx context.Context, g *Git, root string, cloned []string) (RWPlan, 
 		}
 		for _, l := range links {
 			full := path.Join(c, l)
+			if _, err := os.Lstat(filepath.Join(abs, filepath.FromSlash(full))); errors.Is(err, fs.ErrNotExist) {
+				refuse("the submodule %s does not exist: run git submodule update --init in the repository that holds it", full)
+				continue
+			}
 			if err := checkTreePath(abs, full); err != nil {
 				refuse("the submodule %s: %v", full, err)
 				continue
@@ -539,7 +624,15 @@ func PlanRW(ctx context.Context, g *Git, root string, cloned []string) (RWPlan, 
 		}
 	}
 	plan.Covered = sortedKeys(covered)
-	plan.ReadOnly = sortedKeys(ro)
+	plan.Husky = sortedKeys(husky)
+	// A read-only path inside another is read-only already, and a mount of its
+	// own would only be one more: an include file in a hooks directory, the
+	// hooks directory husky keeps in .husky.
+	for _, p := range sortedKeys(ro) {
+		if !heldReadOnly(p, ro, covered) {
+			plan.ReadOnly = append(plan.ReadOnly, p)
+		}
+	}
 	for _, e := range gitFiles {
 		plan.GitFiles = append(plan.GitFiles, e)
 	}
@@ -548,7 +641,12 @@ func PlanRW(ctx context.Context, g *Git, root string, cloned []string) (RWPlan, 
 	mounts := map[string]bool{}
 	for _, p := range slices.Concat(plan.Covered, plan.ReadOnly, gitFilePaths(plan.GitFiles)) {
 		for d := path.Dir(p); d != "." && d != "/"; d = path.Dir(d) {
-			mounts[d] = true
+			// A mount point is mounted read-write from the person's tree, so
+			// none is made at or under a read-only path, which it would open,
+			// or a covered one, where it would show the person's git directory.
+			if !atOrUnder(d, ro) && !atOrUnder(d, covered) {
+				mounts[d] = true
+			}
 		}
 	}
 	plan.MountPoints = sortedKeys(mounts)
@@ -578,6 +676,33 @@ func PlanRW(ctx context.Context, g *Git, root string, cloned []string) (RWPlan, 
 	slices.Sort(plan.Refuse)
 	plan.Refuse = slices.Compact(plan.Refuse)
 	return plan, nil
+}
+
+// heldReadOnly reports whether a read-only mount above p, a slash-separated
+// path, already makes p read-only: the nearest directory above p that ro or
+// covered holds is one of ro's. A covered directory between them is a writable
+// mount over the read-only one, so p needs a mount of its own.
+func heldReadOnly(p string, ro, covered map[string]bool) bool {
+	for d := path.Dir(p); d != "." && d != "/"; d = path.Dir(d) {
+		if covered[d] {
+			return false
+		}
+		if ro[d] {
+			return true
+		}
+	}
+	return false
+}
+
+// atOrUnder reports whether p, a slash-separated path, or a directory above it
+// is in set.
+func atOrUnder(p string, set map[string]bool) bool {
+	for d := p; d != "." && d != "/"; d = path.Dir(d) {
+		if set[d] {
+			return true
+		}
+	}
+	return false
 }
 
 // CheckIdentity re-checks the identities a plan made under root: each git

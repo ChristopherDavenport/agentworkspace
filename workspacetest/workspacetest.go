@@ -567,8 +567,9 @@ func execTable(t *testing.T, dir string, ws Execer, env []string) {
 // leftover beats into a file, and a backend that claims to end it but
 // returns while it lives fails. The time is measured from the script's
 // first output (a file it makes, seen from here), so the container
-// start, the program's lookup and the removal of a slow host are not
-// counted; a cut short cannot come sooner than the backend's wait for
+// start and the program's lookup are not counted; what the backend does
+// after the command exits is, a container's removal included, as Exec
+// returns after it. A cut short cannot come sooner than the backend's wait for
 // the output to close, the grace's own two seconds, so a no-error
 // return inside it is no cut short in disguise.
 func execCutShort(t *testing.T, dir string, ws Execer) {
@@ -781,7 +782,7 @@ func execInterrupted(t *testing.T, dir string, ws Execer) {
 		}()
 		var out *agentworkspace.Output
 		var err error
-		within(t, 30*time.Second, "the interrupted Exec", func() { out, err = ws.Exec(ctx, cmd) })
+		withinOfCancel(t, ctx, "the interrupted Exec", func() { out, err = ws.Exec(ctx, cmd) })
 		check("kept", out, err)
 		if out != nil && (string(out.Stdout) != "started\n" || string(out.Stderr) != "also\n") {
 			t.Errorf("kept: the output so far = %q, %q", out.Stdout, out.Stderr)
@@ -797,7 +798,7 @@ func execInterrupted(t *testing.T, dir string, ws Execer) {
 		os.Remove(ran)
 		var out *agentworkspace.Output
 		var err error
-		within(t, 30*time.Second, "the interrupted Exec", func() { out, err = ws.Exec(ctx, c) })
+		withinOfCancel(t, ctx, "the interrupted Exec", func() { out, err = ws.Exec(ctx, c) })
 		check("streamed", out, err)
 		if got := stream.String(); got != "started\nalso\n" {
 			t.Errorf("streamed: the stream got %q", got)
@@ -806,6 +807,32 @@ func execInterrupted(t *testing.T, dir string, ws Execer) {
 			t.Errorf("streamed: the Output kept %q, %q", out.Stdout, out.Stderr)
 		}
 	})
+}
+
+// withinOfCancel runs f, a call whose context ctx the test cancels, and fails
+// the test when f has not returned 10 seconds after the cancel. The cancel
+// comes once the command has run, so the start of a slow host is not counted;
+// a call that has neither returned nor been cancelled after 30 seconds fails
+// too.
+func withinOfCancel(t *testing.T, ctx context.Context, what string, f func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f()
+	}()
+	select {
+	case <-done:
+		return
+	case <-ctx.Done():
+	case <-time.After(30 * time.Second):
+		t.Fatalf("%s: the command had not run after 30s", what)
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s did not return within 10s of the cancel", what)
+	}
 }
 
 // cancelAt is a Stream that calls cancel once it has been given want.

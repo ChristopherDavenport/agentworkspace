@@ -55,6 +55,14 @@ func (p *containerProcess) begin(kind endKind, err error) {
 	}
 }
 
+// endedBy is what began ending the process, with its error (the context's for
+// endCtx), once it is over.
+func (p *containerProcess) endedBy() (endKind, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.endKind, p.ending
+}
+
 // containerProcess is a process of a Starter, in a container of its own that
 // lives exactly as long. Start returns it as an agentworkspace.Process, and Exec
 // runs one to its end.

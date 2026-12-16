@@ -360,7 +360,9 @@ func (s *Starter) Start(ctx context.Context, cmd workspace.Command) (workspace.P
 // output and standard error interleaved instead and the Output holds neither).
 // Its output is not bounded, as Local's is not. A timeout is an Output with
 // ExitCode -1 and TimedOut and no error; the end of ctx is an Output with
-// ExitCode -1 and Interrupted beside ctx.Err(). Whatever the command left
+// ExitCode -1 and Interrupted beside ctx.Err(); the starter's Close is an Output
+// with ExitCode -1 and neither flag beside an error that is fs.ErrClosed. Of
+// two causes the first is the one. Whatever the command left
 // running ended with its container, so ErrCutShort cannot happen.
 func (s *Starter) Exec(ctx context.Context, cmd workspace.Command) (*workspace.Output, error) {
 	if cmd.Terminal != nil {
@@ -390,17 +392,32 @@ func (s *Starter) Exec(ctx context.Context, cmd workspace.Command) (*workspace.O
 	if cmd.Stream == nil {
 		out.Stdout, out.Stderr = so.Bytes(), se.Bytes()
 	}
-	switch {
-	case werr != nil && ctx.Err() != nil:
-		out.ExitCode, out.Interrupted = -1, true
-		return out, errors.Join(ctx.Err(), cerr)
-	case errors.Is(werr, context.DeadlineExceeded):
+	// What ended the command is what its process recorded first: a timeout and
+	// the caller's context may both have passed by the time it is over, and the
+	// first one is the cause.
+	kind, cause := p.endedBy()
+	switch kind {
+	case endTimeout:
 		out.ExitCode, out.TimedOut = -1, true
-	case werr != nil:
-		return nil, errors.Join(werr, cerr)
+		return out, cerr
+	case endCtx:
+		out.ExitCode, out.Interrupted = -1, true
+		return out, errors.Join(cause, cerr)
+	case endClosed:
+		// The starter's Close ended it: neither a timeout nor an interruption.
+		out.ExitCode = -1
+		return out, errors.Join(errStarterClosed, cerr)
+	case endNone:
+		if werr != nil {
+			return nil, errors.Join(werr, cerr)
+		}
 	}
 	return out, cerr
 }
+
+// errStarterClosed is what an Exec the starter's Close ended returns: it is
+// fs.ErrClosed, as a Start or an Exec after the Close is.
+var errStarterClosed = fmt.Errorf("container: the starter was closed while the command ran: %w", fs.ErrClosed)
 
 // Close ends every process at once, not one after another, then closes the
 // files. A launch that began before it is ended, its docker commands cancelled,

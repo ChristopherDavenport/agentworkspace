@@ -3,6 +3,7 @@ package container
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"strings"
 	"testing"
 	"time"
@@ -125,6 +126,95 @@ func TestStarterAContainerGoneAfterTheStartersOwnEnd(t *testing.T) {
 					}
 				}
 				p.Close()
+				noTrace(t, h, lockDir)
+			})
+		}
+	}
+}
+
+// TestStarterExecSaysWhatEndedIt: an Exec the timeout ended is TimedOut with no
+// error; one the caller's context ended is Interrupted beside its error; one the
+// starter's Close ended is -1 with an error that is fs.ErrClosed and neither
+// flag. When two causes come, the first is the one: the ladder is made slow (a
+// docker kill that never delivers, so the container is removed at its end, whichever
+// way docker then says it is gone) for the second to arrive while it climbs.
+func TestStarterExecSaysWhatEndedIt(t *testing.T) {
+	shortGrace(t)
+	type result struct {
+		out *workspace.Output
+		err error
+	}
+	tests := []struct {
+		name    string
+		timeout time.Duration
+		cancel  time.Duration // the caller's context is cancelled this long after the start; 0 never
+		slow    bool          // docker kill fails: the ladder climbs to its last resort
+		closeAt time.Duration // the starter is closed then; 0 never
+		check   func(t *testing.T, r result)
+	}{
+		{name: "the timeout", timeout: 300 * time.Millisecond, check: func(t *testing.T, r result) {
+			if r.err != nil || !r.out.TimedOut || r.out.Interrupted || r.out.ExitCode != -1 {
+				t.Errorf("Exec = %+v, %v; want TimedOut, -1 and no error", r.out, r.err)
+			}
+		}},
+		{name: "the caller's context", cancel: 300 * time.Millisecond, check: func(t *testing.T, r result) {
+			if !errors.Is(r.err, context.Canceled) || !r.out.Interrupted || r.out.TimedOut || r.out.ExitCode != -1 {
+				t.Errorf("Exec = %+v, %v; want Interrupted, -1 and the context's error", r.out, r.err)
+			}
+		}},
+		{name: "the starter's Close", closeAt: 300 * time.Millisecond, check: func(t *testing.T, r result) {
+			if !errors.Is(r.err, fs.ErrClosed) || r.out == nil || r.out.Interrupted || r.out.TimedOut || r.out.ExitCode != -1 {
+				t.Errorf("Exec = %+v, %v; want -1, neither flag and fs.ErrClosed", r.out, r.err)
+			}
+		}},
+		{name: "the timeout then the context", timeout: 150 * time.Millisecond, cancel: 350 * time.Millisecond, slow: true, check: func(t *testing.T, r result) {
+			if r.err != nil || !r.out.TimedOut || r.out.Interrupted {
+				t.Errorf("Exec = %+v, %v; want TimedOut and no error, the timeout was first", r.out, r.err)
+			}
+		}},
+		{name: "the context then the timeout", timeout: 350 * time.Millisecond, cancel: 100 * time.Millisecond, slow: true, check: func(t *testing.T, r result) {
+			if !errors.Is(r.err, context.Canceled) || !r.out.Interrupted || r.out.TimedOut {
+				t.Errorf("Exec = %+v, %v; want Interrupted and the context's error, the context was first", r.out, r.err)
+			}
+		}},
+		{name: "the timeout then the starters Close", timeout: 150 * time.Millisecond, closeAt: 350 * time.Millisecond, slow: true, check: func(t *testing.T, r result) {
+			if r.err != nil || !r.out.TimedOut {
+				t.Errorf("Exec = %+v, %v; want TimedOut and no error, the timeout was first", r.out, r.err)
+			}
+		}},
+	}
+	for _, tt := range tests {
+		for _, text := range noSuchTexts {
+			if !tt.slow && text.name != noSuchTexts[0].name {
+				continue // the container is not removed, so docker says nothing of it
+			}
+			t.Run(tt.name+" "+text.name, func(t *testing.T) {
+				h := newHostDocker(t)
+				s, lockDir := openStarter(t, h, starterConfig(resolvedTempDir(t), hostPath()))
+				h.set(func(k *hostKnobs) {
+					if tt.slow {
+						k.killFail = "Error response from daemon: cannot kill"
+					}
+					if !strings.HasPrefix(text.text, "Error response") {
+						k.noSuchText = text.text
+					}
+				})
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				if tt.cancel > 0 {
+					time.AfterFunc(tt.cancel, cancel)
+				}
+				if tt.closeAt > 0 {
+					time.AfterFunc(tt.closeAt, func() { s.Close() })
+				}
+				var r result
+				boundedly(t, 30*time.Second, "Exec", func() {
+					r.out, r.err = s.Exec(ctx, workspace.Command{Args: []string{"sleep", "30"}, Timeout: tt.timeout})
+				})
+				if r.out == nil {
+					t.Fatalf("Exec = nil, %v", r.err)
+				}
+				tt.check(t, r)
 				noTrace(t, h, lockDir)
 			})
 		}

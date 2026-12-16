@@ -293,7 +293,9 @@ func (noFiles) Open(name string) (fs.File, error) {
 // kill, and docker rm -f -v ends it if docker kill does not. The timeout counts
 // from the moment the process runs, not from the start of the call, as making a
 // container takes longer than a short timeout. Wait is -1 when a
-// signal this starter sent ended it; a program that exits 143 by itself is 143.
+// signal this starter sent ended it (or 137, a runtime's SIGKILL, once one was
+// sent: kata ends a process asked to terminate that way); a program that exits
+// 143 by itself, with no signal sent, is 143.
 // Command.Terminal is errors.ErrUnsupported; a container is never reused for a
 // second process.
 func (s *Starter) Start(ctx context.Context, cmd workspace.Command) (workspace.Process, error) {

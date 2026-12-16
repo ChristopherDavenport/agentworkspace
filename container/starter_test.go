@@ -296,6 +296,32 @@ func TestStarterStatus(t *testing.T) {
 	if err := q.Signal(syscall.SIGTERM); !errors.Is(err, os.ErrProcessDone) {
 		t.Errorf("Signal after the end = %v, want os.ErrProcessDone", err)
 	}
+
+	// A runtime may end a process it was sent TERM with KILL instead (kata
+	// does): 137 after a signal was sent is the signal's end, and by itself it is
+	// the program's.
+	r, err := s.Start(ctx, workspace.Command{Args: []string{"sh", "-c", `trap 'exit 137' TERM; echo up; while :; do sleep 0.1; done`}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if line, err := readLine(r.Stdout()); err != nil || line != "up" {
+		t.Fatalf("first line %q, %v", line, err)
+	}
+	if err := r.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if status, err := waitFor(t, r); status != -1 || err != nil {
+		t.Errorf("a program that ended with 137 after TERM was sent: Wait = %d, %v; want -1", status, err)
+	}
+	u, err := s.Start(ctx, workspace.Command{Args: []string{"sh", "-c", "exit 137"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer u.Close()
+	if status, err := waitFor(t, u); status != 137 || err != nil {
+		t.Errorf("a program that exits 137 by itself: Wait = %d, %v; want 137", status, err)
+	}
 }
 
 // readLine reads a line from r, a byte at a time so nothing after it is lost.

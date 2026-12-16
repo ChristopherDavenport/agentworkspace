@@ -292,9 +292,11 @@ func (p *containerProcess) finish() {
 		status = st.ExitCode
 		// Docker's init gives a signal's death as 128 plus its number, and a
 		// program may exit with such a number by itself: only a signal this
-		// starter sent counts.
+		// starter sent counts. A runtime may also end a process it was sent a
+		// signal with SIGKILL in its place (kata does, for SIGTERM), so a 137
+		// after any signal was sent is a signal's end as well.
 		p.mu.Lock()
-		if status > 128 && p.sent[status-128] {
+		if status > 128 && (p.sent[status-128] || (status-128 == int(syscall.SIGKILL) && len(p.sent) > 0)) {
 			status = -1
 		}
 		p.mu.Unlock()

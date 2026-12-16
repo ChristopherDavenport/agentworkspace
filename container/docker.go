@@ -3,6 +3,7 @@ package container
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -16,6 +17,43 @@ import (
 // so it needs no docker.
 type Docker interface {
 	Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (exit int, err error)
+}
+
+// EnvDocker is a Docker that can run a command with variables added to the
+// docker process's own environment. env is NAME=value entries, which take the
+// place of the process's variable of the same name. Run is RunEnv with none.
+// A configuration with Config.SecretEnv needs one: its values go in env and
+// never in args, and a Docker that is not an EnvDocker is refused, never
+// handed the values in args instead.
+type EnvDocker interface {
+	Docker
+	RunEnv(ctx context.Context, env, args []string, stdin io.Reader, stdout, stderr io.Writer) (exit int, err error)
+}
+
+// runEnv runs docker through d with env added to its environment. With no env
+// it is d.Run. With env, d must be an EnvDocker: any other is an error, and
+// the command is not run.
+func runEnv(ctx context.Context, d Docker, env, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	if len(env) == 0 {
+		return d.Run(ctx, args, stdin, stdout, stderr)
+	}
+	ed, ok := d.(EnvDocker)
+	if !ok {
+		return -1, errNotEnvDocker
+	}
+	return ed.RunEnv(ctx, env, args, stdin, stdout, stderr)
+}
+
+// errNotEnvDocker is the refusal of a Docker that cannot carry a secret.
+var errNotEnvDocker = errors.New("container: the configuration has secret environment variables, which need a Docker that is an EnvDocker, and this one is not")
+
+// checkEnvDocker refuses d, before anything is made, when it is not an
+// EnvDocker and an entry of entries has a secret's name in c.
+func (c Config) checkEnvDocker(d Docker, entries []string) error {
+	if _, ok := d.(EnvDocker); !ok && c.hasSecret(entries) {
+		return errNotEnvDocker
+	}
+	return nil
 }
 
 // MaxOutput is the most Exec and Run return of each of a command's standard

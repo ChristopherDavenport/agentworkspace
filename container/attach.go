@@ -171,10 +171,13 @@ func checkAttachOwner(in *dockerInspect, owner string) error {
 // owner label, network (none, or allow), bind and volume mounts, and the
 // memory, PID and CPU limits. The CPU limit is read back from NanoCpus alone,
 // so a container limited by quota instead reports none. Not read back: the
-// environment (docker keeps the image's variables with the container's, and
-// they cannot be told apart), the tmpfs mounts, the mounts' roles (each reads
-// as the project role), the proxy of an allow network and the hosts it may
-// reach (both live in the proxy's rules and the configuration New was given).
+// environment and so SecretEnv (docker keeps the image's variables with the
+// container's, and they cannot be told apart, and a name is secret only by what
+// the configuration said), so an attached container's Exec passes every env
+// entry in the command line, a secret's value too; the tmpfs mounts, the
+// mounts' roles (each reads as the project role), the proxy of an allow
+// network and the hosts it may reach (both live in the proxy's rules and the
+// configuration New was given).
 // So an allow configuration from Attach is not one Validate accepts.
 func attachedConfig(in *dockerInspect, name string) Config {
 	c := Config{

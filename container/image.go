@@ -32,9 +32,9 @@ func ImageEnv(ctx context.Context, d Docker, image string) ([]string, error) {
 	if err := json.Unmarshal([]byte(strings.TrimSpace(string(out))), &env); err != nil {
 		return nil, fmt.Errorf("container: image %q environment is not a list of strings: %w", image, err)
 	}
-	for _, e := range env {
+	for i, e := range env {
 		if !envEntryValid(e) {
-			return nil, fmt.Errorf("container: image %q environment entry %q is not NAME=value", image, e)
+			return nil, fmt.Errorf("container: image %q %s", image, envEntryError(i, e))
 		}
 	}
 	return env, nil

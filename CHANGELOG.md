@@ -5,6 +5,28 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added: `container.Config.SecretEnv`, the names of variables whose values are
+  secret. An environment entry of `Env`, or of a command's env, with a listed
+  name is given to docker as `-e NAME`, and its value goes in the environment
+  of the docker process that takes the command line, never in the command line.
+  `Validate` refuses a name that is not a variable name, one given twice, and
+  one that would change the docker command itself (`PATH`, `HOME`, `TMPDIR`, the
+  proxy variables, and the prefixes `DOCKER_`, `LD_`, `DYLD_`, `SSH_`, `XDG_` and
+  `GODEBUG`). `New`, `Run`, `RunStream`, `Container.Exec` and `ExecStream` carry
+  a secret; `RunArgs`, `RunArgsVia`, `OneShotArgs`, `OneShotArgsVia`,
+  `ExecArgv`, `ExecArgvStdin` and `Container.ExecArgv` return arguments alone
+  and refuse an entry with a secret's name.
+- Added: `container.EnvDocker`, a `Docker` with `RunEnv`, which runs docker with
+  variables added to its environment, and `CLI.RunEnv`, which `CLI.Run` now
+  calls with none. A configuration with a secret entry on a `Docker` that is
+  not an `EnvDocker` is refused before anything is made.
+- Changed: no error of package `container` holds an environment value. An
+  invalid entry is named by what comes before its `=`, and an entry with no `=`
+  by its position (`Validate`, `ExecArgv`, `ExecArgvStdin`, `ImageEnv`), where
+  the error quoted the whole entry.
+
 ## v0.0.16 - 2026-12-15
 
 - Added: persistent places. `MakeRequest.Persistent` makes a place that lives

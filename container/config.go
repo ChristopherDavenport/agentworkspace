@@ -117,6 +117,26 @@ type Config struct {
 	// first, so Env adds to it, and an entry whose name the image also sets
 	// takes Env's value. ImageEnv reads the image's variables.
 	Env []string
+	// SecretEnv are the names of variables whose values are secret. It sets
+	// nothing itself. An environment entry, of Env or of a command's env,
+	// whose name is listed is passed to docker as -e NAME, and its value is
+	// put in the environment of the docker process that takes that command
+	// line (EnvDocker), so the value is never in a command line. A name with
+	// no entry in Env is fine: a command's env may set it later.
+	//
+	// The value is still visible to docker inspect, to anyone who can use
+	// the docker socket, and to the container's own processes. The command
+	// line builders (RunArgs, RunArgsVia, OneShotArgs, OneShotArgsVia,
+	// ExecArgv, ExecArgvStdin, Container.ExecArgv) return arguments alone and
+	// refuse an entry whose name is listed; New, Run, RunStream and
+	// Container.Exec carry it, and refuse a Docker that is not an EnvDocker.
+	// Validate refuses a name that is not a variable name, one given twice,
+	// and one that would change the docker command itself: PATH, HOME,
+	// TMPDIR, the proxy variables (HTTP_PROXY, HTTPS_PROXY, NO_PROXY and
+	// ALL_PROXY, in either case), and names starting with DOCKER_, LD_,
+	// DYLD_, SSH_, XDG_ or GODEBUG. A listed name with an empty value is
+	// allowed here.
+	SecretEnv []string
 	// Mounts are the host paths and volumes mounted in the container.
 	Mounts []Mount
 	// Tmpfs are the writable memory mounts, each with exec allowed.
@@ -220,13 +240,28 @@ func (c Config) Validate() error {
 		bad("network mode %q is not none or allow", c.Network.Mode)
 	}
 
-	for _, e := range c.Env {
+	for i, e := range c.Env {
 		if !envEntryValid(e) {
-			bad("environment entry %q is not NAME=value", e)
+			bad("%s", envEntryError(i, e))
 		}
 		if name, _, _ := strings.Cut(e, "="); c.Network.Mode == NetworkAllow && proxyEnvName[name] {
-			bad("environment entry %q sets %s, which the proxy sets for a network allow", e, name)
+			bad("an environment entry sets %s, which the proxy sets for a network allow", name)
 		}
+	}
+
+	seenSecret := make(map[string]bool, len(c.SecretEnv))
+	for i, n := range c.SecretEnv {
+		// A name that is not one is reported by its position: it may be a
+		// value given by mistake.
+		switch {
+		case !envName.MatchString(n):
+			bad("secret environment entry %d is not a variable name", i)
+		case seenSecret[n]:
+			bad("secret environment name %q is given twice", n)
+		case reservedSecretName(n):
+			bad("secret environment name %q would change the docker command itself, so it cannot be a secret", n)
+		}
+		seenSecret[n] = true
 	}
 
 	// targets holds every path a mount or tmpfs puts in the container, so
@@ -477,6 +512,32 @@ func runtimeFamily(name string) Runtime {
 func envEntryValid(e string) bool {
 	name, _, ok := strings.Cut(e, "=")
 	return ok && envName.MatchString(name)
+}
+
+// envEntryError is the error text for the entry e, at position i of its list,
+// that is not NAME=value. It never holds the entry's value: an entry with an
+// '=' is named by what comes before it, and one without is named by its
+// position, since its whole text may be a value given by mistake.
+func envEntryError(i int, e string) string {
+	if name, _, ok := strings.Cut(e, "="); ok {
+		return fmt.Sprintf("environment entry named %q is not NAME=value with a valid name", name)
+	}
+	return fmt.Sprintf("environment entry %d has no '=', so it is not NAME=value", i)
+}
+
+// secretNamesReserved are the variable names, upper case, that a secret may
+// not take, and secretPrefixesReserved the prefixes: each changes how the
+// docker process runs or what it reaches.
+var (
+	secretNamesReserved    = []string{"PATH", "HOME", "TMPDIR", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"}
+	secretPrefixesReserved = []string{"DOCKER_", "LD_", "DYLD_", "SSH_", "XDG_", "GODEBUG"}
+)
+
+// reservedSecretName reports whether name may not be a secret's, in either case.
+func reservedSecretName(name string) bool {
+	up := strings.ToUpper(name)
+	return slices.Contains(secretNamesReserved, up) ||
+		slices.ContainsFunc(secretPrefixesReserved, func(p string) bool { return strings.HasPrefix(up, p) })
 }
 
 // containerPath reports whether p is an absolute, clean path with no ':',

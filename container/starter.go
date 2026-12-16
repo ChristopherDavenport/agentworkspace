@@ -46,6 +46,7 @@ type Starter struct {
 	host     string // the remote docker endpoint's host name, or ""
 	lockDir  string
 	owner    string
+	instance string            // names this starter: 16 random hex digits, made once
 	labels   map[string]string // cfg.Labels and the owner label
 	files    *workspace.Local  // the WorkDir's bind source, never used to run anything; nil without files
 	readOnly bool              // the bind mount of the files is read-only
@@ -125,9 +126,13 @@ func NewStarter(ctx context.Context, cfg Config, opts ...Option) (*Starter, erro
 		}
 		return nil, err
 	}
+	instance, err := newHexID()
+	if err != nil {
+		return nil, err
+	}
 	s := &Starter{
 		cfg: cfg, docker: o.docker, image: image, host: dockerHostName(endpoint),
-		lockDir: dir, owner: owner, labels: labels,
+		lockDir: dir, owner: owner, instance: instance, labels: labels,
 		procs: map[*containerProcess]struct{}{},
 	}
 	if m, ok := cfg.workDirBind(); ok {
@@ -195,10 +200,13 @@ func (s *Starter) Root() string { return s.cfg.WorkDir }
 func (s *Starter) Env() []string { return slices.Clone(s.cfg.Env) }
 
 // Descriptor is kind container, the image's content id as its ref, the work
-// directory as its root, and the host name of a remote docker endpoint as its
-// host. Its instance is empty: every process has a file system of its own.
+// directory as its root, the host name of a remote docker endpoint as its host,
+// and as its instance 16 random hex digits made once, when NewStarter made the
+// Starter. The instance names the starter, not a container: every process's
+// container is gone with its process, and what lasts is what is mounted. A new
+// Starter is a new instance, even over the same Config.
 func (s *Starter) Descriptor() workspace.Descriptor {
-	return workspace.Descriptor{Kind: workspace.KindContainer, Ref: s.image, Root: s.cfg.WorkDir, Host: s.host}
+	return workspace.Descriptor{Kind: workspace.KindContainer, Ref: s.image, Root: s.cfg.WorkDir, Host: s.host, Instance: s.instance}
 }
 
 // Reach is ReachAll: a process's container ends with it, and every process in
@@ -267,6 +275,17 @@ func (noFiles) Open(name string) (fs.File, error) {
 // A bare name is passed to the container as given, except when that PATH holds
 // an empty or relative entry, which the container's own lookup would take
 // another file from: the process then gets the absolute path found as argv[0].
+//
+// The process's environment also holds what docker and the image add, none of
+// which Env reports: the variables docker sets (HOSTNAME, HOME), the image's own
+// ENV under the starter's, the proxy variables of a network allow, and
+// TINI_KILL_PROCESS_GROUP=1, which has docker's init pass a signal to the whole
+// group.
+//
+// The process is not seen to exit until its output has been read: docker's
+// client holds the container until it has written all of it, so a program that
+// ends while its output is unread is still running to Wait until the reader
+// has taken the output, or Close is called, which ends the output nobody reads.
 //
 // The process, and everything it started, is ended by Process.Close, the end of
 // ctx, cmd.Timeout and the starter's Close, each by the ladder: the input is

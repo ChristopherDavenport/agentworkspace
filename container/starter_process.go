@@ -381,7 +381,9 @@ func (p *containerProcess) watch(ctx context.Context, cancel context.CancelFunc)
 
 // climb ends the process: politely first, by closing its input and waiting a
 // grace, when Close asked; then the ladder; and a removal when the container
-// outlives its SIGKILL.
+// outlives its SIGKILL. When Close asked and docker kill says the program has
+// already ended, the client is held by output nobody reads, and the output is
+// closed.
 func (p *containerProcess) climb(polite bool) {
 	if polite {
 		if p.stdin != nil {
@@ -393,7 +395,14 @@ func (p *containerProcess) climb(polite bool) {
 		}
 	}
 	for i, sig := range ladder {
-		p.kill(sig)
+		if err := p.kill(sig); polite && errors.Is(err, os.ErrProcessDone) && p.stdout != nil {
+			// The program has ended and docker's client has not returned: it is
+			// blocked writing output nobody reads into a full pipe. Close means the
+			// caller is done with the output, so closing it fails the client's
+			// write and docker start returns. Not done when the context or the
+			// timeout ended the process, since a reader may still be draining.
+			p.stdout.Close()
+		}
 		if i == len(ladder)-1 {
 			break
 		}

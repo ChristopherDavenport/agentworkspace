@@ -162,7 +162,7 @@ func ownerOf(dir string) (string, error) {
 // makeOwnerFile writes a new owner ID to a temporary file in dir and links it
 // to file. A file already there, another process's, is left as it is.
 func makeOwnerFile(dir, file string) error {
-	id, err := newOwnerID()
+	id, err := newHexID()
 	if err != nil {
 		return err
 	}
@@ -184,11 +184,12 @@ func makeOwnerFile(dir, file string) error {
 	return nil
 }
 
-// newOwnerID is a random owner ID: 16 lowercase hex digits.
-func newOwnerID() (string, error) {
+// newHexID is a random identifier of 16 lowercase hex digits: an owner ID, a
+// starter's instance.
+func newHexID() (string, error) {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return "", fmt.Errorf("container: owner ID: %w", err)
+		return "", fmt.Errorf("container: random identifier: %w", err)
 	}
 	return hex.EncodeToString(b[:]), nil
 }

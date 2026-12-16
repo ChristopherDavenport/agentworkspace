@@ -557,9 +557,14 @@ func execTable(t *testing.T, dir string, ws Execer, env []string) {
 // backend may instead end what a command left as the command exits, as
 // mcpworkspace's composed Exec does a background job in its group: it
 // then returns at once, with no error. One that left the group (setsid)
-// is held over on every backend whose end reaches no orphan.
+// is held over on every backend whose end reaches no orphan, and may
+// end it at the command's exit only when its reach is all, as a
+// container's is: its container ends with the command, whatever group
+// or session its children moved to, so it has no cut-short to report.
+// Such a backend that returns no error still returns within the grace.
 func execCutShort(t *testing.T, ws Execer) {
 	ctx := context.Background()
+	reachesAll := reachOf(ws) == agentworkspace.ReachAll
 	check := func(t *testing.T, script string, status int, mayEnd bool) {
 		var out *agentworkspace.Output
 		var err error
@@ -584,14 +589,14 @@ func execCutShort(t *testing.T, ws Execer) {
 		}
 		// The pause lets setsid leave the group before the shell exits,
 		// which would otherwise end it with the group.
-		check(t, "setsid sleep 10 & sleep 0.5; echo hi", 0, false)
+		check(t, "setsid sleep 10 & sleep 0.5; echo hi", 0, reachesAll)
 	})
 	// Whatever its status: cut-short comes beside the result.
 	t.Run("output held, a status other than zero", func(t *testing.T) {
 		if _, err := exec.LookPath("setsid"); err != nil {
 			t.Skip("no setsid here")
 		}
-		check(t, "setsid sleep 10 & sleep 0.5; echo hi; exit 3", 3, false)
+		check(t, "setsid sleep 10 & sleep 0.5; echo hi; exit 3", 3, reachesAll)
 	})
 }
 

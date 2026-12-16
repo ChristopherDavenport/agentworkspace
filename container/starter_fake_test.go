@@ -2,13 +2,16 @@ package container
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -380,7 +383,9 @@ func (h *hostDocker) start(ctx context.Context, k hostKnobs, args []string, stdi
 		return fail("the work directory: " + err.Error())
 	}
 	// The program's own standard error goes to the client's.
-	proc, err := local.Start(context.Background(), workspace.Command{Args: append([]string{b.entry}, b.args...), Env: b.env, Stream: stderr})
+	// The marker is the container's process namespace: whatever carries it is in
+	// the container, and ends with it (reapBox).
+	proc, err := local.Start(context.Background(), workspace.Command{Args: append([]string{b.entry}, b.args...), Env: append(slices.Clone(b.env), boxMarker+b.id), Stream: stderr})
 	if err != nil {
 		local.Close()
 		return fail("exec: " + err.Error())
@@ -389,6 +394,7 @@ func (h *hostDocker) start(ctx context.Context, k hostKnobs, args []string, stdi
 	b.local, b.proc, b.running, b.startedAt = local, proc, true, time.Now().UTC()
 	b.mu.Unlock()
 
+	go watchBox(b)
 	outDone := make(chan struct{})
 	go func() {
 		defer close(outDone)
@@ -416,6 +422,9 @@ func (h *hostDocker) start(ctx context.Context, k hostKnobs, args []string, stdi
 		}
 		b.exit, b.running = status, false
 		b.mu.Unlock()
+		// The container's first process has ended, and the container's end takes
+		// every process in it, whatever group or session it moved to.
+		reapBox(b.id)
 		select {
 		case <-outDone:
 		case <-time.After(2 * time.Second):
@@ -528,6 +537,7 @@ func (h *hostDocker) rm(k hostKnobs, args []string, stderr io.Writer) (int, erro
 		return 1, nil
 	}
 	b.kill(syscall.SIGKILL)
+	reapBox(b.id)
 	b.wait(5 * time.Second)
 	h.mu.Lock()
 	delete(h.boxes, b.id)
@@ -584,4 +594,83 @@ func (h *hostDocker) ps(args []string, stdout io.Writer) (int, error) {
 		b.mu.Unlock()
 	}
 	return 0, nil
+}
+
+// boxMarker is the environment variable that puts a process in a fake
+// container: the fake has no process namespace, so what a container's end takes
+// is every process whose environment carries its mark, as a program that
+// started it leaves it to every child, setsid or not.
+const boxMarker = "AGENTWORKSPACE_FAKE_BOX="
+
+// reapBox kills every process of this machine whose environment carries the
+// mark of the container id, as the end of a container's namespace does.
+func reapBox(id string) {
+	for pid := range markedProcs(id) {
+		syscall.Kill(pid, syscall.SIGKILL)
+	}
+}
+
+// markedProcs are the pids of this machine's processes whose environment
+// carries the mark of the container id, with their parents' pids.
+func markedProcs(id string) map[int]int {
+	mark := []byte(boxMarker + id)
+	out := map[int]int{}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return out
+	}
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid == os.Getpid() {
+			continue
+		}
+		env, err := os.ReadFile(filepath.Join("/proc", e.Name(), "environ"))
+		if err != nil {
+			continue
+		}
+		for _, kv := range bytes.Split(env, []byte{0}) {
+			if bytes.Equal(kv, mark) {
+				stat, _ := os.ReadFile(filepath.Join("/proc", e.Name(), "stat"))
+				// pid (comm) state ppid ...; comm may hold spaces and parentheses.
+				if i := bytes.LastIndexByte(stat, ')'); i >= 0 {
+					if f := bytes.Fields(stat[i+1:]); len(f) >= 2 {
+						ppid, _ := strconv.Atoi(string(f[1]))
+						if string(f[0]) == "Z" {
+							ppid = -ppid // a zombie: ended, not yet reaped
+						}
+						out[pid] = ppid
+					}
+				}
+				break
+			}
+		}
+	}
+	return out
+}
+
+// watchBox is a container's init: when the container's first process, the one
+// this process started, has ended, it ends what is left of the container, so a
+// child that left the group does not outlive the program, as in a container.
+func watchBox(b *hostBox) {
+	main := 0
+	for {
+		select {
+		case <-b.exited:
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+		procs := markedProcs(b.id)
+		if main == 0 {
+			for pid, ppid := range procs {
+				if ppid == os.Getpid() {
+					main = pid
+				}
+			}
+			continue
+		}
+		if ppid, ok := procs[main]; !ok || ppid < 0 {
+			reapBox(b.id)
+			return
+		}
+	}
 }

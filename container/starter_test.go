@@ -81,11 +81,84 @@ func TestStarterConformance(t *testing.T) {
 	})
 }
 
+// TestStarterIsAWorkspaceConformance runs the tables every Workspace keeps over
+// the starter and the fake: its descriptor's members for a container, its
+// confinement, its Exec.
+func TestStarterIsAWorkspaceConformance(t *testing.T) {
+	workspacetest.Run(t, workspacetest.Backend{
+		Name:  "container starter over a fake docker",
+		Links: true,
+		Open: func(t *testing.T, dir string) workspace.Workspace {
+			dir, err := filepath.EvalSymlinks(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, _ := openStarter(t, newHostDocker(t), starterConfig(dir, []string{"PATH=" + os.Getenv("PATH")}))
+			return s
+		},
+	})
+}
+
+// TestStarterInstance: a starter's instance is made once, 16 hex digits, the
+// same for every answer, and another starter over the same Config has another.
+func TestStarterInstance(t *testing.T) {
+	dir := resolvedTempDir(t)
+	cfg := starterConfig(dir, nil)
+	a, _ := openStarter(t, newHostDocker(t), cfg)
+	b, _ := openStarter(t, newHostDocker(t), cfg)
+	ia := a.Descriptor().Instance
+	if !ownerIDPattern.MatchString(ia) {
+		t.Errorf("Instance = %q, want 16 lowercase hex digits", ia)
+	}
+	if again := a.Descriptor().Instance; again != ia {
+		t.Errorf("Instance changed: %q then %q", ia, again)
+	}
+	if ib := b.Descriptor().Instance; ib == ia {
+		t.Errorf("two starters share the instance %q", ia)
+	}
+}
+
+// TestStarterCloseWithOutputNobodyReads: a program that wrote more than the
+// client's pipe holds (but little enough that it could exit) leaves docker's
+// client blocked writing it. Close, which
+// says the caller is done with the output, ends that at once instead of
+// climbing the whole ladder, and the exit status is the program's own.
+func TestStarterCloseWithOutputNobodyReads(t *testing.T) {
+	dir := resolvedTempDir(t)
+	h := newHostDocker(t)
+	s, lockDir := openStarter(t, h, starterConfig(dir, []string{"PATH=" + os.Getenv("PATH")}))
+	p, err := s.Start(context.Background(), workspace.Command{Args: []string{"sh", "-c", "sleep 0.3; head -c 100000 /dev/zero; exit 7"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The program has ended by now; nobody has read its output.
+	time.Sleep(time.Second)
+	start := time.Now()
+	if err := p.Close(); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+	if took := time.Since(start); took > grace*3/2 {
+		t.Errorf("Close took %v, want about one grace (%v) after the program's end, not the ladder", took, grace)
+	}
+	if status, err := waitFor(t, p); status != 7 || err != nil {
+		t.Errorf("Wait = %d, %v; want the program's own 7", status, err)
+	}
+	if n := h.boxCount(); n != 0 {
+		t.Errorf("%d containers left", n)
+	}
+	if names := lockFiles(t, lockDir); len(names) != 0 {
+		t.Errorf("lock files left: %v", names)
+	}
+}
+
 // TestStarterIsAWorkspace pins what a Starter says of itself.
 func TestStarterIsAWorkspace(t *testing.T) {
 	dir := resolvedTempDir(t)
 	s, _ := openStarter(t, newHostDocker(t), starterConfig(dir, []string{"A=1"}))
-	want := workspace.Descriptor{Kind: workspace.KindContainer, Ref: testImageID, Root: dir}
+	want := workspace.Descriptor{Kind: workspace.KindContainer, Ref: testImageID, Root: dir, Instance: s.Descriptor().Instance}
+	if want.Instance == "" {
+		t.Error("Descriptor has no Instance")
+	}
 	if d := s.Descriptor(); d != want {
 		t.Errorf("Descriptor = %+v, want %+v", d, want)
 	}

@@ -1,6 +1,7 @@
 package container
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -175,6 +176,49 @@ func TestStarterAnExitLikeASignalsThatNoSignalCaused(t *testing.T) {
 			noTrace(t, h, lockDir)
 		})
 	}
+}
+
+// TestStarterAnUndeliveredKillKeepsADeliveredOne: a signal docker delivered
+// stays counted as sent when a later kill of the same signal is one docker says
+// it did not deliver, so the exit the first one caused is a signal's end.
+func TestStarterAnUndeliveredKillKeepsADeliveredOne(t *testing.T) {
+	h := newHostDocker(t)
+	s, lockDir := openStarter(t, h, starterConfig(resolvedTempDir(t), hostPath()))
+	const script = "trap 'echo got' INT; echo ready; while [ ! -e go ]; do sleep 0.05; done; exit 130"
+	p, err := s.Start(context.Background(), workspace.Command{Args: []string{"sh", "-c", script}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	out := bufio.NewReader(p.Stdout())
+	line := func(want string) {
+		t.Helper()
+		var got string
+		var err error
+		boundedly(t, 20*time.Second, "the output", func() { got, err = out.ReadString('\n') })
+		if got != want+"\n" || err != nil {
+			t.Fatalf("read %q, %v; want %q", got, err, want)
+		}
+	}
+	line("ready")
+	if err := p.Signal(syscall.SIGINT); err != nil {
+		t.Fatalf("the first Signal = %v", err)
+	}
+	line("got")
+	h.set(func(k *hostKnobs) {
+		k.killFail = "Error response from daemon: Cannot kill container: x: container x is not running"
+	})
+	if err := p.Signal(syscall.SIGINT); !errors.Is(err, os.ErrProcessDone) {
+		t.Fatalf("the second Signal = %v, want os.ErrProcessDone", err)
+	}
+	if err := s.WriteFile(context.Background(), "go", nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if status, err := waitFor(t, p); status != -1 || err != nil {
+		t.Errorf("Wait = %d, %v; want -1: a SIGINT was delivered", status, err)
+	}
+	p.Close()
+	noTrace(t, h, lockDir)
 }
 
 // TestStarterIsAWorkspace pins what a Starter says of itself.

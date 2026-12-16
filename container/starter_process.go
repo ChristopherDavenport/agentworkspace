@@ -95,10 +95,11 @@ type containerProcess struct {
 
 	// mu guards sent, endKind, ending and removed.
 	mu sync.Mutex
-	// sent are the signal numbers this starter sent the process, so an exit
-	// code of 128 plus one of them is known to be a signal's end, and not the
-	// program's own exit.
-	sent map[int]bool
+	// sent counts, for each signal number, the kills of this starter that were
+	// delivered or are being tried, so an exit code of 128 plus one of them is
+	// known to be a signal's end, and not the program's own exit. A number with
+	// none has no entry.
+	sent map[int]int
 	// endKind says what began ending the process before docker start returned,
 	// the first cause only: endNone while nothing has. ending is the error Wait
 	// then gives: the context's error for the context or the timeout, nil for a
@@ -144,7 +145,7 @@ func newProcess(s *Starter, id, name string, lock *os.File, eg *egress, st strea
 	p := &containerProcess{
 		s: s, id: id, name: name, lock: lock, eg: eg, pumps: st.pumps,
 		startCtx: ctx, startCancel: cancel,
-		sent:    map[int]bool{},
+		sent:    map[int]int{},
 		started: make(chan struct{}), copied: make(chan struct{}), read: make(chan struct{}), done: make(chan struct{}),
 		closing: make(chan struct{}), ended: make(chan struct{}),
 	}
@@ -392,7 +393,7 @@ func (p *containerProcess) finish() {
 		// after any signal was sent is a signal's end as well.
 		p.killing.Lock()
 		p.mu.Lock()
-		if status > 128 && (p.sent[status-128] || (status-128 == int(syscall.SIGKILL) && len(p.sent) > 0)) {
+		if status > 128 && (p.sent[status-128] > 0 || (status-128 == int(syscall.SIGKILL) && len(p.sent) > 0)) {
 			status = -1
 		}
 		p.mu.Unlock()
@@ -430,22 +431,25 @@ func (p *containerProcess) Signal(sig os.Signal) error {
 }
 
 // kill is docker kill -s of the signal's number. The signal is recorded first,
-// so an exit it causes is known to be its, and the record is deleted when docker
-// says the container is not running or is gone: nothing was delivered, so an
-// exit of 128 plus its number is the program's own. killing is held for the
+// so an exit it causes is known to be its, and this kill's record is taken back
+// when docker says the container is not running or is gone: it delivered
+// nothing, so it does not make an exit of 128 plus its number a signal's, though
+// an earlier kill of the same signal still does. killing is held for the
 // whole of it, so finish does not read the record between the two.
 func (p *containerProcess) kill(sig syscall.Signal) error {
 	p.killing.RLock()
 	defer p.killing.RUnlock()
 	p.mu.Lock()
-	p.sent[int(sig)] = true
+	p.sent[int(sig)]++
 	p.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), removeWait)
 	defer cancel()
 	_, err := dockerOutput(ctx, p.s.docker, []string{"kill", "-s", strconv.Itoa(int(sig)), p.id}, nil)
 	if err != nil && (noSuchContainer(err) || strings.Contains(err.Error(), "is not running")) {
 		p.mu.Lock()
-		delete(p.sent, int(sig))
+		if p.sent[int(sig)]--; p.sent[int(sig)] == 0 {
+			delete(p.sent, int(sig))
+		}
 		p.mu.Unlock()
 		return os.ErrProcessDone
 	}

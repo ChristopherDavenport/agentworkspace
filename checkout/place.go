@@ -168,7 +168,8 @@ const (
 // other place is listed with one of these actions:
 //
 //   - busy: its state directory's lock is held by another holder. Nothing is
-//     touched.
+//     touched. A place whose Make has not written its manifest yet is waited for
+//     and then is busy; when ctx ends first, it is failed with ctx's error.
 //   - failed: its manifest cannot be read, so nothing is touched; or it could
 //     not be finished, and its error says whether a later sweep can try again.
 //   - unmade: its Make did not finish. Its container, overlays and pins are
@@ -270,22 +271,26 @@ func (m *DockerMaker) sweepPlace(ctx context.Context, id string) (sweepOutcome, 
 	if err != nil {
 		return sweepOutcome{action: sweepFailed, err: fmt.Errorf("checkout: sweep %s: %w", id, err)}, true
 	}
+	// A place with no manifest may be one a Make is making now, so its lock is not
+	// touched here: sweepUnwritten waits for that Make first.
+	if _, err := os.Lstat(manifestFile(dir)); errors.Is(err, os.ErrNotExist) {
+		if o, listed, written := m.sweepUnwritten(ctx, id, dir); !written {
+			return o, listed
+		}
+	}
 	lock, err := LockDir(dir)
 	if errors.Is(err, ErrLocked) {
 		return sweepOutcome{action: sweepBusy}, true
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		// Another holder finished the place since the state directory was read.
+		return sweepOutcome{}, false
 	}
 	if err != nil {
 		return sweepOutcome{action: sweepFailed, err: fmt.Errorf("checkout: sweep %s: %w", id, err)}, true
 	}
 	mf, err := ReadManifest(dir)
 	if err != nil {
-		// A place whose Make stopped before it wrote the manifest made nothing yet:
-		// its directory holds the lock alone, and that goes.
-		if errors.Is(err, os.ErrNotExist) {
-			if empty, serr := holdsOnlyLock(dir); serr == nil && empty {
-				return removeEmptyPlace(dir, lock), true
-			}
-		}
 		return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: the manifest cannot be read, so nothing is touched: %w", id, err)), true
 	}
 	switch {
@@ -319,6 +324,50 @@ func (m *DockerMaker) sweepPlace(ctx context.Context, id string) (sweepOutcome, 
 	}
 	sweepHook(id)
 	return m.sweepContainer(ctx, id, dir), true
+}
+
+// sweepUnwritten finishes the place id, whose directory dir has no manifest. A
+// Make makes the directory, locks it and writes the manifest under the state
+// directory's lock, so this takes that lock first, waiting for a Make under way;
+// without it, the sweep could take the new place's lock before the Make does, or
+// remove the directory under it. written is true when the manifest is there once
+// the lock is held: the place is then swept as any other is, and nothing was
+// done here. A directory that is gone is not listed.
+func (m *DockerMaker) sweepUnwritten(ctx context.Context, id, dir string) (o sweepOutcome, listed, written bool) {
+	failed := func(err error) sweepOutcome {
+		return sweepOutcome{action: sweepFailed, err: fmt.Errorf("checkout: sweep %s: %w", id, err)}
+	}
+	stateLock, err := lockStateWait(ctx, filepath.Dir(dir))
+	if err != nil {
+		return failed(err), true, false
+	}
+	defer func() {
+		if err := stateLock.Unlock(); err != nil {
+			o, listed, written = failed(errors.Join(o.err, err)), true, false
+		}
+	}()
+	if _, err := os.Lstat(manifestFile(dir)); err == nil {
+		return sweepOutcome{}, false, true
+	}
+	lock, err := LockDir(dir)
+	switch {
+	case errors.Is(err, ErrLocked):
+		return sweepOutcome{action: sweepBusy}, true, false
+	case errors.Is(err, os.ErrNotExist):
+		return sweepOutcome{}, false, false
+	case err != nil:
+		return failed(err), true, false
+	}
+	// A place whose Make stopped before it wrote the manifest made nothing yet: its
+	// directory holds the lock alone, and that goes.
+	empty, err := holdsOnlyLock(dir)
+	if err != nil {
+		return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: %w", id, err)), true, false
+	}
+	if !empty {
+		return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: it has no manifest and holds other files, so nothing is touched", id)), true, false
+	}
+	return removeEmptyPlace(dir, lock), true, false
 }
 
 // holdsOnlyLock is whether dir holds no file but its lock file.

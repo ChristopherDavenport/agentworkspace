@@ -572,7 +572,9 @@ wants before it uses the place.
     it runs or is stopped, then the overlays, each clone's pins and clones, and
     the state directory. A state directory with no manifest that holds only its
     lock (a Make that stopped before its manifest was written) is removed and
-    reported unmade; one holding any other file is `failed`.
+    reported unmade; one holding any other file is `failed`. Sweep looks at one
+    under the state lock, which a Make holds until its manifest is written, so
+    it waits for a Make under way and does not take its place.
   - `kept`: the place is ended or abandoned. Nothing is done, so its bundles and
     clones stay for the person.
   - `returned`: the container runs. The place's return runs as `Return` does:

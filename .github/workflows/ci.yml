@@ -112,12 +112,38 @@ jobs:
       - name: No container is left
         run: test -z "$(docker ps -aq)" || { docker ps -a; exit 1; }
 
+  # Package checkout's rw mode on real docker, under runc. Its place needs an
+  # image with sh, git, rm and sleep, which AGENTWORKSPACE_CHECKOUT_IMAGE
+  # names; without it the tests skip, and the runtime defaults to runsc, which
+  # the runner lacks. The rest of checkout's docker tests are not run here.
+  docker-rw:
+    name: Docker rw mode (runc)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      AGENTWORKSPACE_CHECKOUT_IMAGE: buildpack-deps:bookworm-scm
+      AGENTWORKSPACE_CHECKOUT_RUNTIME: runc
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          # The root has no go.sum (it needs nothing); the nested modules'
+          # are what to cache.
+          cache-dependency-path: "**/go.sum"
+      - name: Docker has the place's image
+        run: docker pull -q "$AGENTWORKSPACE_CHECKOUT_IMAGE"
+      - name: Test package checkout's rw mode on docker
+        run: go test -tags docker -run '^TestDockerRW' -v -timeout 10m ./checkout
+      - name: No container is left
+        run: test -z "$(docker ps -aq)" || { docker ps -a; exit 1; }
+
   # Single required status check for branch protection; it fails if any job
   # above failed, was cancelled or was skipped.
   checks:
     name: Checks
     if: always()
-    needs: [test, lint, extracted, docker]
+    needs: [test, lint, extracted, docker, docker-rw]
     runs-on: ubuntu-latest
     steps:
       - name: Verify every job succeeded

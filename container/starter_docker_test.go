@@ -334,6 +334,93 @@ func TestDockerAttachedSecrets(t *testing.T) {
 	})
 }
 
+// TestDockerAttachedSecretsAreNotTheImages: an image that sets SecretEnvLabel
+// itself gives no container secret names: New, without SecretEnv, sets the label
+// empty over it, and Attach reads none.
+func TestDockerAttachedSecretsAreNotTheImages(t *testing.T) {
+	base := starterImage(t)
+	image := fmt.Sprintf("agentworkspace-test-secret-label:%d", time.Now().UnixNano())
+	id := dockerOut(t, "create", base)
+	t.Cleanup(func() { exec.Command("docker", "rm", "-f", "-v", id).Run() })
+	dockerOut(t, "commit", "--change", "LABEL "+SecretEnvLabel+"=IMAGETOKEN", id, image)
+	t.Cleanup(func() { exec.Command("docker", "rmi", "-f", image).Run() })
+	format := fmt.Sprintf("{{index .Config.Labels %q}}", SecretEnvLabel)
+	if got := dockerOut(t, "image", "inspect", "-f", format, image); got != "IMAGETOKEN" {
+		t.Fatalf("the image's label %s = %q, want IMAGETOKEN", SecretEnvLabel, got)
+	}
+	starterRuntimes(t, func(t *testing.T, rt Runtime) {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+		defer cancel()
+		cfg := starterDockerConfig(t, rt, t.TempDir(), []string{starterEnvPath})
+		cfg.Image = image
+		cfg.Name = "aw-label-" + string(rt) + "-" + fmt.Sprint(time.Now().UnixNano())
+		lockDir := t.TempDir()
+		made, err := New(ctx, cfg, WithDocker(CLI{}), WithLockDir(lockDir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			made.Close(context.Background())
+			starterRemoveOwned(t, lockDir)
+		})
+		// The program is gone: its lock is released, the container left running.
+		made.abandon()
+		c, err := Attach(ctx, made.ID(), WithDocker(CLI{}), WithLockDir(lockDir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close(context.Background()) })
+		if got := c.Config().SecretEnv; len(got) != 0 {
+			t.Errorf("SecretEnv read back = %v, want none", got)
+		}
+	})
+}
+
+// TestDockerStarterABlockedStreamHoldsNothingUp: under continuous output to
+// standard error, a Stream whose Write blocks holds up neither a started
+// process's Close nor an Exec's Timeout, and no container is left.
+func TestDockerStarterABlockedStreamHoldsNothingUp(t *testing.T) {
+	const (
+		flood = "while :; do head -c 100000 /dev/zero >&2; sleep 0.05; done"
+		bound = 20 * time.Second
+	)
+	starterRuntimes(t, func(t *testing.T, rt Runtime) {
+		t.Run("Start then Close", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+			defer cancel()
+			s, lockDir := starterOwned(t, starterDockerConfig(t, rt, t.TempDir(), []string{starterEnvPath}), CLI{})
+			bs := newBlockingStream(t)
+			p, err := s.Start(ctx, workspace.Command{Args: []string{"sh", "-c", flood}, Stream: bs})
+			if err != nil {
+				t.Fatal(err)
+			}
+			bs.held(t)
+			time.Sleep(time.Second) // the pipe fills
+			var cerr error
+			boundedly(t, bound, "Close", func() { cerr = p.Close() })
+			if cerr != nil {
+				t.Errorf("Close: %v", cerr)
+			}
+			starterNothingLeft(t, lockDir)
+		})
+		t.Run("Exec ended by its Timeout", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+			defer cancel()
+			s, lockDir := starterOwned(t, starterDockerConfig(t, rt, t.TempDir(), []string{starterEnvPath}), CLI{})
+			bs := newBlockingStream(t)
+			var out *workspace.Output
+			var err error
+			boundedly(t, bound, "Exec", func() {
+				out, err = s.Exec(ctx, workspace.Command{Args: []string{"sh", "-c", flood}, Stream: bs, Timeout: 2 * time.Second})
+			})
+			if err != nil || out == nil || !out.TimedOut || out.ExitCode != -1 {
+				t.Errorf("Exec = %+v, %v; want TimedOut and no error", out, err)
+			}
+			starterNothingLeft(t, lockDir)
+		})
+	})
+}
+
 // secretFilter is an OutputFilter that writes each secret's value as its name in
 // brackets, a line at a time.
 func secretFilter(_ string, secrets map[string]string, r io.Reader) io.Reader {

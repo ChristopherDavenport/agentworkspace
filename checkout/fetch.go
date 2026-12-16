@@ -223,9 +223,12 @@ func imagePATH(ctx context.Context, d container.Docker, imageID string) (string,
 }
 
 // envNamesPATH is whether env, a list of NAME=value entries, sets PATH.
-func envNamesPATH(env []string) bool {
+func envNamesPATH(env []string) bool { return envNames(env, "PATH") }
+
+// envNames is whether env, a list of NAME=value entries, sets name.
+func envNames(env []string, name string) bool {
 	for _, kv := range env {
-		if name, _, _ := strings.Cut(kv, "="); name == "PATH" {
+		if n, _, _ := strings.Cut(kv, "="); n == name {
 			return true
 		}
 	}

@@ -41,6 +41,17 @@ const (
 	rwGitFilesDir = "gitfiles"
 )
 
+// huskyEnv is env, the environment of a place made from plan, with HUSKY=0
+// added when the plan holds a husky directory and env does not set HUSKY:
+// husky's installer, which npm install runs, writes into .husky/_ and would
+// fail on a read-only .husky. plan is nil for a clone-mode place.
+func huskyEnv(env []string, plan *RWPlan) []string {
+	if plan == nil || len(plan.Husky) == 0 || envNames(env, "HUSKY") {
+		return env
+	}
+	return append(env, "HUSKY=0")
+}
+
 // rwStart is what a cloned repository's HEAD named when the place was made:
 // its commit, and the full ref of its branch, "" when detached.
 type rwStart struct {
@@ -562,7 +573,7 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 		Name:        name,
 		User:        m.o.User,
 		WorkDir:     filepath.Join(location, req.Workdir),
-		Env:         placeEnv(slices.Concat(m.o.Env, cacheVars)),
+		Env:         huskyEnv(placeEnv(slices.Concat(m.o.Env, cacheVars)), &plan),
 		Mounts:      mounts,
 		Tmpfs:       append(containerTmpfs(tmpfs), cm.tmpfs...),
 		Network:     netw,

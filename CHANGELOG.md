@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.18 - 2026-12-16
 
 - Changed: `checkout`'s rw mode holds `.husky` read-only. Before, a place
   could not write `.husky/_`, which git config names, but could write the hook

@@ -13,8 +13,11 @@ versions may break the API.
   of the docker process that takes the command line, never in the command line.
   `Validate` refuses a name that is not a variable name, one given twice, and
   one that would change the docker command itself (`PATH`, `HOME`, `TMPDIR`, the
-  proxy variables, and the prefixes `DOCKER_`, `LD_`, `DYLD_`, `SSH_`, `XDG_` and
-  `GODEBUG`). `New`, `Run`, `RunStream`, `Container.Exec` and `ExecStream` carry
+  proxy variables, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `GLIBC_TUNABLES`,
+  `HOSTALIASES`, `LOCALDOMAIN`, `RES_OPTIONS` and `BASH_ENV`, and the prefixes
+  `DOCKER_`, `LD_`, `DYLD_`, `SSH_`, `XDG_` and `GODEBUG`; the list cannot be
+  complete, since a value is put in the docker command's own environment, so a
+  name that a docker wrapper reads is the caller's to avoid). `New`, `Run`, `RunStream`, `Container.Exec` and `ExecStream` carry
   a secret; `RunArgs`, `RunArgsVia`, `OneShotArgs`, `OneShotArgsVia`,
   `ExecArgv`, `ExecArgvStdin` and `Container.ExecArgv` return arguments alone
   and refuse an entry with a secret's name.

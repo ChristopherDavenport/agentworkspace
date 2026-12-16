@@ -133,9 +133,13 @@ type Config struct {
 	// Validate refuses a name that is not a variable name, one given twice,
 	// and one that would change the docker command itself: PATH, HOME,
 	// TMPDIR, the proxy variables (HTTP_PROXY, HTTPS_PROXY, NO_PROXY and
-	// ALL_PROXY, in either case), and names starting with DOCKER_, LD_,
-	// DYLD_, SSH_, XDG_ or GODEBUG. A listed name with an empty value is
-	// allowed here.
+	// ALL_PROXY, in either case), SSL_CERT_FILE, SSL_CERT_DIR,
+	// GLIBC_TUNABLES, HOSTALIASES, LOCALDOMAIN, RES_OPTIONS and BASH_ENV, and
+	// names starting with DOCKER_, LD_, DYLD_, SSH_, XDG_ or GODEBUG. That
+	// list cannot be complete: a value is put in the environment of the
+	// docker command itself, so a name that a docker wrapper, a credential
+	// helper or any other program on that path reads is the caller's to
+	// avoid. A listed name with an empty value is allowed here.
 	//
 	// New records the names, never a value, in the container's SecretEnvLabel;
 	// Attach reads them back, so an attached container's Exec passes a listed
@@ -534,9 +538,17 @@ func envEntryError(i int, e string) string {
 
 // secretNamesReserved are the variable names, upper case, that a secret may
 // not take, and secretPrefixesReserved the prefixes: each changes how the
-// docker process runs or what it reaches.
+// docker process runs or what it reaches. The lists cannot be complete: a
+// secret's value is put in the environment of the docker command itself, so a
+// name that some program in that path reads (a docker wrapper, a credential
+// helper, a proxy setting of the host's own) is the caller's to avoid.
 var (
-	secretNamesReserved    = []string{"PATH", "HOME", "TMPDIR", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"}
+	secretNamesReserved = []string{
+		"PATH", "HOME", "TMPDIR", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+		// What the docker CLI's TLS, the C library's loader and resolver, and a
+		// shell it may run read.
+		"SSL_CERT_FILE", "SSL_CERT_DIR", "GLIBC_TUNABLES", "HOSTALIASES", "LOCALDOMAIN", "RES_OPTIONS", "BASH_ENV",
+	}
 	secretPrefixesReserved = []string{"DOCKER_", "LD_", "DYLD_", "SSH_", "XDG_", "GODEBUG"}
 )
 

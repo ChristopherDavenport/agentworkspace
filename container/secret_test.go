@@ -357,6 +357,14 @@ func TestValidateSecretEnv(t *testing.T) {
 		{name: "SSH_AUTH_SOCK", secret: []string{"SSH_AUTH_SOCK"}, want: `"SSH_AUTH_SOCK"`},
 		{name: "XDG_RUNTIME_DIR", secret: []string{"XDG_RUNTIME_DIR"}, want: `"XDG_RUNTIME_DIR"`},
 		{name: "GODEBUG", secret: []string{"GODEBUG"}, want: `"GODEBUG"`},
+		{name: "SSL_CERT_FILE", secret: []string{"SSL_CERT_FILE"}, want: `"SSL_CERT_FILE"`},
+		{name: "ssl_cert_dir", secret: []string{"ssl_cert_dir"}, want: `"ssl_cert_dir"`},
+		{name: "GLIBC_TUNABLES", secret: []string{"GLIBC_TUNABLES"}, want: `"GLIBC_TUNABLES"`},
+		{name: "HOSTALIASES", secret: []string{"HOSTALIASES"}, want: `"HOSTALIASES"`},
+		{name: "LOCALDOMAIN", secret: []string{"LOCALDOMAIN"}, want: `"LOCALDOMAIN"`},
+		{name: "res_options", secret: []string{"res_options"}, want: `"res_options"`},
+		{name: "BASH_ENV", secret: []string{"BASH_ENV"}, want: `"BASH_ENV"`},
+		{name: "names that only start like the new ones", secret: []string{"SSL_CERT_FILES", "MY_BASH_ENV", "LOCALDOMAINS"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -200,6 +200,7 @@ func (c Config) bindSources() ([]bindSource, error) {
 		}
 		src, err := m.source()
 		if err != nil {
+			closeBinds(out)
 			return nil, err
 		}
 		fi, err := os.Lstat(src)
@@ -902,7 +903,13 @@ func (s *Starter) launch(ctx context.Context, cmd workspace.Command, st streams)
 		// The sidecar takes the configuration without the owner label, which it
 		// adds itself.
 		if eg, err = startEgress(lctx, s.docker, run, s.owner, s.lockDir); err != nil {
-			return nil, errors.Join(err, endRun(s.lockDir, name, f, !errors.Is(err, errEgressKept)))
+			kept := errors.Is(err, errEgressKept)
+			cause := s.launchCause(ctx, err)
+			// What could not be removed is said beside what ended the launch.
+			if kept && !errors.Is(cause, errEgressKept) {
+				cause = errors.Join(cause, err)
+			}
+			return nil, joinErr(cause, endRun(s.lockDir, name, f, !kept))
 		}
 	}
 	run.Labels = s.labels

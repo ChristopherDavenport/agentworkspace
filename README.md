@@ -685,7 +685,8 @@ name and the filter reading its output.
 
 The starter's docker tests, `TestDockerStarterConformance` (`RunStarter` and `Run`),
 `TestDockerStarterSecrets`, `TestDockerStarterOffer`,
-`TestDockerStarterServerProvider`, `TestDockerStarterSweepsALeftover` and
+`TestDockerStarterServerProvider`, `TestDockerStarterSweepsALeftover`,
+`TestDockerStarterRefusesAReplacedBindSource` and
 `TestDockerStarterAllow` (runc), run under `go test -tags docker ./container/
 -run DockerStarter` on each of runc, runsc and kata that docker lists (on kata
 `Run` takes a couple of minutes: a container takes about seven seconds there to

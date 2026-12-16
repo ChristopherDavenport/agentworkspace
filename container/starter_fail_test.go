@@ -522,3 +522,78 @@ func TestStarterNetworkAllow(t *testing.T) {
 		t.Errorf("Exec setting HTTP_PROXY = %v, want it refused", err)
 	}
 }
+
+// hungRun is a Docker whose first docker run does not answer until its context
+// ends, as a hung daemon's does not.
+type hungRun struct {
+	Docker
+	reached chan struct{}
+	once    *sync.Once
+}
+
+func (h hungRun) Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	held := false
+	if len(args) > 0 && args[0] == "run" {
+		h.once.Do(func() { held = true })
+	}
+	if held {
+		close(h.reached)
+		<-ctx.Done()
+		return -1, ctx.Err()
+	}
+	return h.Docker.Run(ctx, args, stdin, stdout, stderr)
+}
+
+// TestStarterNetworkAllowClosedWhileStarting: the starter's Close while an allow
+// network's sidecar is being made is fs.ErrClosed, as it is at any other step of
+// a launch.
+func TestStarterNetworkAllowClosedWhileStarting(t *testing.T) {
+	fastPolls(t)
+	rules := []*rule{
+		endpointRule(unixEndpoint),
+		{prefix: "image inspect --format {{.Id}}", outs: []string{testImageID + "\n"}},
+	}
+	rules = append(rules, egressRules(procPrefix)...)
+	d := hungRun{Docker: &fakeDocker{rules: rules}, reached: make(chan struct{}), once: &sync.Once{}}
+	lockDir := t.TempDir()
+	s, err := NewStarter(context.Background(), allowConfig(), WithDocker(d), WithLockDir(lockDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	errc := make(chan error, 1)
+	go func() {
+		_, err := s.Start(context.Background(), workspace.Command{Args: []string{"sh"}, Env: []string{"PATH=/usr/bin"}})
+		errc <- err
+	}()
+	select {
+	case <-d.reached:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the sidecar was never run")
+	}
+	boundedly(t, 20*time.Second, "Close", func() { s.Close() })
+	if err := <-errc; !errors.Is(err, fs.ErrClosed) {
+		t.Errorf("Start = %v, want fs.ErrClosed", err)
+	}
+}
+
+// TestBindSourcesClosesWhatItOpenedOnAnError: a source that does not resolve
+// leaves none of the sources before it held open.
+func TestBindSourcesClosesWhatItOpenedOnAnError(t *testing.T) {
+	dir := resolvedTempDir(t)
+	cfg := Config{Mounts: []Mount{
+		{Source: dir, Target: "/a"},
+		{Source: filepath.Join(dir, "missing"), Target: "/b"},
+	}}
+	if _, err := cfg.bindSources(); err == nil {
+		t.Fatal("bindSources took a source that is not there")
+	}
+	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Skipf("no /proc: %v", err)
+	}
+	for _, fd := range fds {
+		if to, _ := os.Readlink(filepath.Join("/proc/self/fd", fd.Name())); to == dir {
+			t.Errorf("descriptor %s still holds %s", fd.Name(), dir)
+		}
+	}
+}

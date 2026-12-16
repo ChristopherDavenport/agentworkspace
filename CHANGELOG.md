@@ -62,12 +62,16 @@ versions may break the API.
   `AGENTWORKSPACE_STARTER_IMAGE`.
 - Added: a `Starter` keeps what each bind source was when `NewStarter` made it
   (the source held open, so its inode cannot be reused, and its `Lstat`), and
-  before each `docker create` refuses the start, with an error naming the path
-  and saying it was replaced since the starter was made, when the source is
-  gone or is another file or directory (renamed away and replaced, removed and
-  made again, a link). Without it the starter's files, held by descriptor,
-  and the container's, resolved by path at each create, could differ. A small
-  window remains between the check and docker's own resolve of the path.
+  before each `docker create`, right before `docker start` and once the
+  container runs refuses the start, with an error naming the path and saying it
+  was replaced since the starter was made, when the source is gone or is another
+  file or directory (renamed away and replaced, removed and made again, a
+  link); a container made for it is ended and removed. Without it the starter's
+  files, held by descriptor, and the container's, resolved by path by docker,
+  could differ. Docker resolves a mount's path at `docker start`, so a window
+  remains from the check before the start to that resolve: a replacement seen
+  after the start is refused, but the program may have run for that moment, and
+  a source swapped and swapped back between two checks is not seen.
 - Added: `container.SecretEnvLabel`. `New` records the names of `Config.SecretEnv`,
   never a value, in that label, and `Attach` reads them back into the attached
   `Config.SecretEnv`, so `Exec` on an attached container passes a listed name as

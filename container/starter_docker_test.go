@@ -589,3 +589,73 @@ func TestDockerStarterAllow(t *testing.T) {
 	rec.without(t, "the secret", secret)
 	starterNothingLeft(t, lockDir)
 }
+
+// replacingDocker is the docker CLI that runs do once, before the first docker
+// command of the subcommand at.
+type replacingDocker struct {
+	CLI
+	at   string
+	do   func()
+	once sync.Once
+	mu   sync.Mutex
+	subs []string
+}
+
+func (r *replacingDocker) Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	return r.RunEnv(ctx, nil, args, stdin, stdout, stderr)
+}
+
+func (r *replacingDocker) RunEnv(ctx context.Context, env, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	if len(args) > 0 {
+		r.mu.Lock()
+		r.subs = append(r.subs, args[0])
+		r.mu.Unlock()
+		if args[0] == r.at {
+			r.once.Do(r.do)
+		}
+	}
+	return r.CLI.RunEnv(ctx, env, args, stdin, stdout, stderr)
+}
+
+func (r *replacingDocker) ran(sub string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Contains(r.subs, sub)
+}
+
+// TestDockerStarterRefusesAReplacedBindSource: the work directory renamed away
+// and another put at its path, while the program is looked up or right before
+// docker start resolves it, refuses the start and leaves no container.
+func TestDockerStarterRefusesAReplacedBindSource(t *testing.T) {
+	starterRuntimes(t, func(t *testing.T, rt Runtime) {
+		for _, during := range []string{"cp", "start"} {
+			t.Run("during "+during, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+				defer cancel()
+				dir := filepath.Join(t.TempDir(), "src")
+				if err := os.Mkdir(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				cfg := starterDockerConfig(t, rt, dir, []string{starterEnvPath})
+				src := cfg.Mounts[0].Source
+				d := &replacingDocker{at: during, do: func() {
+					if err := os.Rename(src, src+".old"); err != nil {
+						t.Error(err)
+					}
+					if err := os.Mkdir(src, 0o755); err != nil {
+						t.Error(err)
+					}
+				}}
+				s, lockDir := starterOwned(t, cfg, d)
+				_, err := s.Exec(ctx, workspace.Command{Args: []string{"sleep", "60"}})
+				if err == nil || !strings.Contains(err.Error(), src) || !strings.Contains(err.Error(), "replaced since the starter was made") {
+					t.Errorf("Exec = %v, want an error naming %s and saying it was replaced since the starter was made", err, src)
+				}
+				if during == "cp" && d.ran("start") {
+					t.Error("docker start ran after the source was replaced")
+				}
+				starterNothingLeft(t, lockDir)
+			})
+		}
+	})
+}

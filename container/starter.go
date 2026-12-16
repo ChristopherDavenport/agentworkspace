@@ -40,12 +40,16 @@ import (
 // volume, a tmpfs or the image's own has no files this side can read: FS,
 // WriteFile and Remove return errors that are errors.ErrUnsupported.
 //
-// A bind source is held to what NewStarter saw: before each create the starter
+// A bind source is held to what NewStarter saw: before each create, again right
+// before docker start, and once more when the container runs, the starter
 // compares it with a fresh Lstat, and a source gone, or replaced (a directory
 // renamed away and another put at its path, or a link), refuses the start with
-// an error naming the path. A small window remains between that check and
-// docker's own resolve of the path at its create, in which a replacement is not
-// seen; a source that someone else can swap is not safe to mount.
+// an error naming the path, any container made for it removed. Docker resolves a
+// mount's path at docker start, not only at create, so a window remains from the
+// last check before the start to docker's resolve: a replacement seen after the
+// start is refused, but the program may have run for that moment, and a source
+// swapped and swapped back between two checks is not seen. A source that someone
+// else can swap is not safe to mount.
 //
 // It is safe for concurrent use.
 type Starter struct {
@@ -234,11 +238,13 @@ func closeBinds(bs []bindSource) {
 // NewStarter saw: gone, or another file or directory at the path (one renamed
 // away and another put in its place, or a link). The starter's files are the
 // first directory, held by its descriptor, while docker resolves each source's
-// path again at every create, so a replaced source would split the two views.
-// A small window remains: a source replaced between this check and the moment
-// docker itself resolves the path at its create is not seen; the check narrows
-// the window, it does not close it, and a source a person or a box can swap
-// at will is not a safe one.
+// path again at every create and every start, so a replaced source would split
+// the two views. launch checks before each create, right before docker start and
+// once the container runs. A window remains from the check before the start to
+// docker's resolve: the check after refuses a source replaced in it, when the
+// program may already have run, and does not see one swapped and swapped back.
+// The checks narrow the window, they do not close it, and a source a person or a
+// box can swap at will is not a safe one.
 func (s *Starter) checkBindsUnchanged() error {
 	for _, b := range s.binds {
 		fi, err := os.Lstat(b.path)
@@ -967,6 +973,10 @@ func (s *Starter) launch(ctx context.Context, cmd workspace.Command, st streams)
 	if s.isClosed() {
 		return nil, cleanup(fs.ErrClosed)
 	}
+	// Docker resolves the mounts' paths at the start.
+	if err := s.checkBindsUnchanged(); err != nil {
+		return nil, cleanup(err)
+	}
 
 	p = newProcess(s, id, name, f, eg, st)
 	p.prog = cmd.Args[0]
@@ -978,6 +988,11 @@ func (s *Starter) launch(ctx context.Context, cmd workspace.Command, st streams)
 	go p.finish()
 	if err := p.awaitRunning(lctx); err != nil {
 		return nil, p.abort(s.launchCause(ctx, err))
+	}
+	// A source replaced between the check above and docker's resolve is what
+	// the container has mounted.
+	if err := s.checkBindsUnchanged(); err != nil {
+		return nil, p.abort(err)
 	}
 	if err := s.register(p); err != nil {
 		return nil, p.abort(s.launchCause(ctx, err))

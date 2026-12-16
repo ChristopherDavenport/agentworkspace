@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	workspace "github.com/ChristopherDavenport/agentworkspace"
 )
@@ -112,4 +113,67 @@ func TestStarterRefusesAReplacedBindSource(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestStarterRefusesABindSourceReplacedWhileItStarts: docker resolves a mount's
+// path at docker start, so a source is compared again right before the start and
+// once the container runs: one replaced while the program is looked up is
+// refused before anything runs, and one replaced during the start is refused
+// with the process ended and its container removed.
+func TestStarterRefusesABindSourceReplacedWhileItStarts(t *testing.T) {
+	ctx := context.Background()
+	for _, during := range []string{"cp", "start"} {
+		for _, which := range []string{"the work directory", "a read-only bind"} {
+			for _, how := range []string{"Exec", "Start"} {
+				t.Run("during "+during+" in "+which+" by "+how, func(t *testing.T) {
+					dir := resolvedTempDir(t)
+					extra := resolvedTempDir(t)
+					cfg := starterConfig(dir, hostPath())
+					cfg.Mounts = append(cfg.Mounts, Mount{Source: extra, Target: "/extra", ReadOnly: true})
+					src := dir
+					if which != "the work directory" {
+						src = extra
+					}
+					h := newHostDocker(t)
+					s, lockDir := openStarter(t, h, cfg)
+					hd := h.holdNext(during)
+					// A program that is over at once, and one that must be ended.
+					cmd := workspace.Command{Args: []string{"true"}}
+					if how == "Start" {
+						cmd.Args = []string{"sleep", "30"}
+					}
+					errc := make(chan error, 1)
+					go func() {
+						if how == "Exec" {
+							_, err := s.Exec(ctx, cmd)
+							errc <- err
+							return
+						}
+						p, err := s.Start(ctx, cmd)
+						if err == nil {
+							p.Close()
+						}
+						errc <- err
+					}()
+					hd.arrived(t)
+					if err := os.Rename(src, src+".old"); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Mkdir(src, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					close(hd.release)
+					var err error
+					boundedly(t, 20*time.Second, how, func() { err = <-errc })
+					if err == nil || !strings.Contains(err.Error(), src) || !strings.Contains(err.Error(), "replaced since the starter was made") {
+						t.Errorf("%s = %v, want an error naming %s and saying it was replaced since the starter was made", how, err, src)
+					}
+					if n := len(h.callsOf("start")); during == "cp" && n != 0 {
+						t.Errorf("%d start calls, want none: the source was replaced before the start", n)
+					}
+					noTrace(t, h, lockDir)
+				})
+			}
+		}
+	}
 }

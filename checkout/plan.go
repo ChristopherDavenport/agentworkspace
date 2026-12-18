@@ -1,0 +1,519 @@
+package checkout
+
+// Run: a plan run over a snapshot of a running place, in one-shot containers, and
+// the host layout that comes first. The design is docs/derive.md, "Running a
+// plan".
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+
+	"github.com/ChristopherDavenport/agentworkspace"
+)
+
+// runsDir is the directory under a place's state directory that keeps the output
+// of its runs, one directory for each, numbered by the manifest's Runs.
+const runsDir = "runs"
+
+// patternKind is how a restore or remove pattern matches: one path, a file name at
+// any depth, or everything under a directory.
+type patternKind int
+
+const (
+	patternLiteral patternKind = iota // a/b/c
+	patternName                       // **/name
+	patternUnder                      // dir/**
+)
+
+// parsePattern reads a pattern of the grammar fetch has for manifests: a literal
+// path, **/ and a file name, or a directory and /**. It refuses any other wildcard,
+// a .git element, and the placeholder PlanOut. It returns the kind and the text it
+// matches on: the path, the name, or the directory.
+func parsePattern(field, p string) (patternKind, string, error) {
+	if strings.Contains(p, agentworkspace.PlanOut) {
+		return 0, "", fmt.Errorf("checkout: %s %q: %s is for commands and environment only", field, p, agentworkspace.PlanOut)
+	}
+	kind, body := patternLiteral, p
+	switch {
+	case strings.HasPrefix(p, "**/"):
+		kind, body = patternName, strings.TrimPrefix(p, "**/")
+		if strings.Contains(body, "/") {
+			return 0, "", fmt.Errorf("checkout: %s %q: **/ takes a file name, with no /", field, p)
+		}
+	case strings.HasSuffix(p, "/**"):
+		kind, body = patternUnder, strings.TrimSuffix(p, "/**")
+	}
+	if body == "" || strings.ContainsAny(body, "*?[]{}") {
+		return 0, "", fmt.Errorf("checkout: %s %q: want a path, **/name or dir/**, with no other wildcard", field, p)
+	}
+	if slices.Contains(strings.Split(body, "/"), ".git") {
+		return 0, "", fmt.Errorf("checkout: %s %q names a .git element", field, p)
+	}
+	return kind, body, nil
+}
+
+// matches reports whether the location-relative path p is named by the pattern.
+func matches(kind patternKind, body, p string) bool {
+	switch kind {
+	case patternName:
+		return path.Base(p) == body
+	case patternUnder:
+		return strings.HasPrefix(p, body+"/")
+	}
+	return p == body
+}
+
+// planPatterns are a plan's restore and remove patterns, parsed.
+type planPatterns struct {
+	restore, remove []parsedPattern
+}
+
+type parsedPattern struct {
+	text string
+	kind patternKind
+	body string
+}
+
+// validatePlan checks a plan against what this maker allows and against the
+// repositories it will run over, before anything is made: the bounds, the
+// placeholder only in commands and environment, and each restore and remove
+// pattern naming paths inside a repository of the place. The error names the field.
+func (m *DockerMaker) validatePlan(plan agentworkspace.Plan, src Manifest) (planPatterns, error) {
+	var pp planPatterns
+	if plan.MaxOutputBytes > m.o.MaxPlanOutput {
+		return pp, fmt.Errorf("checkout: plan max_output_bytes %d is over the maker's %d", plan.MaxOutputBytes, m.o.MaxPlanOutput)
+	}
+	if strings.Contains(plan.Dir, agentworkspace.PlanOut) {
+		return pp, fmt.Errorf("checkout: plan dir %q: %s is for commands and environment only", plan.Dir, agentworkspace.PlanOut)
+	}
+	if plan.Baseline != nil && strings.Contains(strings.Join(slices.Concat(plan.Baseline.Env, []string{plan.Baseline.Dir}), "\n"), agentworkspace.PlanOut) {
+		return pp, fmt.Errorf("checkout: plan baseline: %s is for the plan's commands and environment only", agentworkspace.PlanOut)
+	}
+	for _, f := range []struct {
+		field string
+		in    []string
+		out   *[]parsedPattern
+	}{{"restore", plan.Restore, &pp.restore}, {"remove", plan.Remove, &pp.remove}} {
+		for _, p := range f.in {
+			kind, body, err := parsePattern("plan "+f.field+" pattern", p)
+			if err != nil {
+				return pp, err
+			}
+			if kind != patternName && !insideARepo(body, src) {
+				return pp, fmt.Errorf("checkout: plan %s pattern %q names no path inside a repository of the place", f.field, p)
+			}
+			*f.out = append(*f.out, parsedPattern{text: p, kind: kind, body: body})
+		}
+	}
+	return pp, nil
+}
+
+// insideARepo reports whether the location-relative path p lies inside one of the
+// place's repositories.
+func insideARepo(p string, src Manifest) bool {
+	for _, r := range src.Repos {
+		rel := relTo(src.Location, r.Path)
+		if rel == "." || p == rel || strings.HasPrefix(p, rel+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// matchAny reports whether any of the patterns names the location-relative path p.
+func matchAny(ps []parsedPattern, p string) bool {
+	for _, q := range ps {
+		if matches(q.kind, q.body, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// treePath is a path inside a repository, relative to it, and what the tree holds
+// there: its git mode and object.
+type treeEntry struct {
+	path, mode, oid string
+}
+
+// listTree is every entry of the tree-ish in the host-only repository repo, with
+// its path relative to the repository. A path with a .git element, one that is not
+// local and clean, or one with a control character is left out: the repository was
+// written by an agent or by the person, and what names a path is never trusted.
+func listTree(ctx context.Context, g *Git, repo, treeish string) ([]treeEntry, error) {
+	out, err := g.Run(ctx, repo, "ls-tree", "-r", "-z", "--full-tree", treeish)
+	if err != nil {
+		return nil, err
+	}
+	var entries []treeEntry
+	for _, rec := range strings.Split(string(out), "\x00") {
+		meta, p, ok := strings.Cut(rec, "\t")
+		f := strings.Fields(meta)
+		if !ok || len(f) != 3 {
+			continue
+		}
+		if !filepath.IsLocal(p) || path.Clean(p) != p || strings.IndexFunc(p, func(r rune) bool { return r < ' ' || r == 0x7f }) >= 0 ||
+			slices.Contains(strings.Split(p, "/"), ".git") {
+			continue
+		}
+		entries = append(entries, treeEntry{path: p, mode: f[0], oid: f[2]})
+	}
+	return entries, nil
+}
+
+// removePaths removes each path through root, which opens the run's clone: a link
+// in the way cannot lead out of it.
+func removePaths(root *os.Root, paths []string) error {
+	for _, p := range paths {
+		if err := root.RemoveAll(p); err != nil {
+			return fmt.Errorf("checkout: remove %s: %w", p, err)
+		}
+	}
+	return nil
+}
+
+// restoreFile writes the file the pin holds at p over the tree through root. A
+// parent of p that is a link or a file is replaced by a real directory first, and
+// whatever is at p goes. The file is created exclusively and without blocking.
+func restoreFile(root *os.Root, p, mode string, content []byte) error {
+	parts := strings.Split(p, "/")
+	for i := 1; i < len(parts); i++ {
+		dir := strings.Join(parts[:i], "/")
+		fi, err := root.Lstat(dir)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+		case err != nil:
+			return err
+		case fi.IsDir():
+			continue
+		default:
+			if err := root.RemoveAll(dir); err != nil {
+				return err
+			}
+		}
+		if err := root.Mkdir(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	if err := root.RemoveAll(p); err != nil {
+		return err
+	}
+	if mode == modeSymlink {
+		return root.Symlink(string(content), p)
+	}
+	perm := fs.FileMode(0o644)
+	if mode == "100755" {
+		perm = 0o755
+	}
+	f, err := root.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NONBLOCK, perm)
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(content)
+	return errors.Join(werr, f.Close())
+}
+
+// runPlace is what a run holds while it lasts: its own state directory, locked for
+// the run's life and counted against the cap, with the derived clones the plan runs
+// over, and the directory that keeps its output.
+type runPlace struct {
+	id, dir string
+	lock    *Lock
+	srcID   string
+	src     Manifest
+	srcDir  string
+	n       int    // the run's number
+	keep    string // StateDir/<from>/runs/<n>
+	repos   []ManifestRepo
+	slots   *ObjectSlots
+	plan    derivePlan
+	res     agentworkspace.RunResult
+	// baselineDir is the baseline the per-place caches of the build lie over, or "".
+	baselineDir, baselineKey string
+	baselineRes              baselineResult
+	// serial is the run-serialising turn of the source, given back by discard.
+	serial func()
+}
+
+// prepareRun does what a run does before any container: it checks the plan,
+// snapshots the place from, builds the baseline the plan names, makes the run's
+// directory with a derived clone of each repository, and lays each clone out:
+// the paths the plan removes, then the paths it restores from the pin. It returns
+// the run with its result's Restored, Removed, Changed, NoPin and Notes set. On
+// error nothing is left. The caller ends the run with discard.
+func (m *DockerMaker) prepareRun(ctx context.Context, from string, plan agentworkspace.Plan) (_ *runPlace, err error) {
+	if cerr := plan.Check(); cerr != nil {
+		return nil, fmt.Errorf("checkout: the plan is refused: %w", cerr)
+	}
+	if !placeIDPattern.MatchString(from) {
+		return nil, fmt.Errorf("checkout: place id %q is not twelve lowercase hex digits", from)
+	}
+	stateDir, err := resolvedDir(m.o.StateDir)
+	if err != nil {
+		return nil, err
+	}
+	lockDir, err := resolvedDir(m.o.LockDir)
+	if err != nil {
+		return nil, err
+	}
+	// Runs on one place go one at a time. This is not the place's own turn, which
+	// the snapshot takes for itself: a run holds that no longer than the snapshot.
+	serial, err := m.takeTurn(ctx, "run:"+from)
+	if err != nil {
+		return nil, err
+	}
+	rp := &runPlace{srcID: from, serial: serial}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, rp.discard(context.WithoutCancel(ctx), m))
+		}
+	}()
+
+	src, dplan, snaps, tmp, err := m.snapshotSource(ctx, from, stateDir, agentworkspace.DeriveRequest{Baseline: plan.Baseline})
+	defer func() { err = errors.Join(err, tmp.remove()) }()
+	if err != nil {
+		return nil, err
+	}
+	pats, err := m.validatePlan(plan, src)
+	if err != nil {
+		return nil, err
+	}
+	rp.src, rp.plan = src, dplan
+	rp.srcDir, err = m.placeDir(from)
+	if err != nil {
+		return nil, err
+	}
+	for _, rc := range src.Repos {
+		if rc.PinFrom {
+			rp.res.NoPin = true
+			if len(plan.Restore) > 0 {
+				return nil, fmt.Errorf("%w: %s was resumed from a branch an agent wrote, so nothing is restored from it", agentworkspace.ErrNoPin, rc.Path)
+			}
+		}
+	}
+	if plan.Baseline != nil {
+		rp.baselineKey, rp.baselineDir, rp.baselineRes, err = m.baselineFor(ctx, src, rp.srcDir, stateDir, lockDir, plan.Baseline)
+		if err != nil {
+			return nil, err
+		}
+		if note := baselineNote(rp.baselineRes); note != "" {
+			rp.res.Notes = append(rp.res.Notes, note)
+		}
+	}
+	if rp.n, err = m.nextRun(ctx, from, rp.srcDir); err != nil {
+		return nil, err
+	}
+	rp.keep = filepath.Join(rp.srcDir, runsDir, strconv.Itoa(rp.n))
+	if err := os.MkdirAll(rp.keep, 0o700); err != nil {
+		return nil, err
+	}
+
+	// The run's own directory, under the state lock with the cap checked.
+	stateLock, err := lockStateWait(ctx, stateDir)
+	if err != nil {
+		return nil, err
+	}
+	if err = m.checkCap(stateDir); err != nil {
+		return nil, errors.Join(err, stateLock.Unlock())
+	}
+	if rp.id, err = newPlaceID(); err != nil {
+		return nil, errors.Join(err, stateLock.Unlock())
+	}
+	rp.dir = filepath.Join(stateDir, rp.id)
+	if err = os.Mkdir(rp.dir, 0o700); err != nil {
+		return nil, errors.Join(err, stateLock.Unlock())
+	}
+	if rp.lock, err = LockDir(rp.dir); err != nil {
+		os.Remove(rp.dir)
+		return nil, errors.Join(err, stateLock.Unlock())
+	}
+	if err = WriteManifest(rp.dir, Manifest{
+		ID: rp.id, Location: src.Location, DerivedFrom: from, Run: true,
+		ImageID: src.ImageID, Runtime: src.Runtime, User: src.User, Limits: dplan.limits,
+	}); err != nil {
+		return nil, errors.Join(err, stateLock.Unlock())
+	}
+	if err = stateLock.Unlock(); err != nil {
+		return nil, err
+	}
+
+	var forbidden []string
+	for _, s := range snaps {
+		forbidden = append(forbidden, s.rc.Clone, filepath.Join(rp.dir, clonesDir, filepath.Base(s.rc.Clone)))
+	}
+	rp.slots = &ObjectSlots{}
+	for _, s := range snaps {
+		cloneDir := filepath.Join(rp.dir, clonesDir, filepath.Base(s.rc.Clone))
+		rc, derr := m.deriveRepo(ctx, rp.id, rp.dir, rp.srcDir, cloneDir, s, forbidden, rp.slots)
+		if derr != nil {
+			return nil, derr
+		}
+		rp.repos = append(rp.repos, rc)
+	}
+	if err = rp.layOut(ctx, m, pats); err != nil {
+		return nil, err
+	}
+	return rp, nil
+}
+
+// nextRun counts a run on the place from, in its manifest, under its turn, and
+// returns the run's number.
+func (m *DockerMaker) nextRun(ctx context.Context, from, srcDir string) (int, error) {
+	release, err := m.takeTurn(ctx, from)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	n := 0
+	if err := UpdateManifest(srcDir, func(mf *Manifest) { mf.Runs++; n = mf.Runs }); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// layOut lays each of the run's clones out: removes the paths the plan removes, then
+// restores the paths it restores from the pin, and records what differs from the
+// pin. All writes go through an os.Root on the clone. The patterns are relative to
+// the location.
+func (rp *runPlace) layOut(ctx context.Context, m *DockerMaker, pats planPatterns) error {
+	for _, rc := range rp.repos {
+		rel := relTo(rp.src.Location, rc.Path)
+		at := func(p string) string { // a path of the repository, relative to the location
+			if rel == "." {
+				return p
+			}
+			return path.Join(filepath.ToSlash(rel), p)
+		}
+		quar := filepath.Join(rp.dir, quarantineDir, filepath.Base(rc.Clone)+".git")
+		pin := pinPathOf(rp.dir, rc.Clone)
+		current, err := listTree(ctx, m.o.Git, quar, rc.Snapshot)
+		if err != nil {
+			return fmt.Errorf("checkout: list the tree of %s: %w", rc.Path, err)
+		}
+		root, err := os.OpenRoot(rc.Clone)
+		if err != nil {
+			return err
+		}
+		var removed []string
+		for _, e := range current {
+			if matchAny(pats.remove, at(e.path)) {
+				removed = append(removed, e.path)
+			}
+		}
+		err = removePaths(root, removed)
+		for _, p := range removed {
+			rp.res.Removed = append(rp.res.Removed, at(p))
+		}
+		if err == nil && len(pats.restore) > 0 {
+			var pinned []treeEntry
+			if pinned, err = listTree(ctx, m.o.Git, pin, pinRef); err == nil {
+				for _, e := range pinned {
+					if !matchAny(pats.restore, at(e.path)) || (e.mode != "100644" && e.mode != "100755" && e.mode != modeSymlink) {
+						continue
+					}
+					var content []byte
+					if content, _, _, err = pinPath(ctx, m.o.Git, pin, e.path); err != nil {
+						break
+					}
+					if err = restoreFile(root, e.path, e.mode, content); err != nil {
+						err = fmt.Errorf("checkout: restore %s: %w", at(e.path), err)
+						break
+					}
+					rp.res.Restored = append(rp.res.Restored, at(e.path))
+				}
+			}
+		}
+		root.Close()
+		if err != nil {
+			return err
+		}
+		// What differs from the pin outside what was restored, by git on the host,
+		// from the trees the snapshot and the pin hold.
+		if _, err := m.o.Git.Run(ctx, quar, fsckFetch("+"+pinRef+":refs/derive/pin", pin)...); err != nil {
+			return fmt.Errorf("checkout: compare %s with the pin: %w", rc.Path, err)
+		}
+		out, err := m.o.Git.Run(ctx, quar, "diff-tree", "-r", "--no-renames", "--name-only", "-z", "refs/derive/pin^{tree}", rc.Snapshot+"^{tree}")
+		if err != nil {
+			return fmt.Errorf("checkout: compare %s with the pin: %w", rc.Path, err)
+		}
+		for _, p := range strings.Split(string(out), "\x00") {
+			if p == "" || !filepath.IsLocal(p) || slices.Contains(strings.Split(p, "/"), ".git") || matchAny(pats.restore, at(p)) {
+				continue
+			}
+			rp.res.Changed = append(rp.res.Changed, at(p))
+		}
+	}
+	slices.Sort(rp.res.Changed)
+	slices.Sort(rp.res.Restored)
+	slices.Sort(rp.res.Removed)
+	return nil
+}
+
+// discard ends the run: its containers and volumes are removed by the run's label,
+// each overlay's directory is emptied through a container, the run's directory goes,
+// and the lock and the run's turn are given back. It is safe to call twice.
+func (rp *runPlace) discard(ctx context.Context, m *DockerMaker) error {
+	if rp == nil {
+		return nil
+	}
+	var errs []error
+	if rp.dir != "" {
+		errs = append(errs, m.endRun(ctx, rp.id, rp.dir, rp.src.ImageID))
+	}
+	if rp.lock != nil && len(errs) > 0 && errs[0] != nil {
+		// What could not be removed stays under a lock nobody holds, for Sweep.
+		errs = append(errs, rp.lock.Unlock())
+	} else if rp.lock != nil {
+		errs = append(errs, rp.lock.Unlock())
+	}
+	rp.lock, rp.dir = nil, ""
+	if rp.serial != nil {
+		rp.serial()
+		rp.serial = nil
+	}
+	return errors.Join(errs...)
+}
+
+// endRun removes what the run id made: its containers and its overlay volumes, by
+// the label every one carries, then each overlay's directory through a container,
+// then the run's directory.
+func (m *DockerMaker) endRun(ctx context.Context, id, dir, image string) error {
+	var errs []error
+	if out, err := runDocker(ctx, m.o.Docker, nil, "ps", "-aq", "--no-trunc", "--filter", "label="+checkoutLabel+"="+id); err != nil {
+		errs = append(errs, fmt.Errorf("checkout: list the run's containers: %w", err))
+	} else if ids := strings.Fields(string(out)); len(ids) > 0 {
+		if _, err := runDocker(ctx, m.o.Docker, nil, append([]string{"rm", "-f", "-v"}, ids...)...); err != nil {
+			errs = append(errs, fmt.Errorf("checkout: remove the run's containers: %w", err))
+		}
+	}
+	if out, err := runDocker(ctx, m.o.Docker, nil, "volume", "ls", "-q", "--filter", "label="+checkoutLabel+"="+id); err != nil {
+		errs = append(errs, fmt.Errorf("checkout: list the run's volumes: %w", err))
+	} else {
+		for _, v := range strings.Fields(string(out)) {
+			if _, err := runDocker(ctx, m.o.Docker, nil, "volume", "rm", "-f", v); err != nil {
+				errs = append(errs, fmt.Errorf("checkout: remove the run's volume %s: %w", v, err))
+			}
+		}
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), "step-") {
+			if err := wipeOverlayDir(ctx, m.o.Docker, image, filepath.Join(dir, e.Name(), overlaysDir)); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	if len(errs) == 0 {
+		errs = append(errs, removeTree(dir))
+	}
+	return errors.Join(errs...)
+}

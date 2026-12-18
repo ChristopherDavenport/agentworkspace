@@ -155,6 +155,12 @@ type Manifest struct {
 	// and not yet ended, in the order they were made. An id whose state
 	// directory is gone is stale and skipped.
 	Derived []string `json:"derived,omitempty"`
+	// Run is whether the directory is a Run's: its clones, overlays and quarantine
+	// for as long as the run lasts, which Sweep removes once nobody holds its lock.
+	Run bool `json:"run,omitempty"`
+	// Runs counts the runs made from the place, which number the directories under
+	// runs/ that keep their output.
+	Runs int `json:"runs,omitempty"`
 	// BaselineKey is the key of the baseline cache the place's per-place caches
 	// lie over (baseline.go), or "" for a place with none.
 	BaselineKey string `json:"baseline_key,omitempty"`

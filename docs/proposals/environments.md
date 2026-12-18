@@ -22,8 +22,9 @@ A place today is one container made from one location (`MakeRequest`,
 The harness maps items to items, and only a tool call makes something
 run. So every part below reaches the model as a tool and its result, or
 as an event item under the trigger of the tool or place that produced
-it. Nothing is injected at a second level: when a write's result carries
-diagnostics, it is because the place's own write tool waited for them.
+it. Nothing is injected at a second level: diagnostics after a write
+are an event of the language server a tool started, recorded as an item
+like any other.
 
 ## One unit: the environment
 
@@ -97,10 +98,11 @@ check.
 - **`build`** is refused at first because it runs a Dockerfile with a
   route out on the host. A later stage may build inside a fetch runner.
 
-Open: whether an `allow` network's hosts apply to services too (proposed:
-no, services never have a route out), and gVisor and Kata behaviour of
-the internal network with several containers (to verify with real
-docker tests).
+- **Services never have a route out.** An `allow` network's hosts are
+  the box's alone.
+
+Open: gVisor and Kata behaviour of the internal network with several
+containers (to verify with real docker tests).
 
 ## Part 2: protected sets and the definitive run
 
@@ -145,8 +147,8 @@ A protected set is a parameter of the place, not a kind of place:
   no state from the working place's services is in it. The call may
   also turn them off for one run of a check that names them, and the
   result says that it ran without them.
-
-Open: whether a run may be started in the background as a task.
+- **A check may run in the background,** as a task: the call returns
+  its handle, and the result arrives as the call's late output.
 
 ## Part 3: language servers
 
@@ -156,22 +158,44 @@ Open: whether a run may be started in the background as a task.
 - **Queries are tools:** definition, references, hover, document and
   workspace symbols, rename, and diagnostics for a file or the place.
   Results are locations and clipped text, bounded.
-- **Diagnostics without events.** A write changes what the server
-  knows. The place's write and edit tools, when a server is running for
-  the file's ecosystem, wait a bounded time for it to settle and attach
-  the change in diagnostics to their own result: what is new and what
-  was resolved, never the whole list. The intermediate states the server
-  publishes while it works are never items.
-- **Events for the rest.** Diagnostics that change with no call of the
-  model's behind them (a background build, a peer's work merged) are
-  event items under the server's trigger. The record keeps each; what is
-  sent is the latest per file, which is a presentation's job.
+- **Diagnostics are an event at the end of a round, not a wait in a
+  call.** A round is one response's tool calls and their outputs. When
+  a round held a call that may have changed files (a write, an edit, a
+  command), the client tells the servers which files changed, and one
+  `agenttool:event` item is appended after the round's outputs, under
+  the server's trigger, before the next request: what is new and what
+  was resolved since the last event, for the files the round touched
+  and the files those changes broke. A round that changed nothing, or
+  whose changes moved no diagnostic, appends nothing. So ten edits in
+  one response cost one event, and the states the server published
+  between them are never items.
+- **Settled is a version, not a time.** The client sends each changed
+  file with a version, and a server's diagnostics name the version they
+  are for; the event is made from diagnostics for the versions the
+  round ended on. A server that has not answered for them when the
+  round ends does not hold the request: the event says which files are
+  still being checked, and their diagnostics are in the event of the
+  round in which they arrive. A bound exists only so a hung server
+  cannot hold a round's end.
+- **No event wakes the model.** Diagnostics that arrive when no round
+  is running (a background build, a peer's work merged, a slow server
+  after the last response) wait for the next request and go with it.
+  The record keeps each event; what is sent is the latest per file,
+  which is a presentation's job.
+- **A command's changes** are found by the place, not declared: after a
+  command, the files that differ are the ones the servers are told of.
+- **Rename and other edits a server proposes.** A server asked to rename
+  a symbol changes nothing itself: it answers with the list of text
+  edits, across files, that the rename is. The `rename` tool applies
+  that list through the place's own writes and returns the files
+  changed and a count for each, so one call renames the symbol
+  everywhere. It is all or nothing: if any edit falls on a protected
+  path or a write is refused, nothing is written and the result says
+  which. The same holds for any later tool over a server's edits
+  (formatting, a quick fix).
 - **Lifetime.** A server starts at the first query or write that wants
   it and ends with the place. One that dies is restarted once, then
   reported in the next result that would have used it.
-
-Open: the settle bound and what a result says when it is hit, and
-whether rename applies its edits or returns them for the model to apply.
 
 ## Part 4: a peer's place and working directory
 

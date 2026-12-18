@@ -283,15 +283,14 @@ per place or that the shipped ones are the whole list.
   the place statement as recognised and unserved, not dropped, so the
   model and the person see why its checks are not offered.
 
-- **The project file is Markdown with front matter,** as a skill's is:
+- **The project file is `workspace.md`,** to a workspace what a compose
+  file is to its services: one declaration of the environment a
+  directory wants. It is Markdown with front matter, as a skill's is:
   the front matter is what the maker reads (ecosystems, checks,
   servers, the compose file's path), and the body is context for the
   model about working in this place. One file sits at each root it
   speaks for, and a file lower in the tree speaks over one above it for
   its own directory, as instruction files do.
-
-Open: the file's name. `AGENTWORKSPACE.md` is the working name; a
-quieter one is `.agents/workspace.md`, beside where skills already sit.
 
 ## Stages
 

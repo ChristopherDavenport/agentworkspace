@@ -62,9 +62,11 @@ work included, since that is what a test run and a peer both need.
   index, branch and stash are not touched.
 - **It crosses as work does, through the host.** The snapshot is packed
   in the source place and unbundled on the host into a quarantine whose
-  alternates name the person's objects alone, checked as `Return`
-  checks (`docs/checkout.md`, "Host"). The derived place is cloned from
-  that quarantine. It never reads the source place's object directory:
+  alternates name the person's objects alone, with the checks `Return`
+  makes (`docs/checkout.md`, "Host") and an object check run in the
+  quarantine itself, since nothing is fetched onward into the person's
+  repository to make one. The derived place is cloned from that
+  quarantine. It never reads the source place's object directory:
   a place can write its own objects, and git does not check an object's
   hash on an ordinary read, so alternates onto a place's objects would
   let it forge any file, a protected one included. Host git still runs
@@ -76,21 +78,36 @@ work included, since that is what a test run and a peer both need.
 - **What is not carried:** ignored files (build output, vendored
   dependency trees) and files outside the repositories. A run that
   needs an ignored file (generated code, a fixture) fails in a derived
-  place where it passes in place; a check names such paths to be
-  carried (`carry`), and the result of a run says which ignored paths
-  were left behind.
+  place where it passes in place, and the result of a run says which
+  ignored paths were left behind. A plan may name such paths to be
+  carried: they are copied through the host under `fetch`'s rules for
+  files coming back (an `os.Root`, no links, a size limit), and a
+  carried path inside a protected glob, a must-stay-absent path or a
+  cache is refused.
 - **Caches are the maker's, never the source place's.** A dependency
   cache is the host's copy, read-only, with what the maker's own fetches
   brought; the source place's writable layer over it is not carried. A
-  build cache is an overlay, thrown away after the run, over a baseline
-  cache the maker made (part 2). A place can write its own caches, so
+  build cache is a fresh overlay for each run, thrown away after it,
+  over a baseline cache only the maker writes: for each pin, the maker
+  builds what builds at the pin, in a place of its own, the first time
+  a place is derived from it. A place can write its own caches, so
   anything derived from them would run what the place planted there.
+  A clone peer's place starts from the same baseline; without one (an
+  ecosystem with no build step it can name) it starts cold.
+- **A plan is run in two steps.** The maker runs a plan (a command, its
+  directory and environment, in a derived place) as a build step and
+  then a run step. Project code first executes in the run step, and
+  there the build cache is read-only or absent. Otherwise a test
+  process could write the cache while other packages were still being
+  built from it, and plant the result of a package it has no file in.
+  A plan that cannot be split says so, and its result says the run was
+  not split.
 - **Cost.** A derived place that compiled from cold on every run would
   not be used. Measured for Go ("What was measured", below): about 3.5
   seconds over a warm cache, against 20 cold and 1 in place. That
   measurement used the source place's cache and its objects, which this
-  design now refuses; it is to be taken again over a baseline cache and
-  a host quarantine before stage 2 is built.
+  design now refuses; it is to be taken again, over a baseline cache, a
+  host quarantine and a split run, as the first work of stage 2.
 - **A cap.** A maker has a limit on the environments it holds at once
   (peers' places, runs of checks, their services). Past it a `Make` is
   refused with the reason, and a background check waits its turn.
@@ -224,21 +241,27 @@ A protected set is a parameter of the place, not a kind of place:
   commit `Make` cloned it at, recorded in the place's state. A resumed
   place (`From`) and a derived place keep the pin of the place they
   come from, never a commit an agent made. The person may name another.
-- **The baseline.** When a set is put in force, the maker runs the check
-  once in a place of its own at the pin, before the agent's work is in
-  it. That run gives two things only the maker wrote: the list of tests
-  the protected files hold, and a build cache. Both are kept in the
-  maker's state.
+  Where the place is the person's own directory, the pin is a snapshot
+  of their tree taken by `Make`, so test edits they had not committed
+  are protected and are what the overlay restores.
+- **The list of protected tests is read, not run.** In the main case
+  the pinned tests name code that does not exist yet: the package does
+  not compile and the runner cannot list anything. So each ecosystem
+  finds the tests in the protected files by reading them (a Go test
+  function, a pytest function or method, a jest `test` call), without
+  running project code. A protected file whose tests cannot be told
+  apart that way is required as a file: its package or module must
+  report and exit zero, and a run that reports nothing for it fails.
 - **The guarantee is the run.** A `test` maker operation derives a
   throwaway place from a snapshot of the working place, lays the
   protected paths from the pin over it, and runs the check there with
-  no network, over the baseline cache. What the working place did to a
+  no network, over the pin's baseline cache, in two steps. What the working place did to a
   protected path, to its own caches or to its objects is not in that
   run. When a set is in force this run is the result that counts; with
   no set, checks run in place as now.
 - **New test files run apart.** With tests protected, the agent may add
-  test files. The definitive run is made twice over the same derived
-  tree: once without any file the agent added inside a test glob, which
+  test files. The definitive run is made twice, each over a fresh cache
+  overlay, so a check costs two runs: once without any file the agent added inside a test glob, which
   is the result for the protected tests, and once with them, which is
   the result for the agent's own. A new file beside protected tests can
   otherwise take the package's entry point (`TestMain`, a `conftest.py`)
@@ -252,10 +275,20 @@ A protected set is a parameter of the place, not a kind of place:
   `package.json`), the ecosystem's command gives it the pinned
   configuration explicitly and tells it to read no other. An ecosystem
   that cannot do so says it in the result of every definitive run.
-- **What counts as passing.** Every test in the baseline's list must be
-  reported as passed, and each package's process must exit zero. A test
-  the baseline held that the run does not report is a failure, so a run
-  in which no test ran does not pass.
+  Files that transform the tests before they run (a compiler or
+  bundler configuration) are runner files and protected, and a runner
+  is told to load nothing it was not given (no plugins found by being
+  installed, no configuration found by walking up from the source).
+- **A table of bends.** These are each ecosystem's to get right and
+  easy to get wrong, so `agentlanguages`' conformance table gains the
+  known ways of bending a run (an entry point added beside the tests,
+  options in a manifest, a must-stay-absent file, a plugin, a planted
+  cache entry, a linked directory), and every ecosystem defeats each or
+  declares that it does not, which the result of its runs repeats.
+- **What counts as passing.** Every test in the protected list must be
+  reported as passed, and each package's process must exit zero. A
+  listed test the run does not report is a failure, so a run in which
+  no test ran does not pass. Output over the size limit fails the run.
 - **What the run does not guarantee.** In the tests-protected case the
   agent's source runs in the same process as the tests, so source
   written to deceive (an initialiser that prints passes and exits) can
@@ -303,9 +336,11 @@ A protected set is a parameter of the place, not a kind of place:
 - **Diagnostics are an event, not a wait in a call.** A language server
   is a watched source (`Agent.Watch`), so what it reports is recorded as
   `agenttool:event` items under the source's trigger, with no tool call
-  behind each. An event holds what is new and what was resolved since
-  the last one, for the files changed and the files those changes
-  broke; a change that moves no diagnostic makes none.
+  behind each. An event holds, for each file whose diagnostics changed
+  since the last event, that file's whole current list, bounded: so the
+  latest event that names a file is the truth about it, and nothing has
+  to be rebuilt from changes. A change that moves no diagnostic makes
+  no event.
 - **First: delivered when the model would stop.** agentturn (v0.0.56)
   takes a source's events at a run's start and when the model answers
   with no calls, where they keep the run going; after a round that made
@@ -343,14 +378,16 @@ A protected set is a parameter of the place, not a kind of place:
   second a server needed here. Waiting at the last drain is part of the
   return point, with delivery at each round.
 - **What bounds it.** Diagnostics that never clear must not keep a run
-  going for ever. The source gives the model the same unresolved
-  diagnostic at most once: an event holds what changed since the last
-  event, so a run that ends with errors it was already told of ends.
-  `MaxTurns` is the outer bound.
+  going for ever. An event is made only when a file's list changes, so
+  a run that ends with errors it was already told of ends. A diagnostic
+  that goes and comes back is given again, which takes an edit each
+  time, so `MaxTurns` is the bound that holds.
 - **Several agents in one place.** A shared place has one server for
   each ecosystem pair, not one for each agent. An event goes to the
-  agent whose call changed the file; a change no call accounts for goes
-  to the main agent. The diagnostics tool answers any of them.
+  agent whose write or edit changed the file. A change found after a
+  command is that agent's only if no other agent's command ran in the
+  place meanwhile; otherwise, and for a change no call accounts for,
+  it goes to the main agent. The diagnostics tool answers any of them.
 - **No event starts a run.** Diagnostics that arrive when no run is
   going (a background build, a peer's work merged) wait for the next
   input and go with it; the source is given no consent to wake the
@@ -361,7 +398,9 @@ A protected set is a parameter of the place, not a kind of place:
   place which files differ since the last asking: git's own listing of
   changed and untracked files in each repository, run in the place
   (locally, by an exec in a container, by the served command in a
-  remote one), compared by content hash with the last listing. A place
+  remote one), compared by content hash with the last listing. Ignored
+  and generated files are not in that listing, so a server learns of
+  those only by watching for itself. A place
   that cannot run it tells the servers nothing after a command, and the
   place statement says diagnostics follow writes and edits alone.
 - **Rename and other edits a server proposes.** A server asked to rename
@@ -561,7 +600,11 @@ has; anything better is used only where the client says it can.
   instruction files down to a working directory. For peer places this
   matters: a server can keep derived places apart, but a harness that
   gives every sub-agent the same connection and lets each name any
-  place has not isolated them, and the server cannot tell.
+  place has not isolated them, and the server cannot tell. So over one
+  connection a peer's place is a separate tree with a separate branch,
+  which is what parallel work needs, and "the parent does not read it"
+  is the harness's manners; it is isolation only where each place has a
+  connection of its own. The place statement says which.
 - **A test for each stage:** the part is driven through workspace-mcp by
   a plain MCP client with no extension, and by the command line, before
   dax uses it.
@@ -635,11 +678,14 @@ and may run side by side.
    the event delivered when the model would stop; a publish after the
    final answer is missed until the next input, which is accepted.
 2. `Derive` in the maker contract and `checkout`: snapshot, host
-   quarantine, baseline cache, cap, and the operation that brings a
-   branch into a running place. Measured again before it is built on.
+   quarantine, running a plan in two steps, the baseline cache (built
+   by a plan the caller gives, so no language is needed here), the cap,
+   and the operation that brings a branch into a running place. Its
+   first work is the measurement taken again on this design.
 3. The implementations move to `agentlanguages`; ecosystems become
-   pairs; protected sets, the pin and the baseline, check plans, readers
-   and the `test` operation; workspace-mcp and dax change their imports
+   pairs; protected sets, the pin, reading the protected tests, the
+   plans each ecosystem gives, readers, the table of bends and the
+   `test` operation; workspace-mcp and dax change their imports
    in the same step (needs 2). Checks have no services yet.
 4. The workspace view and peer places in workspace-mcp and dax
    (needs 2).

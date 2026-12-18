@@ -238,14 +238,23 @@ A protected set is a parameter of the place, not a kind of place:
   ask that its events be taken with the steered input. `BeforeTurn`
   could append items at that point today, but as hook input, not as
   the server's event, which is the second level this proposal avoids.
-- **Settled is a version, not a time.** The client sends each changed
-  file with a version, and a server's diagnostics name the version they
-  are for; the event is made from diagnostics for the versions the
-  round ended on. A server that has not answered for them when the
-  round ends does not hold the request: the event says which files are
-  still being checked, and their diagnostics are in the event of the
-  round in which they arrive. A bound exists only so a hung server
-  cannot hold a round's end.
+- **Settled is a version for the files the client has open.** The
+  client opens every file a round changed and sends each change with a
+  version; a server's diagnostics for an open file name the version
+  they are for, so the event for those files is made when a publish for
+  that version or a later one has come (a server answers a burst of
+  changes once, for the last). Measured on gopls, below.
+- **Files the round did not touch have no such signal.** A change that
+  breaks a file nobody opened is published with no version and later
+  (about a second on gopls, for a three-file module), and nothing marks
+  it as the last. So the event is not held for them: they are a further
+  event when they arrive, gathered over a short quiet period so one
+  change does not become several events. This is why delivery is an
+  event and not a wait inside a call: nothing has to guess when a
+  server is done.
+- **A bound** exists only so a server that never answers for an open
+  file cannot hold a round's end; the event then names the files still
+  being checked.
 - **No event wakes the model.** Diagnostics that arrive when no round
   is running (a background build, a peer's work merged, a slow server
   after the last response) wait for the next request and go with it.
@@ -392,9 +401,22 @@ per place or that the shipped ones are the whole list.
 
 ## What was measured
 
-To be filled from two spikes before this is reviewed: what a derived
-run costs, and whether a language server's diagnostics say which
-version of a file they are for.
+**Diagnostics and versions** (gopls v0.24.0, a three-file module, one
+run of each case; rust-analyzer not measured, as no image here has it):
+
+| Case | Open file | Files not open |
+| --- | --- | --- |
+| a change with an error | published with the version sent, in about 12 ms | - |
+| a change that breaks two other files | version sent, 13 ms | no version; one at 13 ms, one at about 1 s |
+| ten changes in a row | one publish, for the last version | no version, up to about 1 s |
+| a change that moves no diagnostic | still published, with the version | - |
+| a file changed on disk and announced | - | no version, about 1 s |
+
+gopls offers no pull diagnostics and reported progress only at start,
+so neither is a signal that it has finished. Not shown: whether a
+server republishes an unchanged, non-empty list, and any other server.
+
+**What a derived run costs:** to be filled from the timing spike.
 
 ## Stages
 

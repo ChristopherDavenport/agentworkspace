@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -62,6 +63,37 @@ type Git struct {
 	Path string
 	// Env is the environment of every call, as "NAME=value" entries.
 	Env []string
+	// flags are options every call carries after hostFlags, as -c settings.
+	flags []string
+}
+
+// NoPersonConfig is a copy of g that reads none of the person's git
+// configuration: no global file, no system file, no attributes file of theirs.
+// So the filter drivers the person's configuration defines (git-lfs is the
+// common one) are not known to it, and a "filter=" attribute in a tree names a
+// driver that does not exist, so the content is written and read as it is
+// stored. Use it for any host git call that reads or writes a work tree or an
+// index over content an agent wrote: git applies the clean and smudge filters,
+// and a long-running filter process, on checkout, add, status, diff and
+// update-index, and a driver of the person's would run on the host over the
+// agent's choice of files. The repository's own configuration still applies. A
+// setting such a call needs is passed with -c, never by turning the global file
+// back on.
+func (g *Git) NoPersonConfig() *Git {
+	env := g.Env
+	for _, kv := range []string{
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_SYSTEM=/dev/null",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_ATTR_NOSYSTEM=1",
+	} {
+		env = setEnv(env, kv)
+	}
+	return &Git{
+		Path:  g.Path,
+		Env:   env,
+		flags: append(slices.Clone(g.flags), "-c", "core.attributesFile=/dev/null"),
+	}
 }
 
 // NewGit finds git on the PATH and builds the environment its calls run
@@ -126,7 +158,7 @@ func (g *Git) RunWith(ctx context.Context, dir string, env []string, args ...str
 // run is the one place a host git call is made.
 func (g *Git) run(ctx context.Context, dir string, stdin io.Reader, env []string, args ...string) ([]byte, error) {
 	verb := subcommand(args)
-	full := append(append([]string{}, hostFlags...), args...)
+	full := append(append(append([]string{}, hostFlags...), g.flags...), args...)
 	cmd := exec.CommandContext(ctx, g.Path, full...)
 	cmd.Dir = dir
 	// Go keeps the last value of a name that appears twice, so env overrides g.Env.

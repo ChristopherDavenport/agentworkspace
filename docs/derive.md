@@ -214,9 +214,9 @@ ignored. Ignored files are not in it. Files outside the repositories
   `filter=` attribute names a driver that does not exist and the
   content is written as it is stored. A file kept by lfs is therefore
   its pointer in a derived tree, and the result's notes say so when the
-  tree's attributes name a filter. (`Make`'s resume from a `From`
-  branch checks an agent's tip out with the person's configuration
-  today; that is noted as a finding for its own fix, not changed here.)
+  tree's attributes name a filter. `Make`'s resume from a `From` branch checks an agent's tip out the
+  same way (`Git.NoPersonConfig`), so a resumed place holds a filtered
+  file as it is stored too.
 - **Its pin** is the source's: its pin repository is made by fetching
   the source's `refs/pin/start`, and its manifest copies the source's
   start members and `pin_from`. `Restore` reads from it.

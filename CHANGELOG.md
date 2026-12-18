@@ -7,6 +7,13 @@ versions may break the API.
 
 ## Unreleased
 
+- Security: `checkout`'s `Make` with a `From` branch checked the branch's tip out
+  on the host with the person's git configuration, so a filter driver of theirs,
+  such as git-lfs's, could run over files an earlier agent chose. The checkout
+  and the index and tree calls after it now run with none of the person's
+  configuration (`Git.NoPersonConfig`). A resumed place therefore gets a file
+  that a filter keeps, such as one kept by lfs, as its stored pointer. The
+  person's own tree, with no resume, is checked out as before.
 - Added: the root package gains the optional maker interfaces `Deriver`,
   `PlanRunner` and `Bringer`, with their request and result types
   (`DeriveRequest`, `Baseline`, `Plan`, `RunResult`, `StepResult`, `Brought`),

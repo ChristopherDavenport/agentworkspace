@@ -96,6 +96,15 @@ func Clone(ctx context.Context, g *Git, id, repo, cloneDir string, slots *Object
 		return rc, err
 	}
 
+	// When the start is a resume branch, its tree is one an agent wrote: every host
+	// git call that reads or writes that tree or its index runs with none of the
+	// person's configuration, so no filter driver of theirs runs over it. The
+	// person's own tree (no resume) is checked out with their configuration.
+	work := g
+	if from != "" {
+		work = g.NoPersonConfig()
+	}
+
 	// Step 0: what a clone cannot be made from.
 	top, err := repoTop(ctx, g, repo)
 	if err != nil {
@@ -192,7 +201,7 @@ func Clone(ctx context.Context, g *Git, id, repo, cloneDir string, slots *Object
 	if err != nil {
 		return rc, err
 	}
-	if _, err := gitText(ctx, g, cloneDir, "reset", "-q"); err != nil {
+	if _, err := gitText(ctx, work, cloneDir, "reset", "-q"); err != nil {
 		return rc, err
 	}
 
@@ -201,7 +210,7 @@ func Clone(ctx context.Context, g *Git, id, repo, cloneDir string, slots *Object
 	// files that are not ignored.
 	var stash string
 	if tip != "" {
-		if _, err := gitText(ctx, g, cloneDir, "restore", "--source="+tip, "--worktree", "--", ":/"); err != nil {
+		if _, err := gitText(ctx, work, cloneDir, "restore", "--source="+tip, "--worktree", "--", ":/"); err != nil {
 			return rc, err
 		}
 	} else {
@@ -241,7 +250,7 @@ func Clone(ctx context.Context, g *Git, id, repo, cloneDir string, slots *Object
 			return rc, err
 		}
 	}
-	if _, err := gitText(ctx, g, cloneDir, "update-index", "--refresh", "-q"); err != nil && !gitMissing(err) {
+	if _, err := gitText(ctx, work, cloneDir, "update-index", "--refresh", "-q"); err != nil && !gitMissing(err) {
 		return rc, err
 	}
 
@@ -283,7 +292,7 @@ func Clone(ctx context.Context, g *Git, id, repo, cloneDir string, slots *Object
 	if rc.StartBranch, rc.StartHead, err = headOf(ctx, g, cloneDir); err != nil {
 		return rc, err
 	}
-	if rc.StartTree, err = TreeOf(ctx, g, cloneDir); err != nil {
+	if rc.StartTree, err = TreeOf(ctx, work, cloneDir); err != nil {
 		return rc, err
 	}
 	refs, err := gitText(ctx, g, cloneDir, "for-each-ref", "--format=%(refname) %(objectname)")

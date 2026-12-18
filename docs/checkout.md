@@ -318,6 +318,16 @@ identity and `safe.directory` come from there), and sets:
 `GIT_OPTIONAL_LOCKS=0`, and `-c core.fsmonitor=false -c core.hooksPath=/dev/null
 -c core.sshCommand= -c protocol.ext.allow=never`.
 
+A host git call over a tree an agent wrote runs with none of the person's
+configuration (`Git.NoPersonConfig`: no global or system file, no attributes
+file of theirs), because git applies the clean and smudge filters and a
+long-running filter process on checkout, add, status, diff and update-index,
+and a driver the person's configuration defines would run on the host over the
+agent's files. The checkout of a resume branch's tip, and the index and tree
+calls that follow it in `Clone`, are such calls, so a resumed place gets a file
+a filter keeps, such as one kept by lfs, as it is stored. The person's own
+tree, which is not an agent's, is still checked out with their configuration.
+
 ## Return
 
 A harness closes its own connection to the place before it calls `Return`;

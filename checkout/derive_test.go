@@ -110,12 +110,15 @@ func (d *localDocker) runBuild(ctx context.Context, args []string, stdout io.Wri
 			return -1, err
 		}
 	}
-	var lines []string
-	for _, e := range exits {
-		lines = append(lines, strconv.Itoa(e))
-	}
-	if err := os.WriteFile(filepath.Join(status, "exit"), []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
-		d.t.Error(err)
+	// A hook that returns no statuses wrote the status file itself.
+	if exits != nil {
+		var lines []string
+		for _, e := range exits {
+			lines = append(lines, strconv.Itoa(e))
+		}
+		if err := os.WriteFile(filepath.Join(status, "exit"), []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+			d.t.Error(err)
+		}
 	}
 	io.WriteString(stdout, out)
 	return 0, nil

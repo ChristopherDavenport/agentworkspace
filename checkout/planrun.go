@@ -281,7 +281,9 @@ func (rp *runPlace) execute(ctx context.Context, m *DockerMaker, plan agentworks
 		scancel()
 		cerr := f.Close()
 		res.Build.Bytes, res.Build.Overflow = sink.n, sink.overflowed()
-		res.Build.Exit = readExits(filepath.Join(rp.dir, "step-0", "status", "exit"))
+		var known bool
+		res.Build.Exit, known = readExits(filepath.Join(rp.dir, "step-0", "status"), "exit")
+		res.Build.StatusUnknown = !known
 		res.Build.TimedOut = timedOut()
 		if rerr != nil && !res.Build.Overflow && !res.Build.TimedOut && ctx.Err() == nil {
 			return errors.Join(fmt.Errorf("checkout: the build step: %w", rerr), cerr)
@@ -387,9 +389,14 @@ func (rp *runPlace) keepOut(ctx context.Context, m *DockerMaker, res *agentworks
 		}
 		in, err := src.OpenFile(p, os.O_RDONLY|syscallNonblock, 0)
 		if err != nil {
-			return err
+			res.Notes = append(res.Notes, fmt.Sprintf("out/%s could not be opened, so it was not kept", p))
+			return nil
 		}
 		defer in.Close()
+		if st, serr := in.Stat(); serr != nil || !st.Mode().IsRegular() {
+			res.Notes = append(res.Notes, fmt.Sprintf("out/%s is not a regular file, so it was not kept", p))
+			return nil
+		}
 		if err := droot.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 			return err
 		}

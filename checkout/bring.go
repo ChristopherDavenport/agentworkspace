@@ -171,22 +171,18 @@ func (m *DockerMaker) Bring(ctx context.Context, into, from string) (agentworksp
 	if into == from {
 		return agentworkspace.Brought{}, errors.New("checkout: a place is not brought into itself")
 	}
-	// The two turns are taken in id order, so two Brings the other way round cannot
-	// wait for each other.
-	first, second := into, from
-	if from < into {
-		first, second = from, into
-	}
-	r1, err := m.takeTurn(ctx, first)
+	// Lock order. Ending a source (returnPlace, abandonPlace) holds the source's
+	// turn and then takes the turn of each place derived from it (abandonDerived), so
+	// the order is the source's turn first, its derived places after. Bring takes the
+	// turn of into alone, which is never a returned derived place. The place from,
+	// which is returned, is guarded by its directory's lock (below) against
+	// removeReturnedDerived, which takes the same lock without waiting: whichever
+	// holds it first wins, and the other sees the place held or gone.
+	release, err := m.takeTurn(ctx, into)
 	if err != nil {
 		return agentworkspace.Brought{}, err
 	}
-	defer r1()
-	r2, err := m.takeTurn(ctx, second)
-	if err != nil {
-		return agentworkspace.Brought{}, err
-	}
-	defer r2()
+	defer release()
 
 	fromDir, err := m.placeDir(from)
 	if err != nil {

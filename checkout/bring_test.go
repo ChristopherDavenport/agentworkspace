@@ -393,3 +393,21 @@ func TestSweepLeavesAReturnedDerivedPlaceWithItsHeldWork(t *testing.T) {
 		t.Errorf("Bring after the sweep: %v", err)
 	}
 }
+
+// TestBringRacingTheEndOfItsSourceDoesNotWaitOnItself: Bring takes the turn of the
+// place it brings into and nothing of the returned place, and ending the source
+// takes its own turn and then each derived place's. Neither waits on the other.
+func TestBringRacingTheEndOfItsSourceDoesNotWaitOnItself(t *testing.T) {
+	f := newDeriveFixture(t)
+	id, _ := f.deriveWork(t)
+	done := make(chan struct{}, 2)
+	go func() { f.m.Bring(context.Background(), f.srcID, id); done <- struct{}{} }()
+	go func() { f.m.Return(context.Background(), f.srcID); done <- struct{}{} }()
+	for range 2 {
+		select {
+		case <-done:
+		case <-time.After(60 * time.Second):
+			t.Fatal("a Bring and the return of its source wait on each other")
+		}
+	}
+}

@@ -380,6 +380,13 @@ As built (`checkout/plan.go`, `checkout/planrun.go`):
   that passes it is ended and marked `Overflow`; a timeout is marked `TimedOut`
   and is not an exit status, and a run command it ended has none. When the build
   step spends the plan's time, the run step does not run, and a note says so.
+- Statuses. A run command has a container of its own, and its exit status is the
+  one docker reports for that container. A build step runs its commands in one
+  container, which writes each status to a file in a status directory as it goes
+  (so does a baseline's build): those statuses are the step's own claim, and a
+  command in that container can write them too. The host reads the file through an
+  `os.Root`, without following a link or blocking, takes a regular file of at most 4 KiB
+  of integers, and reports anything else as `StatusUnknown`.
 - Not built: a bound on the disk an overlay's upper layer or `{out}` may use.
   Docker's local overlay volumes take none, and the note states none. What
   `MaxPlanOutput` bounds is the output kept, not what a command writes while it runs.

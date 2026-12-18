@@ -653,8 +653,14 @@ type RunResult struct {
 type StepResult struct {
 	// Ran is whether the step ran.
 	Ran bool `json:"ran,omitempty"`
-	// Exit is the exit status of each command that ran, in order.
+	// Exit is the exit status of each command that ran, in order. In a run step each
+	// command has a container of its own and its status is docker's. In a build step
+	// the commands share one container, which writes the statuses to a file as it goes,
+	// so they are the step's own claim: a command in that container can write them too.
 	Exit []int `json:"exit,omitempty"`
+	// StatusUnknown is whether the build step's status file was not what its script
+	// writes, so Exit is empty and not to be taken for "no command ran".
+	StatusUnknown bool `json:"status_unknown,omitempty"`
 	// Output is the host path of the step's output file, with standard output
 	// and standard error in order.
 	Output string `json:"output,omitempty"`

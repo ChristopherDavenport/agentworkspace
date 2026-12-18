@@ -329,3 +329,23 @@ func TestEndingThePlaceRemovesItsRuns(t *testing.T) {
 		t.Error("the place's runs outlived it")
 	}
 }
+
+func TestARunBuildWhoseStatusFileIsALinkHasUnknownStatuses(t *testing.T) {
+	f := newPlanFixture(t)
+	outside := filepath.Join(t.TempDir(), "host-file")
+	os.WriteFile(outside, []byte("0\n"), 0o600)
+	f.ld.build = func(_ context.Context, mounts map[string]buildMount) ([]int, string, error) {
+		os.Symlink(outside, filepath.Join(mounts[baselineStatusTarget].src, "exit"))
+		return nil, "", nil
+	}
+	res, err := f.m.Run(context.Background(), f.srcID, splitPlan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Build.StatusUnknown || len(res.Build.Exit) != 0 {
+		t.Errorf("build = %+v, want unknown statuses", res.Build)
+	}
+	if !res.Run.Ran || len(res.Run.Exit) != 2 {
+		t.Errorf("the run step did not go on: %+v", res.Run)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -407,6 +408,31 @@ func TestABaselineThatPassesItsTimeoutIsEndedAndRecorded(t *testing.T) {
 		t.Fatalf("result = %+v, %t, want a timeout recorded", res, ok)
 	}
 	if notes := strings.Join(made.Notes, "\n"); !strings.Contains(notes, "timed out") {
+		t.Errorf("notes = %q", made.Notes)
+	}
+}
+
+func TestABaselineWhoseStatusFileIsAFIFOHasUnknownStatusesAndDoesNotHang(t *testing.T) {
+	f := newBaselineFixture(t, nil)
+	f.ld.build = func(_ context.Context, mounts map[string]buildMount) ([]int, string, error) {
+		if err := syscall.Mkfifo(filepath.Join(mounts[baselineStatusTarget].src, "exit"), 0o600); err != nil {
+			t.Skipf("no FIFOs: %v", err)
+		}
+		return nil, "", nil
+	}
+	var made agentworkspace.Made
+	var err error
+	within(t, 30*time.Second, func() {
+		made, err = f.m.Derive(context.Background(), f.srcID, agentworkspace.DeriveRequest{Baseline: twoCommands})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, ok := readBaseline(filepath.Join(filepath.Dir(f.srcDir), baselinesDir, baselineDirs(t, f)[0]))
+	if !ok || !res.ExitsUnknown || len(res.Exits) != 0 || res.NotRun != 0 {
+		t.Errorf("result = %+v, %t, want unknown statuses", res, ok)
+	}
+	if notes := strings.Join(made.Notes, "\n"); !strings.Contains(notes, "not known") {
 		t.Errorf("notes = %q", made.Notes)
 	}
 }

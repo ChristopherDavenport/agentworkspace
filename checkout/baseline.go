@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/ChristopherDavenport/agentworkspace"
@@ -48,6 +49,9 @@ type baselineResult struct {
 	// a non-zero one did not run: NotRun counts them.
 	Exits  []int `json:"exits"`
 	NotRun int   `json:"not_run,omitempty"`
+	// ExitsUnknown is whether the status file was not what the build's script
+	// writes, so the statuses are not known. A command in the container can write it.
+	ExitsUnknown bool `json:"exits_unknown,omitempty"`
 	// Overflow is whether the output passed the bound, which ended the build.
 	Overflow bool `json:"overflow,omitempty"`
 	// TimedOut is whether the build's time ran out.
@@ -295,8 +299,12 @@ func (m *DockerMaker) buildBaseline(ctx context.Context, src Manifest, srcDir, s
 	if rerr != nil && !sink.over && !res.TimedOut {
 		return res, fmt.Errorf("checkout: baseline build: %w", rerr)
 	}
-	res.Exits = readExits(filepath.Join(status, "exit"))
-	res.NotRun = max(0, len(b.Build)-len(res.Exits))
+	var known bool
+	res.Exits, known = readExits(status, "exit")
+	res.ExitsUnknown = !known
+	if !res.ExitsUnknown {
+		res.NotRun = max(0, len(b.Build)-len(res.Exits))
+	}
 	res.Started, res.Millis = started, time.Since(started).Milliseconds()
 	data, err := json.Marshal(res)
 	if err != nil {
@@ -325,19 +333,59 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 	return l.w.Write(p)
 }
 
-// readExits is the exit statuses a build's script wrote, one on each line.
-func readExits(file string) []int {
-	data, err := os.ReadFile(file)
+// maxStatusFile is the most a status file may hold: a few characters for each
+// command, and a file past it is not one a build's script wrote.
+const maxStatusFile = 4 << 10
+
+// readSmall reads the file name in dir, which a container may write, at most max
+// bytes. It opens the file through an os.Root on dir, without following a link and
+// without blocking, and takes a regular file alone: a FIFO, a device, a link or a
+// directory is refused, and so is a file past max. ok is false for each of those;
+// a file that is not there is ok with no bytes.
+func readSmall(dir, name string, max int64) (data []byte, ok bool) {
+	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return nil
+		return nil, false
 	}
-	var exits []int
-	for _, f := range strings.Fields(string(data)) {
-		if n, err := strconv.Atoi(f); err == nil {
-			exits = append(exits, n)
+	defer root.Close()
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, true
+	}
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() || fi.Size() > max {
+		return nil, false
+	}
+	data, err = io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil || int64(len(data)) > max {
+		return nil, false
+	}
+	return data, true
+}
+
+// readExits is the exit statuses a build's script wrote to the file name in the
+// status directory dir, one integer on each line. ok is false when the file is not
+// what the script writes (not a regular file, too large, or a line that is not an
+// integer): the statuses are then unknown. A file that is not there holds none.
+func readExits(dir, name string) (exits []int, ok bool) {
+	data, ok := readSmall(dir, name, maxStatusFile)
+	if !ok {
+		return nil, false
+	}
+	for _, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
+		if line == "" && len(data) == 0 {
+			break
 		}
+		n, err := strconv.Atoi(line)
+		if err != nil || n < -1 || n > 255 {
+			return nil, false
+		}
+		exits = append(exits, n)
 	}
-	return exits
+	return exits, true
 }
 
 // checkoutPin writes the pin's start tree into dest with none of the person's
@@ -364,6 +412,9 @@ func baselineNote(res baselineResult) string {
 		bad = append(bad, "its output passed the bound")
 	case res.TimedOut:
 		bad = append(bad, "it timed out")
+	}
+	if res.ExitsUnknown {
+		bad = append(bad, "its exit statuses are not known")
 	}
 	if res.NotRun > 0 && len(bad) > 0 {
 		bad = append(bad, fmt.Sprintf("%d commands did not run", res.NotRun))

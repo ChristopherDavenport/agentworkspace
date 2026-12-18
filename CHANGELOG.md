@@ -34,6 +34,10 @@ versions may break the API.
   landing it, with the person's repository untouched (`ReturnedRepo.Held`), and
   `DockerMaker` is a `Bringer`: `Bring` writes the held work into a running place's clone
   as `refs/remotes/derived/<from>/<name>`. Ending the source drops work not brought.
+- Changed: the host reads a build's status file through an `os.Root`, without following a link or
+  blocking on a FIFO, takes a regular file of at most 4 KiB, and reports anything else as unknown
+  (`StepResult.StatusUnknown`), since a container writes that directory. `Bring` no longer takes the
+  turn of the returned place, only the one it brings into, so it cannot wait on the end of its source.
 - Added: `DockerMaker` is a `PlanRunner`: `Run` derives a tree from a running place, lays out
   the paths a plan removes and restores from the pin, runs its build step in one container and
   each run command in a container of its own over a private overlay of the built tree, all with

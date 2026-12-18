@@ -3,6 +3,7 @@ package checkout
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -367,30 +368,50 @@ func TestAReturnWhoseBundleIsRefusedHoldsNothing(t *testing.T) {
 	}
 }
 
-// TestSweepLeavesAReturnedDerivedPlaceWithItsHeldWork lists the place as kept and
-// touches nothing: Bring still works afterwards.
-func TestSweepLeavesAReturnedDerivedPlaceWithItsHeldWork(t *testing.T) {
+// TestSweepKeepsAReturnedDerivedPlaceWhileItsSourceLivesAndDropsItAfter: with the
+// source there, the place is listed as kept with its held work, and Bring still works.
+// With the source gone, nothing can bring the work, so the sweep removes the place and
+// names the heads it dropped.
+func TestSweepKeepsAReturnedDerivedPlaceWhileItsSourceLivesAndDropsItAfter(t *testing.T) {
 	ctx := context.Background()
 	f := newDeriveFixture(t)
 	id, _ := f.deriveWork(t)
+	find := func(swept []agentworkspace.Swept) *agentworkspace.Swept {
+		for i, s := range swept {
+			if s.ID == id {
+				return &swept[i]
+			}
+		}
+		return nil
+	}
 	swept, err := f.m.Sweep(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	found := false
-	for _, s := range swept {
-		if s.ID == id {
-			found = true
-			if s.Action != sweepKept {
-				t.Errorf("sweep of the returned derived place: %+v, want kept", s)
-			}
-		}
-	}
-	if !found {
-		t.Fatalf("sweep did not list the returned derived place: %+v", swept)
+	if s := find(swept); s == nil || s.Action != sweepKept {
+		t.Fatalf("source alive: sweep listed %+v, want the place kept", s)
 	}
 	if _, err := f.m.Bring(ctx, f.srcID, id); err != nil {
 		t.Errorf("Bring after the sweep: %v", err)
+	}
+
+	// The source ends and its directory is gone; the held work is left behind.
+	if err := os.RemoveAll(f.srcDir); err != nil {
+		t.Fatal(err)
+	}
+	f.m.mu.Lock()
+	delete(f.m.live, f.srcID)
+	f.m.mu.Unlock()
+	swept, err = f.m.Sweep(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := find(swept)
+	if s == nil || s.Action != sweepAbandoned || s.Returned == nil || !strings.Contains(strings.Join(s.Returned.Notes, "\n"), "not brought") {
+		t.Fatalf("source gone: sweep listed %+v, want the place removed with its held heads named", s)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(f.srcDir), id)); err == nil {
+		t.Error("the orphaned returned place is still there")
 	}
 }
 
@@ -410,4 +431,38 @@ func TestBringRacingTheEndOfItsSourceDoesNotWaitOnItself(t *testing.T) {
 			t.Fatal("a Bring and the return of its source wait on each other")
 		}
 	}
+}
+
+func TestTheFetchOfABringHasATimeout(t *testing.T) {
+	old := bringTimeout
+	bringTimeout = 100 * time.Millisecond
+	defer func() { bringTimeout = old }()
+	clone := t.TempDir()
+	mkdir(t, filepath.Join(clone, ".git"))
+	bundle := filepath.Join(t.TempDir(), "b.bundle")
+	writeFile(t, bundle, "bundle")
+	ex := blockingExec{}
+	var err error
+	within(t, 20*time.Second, func() {
+		err = bringIn(context.Background(), ex, bringRepo{path: "/p", clone: clone, bundle: bundle})
+	})
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Errorf("err = %v, want a timeout", err)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(clone, ".git", "workspace-in")); len(entries) != 0 {
+		t.Errorf("the bundle file is left in the place: %d entries", len(entries))
+	}
+}
+
+// blockingExec is an executor whose calls last until their context ends.
+type blockingExec struct{}
+
+func (blockingExec) Exec(ctx context.Context, _, _ []string, _ string, _ io.Reader) ([]byte, []byte, int, error) {
+	<-ctx.Done()
+	return nil, nil, -1, ctx.Err()
+}
+
+func (blockingExec) ExecStream(ctx context.Context, _, _ []string, _ string, _ io.Reader, _, _ io.Writer) (int, error) {
+	<-ctx.Done()
+	return -1, ctx.Err()
 }

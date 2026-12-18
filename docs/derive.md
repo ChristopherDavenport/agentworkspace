@@ -300,11 +300,20 @@ What runs in a baseline build is the person's code at the pin, in a
 container of its own. Nothing an agent wrote is in it, which is why a
 source marked `pin_from` has none (`ErrNoPin`).
 
-Lock order, everywhere: the source's turn is taken for the snapshot and
-released; then the baseline's lock, if one must be built; then the
-state lock for the count and the new place's directory. A baseline is
-never built while a turn or the state lock is held, and at most one
-baseline builds at a time in a maker.
+Lock order, everywhere: the run turn of a place (the turn that serialises
+its `Run`s), then the place's own turn, then the state lock. A `Derive` takes
+the source's turn for the snapshot and releases it; then the baseline's lock,
+if one must be built; then the state lock for the count and the new place's
+directory. A baseline is never built while a place's turn or the state lock
+is held (a `Run` holds its run turn, which no other call needs), and at most
+one baseline builds at a time in a maker. `Return`, `Abandon` and `Sweep` of a
+place cancel this maker's runs on it, which a place's single holder makes all of
+them, take its run turn and then its turn, so a run is gone before the place is,
+and nothing a run does afterwards makes the place's directory again (`keepOut`
+opens it, never makes it). Ending a source takes the turns of its derived places
+after its own; `Bring` takes only the turn of the place it brings into, and the
+directory lock of the returned place it reads. A failed `Derive` gives the state
+lock back before it cleans up, since cleaning takes the source's turn.
 
 ## Running a plan
 
@@ -435,10 +444,13 @@ in the `into` clone.
 made, derived, and one for each `Run` in progress. Zero is the default
 of 8. `Make`, `Derive` and `Run` past it return `ErrTooManyPlaces`. The
 count is taken under the state directory's lock (`lockStateWait`),
-which every process of the maker shares, from the place directories
-whose lock is held or whose container runs. A baseline build is not
-counted and is taken before the count, so runs waiting on one baseline
-cannot hold every slot it needs.
+which every process of the maker shares, from the manifests, and takes
+no lock on another place's directory: a place counts when it is not ended
+and records a container (so a persistent place whose process has exited
+counts), and a run counts while this maker holds its directory. A returned
+derived place that holds work has no container and does not count. A
+baseline build is not counted and is taken before the count, so runs
+waiting on one baseline cannot hold every slot it needs.
 
 ## After a crash
 

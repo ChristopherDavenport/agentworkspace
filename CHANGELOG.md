@@ -38,6 +38,12 @@ versions may break the API.
   blocking on a FIFO, takes a regular file of at most 4 KiB, and reports anything else as unknown
   (`StepResult.StatusUnknown`), since a container writes that directory. `Bring` no longer takes the
   turn of the returned place, only the one it brings into, so it cannot wait on the end of its source.
+- Changed: ending a place (`Return`, `Abandon`) first cancels the runs on it and waits for them, and a run
+  never makes the place's directory again; the cap counts from the manifests, not by probing locks; a
+  baseline's age is the time since it was last taken, a baseline a run names is kept, and `Sweep` takes the
+  baselines' lock; `Sweep` removes a returned derived place whose source is gone and names the held heads it
+  dropped; the in-place fetch of `Bring` has a timeout; a failed `Derive` gives back the state lock before it
+  cleans up.
 - Added: `DockerMaker` is a `PlanRunner`: `Run` derives a tree from a running place, lays out
   the paths a plan removes and restores from the pin, runs its build step in one container and
   each run command in a container of its own over a private overlay of the built tree, all with

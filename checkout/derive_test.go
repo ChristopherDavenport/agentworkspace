@@ -731,3 +731,58 @@ func TestTwoConcurrentDerivesAtTheCapAdmitOne(t *testing.T) {
 		t.Errorf("%d derives succeeded and %d were refused by the cap, want one of each", ok, failed)
 	}
 }
+
+func TestTheCapCountsFromManifestsAndTakesNoLockOnAnotherPlace(t *testing.T) {
+	ctx := context.Background()
+	f := newDeriveFixture(t)
+	f.m.o.MaxPlaces = 2
+	// A persistent place whose process has exited: a container recorded, no one
+	// holding it.
+	state := filepath.Dir(f.srcDir)
+	gone := filepath.Join(state, "0123456789ab")
+	mkdir(t, gone)
+	if err := WriteManifest(gone, Manifest{ID: "0123456789ab", Made: true, Persistent: true, ContainerName: placePrefix + "0123456789ab"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.Derive(ctx, f.srcID, agentworkspace.DeriveRequest{}); !errors.Is(err, agentworkspace.ErrTooManyPlaces) {
+		t.Fatalf("err = %v, want ErrTooManyPlaces with the source and the persistent place held", err)
+	}
+	if _, err := os.Stat(filepath.Join(gone, lockName)); err == nil {
+		t.Error("counting the places made a lock file in another place's directory")
+	}
+	// A returned derived place that holds work has no container and does not count.
+	if err := os.RemoveAll(gone); err != nil {
+		t.Fatal(err)
+	}
+	f.deriveWork(t)
+	if _, err := f.m.Derive(ctx, f.srcID, agentworkspace.DeriveRequest{}); err != nil {
+		t.Fatalf("a returned place holding work counted against the cap: %v", err)
+	}
+}
+
+func TestADeriveThatFailsToWriteItsManifestGivesBackTheStateLockBeforeItCleansUp(t *testing.T) {
+	f := newDeriveFixture(t)
+	oldPlace, oldHook := afterPlaceLock, deriveCleanupHook
+	defer func() { afterPlaceLock, deriveCleanupHook = oldPlace, oldHook }()
+	afterPlaceLock = func(dir string) { os.Chmod(dir, 0o500) } // the manifest cannot be written
+	free := false
+	deriveCleanupHook = func() {
+		lock, err := LockDir(filepath.Dir(f.srcDir))
+		if err == nil {
+			free = true
+			lock.Unlock()
+		}
+	}
+	_, err := f.m.Derive(context.Background(), f.srcID, agentworkspace.DeriveRequest{})
+	if err == nil {
+		t.Fatal("Derive succeeded with an unwritable place directory")
+	}
+	if !free {
+		t.Error("the state directory's lock was still held when the cleanup began")
+	}
+	for _, e := range func() []os.DirEntry { es, _ := stateEntries(f.state); return es }() {
+		if e.Name() != filepath.Base(f.srcDir) {
+			os.Chmod(filepath.Join(filepath.Dir(f.srcDir), e.Name()), 0o700)
+		}
+	}
+}

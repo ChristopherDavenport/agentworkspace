@@ -436,3 +436,57 @@ func TestABaselineWhoseStatusFileIsAFIFOHasUnknownStatusesAndDoesNotHang(t *test
 		t.Errorf("notes = %q", made.Notes)
 	}
 }
+
+func TestABaselineANamedRunOrUsedRecentlyIsKept(t *testing.T) {
+	ctx := context.Background()
+	f := newBaselineFixture(t, nil)
+	root := filepath.Join(filepath.Dir(f.srcDir), baselinesDir)
+	old := time.Now().Add(-48 * time.Hour)
+	// A finished baseline built two days ago, with nothing naming it, but taken an hour ago.
+	recent := filepath.Join(root, strings.Repeat("2", 64))
+	mkdir(t, recent)
+	writeFile(t, filepath.Join(recent, "done"), "done\n")
+	writeFile(t, filepath.Join(recent, "result.json"), "{}")
+	writeFile(t, filepath.Join(recent, "used"), "an hour ago\n")
+	os.Chtimes(filepath.Join(recent, "done"), old, old)
+	hourAgo := time.Now().Add(-time.Hour)
+	os.Chtimes(filepath.Join(recent, "used"), hourAgo, hourAgo)
+	// Another that was last taken two days ago.
+	stale := filepath.Join(root, strings.Repeat("3", 64))
+	mkdir(t, stale)
+	writeFile(t, filepath.Join(stale, "done"), "done\n")
+	writeFile(t, filepath.Join(stale, "used"), "two days ago\n")
+	for _, p := range []string{"done", "used"} {
+		os.Chtimes(filepath.Join(stale, p), old, old)
+	}
+	if _, err := f.m.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(recent); err != nil {
+		t.Errorf("a baseline taken an hour ago was removed: %v", err)
+	}
+	if _, err := os.Stat(stale); err == nil {
+		t.Error("a baseline last taken two days ago was kept")
+	}
+
+	// A baseline a run names stays, however old.
+	plan := agentworkspace.Plan{Baseline: twoCommands, Run: [][]string{{"true"}}}
+	rp, err := f.m.prepareRun(ctx, f.srcID, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rp.discard(ctx, f.m)
+	if got := mustManifest(t, rp.dir).BaselineKey; got == "" || got != rp.baselineKey {
+		t.Fatalf("the run's manifest names baseline %q, want %q", got, rp.baselineKey)
+	}
+	for _, p := range []string{"done", "used"} {
+		os.Chtimes(filepath.Join(rp.baselineDir, p), old, old)
+	}
+	f.m.o.BaselineMaxAge = -1
+	if _, err := f.m.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(rp.baselineDir); err != nil {
+		t.Errorf("a baseline a run names was removed: %v", err)
+	}
+}

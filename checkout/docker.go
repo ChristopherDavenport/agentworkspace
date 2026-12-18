@@ -218,7 +218,65 @@ type DockerMaker struct {
 	live map[string]*livePlace
 	// turns holds the turn of each place that a call holds or waits for, by id.
 	turns map[string]*placeTurn
+	// runs holds the cancel func of each Run in progress on a place, by the place's
+	// id, and liveRuns the ids of the run directories this maker holds. Ending a
+	// place cancels its runs first (cancelRuns).
+	runs     map[string]map[int]context.CancelFunc
+	runSeq   int
+	liveRuns map[string]bool
 }
+
+// registerRun records a Run in progress on the place from, so ending the place can
+// cancel it. It returns the func that forgets it.
+func (m *DockerMaker) registerRun(from string, cancel context.CancelFunc) func() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.runs == nil {
+		m.runs = map[string]map[int]context.CancelFunc{}
+	}
+	if m.runs[from] == nil {
+		m.runs[from] = map[int]context.CancelFunc{}
+	}
+	m.runSeq++
+	n := m.runSeq
+	m.runs[from][n] = cancel
+	return func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		delete(m.runs[from], n)
+		if len(m.runs[from]) == 0 {
+			delete(m.runs, from)
+		}
+	}
+}
+
+// cancelRuns cancels this maker's Runs on the place id. A place is held by one
+// process (its directory's lock), so every run on it is this maker's. The caller
+// then takes the run turn (runTurnKey) before the place's turn, which waits until
+// they have ended.
+func (m *DockerMaker) cancelRuns(id string) {
+	m.mu.Lock()
+	var cancels []context.CancelFunc
+	for _, c := range m.runs[id] {
+		cancels = append(cancels, c)
+	}
+	m.mu.Unlock()
+	for _, c := range cancels {
+		c()
+	}
+}
+
+// runTurnKey is the key of the turn that serialises the Runs on the place id.
+//
+// Lock order, everywhere: the run turn (runTurnKey) first, then the place's turn
+// (takeTurn), then the state directory's lock (lockStateWait). Run takes the run
+// turn and, inside it, the place's turn for the snapshot and the run counter, and
+// the state lock for its directory. Return, Abandon and Sweep of a place cancel its
+// runs, take the run turn, and then the place's turn, so a run is gone, or waited
+// for, before the place ends and nothing writes its directory after. Ending a
+// source then takes the turn of each place derived from it, after its own. A
+// baseline is built holding none of them but the run turn.
+func runTurnKey(id string) string { return "run:" + id }
 
 // placeIDPattern is the form of a place id: the twelve lowercase hex digits
 // newPlaceID makes. A place's directory and its names are built from the id, so

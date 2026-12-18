@@ -349,3 +349,66 @@ func TestARunBuildWhoseStatusFileIsALinkHasUnknownStatuses(t *testing.T) {
 		t.Errorf("the run step did not go on: %+v", res.Run)
 	}
 }
+
+// TestEndingThePlaceCancelsItsRunAndNothingMakesItsDirectoryAgain: a run is in a
+// step when the place is abandoned. The run is cancelled, the abandon waits for it
+// and takes its turn after, and nothing the run does afterwards makes the place's
+// directory or its output again.
+func TestEndingThePlaceCancelsItsRunAndNothingMakesItsDirectoryAgain(t *testing.T) {
+	f := newPlanFixture(t)
+	entered := make(chan struct{})
+	f.ld.step = func(ctx context.Context, _ []string, _ map[string]buildMount, _ []string) (int, string, error) {
+		close(entered)
+		<-ctx.Done()
+		return -1, "", ctx.Err()
+	}
+	runDone := make(chan error, 1)
+	go func() {
+		_, err := f.m.Run(context.Background(), f.srcID, agentworkspace.Plan{Run: [][]string{{"wait"}}})
+		runDone <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(60 * time.Second):
+		t.Fatal("the run never reached its step")
+	}
+	abandoned := make(chan error, 1)
+	go func() { _, err := f.m.Abandon(context.Background(), f.srcID); abandoned <- err }()
+	for _, c := range []chan error{runDone, abandoned} {
+		select {
+		case <-c:
+		case <-time.After(60 * time.Second):
+			t.Fatal("the run and the end of its place do not finish")
+		}
+	}
+	if _, err := os.Stat(filepath.Join(f.srcDir, runsDir)); err == nil {
+		t.Error("the place's runs directory is there after the place ended")
+	}
+	if entries, _ := stateEntries(f.state); len(entries) > 1 {
+		for _, e := range entries {
+			if e.Name() != filepath.Base(f.srcDir) {
+				t.Errorf("a run's directory is left: %s", e.Name())
+			}
+		}
+	}
+}
+
+func TestKeepingOutNeverMakesThePlacesDirectoryAgain(t *testing.T) {
+	f := newPlanFixture(t)
+	rp := f.prepare(t, runPlan)
+	writeFile(t, filepath.Join(rp.dir, "out", "r.xml"), "<ok/>")
+	// The place ends under the run.
+	if err := os.RemoveAll(rp.srcDir); err != nil {
+		t.Fatal(err)
+	}
+	var res agentworkspace.RunResult
+	if err := rp.keepOut(context.Background(), f.m, &res, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(rp.srcDir); err == nil {
+		t.Error("keeping the output made the place's directory again")
+	}
+	if notes := strings.Join(res.Notes, "\n"); !strings.Contains(notes, "dropped because the place ended") {
+		t.Errorf("notes = %q", res.Notes)
+	}
+}

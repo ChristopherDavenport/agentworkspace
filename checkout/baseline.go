@@ -146,6 +146,7 @@ func (m *DockerMaker) baselineFor(ctx context.Context, src Manifest, srcDir, sta
 	root := filepath.Join(stateDir, baselinesDir)
 	dir := filepath.Join(root, key)
 	if res, ok := readBaseline(dir); ok {
+		touchBaseline(dir)
 		return key, dir, res, nil
 	}
 	if err := os.MkdirAll(root, 0o700); err != nil {
@@ -158,13 +159,22 @@ func (m *DockerMaker) baselineFor(ctx context.Context, src Manifest, srcDir, sta
 	defer lock.Unlock()
 	// A caller that waited for the lock finds the baseline the one before it made.
 	if res, ok := readBaseline(dir); ok {
+		touchBaseline(dir)
 		return key, dir, res, nil
 	}
 	res, err := m.buildBaseline(ctx, src, srcDir, stateDir, lockDir, dir, b)
 	if err != nil {
 		return "", "", baselineResult{}, err
 	}
+	touchBaseline(dir)
 	return key, dir, res, nil
+}
+
+// touchBaseline records that the baseline in dir was just taken, by a derive or a
+// run, in a file of the baseline's own directory that no container mounts: Sweep
+// judges the age of a baseline by it.
+func touchBaseline(dir string) {
+	os.WriteFile(filepath.Join(dir, "used"), []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o600)
 }
 
 // readBaseline is the result of the baseline in dir, and whether it is done.
@@ -427,7 +437,8 @@ func baselineNote(res baselineResult) string {
 
 // sweepBaselines removes the baselines nothing needs: one with no done file whose
 // lock nobody holds (a build that was interrupted), and one with done that no
-// place's manifest names and that is older than BaselineMaxAge.
+// manifest, of a place or a run, names and that was last taken longer ago than
+// BaselineMaxAge.
 func (m *DockerMaker) sweepBaselines(stateDir string) error {
 	root := filepath.Join(stateDir, baselinesDir)
 	entries, err := os.ReadDir(root)
@@ -437,6 +448,16 @@ func (m *DockerMaker) sweepBaselines(stateDir string) error {
 	if err != nil {
 		return err
 	}
+	// A build holds the baselines' lock, and so does a sweep: one at a time, and a
+	// sweep that finds a build running leaves the baselines to the next.
+	rootLock, err := LockDir(root)
+	if errors.Is(err, ErrLocked) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer rootLock.Unlock()
 	named := map[string]bool{}
 	places, _ := os.ReadDir(stateDir)
 	for _, p := range places {
@@ -468,8 +489,13 @@ func (m *DockerMaker) sweepBaselines(stateDir string) error {
 		remove := false
 		if fi, serr := os.Stat(filepath.Join(dir, "done")); serr != nil {
 			remove = true
-		} else if !named[e.Name()] && time.Since(fi.ModTime()) >= age {
-			remove = true
+		} else if !named[e.Name()] {
+			// Its age is the time since it was last taken: the used file, else the build.
+			last := fi.ModTime()
+			if u, uerr := os.Stat(filepath.Join(dir, "used")); uerr == nil && u.ModTime().After(last) {
+				last = u.ModTime()
+			}
+			remove = time.Since(last) >= age
 		}
 		errs = append(errs, lock.Unlock())
 		if remove {

@@ -90,7 +90,12 @@ func replaceOutAll(cmds [][]string) [][]string {
 // place go one at a time, and a run holds no state lock while a container runs.
 // Everything the run made is removed when it ends, also when it fails.
 func (m *DockerMaker) Run(ctx context.Context, from string, plan agentworkspace.Plan) (res agentworkspace.RunResult, err error) {
-	rp, err := m.prepareRun(ctx, from, plan)
+	// Ending the place cancels this context (cancelRuns) and then waits for the run
+	// turn, which this run holds until it has ended: the lock order is in runTurnKey.
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer m.registerRun(from, cancel)()
+	rp, err := m.prepareRun(rctx, from, plan)
 	if err != nil {
 		return agentworkspace.RunResult{}, err
 	}
@@ -101,7 +106,7 @@ func (m *DockerMaker) Run(ctx context.Context, from string, plan agentworkspace.
 	}()
 	res = rp.res
 	res.Dir = rp.keep
-	err = rp.execute(ctx, m, plan, &res)
+	err = rp.execute(rctx, m, plan, &res)
 	return res, err
 }
 
@@ -359,11 +364,18 @@ func (rp *runPlace) keepOut(ctx context.Context, m *DockerMaker, res *agentworks
 		return err
 	}
 	defer src.Close()
-	dst := filepath.Join(rp.keep, "out")
-	if err := os.MkdirAll(dst, 0o700); err != nil {
+	// The run's output directory is opened, not made: it is gone when the place has
+	// ended, and nothing here may make the place's directory again.
+	kroot, err := os.OpenRoot(rp.keep)
+	if err != nil {
+		res.Notes = append(res.Notes, "the output of {out} was dropped because the place ended")
+		return nil
+	}
+	defer kroot.Close()
+	if err := kroot.Mkdir("out", 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
-	droot, err := os.OpenRoot(dst)
+	droot, err := kroot.OpenRoot("out")
 	if err != nil {
 		return err
 	}

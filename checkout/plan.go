@@ -317,7 +317,15 @@ func (m *DockerMaker) prepareRun(ctx context.Context, from string, plan agentwor
 		return nil, err
 	}
 	rp.keep = filepath.Join(rp.srcDir, runsDir, strconv.Itoa(rp.n))
-	if err := os.MkdirAll(rp.keep, 0o700); err != nil {
+	// The place's directory is opened, not made: a place that has ended has none,
+	// and a run never makes it again.
+	srcRoot, err := os.OpenRoot(rp.srcDir)
+	if err != nil {
+		return nil, fmt.Errorf("checkout: place %s has ended: %w", from, err)
+	}
+	err = srcRoot.MkdirAll(runsDir+"/"+strconv.Itoa(rp.n), 0o700)
+	srcRoot.Close()
+	if err != nil {
 		return nil, err
 	}
 
@@ -343,9 +351,16 @@ func (m *DockerMaker) prepareRun(ctx context.Context, from string, plan agentwor
 	if err = WriteManifest(rp.dir, Manifest{
 		ID: rp.id, Location: src.Location, DerivedFrom: from, Run: true,
 		ImageID: src.ImageID, Runtime: src.Runtime, User: src.User, Limits: dplan.limits,
+		BaselineKey: rp.baselineKey,
 	}); err != nil {
 		return nil, errors.Join(err, stateLock.Unlock())
 	}
+	m.mu.Lock()
+	if m.liveRuns == nil {
+		m.liveRuns = map[string]bool{}
+	}
+	m.liveRuns[rp.id] = true
+	m.mu.Unlock()
 	if err = stateLock.Unlock(); err != nil {
 		return nil, err
 	}
@@ -479,6 +494,9 @@ func (rp *runPlace) discard(ctx context.Context, m *DockerMaker) error {
 	} else if rp.lock != nil {
 		errs = append(errs, rp.lock.Unlock())
 	}
+	m.mu.Lock()
+	delete(m.liveRuns, rp.id)
+	m.mu.Unlock()
 	rp.lock, rp.dir = nil, ""
 	if rp.serial != nil {
 		rp.serial()

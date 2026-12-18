@@ -23,10 +23,13 @@ import (
 const quarantineDir = "quarantine"
 
 // checkCap refuses a new place when the state directory already holds as many
-// as the cap allows. A place counts when its directory's lock is held: by this
-// maker (a made place keeps it for its life), by another process, or by a Make
-// still making it. The caller holds the state directory's lock, so two calls
-// cannot both pass at the last slot.
+// as the cap allows. The count is read from the manifests, and takes no lock on
+// another place's directory: a place counts when it is not ended and records a
+// container (so a persistent place whose process has exited counts, and so does a
+// Make or a Derive still making one), and a run counts while this maker holds its
+// directory. A returned derived place that holds work has no container and does not
+// count. The caller holds the state directory's lock, so two calls cannot both pass
+// at the last slot.
 func (m *DockerMaker) checkCap(stateDir string) error {
 	entries, err := os.ReadDir(stateDir)
 	if err != nil {
@@ -38,17 +41,22 @@ func (m *DockerMaker) checkCap(stateDir string) error {
 		if !e.IsDir() || !placeIDPattern.MatchString(id) {
 			continue
 		}
-		lock, err := LockDir(filepath.Join(stateDir, id))
+		mf, err := ReadManifest(filepath.Join(stateDir, id))
+		if err != nil {
+			continue // no manifest: a directory a crash left, which Sweep removes
+		}
+		m.mu.Lock()
+		liveRun := m.liveRuns[id]
+		m.mu.Unlock()
 		switch {
-		case errors.Is(err, ErrLocked):
-			n++
-		case errors.Is(err, os.ErrNotExist):
-		case err != nil:
-			return fmt.Errorf("checkout: count the places: %w", err)
-		default:
-			if err := lock.Unlock(); err != nil {
-				return err
+		case mf.Run:
+			if liveRun {
+				n++
 			}
+		case mf.Ended || mf.Abandoned:
+			// Over: a returned derived place that holds work has no container.
+		case mf.ContainerName != "":
+			n++
 		}
 	}
 	if n >= m.o.MaxPlaces {
@@ -159,6 +167,14 @@ func derivable(lp *livePlace, mf Manifest) error {
 	}
 	return nil
 }
+
+// deriveCleanupHook is called when a failed Derive starts to clean up, after the
+// state lock is given back. A test sets it to check that the lock is free.
+var deriveCleanupHook = func() {}
+
+// afterPlaceLock is called by Derive once its new place's directory is made and
+// locked, before its manifest is written. A test sets it to make the write fail.
+var afterPlaceLock = func(dir string) {}
 
 // deriveTmpPrefix starts the name of the temporary directory a Derive keeps its
 // snapshot bundles in, under the state directory, until the place is made.
@@ -347,12 +363,17 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 		os.Remove(dir)
 		return agentworkspace.Made{}, err
 	}
+	afterPlaceLock(dir)
 	name := placePrefix + id
 	st := &makeState{id: id, name: name, image: src.ImageID, dir: dir, overlays: filepath.Join(dir, overlaysDir)}
 	kept := false
 	defer func() {
 		if err != nil {
 			made = agentworkspace.Made{}
+			// The state lock goes first: unlistDerived takes the source's turn, and
+			// the lock order is the turn before the state lock (runTurnKey).
+			err = errors.Join(err, stateLock.Unlock())
+			deriveCleanupHook()
 			err = errors.Join(err, m.unmake(context.WithoutCancel(ctx), st))
 			m.unlistDerived(context.WithoutCancel(ctx), from, id)
 		}

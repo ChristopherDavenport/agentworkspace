@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/ChristopherDavenport/agentworkspace"
 )
@@ -126,16 +127,28 @@ func (m *DockerMaker) removeReturnedDerived(ctx context.Context, id, source stri
 	if err != nil || mf.DerivedFrom == "" || !mf.Ended || mf.Abandoned || (source != "" && mf.DerivedFrom != source) {
 		return nil, "", false, nil
 	}
-	for _, mr := range mf.Repos {
-		for _, h := range mr.Returned {
-			notes = append(notes, fmt.Sprintf("checkout: the derived place %s held %s at %s in %s, which was not brought, and is dropped", id, strings.TrimPrefix(h.Ref, heldPrefix), h.OID, mr.Path))
-		}
-	}
+	notes = heldDropNotes(id, mf)
 	if err := removeTree(dir); err != nil {
 		return notes, mf.DerivedFrom, true, err
 	}
 	return notes, mf.DerivedFrom, true, nil
 }
+
+// heldDropNotes names each head a returned derived place holds, for a note that its
+// work is dropped without having been brought.
+func heldDropNotes(id string, mf Manifest) []string {
+	var notes []string
+	for _, mr := range mf.Repos {
+		for _, h := range mr.Returned {
+			notes = append(notes, fmt.Sprintf("checkout: the derived place %s held %s at %s in %s, which was not brought, and is dropped", id, strings.TrimPrefix(h.Ref, heldPrefix), h.OID, mr.Path))
+		}
+	}
+	return notes
+}
+
+// bringTimeout ends the in-place fetch of a Bring. It is a variable so a test can
+// shorten it.
+var bringTimeout = 10 * time.Minute
 
 // BringScript fetches a bundle in a place's repository into the remote-tracking
 // refs the rest of its arguments name, as refspecs, with the in-place git. Its
@@ -362,7 +375,12 @@ func bringIn(ctx context.Context, ex placeExec, br bringRepo) (err error) {
 		return fmt.Errorf("checkout: bring into %s: write the bundle: %w", br.path, cerr)
 	}
 	argv := append([]string{"/bin/sh", "-c", BringScript, "sh", br.path, br.path + "/" + rel}, br.refspec...)
-	_, stderr, exit, xerr := ex.Exec(ctx, argv, nil, "", nil)
+	fctx, cancel := context.WithTimeout(ctx, bringTimeout)
+	defer cancel()
+	_, stderr, exit, xerr := ex.Exec(fctx, argv, nil, "", nil)
+	if terr := timedOut(ctx, fctx, "the fetch into "+br.path, bringTimeout); terr != nil {
+		return terr
+	}
 	if xerr != nil {
 		return fmt.Errorf("checkout: bring into %s: %w", br.path, xerr)
 	}

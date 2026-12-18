@@ -97,11 +97,18 @@ work included, since that is what a test run and a peer both need.
 - **A plan is run in two steps.** The maker runs a plan (a command, its
   directory and environment, in a derived place) as a build step and
   then a run step. Project code first executes in the run step, and
-  there the build cache is read-only or absent. Otherwise a test
+  there the build cache is a fresh, empty, writable one that no build
+  reads afterwards (tests that call the compiler themselves need one).
+  Otherwise a test
   process could write the cache while other packages were still being
   built from it, and plant the result of a package it has no file in.
   A plan that cannot be split says so, and its result says the run was
-  not split.
+  not split. For Go the build step compiles each package's test binary
+  and the run step runs each in its package's directory; whether one
+  command builds every package that compiles when another fails, or
+  each must be built alone, is part of stage 2's measurement. A runner
+  with no build step (pytest, jest) runs with its caches off and
+  compiled leftovers on the must-stay-absent list.
 - **Cost.** A derived place that compiled from cold on every run would
   not be used. Measured for Go ("What was measured", below): about 3.5
   seconds over a warm cache, against 20 cold and 1 in place. That
@@ -243,7 +250,9 @@ A protected set is a parameter of the place, not a kind of place:
   come from, never a commit an agent made. The person may name another.
   Where the place is the person's own directory, the pin is a snapshot
   of their tree taken by `Make`, so test edits they had not committed
-  are protected and are what the overlay restores.
+  are protected and are what the overlay restores. That tree may hold
+  what an earlier agent wrote there; the pin is the person's word for
+  it only because it is their directory.
 - **The list of protected tests is read, not run.** In the main case
   the pinned tests name code that does not exist yet: the package does
   not compile and the runner cannot list anything. So each ecosystem
@@ -377,6 +386,20 @@ A protected set is a parameter of the place, not a kind of place:
   the first stage: the model's answer takes longer to write than the
   second a server needed here. Waiting at the last drain is part of the
   return point, with delivery at each round.
+- **One event waits, never a queue.** agentturn holds at most eight
+  waiting events of a producer and refuses a watched source's ninth,
+  and gives the model at most 4 KiB of an event's data (`EventBound`,
+  `EventPayloadBytes`, `inbox.go`). A run of many edits would pass both
+  before the model stops. So the client, which holds every file's
+  current list anyway, keeps the state and numbers each change of it,
+  and that number is the event's cursor: an event is everything that
+  differs between the state last taken and now, and while one waits,
+  later changes are merged into the one made when it is taken. A
+  watch resumed from a cursor is answered from that state, so nothing
+  is lost when an event is refused. An event is kept under the 4 KiB:
+  whole lists for as many files as fit, errors before warnings, then
+  the names and counts of the rest, with the diagnostics tool named as
+  the way to read them.
 - **What bounds it.** Diagnostics that never clear must not keep a run
   going for ever. An event is made only when a file's list changes, so
   a run that ends with errors it was already told of ends. A diagnostic

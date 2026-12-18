@@ -547,6 +547,10 @@ bounds how many places a maker holds. The design is `docs/derive.md`.
 - `Return` of a derived place is refused for now (`Abandon` works, and `Sweep` abandons
   one). `Return` and `Abandon` of a source first abandon each derived place that was
   not returned, and say so in `Returned.Notes`.
+- A `Derive` keeps its snapshot bundles in `derive-tmp-*` under the state directory, locked
+  for its life; `Sweep` removes one that no process holds. A `Derive` that fails after its
+  container started removes the container, the volumes and the place, and leaves the
+  source's `derived` list as it was.
 - `MaxPlaces` (default `DefaultMaxPlaces`, 8) counts the place directories whose lock is
   held: made places, derived places and a `Make` or `Derive` in progress. `Make` and
   `Derive` past it return `ErrTooManyPlaces`. The count is taken under the state

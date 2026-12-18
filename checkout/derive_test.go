@@ -530,3 +530,110 @@ func TestSweepAbandonsADerivedPlaceWhoseSourceIsGone(t *testing.T) {
 		t.Error("the derived place's directory is still there")
 	}
 }
+
+func TestDeriveHoldsTheWorkOfSiblingRepositories(t *testing.T) {
+	ctx := context.Background()
+	f := newDeriveFixture(t)
+	a, b := f.repo(t, "a"), f.repo(t, "b")
+	commit(t, f.g, a.Clone, "in-a.txt", "a's commit\n")
+	writeFile(t, filepath.Join(b.Clone, "in-b.txt"), "b's untracked\n")
+	writeFile(t, filepath.Join(b.Clone, "README"), "b changed\n")
+	made, err := f.m.Derive(ctx, f.srcID, agentworkspace.DeriveRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dmf := mustManifest(t, filepath.Join(filepath.Dir(f.srcDir), made.ID))
+	for _, tc := range []struct{ repo, file, want string }{
+		{"a", "in-a.txt", "a's commit\n"},
+		{"b", "in-b.txt", "b's untracked\n"},
+		{"b", "README", "b changed\n"},
+	} {
+		got, err := os.ReadFile(filepath.Join(repoNamed(t, dmf, tc.repo).Clone, tc.file))
+		if err != nil || string(got) != tc.want {
+			t.Errorf("%s/%s in the derived place = %q, %v; want %q", tc.repo, tc.file, got, err, tc.want)
+		}
+	}
+}
+
+func TestSweepRemovesATemporaryDeriveDirectoryNobodyHolds(t *testing.T) {
+	f := newDeriveFixture(t)
+	state := filepath.Dir(f.srcDir)
+	orphan := filepath.Join(state, deriveTmpPrefix+"dead")
+	mkdir(t, orphan)
+	writeFile(t, filepath.Join(orphan, "0.bundle"), "left behind")
+	live, err := makeDeriveTmp(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.Sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(orphan); err == nil {
+		t.Error("an unheld temporary directory survived the sweep")
+	}
+	if _, err := os.Stat(live.dir); err != nil {
+		t.Errorf("a held temporary directory was removed: %v", err)
+	}
+	if err := live.remove(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestADeriveThatFailsAfterTheContainerStartedLeavesNothing(t *testing.T) {
+	ctx := context.Background()
+	f := newDeriveFixture(t)
+	// The step after the container starts: finding its sleep process.
+	f.docker.mu.Lock()
+	f.docker.rules = append([]fakeRule{{has: "for p in /proc", exit: 1}}, f.docker.rules...)
+	f.docker.mu.Unlock()
+	if _, err := f.m.Derive(ctx, f.srcID, agentworkspace.DeriveRequest{}); err == nil {
+		t.Fatal("Derive succeeded with no sleep process")
+	}
+	if entries, _ := stateEntries(f.state); len(entries) != 1 {
+		names := []string{}
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Errorf("the state directory holds %v, want the source alone", names)
+	}
+	if got := mustManifest(t, f.srcDir).Derived; len(got) != 0 {
+		t.Errorf("the source lists %v", got)
+	}
+	// The derived container was removed, as were its volumes.
+	if len(f.docker.find("rm -f -v")) == 0 {
+		t.Error("the derived container was not removed")
+	}
+	f.docker.mu.Lock()
+	left := len(f.docker.volumes)
+	f.docker.mu.Unlock()
+	if want := 1; left != want { // the source's outside overlay
+		t.Errorf("volumes left = %d, want only the source's (%d)", left, want)
+	}
+}
+
+func TestTwoConcurrentDerivesAtTheCapAdmitOne(t *testing.T) {
+	ctx := context.Background()
+	f := newDeriveFixture(t)
+	f.m.o.MaxPlaces = 2 // the source and one derived place
+	errs := make(chan error, 2)
+	for range 2 {
+		go func() {
+			_, err := f.m.Derive(ctx, f.srcID, agentworkspace.DeriveRequest{})
+			errs <- err
+		}()
+	}
+	var failed, ok int
+	for range 2 {
+		switch err := <-errs; {
+		case err == nil:
+			ok++
+		case errors.Is(err, agentworkspace.ErrTooManyPlaces):
+			failed++
+		default:
+			t.Errorf("unexpected error: %v", err)
+		}
+	}
+	if ok != 1 || failed != 1 {
+		t.Errorf("%d derives succeeded and %d were refused by the cap, want one of each", ok, failed)
+	}
+}

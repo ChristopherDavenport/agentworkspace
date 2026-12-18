@@ -28,7 +28,8 @@ versions may break the API.
   running. A request with a `Baseline`, a source in rw mode or itself derived and
   a source with nested repositories are refused. `Abandon` and `Return` of a source
   first abandon the places derived from it, and a derived place's own `Return` is
-  refused for now. See `docs/derive.md`.
+  refused for now. A source whose location holds several sibling repositories derives;
+  `Sweep` removes the temporary directory of a `Derive` that died. See `docs/derive.md`.
 - Added: `DockerOptions.MaxPlaces` (default `DefaultMaxPlaces`, 8) bounds the places a
   maker's state directory holds at once; `Make` and `Derive` past it return
   `ErrTooManyPlaces`.

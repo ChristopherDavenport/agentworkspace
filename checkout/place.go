@@ -206,6 +206,9 @@ func (m *DockerMaker) Sweep(ctx context.Context) ([]agentworkspace.Swept, error)
 	}
 	var out []agentworkspace.Swept
 	var errs []error
+	if err := sweepDeriveTmp(stateDir); err != nil {
+		errs = append(errs, fmt.Errorf("checkout: sweep: remove the temporary directories of derives: %w", err))
+	}
 	for _, e := range entries {
 		id := e.Name()
 		if !e.IsDir() || !placeIDPattern.MatchString(id) {

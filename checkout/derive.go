@@ -160,6 +160,65 @@ func derivable(lp *livePlace, mf Manifest) error {
 	return nil
 }
 
+// deriveTmpPrefix starts the name of the temporary directory a Derive keeps its
+// snapshot bundles in, under the state directory, until the place is made.
+const deriveTmpPrefix = "derive-tmp-"
+
+// deriveTmp is that directory with the lock it is held under for its life, so a
+// Sweep can tell one a dead process left from one a Derive is using.
+type deriveTmp struct {
+	dir  string
+	lock *Lock
+}
+
+// makeDeriveTmp makes a locked temporary directory under stateDir.
+func makeDeriveTmp(stateDir string) (*deriveTmp, error) {
+	dir, err := os.MkdirTemp(stateDir, deriveTmpPrefix)
+	if err != nil {
+		return nil, err
+	}
+	lock, err := LockDir(dir)
+	if err != nil {
+		os.RemoveAll(dir)
+		return nil, err
+	}
+	return &deriveTmp{dir: dir, lock: lock}, nil
+}
+
+// remove releases the lock and removes the directory.
+func (t *deriveTmp) remove() error {
+	if t == nil {
+		return nil
+	}
+	return errors.Join(t.lock.Unlock(), os.RemoveAll(t.dir))
+}
+
+// sweepDeriveTmp removes each temporary Derive directory in stateDir that no
+// process holds.
+func sweepDeriveTmp(stateDir string) error {
+	entries, err := os.ReadDir(stateDir)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), deriveTmpPrefix) {
+			continue
+		}
+		dir := filepath.Join(stateDir, e.Name())
+		lock, err := LockDir(dir)
+		if errors.Is(err, ErrLocked) || errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		errs = append(errs, lock.Unlock(), os.RemoveAll(dir))
+	}
+	return errors.Join(errs...)
+}
+
 // snapped is one repository's snapshot, with the manifest record it came from.
 type snapped struct {
 	rc   ManifestRepo
@@ -170,7 +229,7 @@ type snapped struct {
 // from and that the request narrows it, and snapshots each repository through
 // its container, with the bundles in a temporary directory under the state
 // directory that the caller removes. The turn is given back before it returns.
-func (m *DockerMaker) snapshotSource(ctx context.Context, from, stateDir string, req agentworkspace.DeriveRequest) (src Manifest, plan derivePlan, snaps []snapped, tmp string, err error) {
+func (m *DockerMaker) snapshotSource(ctx context.Context, from, stateDir string, req agentworkspace.DeriveRequest) (src Manifest, plan derivePlan, snaps []snapped, tmp *deriveTmp, err error) {
 	release, err := m.takeTurn(ctx, from)
 	if err != nil {
 		return
@@ -192,12 +251,12 @@ func (m *DockerMaker) snapshotSource(ctx context.Context, from, stateDir string,
 			return
 		}
 	}
-	if tmp, err = os.MkdirTemp(stateDir, "derive-tmp-"); err != nil {
+	if tmp, err = makeDeriveTmp(stateDir); err != nil {
 		return
 	}
 	for i, rc := range src.Repos {
 		var s snapshot
-		s, err = m.snapshotRepo(ctx, lp, rc, filepath.Join(tmp, strconv.Itoa(i)+".bundle"))
+		s, err = m.snapshotRepo(ctx, lp, rc, filepath.Join(tmp.dir, strconv.Itoa(i)+".bundle"))
 		if err != nil {
 			return
 		}
@@ -235,9 +294,7 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 		return agentworkspace.Made{}, err
 	}
 	src, plan, snaps, tmp, err := m.snapshotSource(ctx, from, stateDir, req)
-	if tmp != "" {
-		defer func() { err = errors.Join(err, os.RemoveAll(tmp)) }()
-	}
+	defer func() { err = errors.Join(err, tmp.remove()) }()
 	if err != nil {
 		return agentworkspace.Made{}, err
 	}
@@ -282,6 +339,7 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 		if err != nil {
 			made = agentworkspace.Made{}
 			err = errors.Join(err, m.unmake(context.WithoutCancel(ctx), st))
+			m.unlistDerived(context.WithoutCancel(ctx), from, id)
 		}
 		if !kept {
 			err = errors.Join(err, lock.Unlock())

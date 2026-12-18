@@ -160,6 +160,12 @@ type DockerOptions struct {
 	// made, derived, and being made. Make and Derive past it fail with
 	// ErrTooManyPlaces. Default: DefaultMaxPlaces; it may not be negative.
 	MaxPlaces int
+	// MaxPlanOutput is the most output, in bytes, a baseline build keeps. A build
+	// that passes it is ended and recorded as overflowing. Default: 64 MiB.
+	MaxPlanOutput int64
+	// BaselineMaxAge is how long a finished baseline that no place names is kept
+	// before Sweep removes it. Default: 24 hours; a negative value is no wait.
+	BaselineMaxAge time.Duration
 	// MaxBundle is the largest bundle a return may write, in bytes, used by
 	// Return. Default: 2 GiB.
 	MaxBundle int64
@@ -259,6 +265,15 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 	}
 	if opts.MaxBundle < 0 {
 		return nil, fmt.Errorf("checkout: max bundle %d is negative", opts.MaxBundle)
+	}
+	if opts.MaxPlanOutput < 0 {
+		return nil, fmt.Errorf("checkout: max plan output %d is negative", opts.MaxPlanOutput)
+	}
+	if opts.MaxPlanOutput == 0 {
+		opts.MaxPlanOutput = defaultMaxPlanOutput
+	}
+	if opts.BaselineMaxAge == 0 {
+		opts.BaselineMaxAge = defaultBaselineMaxAge
 	}
 	if opts.MaxPlaces < 0 {
 		return nil, fmt.Errorf("checkout: max places %d is negative", opts.MaxPlaces)

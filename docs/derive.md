@@ -240,8 +240,7 @@ ignored. Ignored files are not in it. Files outside the repositories
   source place's upper layer is not read.
 - **Per-place caches** are an overlay with a fresh upper layer over the
   baseline's directory for that cache (below), or an empty directory
-  when there is no baseline. Until the baseline is built (stage 7), a
-  request with one is refused with `ErrNotDerivable`.
+  when there is no baseline.
 - **Its manifest** records `derived_from: <source id>`, and the source's
   manifest lists its derived places.
 - **Its return** (`Return`, `Abandon`) packs in the place as any

@@ -7,7 +7,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ChristopherDavenport/agentworkspace"
@@ -23,6 +26,76 @@ type localDocker struct {
 	*sweepDocker
 	t     *testing.T
 	state string
+
+	// builds counts the baseline builds that ran, and lastBuild is the docker
+	// command line of the last. build, when set, plays the build's container: it is
+	// given the mounts by target, and returns the exit statuses the script would
+	// write, its output and an error for a container that fails.
+	bmu       sync.Mutex
+	builds    int
+	lastBuild string
+	build     func(mounts map[string]buildMount) (exits []int, out string, err error)
+}
+
+// buildMount is one --mount of a docker run line.
+type buildMount struct {
+	src      string
+	readOnly bool
+	volume   bool
+}
+
+// parseMounts is the --mount options of a docker run line, by target.
+func parseMounts(args []string) map[string]buildMount {
+	out := map[string]buildMount{}
+	for i, a := range args {
+		if a != "--mount" || i+1 >= len(args) {
+			continue
+		}
+		var m buildMount
+		dst := ""
+		for _, kv := range strings.Split(args[i+1], ",") {
+			switch k, v, _ := strings.Cut(kv, "="); k {
+			case "src":
+				m.src = v
+			case "dst":
+				dst = v
+			case "readonly":
+				m.readOnly = true
+			case "type":
+				m.volume = v == "volume"
+			}
+		}
+		out[dst] = m
+	}
+	return out
+}
+
+// runBuild plays a baseline build's container.
+func (d *localDocker) runBuild(args []string, stdout io.Writer) (int, error) {
+	joined := strings.Join(args, " ")
+	d.bmu.Lock()
+	d.builds++
+	d.lastBuild = joined
+	build := d.build
+	d.bmu.Unlock()
+	mounts := parseMounts(args)
+	status := mounts[baselineStatusTarget].src
+	exits, out := []int{0}, "built\n"
+	if build != nil {
+		var err error
+		if exits, out, err = build(mounts); err != nil {
+			return -1, err
+		}
+	}
+	var lines []string
+	for _, e := range exits {
+		lines = append(lines, strconv.Itoa(e))
+	}
+	if err := os.WriteFile(filepath.Join(status, "exit"), []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		d.t.Error(err)
+	}
+	io.WriteString(stdout, out)
+	return 0, nil
 }
 
 // placeOf is the id of the place whose container has the id cid, or "".
@@ -36,6 +109,9 @@ func (d *localDocker) placeOf(cid string) string {
 }
 
 func (d *localDocker) Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	if len(args) > 0 && args[0] == "run" && slices.Contains(args, "--rm") && strings.Contains(strings.Join(args, " "), baselineStatusTarget) {
+		return d.runBuild(args, stdout)
+	}
 	for i := 1; i+3 < len(args); i++ {
 		if args[i] != "/bin/sh" || args[i+1] != "-c" || d.placeOf(args[i-1]) == "" {
 			continue
@@ -355,14 +431,6 @@ func mustUpdate(t *testing.T, dir string, update func(*Manifest)) {
 	t.Helper()
 	if err := UpdateManifest(dir, update); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestDeriveRefusesABaselineForNow(t *testing.T) {
-	f := newDeriveFixture(t)
-	req := agentworkspace.DeriveRequest{Baseline: &agentworkspace.Baseline{Build: [][]string{{"true"}}}}
-	if _, err := f.m.Derive(context.Background(), f.srcID, req); !errors.Is(err, agentworkspace.ErrNotDerivable) || !strings.Contains(err.Error(), "baseline") {
-		t.Fatalf("err = %v, want ErrNotDerivable naming baselines", err)
 	}
 }
 

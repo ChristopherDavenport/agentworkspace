@@ -564,6 +564,23 @@ bounds how many places a maker holds. The design is `docs/derive.md`.
   for its life; `Sweep` removes one that no process holds. A `Derive` that fails after its
   container started removes the container, the volumes and the place, and leaves the
   source's `derived` list as it was.
+- A `Derive` with a `Baseline` builds it first when `StateDir/baselines/<key>/` has no `done`
+  (never while holding a place's turn or the state lock, and one build at a time in a maker). The
+  key is the SHA-256 of each repository's path and pin tree, the image id, runtime, user,
+  ecosystems and the baseline's commands, directory and environment. The pin's tree is checked
+  out apart from the pin repository with none of the person's configuration (`read-tree -u`
+  through a temporary index), and the commands run in one container with no network over it, the
+  per-place caches as `caches/<ecosystem>-<name>` in the baseline directory, the shared caches as a
+  place has them over a fresh overlay that goes with the build, and a status directory the
+  script writes each command's exit status to. A command that exits non-zero ends the rest but
+  not the baseline; `result.json` records the statuses and `Derive` notes them. The output is
+  `build.out`, bounded by `DockerOptions.MaxPlanOutput` (default 64 MiB). A source with a
+  repository resumed with `From` has no baseline (`ErrNoPin`). The derived place's per-place
+  caches are overlay volumes over the baseline's directories, made without metacopy, so the
+  baseline is never written; its manifest records `baseline_key`. `Sweep` removes a baseline
+  with no `done` that nobody holds, and a finished one that no place's manifest names once it
+  is older than `DockerOptions.BaselineMaxAge` (default 24 hours; negative is no wait). A
+  baseline does not count against `MaxPlaces`.
 - `MaxPlaces` (default `DefaultMaxPlaces`, 8) counts the place directories whose lock is
   held: made places, derived places and a `Make` or `Derive` in progress. `Make` and
   `Derive` past it return `ErrTooManyPlaces`. The count is taken under the state

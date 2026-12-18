@@ -34,6 +34,10 @@ versions may break the API.
   landing it, with the person's repository untouched (`ReturnedRepo.Held`), and
   `DockerMaker` is a `Bringer`: `Bring` writes the held work into a running place's clone
   as `refs/remotes/derived/<from>/<name>`. Ending the source drops work not brought.
+- Added: `Derive` takes a `Baseline`: per-place caches filled by commands the caller names, run
+  at the pin in a container with no network and kept under `StateDir/baselines/<key>`, which a
+  derived place's per-place caches lie over as overlays and which is never written again. New
+  options: `DockerOptions.MaxPlanOutput` and `BaselineMaxAge`. See `docs/derive.md`.
 - Added: `DockerOptions.MaxPlaces` (default `DefaultMaxPlaces`, 8) bounds the places a
   maker's state directory holds at once; `Make` and `Derive` past it return
   `ErrTooManyPlaces`.

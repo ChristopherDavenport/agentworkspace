@@ -830,3 +830,54 @@ func TestDockerDerive(t *testing.T) {
 		t.Errorf("abandon the derived place: %v", err)
 	}
 }
+
+// TestDockerDeriveWithABaseline makes a place with the go ecosystem and derives
+// from it with a baseline whose build writes a file into the build cache. The
+// derived place sees that file in its cache, writes another, and the baseline's
+// directory on the host still holds only the first. The image is
+// AGENTWORKSPACE_CHECKOUT_IMAGE (it needs go, sh and git) and the runtime
+// AGENTWORKSPACE_CHECKOUT_RUNTIME; the test is skipped when the image is unset.
+func TestDockerDeriveWithABaseline(t *testing.T) {
+	mod, build := hostCacheDir(t), hostCacheDir(t)
+	p := goCachePlace(t, mod, build)
+	var derivedC *container.Container
+	p.make(agentworkspace.MakeRequest{Ecosystems: []string{"go"}})
+	madeContainer = func(c *container.Container) { derivedC = c }
+	b := &agentworkspace.Baseline{Build: [][]string{{"sh", "-c", `echo first > "$GOCACHE/first"`}}}
+	made, err := p.m.Derive(p.ctx, p.id, agentworkspace.DeriveRequest{Baseline: b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.m.Abandon(context.WithoutCancel(p.ctx), made.ID) })
+	if derivedC == nil {
+		t.Fatal("Derive did not hand over the derived container")
+	}
+	run := func(script string) string {
+		t.Helper()
+		o, e, code, err := derivedC.Exec(p.ctx, []string{"sh", "-c", script}, nil, "", nil)
+		if err != nil || code != 0 {
+			t.Fatalf("exec %q: exit %d, %v, stderr %q", script, code, err, e)
+		}
+		return string(o)
+	}
+	if out := run(`cat "$GOCACHE/first"`); out != "first\n" {
+		t.Errorf("the baseline's file in the derived place's cache = %q", out)
+	}
+	run(`echo second > "$GOCACHE/second"`)
+	state, err := resolvedDir(p.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mf := mustManifest(t, filepath.Join(state, made.ID))
+	files, err := os.ReadDir(filepath.Join(state, baselinesDir, mf.BaselineKey, cachesDir, "go-build"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, f := range files {
+		names = append(names, f.Name())
+	}
+	if len(names) != 1 || names[0] != "first" {
+		t.Errorf("the baseline's cache directory holds %v, want only first", names)
+	}
+}

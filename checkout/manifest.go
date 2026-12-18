@@ -155,6 +155,9 @@ type Manifest struct {
 	// and not yet ended, in the order they were made. An id whose state
 	// directory is gone is stale and skipped.
 	Derived []string `json:"derived,omitempty"`
+	// BaselineKey is the key of the baseline cache the place's per-place caches
+	// lie over (baseline.go), or "" for a place with none.
+	BaselineKey string `json:"baseline_key,omitempty"`
 	// Recorded is the Made Make returned for the place, written when Make finished.
 	// DockerMaker.Persistent returns it as it is, so a found place has the place
 	// statement, descriptor, repositories and notes it was made with. It is nil for

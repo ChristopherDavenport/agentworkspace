@@ -232,6 +232,11 @@ func (m *DockerMaker) Sweep(ctx context.Context) ([]agentworkspace.Swept, error)
 		}
 		out = append(out, s)
 	}
+	// After the places are finished, so a baseline a place named is judged by the
+	// manifests that remain.
+	if err := m.sweepBaselines(stateDir); err != nil {
+		errs = append(errs, fmt.Errorf("checkout: sweep: remove baselines: %w", err))
+	}
 	return out, errors.Join(errs...)
 }
 

@@ -1,0 +1,423 @@
+package checkout
+
+// The baseline cache: per-place caches filled by commands the caller names, run
+// by the maker over the pin in a container of their own, and never written again.
+// A derived place's per-place caches are overlays over it. The design is
+// docs/derive.md, "The baseline cache".
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ChristopherDavenport/agentworkspace"
+	"github.com/ChristopherDavenport/agentworkspace/container"
+)
+
+const (
+	// baselinesDir is the directory under the state directory that holds the
+	// baselines, one directory for each key, and the lock that lets one build run
+	// at a time.
+	baselinesDir = "baselines"
+	// baselineStatusTarget is where a build's status directory is mounted: the
+	// build's script writes the exit status of each command there.
+	baselineStatusTarget = "/checkout/baseline"
+	// defaultMaxPlanOutput is the build output kept when MaxPlanOutput is zero.
+	defaultMaxPlanOutput = 64 << 20
+	// defaultBaselineMaxAge is how long Sweep keeps a baseline no place names.
+	defaultBaselineMaxAge = 24 * time.Hour
+	// baselineTimeout ends a build.
+	baselineTimeout = 30 * time.Minute
+)
+
+// baselineResult is what a build recorded, in result.json.
+type baselineResult struct {
+	// Exits is the exit status of each command that ran, in order. A command after
+	// a non-zero one did not run: NotRun counts them.
+	Exits  []int `json:"exits"`
+	NotRun int   `json:"not_run,omitempty"`
+	// Overflow is whether the output passed the bound, which ended the build.
+	Overflow bool `json:"overflow,omitempty"`
+	// TimedOut is whether the build's time ran out.
+	TimedOut bool      `json:"timed_out,omitempty"`
+	Started  time.Time `json:"started"`
+	Millis   int64     `json:"millis"`
+}
+
+// baselineKeyInput is what a baseline's key is made of. Its fields are in the
+// order they are encoded, so the key is the same on every run.
+type baselineKeyInput struct {
+	Repos      []baselineKeyRepo `json:"repos"`
+	Image      string            `json:"image"`
+	Runtime    string            `json:"runtime"`
+	User       string            `json:"user"`
+	Ecosystems []string          `json:"ecosystems"`
+	Build      [][]string        `json:"build"`
+	Dir        string            `json:"dir"`
+	Env        []string          `json:"env"`
+}
+
+type baselineKeyRepo struct {
+	Path string `json:"path"`
+	Tree string `json:"tree"`
+}
+
+// baselineKey is the hex SHA-256 of the canonical encoding of in.
+func baselineKey(in baselineKeyInput) string {
+	data, err := json.Marshal(in)
+	if err != nil {
+		panic(err) // plain strings and slices
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// shellQuote is s as one word of a POSIX shell.
+func shellWord(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// baselineScript runs each command of b in order, writes the exit status of each
+// to the status directory and stops at the first non-zero one.
+func baselineScript(b *agentworkspace.Baseline) string {
+	var sb strings.Builder
+	sb.WriteString(placePath)
+	for _, c := range b.Build {
+		words := make([]string, len(c))
+		for i, w := range c {
+			words[i] = shellWord(w)
+		}
+		sb.WriteString(strings.Join(words, " "))
+		sb.WriteString("\nrc=$?\necho $rc >> " + baselineStatusTarget + "/exit\n[ $rc -eq 0 ] || exit 0\n")
+	}
+	return sb.String()
+}
+
+// baselineFor makes sure the baseline b names exists for the place src, building
+// it when it does not, and returns its key, its directory and its result. It
+// holds neither a place's turn nor the state directory's lock; at most one build
+// runs in a maker at a time. A source with a repository started from a resume
+// branch has no baseline (ErrNoPin): the tree it would run is an agent's.
+func (m *DockerMaker) baselineFor(ctx context.Context, src Manifest, srcDir, stateDir, lockDir string, b *agentworkspace.Baseline) (string, string, baselineResult, error) {
+	in := baselineKeyInput{
+		Image: src.ImageID, Runtime: string(src.Runtime), User: src.User,
+		Ecosystems: slices.Sorted(slices.Values(src.Ecosystems)),
+		Build:      b.Build, Dir: b.Dir, Env: b.Env,
+	}
+	if in.Ecosystems == nil {
+		in.Ecosystems = []string{}
+	}
+	if in.Env == nil {
+		in.Env = []string{}
+	}
+	for _, rc := range src.Repos {
+		if rc.PinFrom {
+			return "", "", baselineResult{}, fmt.Errorf("%w: %s was resumed from a branch an agent wrote, so no baseline is built over it", agentworkspace.ErrNoPin, rc.Path)
+		}
+		tree, err := pinTree(ctx, m.o.Git, pinPathOf(srcDir, rc.Clone))
+		if err != nil {
+			return "", "", baselineResult{}, err
+		}
+		in.Repos = append(in.Repos, baselineKeyRepo{Path: rc.Path, Tree: tree})
+	}
+	slices.SortFunc(in.Repos, func(a, b baselineKeyRepo) int { return strings.Compare(a.Path, b.Path) })
+	key := baselineKey(in)
+	root := filepath.Join(stateDir, baselinesDir)
+	dir := filepath.Join(root, key)
+	if res, ok := readBaseline(dir); ok {
+		return key, dir, res, nil
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return "", "", baselineResult{}, err
+	}
+	lock, err := lockStateWait(ctx, root)
+	if err != nil {
+		return "", "", baselineResult{}, err
+	}
+	defer lock.Unlock()
+	// A caller that waited for the lock finds the baseline the one before it made.
+	if res, ok := readBaseline(dir); ok {
+		return key, dir, res, nil
+	}
+	res, err := m.buildBaseline(ctx, src, srcDir, stateDir, lockDir, dir, b)
+	if err != nil {
+		return "", "", baselineResult{}, err
+	}
+	return key, dir, res, nil
+}
+
+// readBaseline is the result of the baseline in dir, and whether it is done.
+func readBaseline(dir string) (baselineResult, bool) {
+	if _, err := os.Stat(filepath.Join(dir, "done")); err != nil {
+		return baselineResult{}, false
+	}
+	var res baselineResult
+	data, err := os.ReadFile(filepath.Join(dir, "result.json"))
+	if err != nil || json.Unmarshal(data, &res) != nil {
+		return baselineResult{}, false
+	}
+	return res, true
+}
+
+// buildBaseline builds the baseline b in dir, which is empty or what an
+// interrupted build left. The caller holds the baselines' lock. The pin's tree of
+// each repository is checked out apart, with none of the person's configuration,
+// and b's commands run in one container over it, with no network, the per-place
+// caches as the baseline's directories and the shared caches as a place has them.
+// A command that exits non-zero ends the commands but not the baseline.
+func (m *DockerMaker) buildBaseline(ctx context.Context, src Manifest, srcDir, stateDir, lockDir, dir string, b *agentworkspace.Baseline) (res baselineResult, err error) {
+	if err := os.RemoveAll(dir); err != nil {
+		return res, err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return res, err
+	}
+	keyLock, err := LockDir(dir)
+	if err != nil {
+		return res, err
+	}
+	defer func() { err = errors.Join(err, keyLock.Unlock()) }()
+	started := time.Now()
+
+	tree := filepath.Join(dir, "tree")
+	status := filepath.Join(dir, "status")
+	overlays := filepath.Join(dir, "overlays")
+	for _, d := range []string{tree, status} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return res, err
+		}
+	}
+	id := "baseline-" + filepath.Base(dir)[:12]
+	defer func() {
+		err = errors.Join(err, RemoveOverlays(context.WithoutCancel(ctx), m.o.Docker, id, id, src.ImageID, overlays))
+		err = errors.Join(err, removeTree(tree))
+		os.Remove(overlays)
+	}()
+
+	// The pin's tree of each repository, at the path a place has it, over a
+	// location with the directories they lie in.
+	var mounts []container.Mount
+	location := filepath.Join(tree, "location")
+	if err := os.MkdirAll(location, 0o700); err != nil {
+		return res, err
+	}
+	inLocation := false
+	for i, rc := range src.Repos {
+		dest := filepath.Join(tree, "repo-"+strconv.Itoa(i))
+		if err := os.MkdirAll(dest, 0o700); err != nil {
+			return res, err
+		}
+		if err := m.checkoutPin(ctx, pinPathOf(srcDir, rc.Clone), dest, filepath.Join(tree, "index-"+strconv.Itoa(i))); err != nil {
+			return res, fmt.Errorf("checkout: baseline: check out %s: %w", rc.Path, err)
+		}
+		if rc.Path == src.Location {
+			inLocation = true
+		} else if rel, rerr := filepath.Rel(src.Location, rc.Path); rerr == nil && filepath.IsLocal(rel) {
+			if err := os.MkdirAll(filepath.Join(location, rel), 0o700); err != nil {
+				return res, err
+			}
+		}
+		mounts = append(mounts, container.Mount{Source: dest, Target: rc.Path})
+	}
+	if !inLocation {
+		mounts = append([]container.Mount{{Source: location, Target: src.Location}}, mounts...)
+	}
+	slices.SortStableFunc(mounts, mountsByDepth)
+	mounts = append(mounts, container.Mount{Source: status, Target: baselineStatusTarget})
+
+	// The caches, as a place has them: the shared ones over a fresh overlay that
+	// goes with the build, the per-place ones the baseline's own directories.
+	caches, err := m.placeCaches(ctx, src.Ecosystems, cachePlan{location: src.Location, stateDir: stateDir, lockDir: lockDir, mounts: mounts})
+	if err != nil {
+		return res, err
+	}
+	overlayNo := 0
+	cm, err := m.makeCaches(ctx, cacheSetup{docker: m.o.Docker, lockDir: lockDir, id: id, name: id, dir: dir, overlays: overlays, next: &overlayNo, mounts: mounts}, caches)
+	if err != nil {
+		return res, err
+	}
+	mounts = append(mounts, cm.mounts...)
+	vars, err := m.cacheEnv(src.Ecosystems, caches, m.o.Env)
+	if err != nil {
+		return res, err
+	}
+	crt, crtName := containerRuntime(src.Runtime)
+	cfg := container.Config{
+		Image:       src.ImageID,
+		Runtime:     crt,
+		RuntimeName: crtName,
+		User:        src.User,
+		WorkDir:     filepath.Join(src.Location, b.Dir),
+		Env:         placeEnv(slices.Concat(m.o.Env, vars, b.Env)),
+		Mounts:      mounts,
+		Tmpfs:       append(containerTmpfs(placeTmpfs()), cm.tmpfs...),
+		Network:     container.Network{Mode: container.NetworkNone},
+		Limits: container.Limits{
+			CPUs:        src.Limits.CPUs,
+			MemoryBytes: src.Limits.MemoryBytes,
+			PIDs:        int64(src.Limits.PIDs),
+		},
+		Labels: map[string]string{checkoutLabel: id},
+	}
+	out, err := os.OpenFile(filepath.Join(dir, "build.out"), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return res, err
+	}
+	bctx, cancel := context.WithTimeout(ctx, baselineTimeout)
+	defer cancel()
+	sink := &bundleSink{w: out, max: m.o.MaxPlanOutput, cancel: cancel}
+	locked := &lockedWriter{w: sink}
+	_, rerr := container.RunStream(bctx, cfg, []string{"/bin/sh", "-c", baselineScript(b), "sh"}, nil, locked, locked,
+		container.WithDocker(m.o.Docker), container.WithLockDir(lockDir))
+	out.Close()
+	res.Overflow = sink.over
+	res.TimedOut = bctx.Err() != nil && ctx.Err() == nil && !sink.over
+	if ctx.Err() != nil {
+		return res, ctx.Err()
+	}
+	if rerr != nil && !sink.over && !res.TimedOut {
+		return res, fmt.Errorf("checkout: baseline build: %w", rerr)
+	}
+	res.Exits = readExits(filepath.Join(status, "exit"))
+	res.NotRun = max(0, len(b.Build)-len(res.Exits))
+	res.Started, res.Millis = started, time.Since(started).Milliseconds()
+	data, err := json.Marshal(res)
+	if err != nil {
+		return res, err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "result.json"), data, 0o600); err != nil {
+		return res, err
+	}
+	// The status directory and the build's tree are not part of the baseline.
+	if err := os.RemoveAll(status); err != nil {
+		return res, err
+	}
+	return res, os.WriteFile(filepath.Join(dir, "done"), []byte("done\n"), 0o600)
+}
+
+// lockedWriter serialises writes, since a container's standard output and
+// standard error may be copied by two goroutines.
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+// readExits is the exit statuses a build's script wrote, one on each line.
+func readExits(file string) []int {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return nil
+	}
+	var exits []int
+	for _, f := range strings.Fields(string(data)) {
+		if n, err := strconv.Atoi(f); err == nil {
+			exits = append(exits, n)
+		}
+	}
+	return exits
+}
+
+// checkoutPin writes the pin's start tree into dest with none of the person's
+// configuration, from the pin repository, through a temporary index so the pin
+// repository is not written. Symbolic links are written as the tree has them.
+func (m *DockerMaker) checkoutPin(ctx context.Context, pin, dest, index string) error {
+	plain := m.o.Git.NoPersonConfig()
+	defer os.Remove(index)
+	_, err := plain.RunWith(ctx, pin, []string{"GIT_DIR=" + pin, "GIT_WORK_TREE=" + dest, "GIT_INDEX_FILE=" + index},
+		"read-tree", "--reset", "-u", pinRef)
+	return err
+}
+
+// baselineNote names the commands of a build that exited non-zero, or "".
+func baselineNote(res baselineResult) string {
+	var bad []string
+	for i, e := range res.Exits {
+		if e != 0 {
+			bad = append(bad, fmt.Sprintf("command %d exited %d", i+1, e))
+		}
+	}
+	switch {
+	case res.Overflow:
+		bad = append(bad, "its output passed the bound")
+	case res.TimedOut:
+		bad = append(bad, "it timed out")
+	}
+	if res.NotRun > 0 && len(bad) > 0 {
+		bad = append(bad, fmt.Sprintf("%d commands did not run", res.NotRun))
+	}
+	if len(bad) == 0 {
+		return ""
+	}
+	return "the baseline build did not finish cleanly: " + strings.Join(bad, ", ") + "; what was built is kept"
+}
+
+// sweepBaselines removes the baselines nothing needs: one with no done file whose
+// lock nobody holds (a build that was interrupted), and one with done that no
+// place's manifest names and that is older than BaselineMaxAge.
+func (m *DockerMaker) sweepBaselines(stateDir string) error {
+	root := filepath.Join(stateDir, baselinesDir)
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	named := map[string]bool{}
+	places, _ := os.ReadDir(stateDir)
+	for _, p := range places {
+		if !p.IsDir() || !placeIDPattern.MatchString(p.Name()) {
+			continue
+		}
+		if mf, err := ReadManifest(filepath.Join(stateDir, p.Name())); err == nil && mf.BaselineKey != "" {
+			named[mf.BaselineKey] = true
+		}
+	}
+	age := m.o.BaselineMaxAge
+	if age < 0 {
+		age = 0
+	}
+	var errs []error
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		dir := filepath.Join(root, e.Name())
+		lock, err := LockDir(dir)
+		if errors.Is(err, ErrLocked) || errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		remove := false
+		if fi, serr := os.Stat(filepath.Join(dir, "done")); serr != nil {
+			remove = true
+		} else if !named[e.Name()] && time.Since(fi.ModTime()) >= age {
+			remove = true
+		}
+		errs = append(errs, lock.Unlock())
+		if remove {
+			errs = append(errs, removeTree(dir))
+		}
+	}
+	return errors.Join(errs...)
+}

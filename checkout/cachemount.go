@@ -35,6 +35,10 @@ type cacheSetup struct {
 	overlays string
 	// next is the number of the next overlay volume, which makeCaches advances.
 	next *int
+	// baseline is a baseline's directory (baseline.go): a per-place cache whose
+	// directory baseline/caches/<stem> exists is an overlay over it instead of a
+	// directory of its own, made without metacopy, so the baseline is never written.
+	baseline string
 	// hostErr is why overlays are not available on this host, or nil when they are.
 	hostErr error
 	// mounts are the place's other mounts: a cache's place and the directory an
@@ -101,7 +105,21 @@ func (m *DockerMaker) makeCaches(ctx context.Context, s cacheSetup, caches []Man
 			out.notes = append(out.notes, fmt.Sprintf("checkout: the %s cache %s is read-only in the place: overlays are not available on this host: %s", c.Ecosystem, c.Name, c.Fallback))
 			overlay = false
 		}
+		basis := ""
+		if s.baseline != "" && c.Access == "per-place" {
+			if fi, err := os.Stat(filepath.Join(s.baseline, cachesDir, stem)); err == nil && fi.IsDir() {
+				basis = filepath.Join(s.baseline, cachesDir, stem)
+			}
+		}
 		switch {
+		case basis != "":
+			ov, err := makeOverlay(ctx, s.docker, s.lockDir, s.id, s.name, basis, s.overlays, *s.next, false)
+			if err != nil {
+				return cacheMade{}, err
+			}
+			*s.next++
+			c.Volume = ov.Volume
+			out.mounts = append(out.mounts, container.Mount{Source: ov.Volume, Target: c.PlacePath, Volume: true, Role: agentworkspace.RoleCache})
 		case c.Access == "per-place":
 			dir := filepath.Join(cdir, stem)
 			if err := os.MkdirAll(dir, 0o700); err != nil {

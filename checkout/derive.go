@@ -245,6 +245,14 @@ func (m *DockerMaker) snapshotSource(ctx context.Context, from, stateDir string,
 	if plan, err = m.narrow(src, req); err != nil {
 		return
 	}
+	if req.Baseline != nil {
+		for _, rc := range src.Repos {
+			if rc.PinFrom {
+				err = fmt.Errorf("%w: %s was resumed from a branch an agent wrote, so no baseline is built over it", agentworkspace.ErrNoPin, rc.Path)
+				return
+			}
+		}
+	}
 	if plan.workdir != "" {
 		if fi, serr := os.Stat(filepath.Join(src.Location, plan.workdir)); serr != nil || !fi.IsDir() {
 			err = fmt.Errorf("checkout: workdir %q is not a directory of the location %s", plan.workdir, src.Location)
@@ -279,9 +287,6 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 	if cerr := req.Check(); cerr != nil {
 		return agentworkspace.Made{}, fmt.Errorf("checkout: the request is refused: %w", cerr)
 	}
-	if req.Baseline != nil {
-		return agentworkspace.Made{}, notDerivable("baselines are not built yet")
-	}
 	if !placeIDPattern.MatchString(from) {
 		return agentworkspace.Made{}, fmt.Errorf("checkout: place id %q is not twelve lowercase hex digits", from)
 	}
@@ -307,6 +312,16 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 	}
 	if err := CheckOverlayHost(ctx, m.o.Docker); err != nil {
 		return agentworkspace.Made{}, err
+	}
+	// The baseline is built after the source's turn is given back and before the
+	// state lock is taken: a build is long, and holds neither.
+	var blKey, blDir string
+	var blRes baselineResult
+	if req.Baseline != nil {
+		blKey, blDir, blRes, err = m.baselineFor(ctx, src, srcDir, stateDir, lockDir, req.Baseline)
+		if err != nil {
+			return agentworkspace.Made{}, err
+		}
 	}
 
 	// The new place: its id and directory under the state lock, with the cap
@@ -360,6 +375,7 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 		FetchHosts:    src.FetchHosts,
 		Network:       placeNetworkRecord(plan.netw),
 		DerivedFrom:   from,
+		BaselineKey:   blKey,
 		Unclonable:    slices.Clone(src.Unclonable),
 	}); err != nil {
 		return agentworkspace.Made{}, err
@@ -439,7 +455,7 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 		return agentworkspace.Made{}, err
 	}
 	st.caches = caches
-	cm, err := m.makeCaches(ctx, cacheSetup{docker: m.o.Docker, lockDir: lockDir, id: id, name: name, dir: dir, overlays: st.overlays, next: &overlayNo, mounts: mounts}, caches)
+	cm, err := m.makeCaches(ctx, cacheSetup{docker: m.o.Docker, lockDir: lockDir, id: id, name: name, dir: dir, overlays: st.overlays, next: &overlayNo, mounts: mounts, baseline: blDir}, caches)
 	if err != nil {
 		return agentworkspace.Made{}, err
 	}
@@ -485,6 +501,9 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 		Repos:      repos,
 		FetchHosts: src.FetchHosts,
 		Notes:      append([]string{fmt.Sprintf("derived from place %s", from)}, cm.notes...),
+	}
+	if note := baselineNote(blRes); note != "" {
+		statement.Notes = append(statement.Notes, note)
 	}
 	if err = UpdateManifest(dir, func(mf *Manifest) { mf.Made, mf.Recorded = true, &statement }); err != nil {
 		return agentworkspace.Made{}, err

@@ -186,13 +186,12 @@ A protected set is a parameter of the place, not a kind of place:
   command, the files that differ are the ones the servers are told of.
 - **Rename and other edits a server proposes.** A server asked to rename
   a symbol changes nothing itself: it answers with the list of text
-  edits, across files, that the rename is. The `rename` tool applies
-  that list through the place's own writes and returns the files
-  changed and a count for each, so one call renames the symbol
-  everywhere. It is all or nothing: if any edit falls on a protected
-  path or a write is refused, nothing is written and the result says
-  which. The same holds for any later tool over a server's edits
-  (formatting, a quick fix).
+  edits, across files, that the rename is. The `rename` tool returns
+  that list to the model (each file, each range, the new text, bounded)
+  and writes nothing; the model applies it with its own edit calls, so
+  every change to a file is a call of the model's, and the round's
+  diagnostics event shows what it missed. The same holds for any later
+  tool over a server's edits (formatting, a quick fix).
 - **Lifetime.** A server starts at the first query or write that wants
   it and ends with the place. One that dies is restarted once, then
   reported in the next result that would have used it.

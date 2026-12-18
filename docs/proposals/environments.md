@@ -67,11 +67,12 @@ work included, since that is what a test run and a peer both need.
 - **What is not carried:** ignored files (build output, vendored
   dependency trees) and files outside the repositories. Dependencies
   reach the derived place through the source's caches, mounted
-  read-only; a build cache is the derived place's own, seeded from the
-  source's where the ecosystem says it may be.
-- **Cost is the question.** A derived place that compiles from cold on
-  every run will not be used. The measurements are in "What was
-  measured" below, and the design of the build cache follows them.
+  read-only; a build cache is the derived place's own, an overlay over
+  the source's (or a copy of it), since a compiler must write its cache
+  and must not write the source's.
+- **Cost.** A derived place that compiled from cold on every run would
+  not be used. Measured for Go ("What was measured", below): about 3.5
+  seconds with the cache carried, against 20 cold and 1 in place.
 - **A cap.** A maker has a limit on the environments it holds at once
   (peers' places, runs of checks, their services). Past it a `Make` is
   refused with the reason, and a background check waits its turn.
@@ -413,7 +414,37 @@ gopls offers no pull diagnostics and reported progress only at start,
 so neither is a signal that it has finished. Not shown: whether a
 server republishes an unchanged, non-empty list, and any other server.
 
-**What a derived run costs:** to be filled from the timing spike.
+**What a derived run costs** (docker, 4 CPUs, no network; agenttool's
+root module with one edited and one new file; the command compiles and
+links every test binary and runs none; one or two runs of each):
+
+| Step | Seconds |
+| --- | --- |
+| snapshot of the dirty tree (an index of its own, commit, ref) | 0.04 |
+| bundle, check and checkout, whole history | 1.4 (1 MB) |
+| the same against the source's objects (alternates) | 0.09 (530 bytes) |
+| container start: runc / gVisor / Kata | 0.5 / 0.5 to 0.8 / 8.5 to 9.5 |
+| build, cold cache | 20 |
+| build, source's cache mounted read-only | fails: Go must write its cache |
+| build, a copy of the source's cache | 0.3 to copy 130 MB, then 3.5 |
+| build, an overlay over the source's cache | 3.3 (18 MB written) |
+| build again in the same place (the floor) | 1.0 |
+
+So a derived run is about 3.5 seconds where a cold one is about 20 and
+one in place is about 1: Go's cache is keyed by content, and a checkout
+at another path with other file times still hits it (10 packages
+compiled, against 228 cold). Snapshot and transfer are noise. What this
+settles:
+
+- The derived place's build cache is an overlay over the source's, or a
+  copy where an overlay cannot be made; never the source's cache
+  mounted read-only (it fails) or read-write (the run would change it).
+- On Kata the start alone is about 9 seconds, so there a definitive run
+  costs that much however warm the cache is. To be said in the place
+  statement's terms, not hidden.
+
+Not shown: any ecosystem but Go, a large repository, or a run with
+services.
 
 ## Stages
 

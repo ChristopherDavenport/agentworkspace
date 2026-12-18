@@ -226,6 +226,18 @@ A protected set is a parameter of the place, not a kind of place:
   whose changes moved no diagnostic, appends nothing. So ten edits in
   one response cost one event, and the states the server published
   between them are never items.
+- **What this needs from agentturn.** A language server is a watched
+  source (`Agent.Watch`), so its events are recorded under a source's
+  trigger with no tool call behind each. Today (agentturn v0.0.56) a
+  source's events are taken at a run's start and when the model answers
+  with no calls, where they keep the run going; after a round that made
+  calls only steered input is taken (`run.go`, the drain after a
+  response). So as built, diagnostics would reach the model once, when
+  it believes it is done, which is a useful floor and costs nothing.
+  Delivery at each round's end needs one addition there: a source may
+  ask that its events be taken with the steered input. `BeforeTurn`
+  could append items at that point today, but as hook input, not as
+  the server's event, which is the second level this proposal avoids.
 - **Settled is a version, not a time.** The client sends each changed
   file with a version, and a server's diagnostics name the version they
   are for; the event is made from diagnostics for the versions the
@@ -391,8 +403,10 @@ Language servers and the derive line are independent and may run side
 by side.
 
 1. `agentlanguages` created, holding the language server client and the
-   round's diagnostics event. New code only; nothing moves yet. Works
-   in a local directory first.
+   diagnostics event. New code only; nothing moves yet. Works in a
+   local directory first, with the event at the run's last drain;
+   delivery at each round follows an agentturn release that lets a
+   source ask for it.
 2. `Derive` (snapshot, cap) in the maker contract and `checkout`.
 3. The implementations move to `agentlanguages`, with protected sets,
    check plans, readers and the `test` operation, and workspace-mcp and

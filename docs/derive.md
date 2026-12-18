@@ -38,54 +38,67 @@ maker type does.
 ## Root types (`maker.go`, standard library only)
 
 ```go
+const PlanOut = "{out}"
+
 type DeriveRequest struct {
-    Workdir  string            // as MakeRequest.Workdir; "" keeps the source's
-    Limits   MakeLimits        // zero fields keep the source's; never above them
-    Network  *PlaceNetwork     // nil keeps the source's; never wider
-    Labels   map[string]string
-    Baseline *Baseline         // nil: per-place caches start empty
+    Workdir  string            `json:"workdir,omitempty"` // as MakeRequest.Workdir; "" keeps the source's
+    Limits   MakeLimits        `json:"limits"`            // zero fields keep the source's; never above them
+    Network  *PlaceNetwork     `json:"network,omitempty"` // nil keeps the source's; never wider
+    Labels   map[string]string `json:"labels,omitempty"`
+    Baseline *Baseline         `json:"baseline,omitempty"` // nil: per-place caches start empty
 }
 
 // Baseline names the cache a derived place's per-place caches lie over.
 type Baseline struct {
-    Build [][]string // commands that fill the caches, run at the pin
-    Dir   string     // relative to the location
-    Env   []string
+    Build [][]string `json:"build"`         // commands that fill the caches, run at the pin
+    Dir   string     `json:"dir,omitempty"` // relative to the location
+    Env   []string   `json:"env,omitempty"` // NAME=value
 }
 
 type Plan struct {
-    Baseline *Baseline
-    Build    [][]string // step one, in one container: no project code is meant to run
-    Run      [][]string // step two: project code runs, each command in a container of its own
-    Dir      string     // relative to the location
-    Env      []string
-    Restore  []string   // paths laid over the tree from the pin
-    Remove   []string   // paths removed from the tree
-    Timeout  time.Duration // of both steps together; zero is the maker's
-    MaxOutput int64        // bytes of each step's output; zero is the maker's
+    Baseline       *Baseline  `json:"baseline,omitempty"`
+    Build          [][]string `json:"build,omitempty"` // step one, in one container: no project code is meant to run
+    Run            [][]string `json:"run"`             // step two: project code runs, each command in a container of its own
+    Dir            string     `json:"dir,omitempty"`   // relative to the location
+    Env            []string   `json:"env,omitempty"`
+    Restore        []string   `json:"restore,omitempty"` // paths laid over the tree from the pin
+    Remove         []string   `json:"remove,omitempty"`  // paths removed from the tree
+    TimeoutSeconds int        `json:"timeout_seconds,omitempty"`  // both steps together; zero is the maker's
+    MaxOutputBytes int64      `json:"max_output_bytes,omitempty"` // each step's output; zero is the maker's
 }
 
 type RunResult struct {
-    Build, Run StepResult
-    Restored   []string // paths laid over, as found at the pin
-    Removed    []string // paths removed that were present
-    Changed    []string // paths that differ from the pin, outside Restore
-    NoPin      bool     // the source has no pin of the person's: nothing was restored, no baseline
-    Unsplit    bool     // the plan gave no Build, so nothing was split
-    Notes      []string
+    Build    StepResult `json:"build"`
+    Run      StepResult `json:"run"`
+    Restored []string   `json:"restored,omitempty"` // paths laid over, as found at the pin
+    Removed  []string   `json:"removed,omitempty"`  // paths removed that were present
+    Changed  []string   `json:"changed,omitempty"`  // paths that differ from the pin, outside Restore
+    Unsplit  bool       `json:"unsplit,omitempty"`  // the plan gave no Build, so nothing was split
+    NoPin    bool       `json:"no_pin,omitempty"`   // the source has no pin of the person's: nothing was restored, no baseline
+    Notes    []string   `json:"notes,omitempty"`
 }
 
 type StepResult struct {
-    Ran      bool
-    Exit     []int  // one for each command that ran
-    Output   string // host path of the step's output file, stdout and stderr in order
-    Bytes    int64
-    Overflow bool   // the output passed MaxOutput; the step was ended and failed
-    TimedOut bool
+    Ran      bool   `json:"ran,omitempty"`
+    Exit     []int  `json:"exit,omitempty"`   // one for each command that ran
+    Output   string `json:"output,omitempty"` // host path of the step's output file, stdout and stderr in order
+    Bytes    int64  `json:"bytes,omitempty"`
+    Overflow bool   `json:"overflow,omitempty"` // the output passed MaxOutputBytes; the step was ended and failed
+    TimedOut bool   `json:"timed_out,omitempty"`
 }
 
 type Brought struct {
-    Repos []BroughtRepo // path, the refs written in the place, each one's oid as the host read it
+    Repos []BroughtRepo `json:"repos,omitempty"`
+}
+
+type BroughtRepo struct {
+    Path string       `json:"path"` // the repository's path relative to the location, as Repo.Path
+    Refs []BroughtRef `json:"refs,omitempty"`
+}
+
+type BroughtRef struct {
+    Name string `json:"name"` // the ref written in the place, refs/remotes/derived/<from>/<branch>
+    OID  string `json:"oid"`  // the head's oid as the host listed it
 }
 ```
 
@@ -306,8 +319,8 @@ network whatever the source's is.
 
 The run step runs even when the build step failed, since a build that
 fails for one package is the ordinary case and the commands decide what
-to do with what was built. A step whose output passes `MaxOutput`, or
-the plan's `Timeout`, is ended and marked. With no `Build`, the run step
+to do with what was built. A step whose output passes `MaxOutputBytes`, or
+the plan's `TimeoutSeconds`, is ended and marked. With no `Build`, the run step
 is the whole plan, over the laid-out tree, and `Unsplit` is set.
 
 `Run` returns exit statuses and paths. It parses nothing: reading the
@@ -432,7 +445,7 @@ With docker:
   by the run step is gone from the next `Run`, and a run command that
   overwrites a file in the tree or in `{out}` does not change what the
   next run command sees;
-- a step that passes `MaxOutput`, and one that passes `Timeout`, ends
+- a step that passes `MaxOutputBytes`, and one that passes `TimeoutSeconds`, ends
   and is marked;
 - the source place is unchanged and still running afterwards;
 - `Derive`, work in the derived place, `Return`, `Bring`, and a merge

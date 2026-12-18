@@ -1,10 +1,12 @@
 package agentworkspace
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -270,6 +272,160 @@ func TestFetchRequestCheck(t *testing.T) {
 			err := tc.req.Check()
 			if (err != nil) != tc.wantErr {
 				t.Errorf("Check() = %v, want error %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// planner pins the signatures of the three optional maker interfaces.
+type planner struct{}
+
+func (planner) Derive(ctx context.Context, from string, req DeriveRequest) (Made, error) {
+	return Made{}, nil
+}
+func (planner) Run(ctx context.Context, from string, plan Plan) (RunResult, error) {
+	return RunResult{}, nil
+}
+func (planner) Bring(ctx context.Context, into, from string) (Brought, error) {
+	return Brought{}, nil
+}
+
+func TestOptionalMakerInterfaces(t *testing.T) {
+	var _ Deriver = planner{}
+	var _ PlanRunner = planner{}
+	var _ Bringer = planner{}
+}
+
+func TestDeriveTypesRoundTrip(t *testing.T) {
+	base := &Baseline{Build: [][]string{{"go", "build", "./..."}}, Dir: "svc", Env: []string{"A=b"}}
+	tests := []struct {
+		name string
+		in   any
+		out  any
+	}{
+		{"derive request", DeriveRequest{
+			Workdir: "svc", Limits: MakeLimits{CPUs: 1.5, MemoryBytes: 1 << 20, PIDs: 10},
+			Network: &PlaceNetwork{Mode: "none"}, Labels: map[string]string{"a": "b"}, Baseline: base,
+		}, &DeriveRequest{}},
+		{"plan", Plan{
+			Baseline: base, Build: [][]string{{"make"}}, Run: [][]string{{"make", "test"}}, Dir: "svc",
+			Env: []string{"X=" + PlanOut}, Restore: []string{"go.mod"}, Remove: []string{"dir/**"},
+			TimeoutSeconds: 60, MaxOutputBytes: 1 << 20,
+		}, &Plan{}},
+		{"run result", RunResult{
+			Build:    StepResult{Ran: true, Exit: []int{0}, Output: "/s/b", Bytes: 3, Overflow: true, TimedOut: true},
+			Run:      StepResult{Ran: true, Exit: []int{0, 1}, Output: "/s/r", Bytes: 9},
+			Restored: []string{"a"}, Removed: []string{"b"}, Changed: []string{"c"},
+			Unsplit: true, NoPin: true, Notes: []string{"n"},
+		}, &RunResult{}},
+		{"brought", Brought{Repos: []BroughtRepo{{Path: ".", Refs: []BroughtRef{{Name: "refs/remotes/derived/x/main", OID: "abc"}}}}}, &Brought{}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := json.Marshal(tc.in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(data, tc.out); err != nil {
+				t.Fatal(err)
+			}
+			if got := reflect.ValueOf(tc.out).Elem().Interface(); !reflect.DeepEqual(got, tc.in) {
+				t.Fatalf("round trip: got %+v, want %+v", got, tc.in)
+			}
+		})
+	}
+	data, err := json.Marshal(Plan{Run: [][]string{{"go", "test"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != `{"run":[["go","test"]]}` {
+		t.Fatalf("zero plan marshals as %s", data)
+	}
+}
+
+func TestDeriveErrors(t *testing.T) {
+	errs := []error{ErrNotDerivable, ErrNoPin, ErrTooManyPlaces, ErrWider}
+	for i, e := range errs {
+		if !strings.HasPrefix(e.Error(), "agentworkspace:") {
+			t.Errorf("%v does not start with agentworkspace:", e)
+		}
+		for j, f := range errs {
+			if i != j && errors.Is(e, f) {
+				t.Errorf("%v is %v", e, f)
+			}
+		}
+	}
+}
+
+func TestBaselineDeriveAndPlanCheck(t *testing.T) {
+	good := &Baseline{Build: [][]string{{"go", "build"}}, Dir: "svc", Env: []string{"A=b", "C="}}
+	tests := []struct {
+		name  string
+		check func() error
+		want  []string // fragments; none means sound
+	}{
+		{"baseline sound", func() error { return good.Check() }, nil},
+		{"baseline no command", func() error { return Baseline{}.Check() }, []string{"no command"}},
+		{"baseline empty command", func() error { return Baseline{Build: [][]string{{}}}.Check() }, []string{"is empty"}},
+		{"baseline empty first", func() error { return Baseline{Build: [][]string{{"", "x"}}}.Check() }, []string{"is empty"}},
+		{"baseline NUL", func() error { return Baseline{Build: [][]string{{"a\x00"}}}.Check() }, []string{"NUL"}},
+		{"baseline dir leaves", func() error { return Baseline{Build: [][]string{{"a"}}, Dir: "../x"}.Check() }, []string{"dir"}},
+		{"baseline dir abs", func() error { return Baseline{Build: [][]string{{"a"}}, Dir: "/x"}.Check() }, []string{"dir"}},
+		{"baseline dir unclean", func() error { return Baseline{Build: [][]string{{"a"}}, Dir: "a/../b"}.Check() }, []string{"dir"}},
+		{"baseline env no equals", func() error { return Baseline{Build: [][]string{{"a"}}, Env: []string{"A"}}.Check() }, []string{"NAME=value"}},
+		{"baseline env no name", func() error { return Baseline{Build: [][]string{{"a"}}, Env: []string{"=v"}}.Check() }, []string{"NAME=value"}},
+		{"baseline env NUL", func() error { return Baseline{Build: [][]string{{"a"}}, Env: []string{"A=b\x00"}}.Check() }, []string{"NAME=value"}},
+		{"derive sound", func() error {
+			return DeriveRequest{Workdir: "svc", Limits: MakeLimits{CPUs: 1}, Network: &PlaceNetwork{Mode: "none"}, Baseline: good}.Check()
+		}, nil},
+		{"derive zero", func() error { return DeriveRequest{}.Check() }, nil},
+		{"derive workdir", func() error { return DeriveRequest{Workdir: "../x"}.Check() }, []string{"workdir"}},
+		{"derive limits", func() error { return DeriveRequest{Limits: MakeLimits{PIDs: -1}}.Check() }, []string{"pids"}},
+		{"derive network", func() error { return DeriveRequest{Network: &PlaceNetwork{Mode: "bogus"}}.Check() }, []string{""}},
+		{"derive baseline", func() error { return DeriveRequest{Baseline: &Baseline{}}.Check() }, []string{"no command"}},
+		{"derive several", func() error {
+			return DeriveRequest{Workdir: "/x", Limits: MakeLimits{MemoryBytes: -1}, Baseline: &Baseline{}}.Check()
+		}, []string{"workdir", "memory_bytes", "no command"}},
+		{"plan sound", func() error {
+			return Plan{Baseline: good, Build: [][]string{{"a"}}, Run: [][]string{{"b"}}, Dir: "d", Env: []string{"A=" + PlanOut},
+				Restore: []string{"go.mod", "**/x", "d/**"}, Remove: []string{"y"}, TimeoutSeconds: 1, MaxOutputBytes: 1}.Check()
+		}, nil},
+		{"plan no run", func() error { return Plan{}.Check() }, []string{"no run command"}},
+		{"plan bad commands", func() error {
+			return Plan{Build: [][]string{{}}, Run: [][]string{{"a\x00"}}}.Check()
+		}, []string{"plan build command", "plan run command"}},
+		{"plan dir", func() error { return Plan{Run: [][]string{{"a"}}, Dir: ".."}.Check() }, []string{"dir"}},
+		{"plan env", func() error { return Plan{Run: [][]string{{"a"}}, Env: []string{"x"}}.Check() }, []string{"NAME=value"}},
+		{"plan baseline", func() error { return Plan{Run: [][]string{{"a"}}, Baseline: &Baseline{}}.Check() }, []string{"no command"}},
+		{"plan timeout", func() error { return Plan{Run: [][]string{{"a"}}, TimeoutSeconds: -1}.Check() }, []string{"timeout_seconds"}},
+		{"plan max output", func() error { return Plan{Run: [][]string{{"a"}}, MaxOutputBytes: -1}.Check() }, []string{"max_output_bytes"}},
+		{"plan patterns", func() error {
+			return Plan{Run: [][]string{{"a"}}, Restore: []string{"", "/abs", "a\x00", "a//b", "./a", "a/../b", "..", `a\b`}}.Check()
+		}, []string{`""`, `"/abs"`, `"a//b"`, `"./a"`, `"a/../b"`, `".."`, `"a\\b"`}},
+		{"plan remove pattern", func() error { return Plan{Run: [][]string{{"a"}}, Remove: []string{"../x"}}.Check() }, []string{"remove pattern"}},
+		{"plan both", func() error {
+			return Plan{Run: [][]string{{"a"}}, Restore: []string{"x"}, Remove: []string{"x"}}.Check()
+		}, []string{"both restored and removed"}},
+		{"plan several", func() error {
+			return Plan{TimeoutSeconds: -1, Restore: []string{"/a"}, Remove: []string{"/a"}}.Check()
+		}, []string{"no run command", "timeout_seconds", "restore pattern", "remove pattern", "both"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.check()
+			if tc.want == nil {
+				if err != nil {
+					t.Fatalf("sound value refused: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("want faults, got nil")
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("error %q lacks %q", err, w)
+				}
 			}
 		})
 	}

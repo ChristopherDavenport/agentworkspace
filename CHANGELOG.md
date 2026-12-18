@@ -5,6 +5,15 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added: the root package gains the optional maker interfaces `Deriver`,
+  `PlanRunner` and `Bringer`, with their request and result types
+  (`DeriveRequest`, `Baseline`, `Plan`, `RunResult`, `StepResult`, `Brought`),
+  their `Check` methods, `PlanOut` and the errors `ErrNotDerivable`, `ErrNoPin`,
+  `ErrTooManyPlaces` and `ErrWider`. Nothing implements them yet. The design is
+  `docs/derive.md`.
+
 ## v0.0.19 - 2026-12-16
 
 - Fixed: `checkout`'s `DockerMaker.Sweep` could mistake a place that another

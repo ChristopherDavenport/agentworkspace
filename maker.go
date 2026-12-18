@@ -506,3 +506,314 @@ type Maker interface {
 	// reports what it did with each.
 	Sweep(ctx context.Context) ([]Swept, error)
 }
+
+// Deriver is an optional interface of a Maker: it makes a second place from a
+// snapshot of a running place. A maker that does not offer it is still a Maker.
+// The design is docs/derive.md.
+type Deriver interface {
+	// Derive makes a place from a snapshot of the running place from, as the
+	// request narrows it. The source keeps running. It returns ErrNotDerivable
+	// when the source cannot be derived from, ErrWider when the request asks
+	// for more than the source has, and ErrTooManyPlaces past the maker's cap.
+	Derive(ctx context.Context, from string, req DeriveRequest) (Made, error)
+}
+
+// PlanRunner is an optional interface of a Maker: it derives a place, runs a
+// plan in it in two steps and unmakes it.
+type PlanRunner interface {
+	// Run snapshots the place from, runs the plan over the snapshot, and
+	// returns exit statuses and the paths of the output files. It parses no
+	// output. It refuses a plan that does not Check.
+	Run(ctx context.Context, from string, plan Plan) (RunResult, error)
+}
+
+// Bringer is an optional interface of a Maker: it brings the branches a
+// returned derived place holds into a running place.
+type Bringer interface {
+	// Bring writes the returned heads of the derived place from into the
+	// running place into, under refs/remotes/derived/<from>/. Merging is the
+	// agent's.
+	Bring(ctx context.Context, into, from string) (Brought, error)
+}
+
+// PlanOut is the placeholder a plan's commands and environment may hold. The
+// maker replaces it with a directory that is writable in the build step and
+// read-only in the run step.
+const PlanOut = "{out}"
+
+var (
+	// ErrNotDerivable is the error a Derive or a Run returns, wrapped with its
+	// reason, when the source place cannot be derived from: it is in rw mode,
+	// it is itself derived, it is not running, or it was made before pins were
+	// kept. Test it with errors.Is.
+	ErrNotDerivable = errors.New("agentworkspace: place not derivable")
+	// ErrNoPin is the error a Derive or a Run returns when a Restore or a
+	// baseline is asked of a source that has no pin of the person's, such as a
+	// place resumed with From.
+	ErrNoPin = errors.New("agentworkspace: place has no pin of the person's")
+	// ErrTooManyPlaces is the error Make, Derive and Run return when the maker
+	// already holds as many places as its cap allows.
+	ErrTooManyPlaces = errors.New("agentworkspace: too many places")
+	// ErrWider is the error a Derive returns when its request asks for more than
+	// the source has: a limit above the source's, or a network reaching hosts the
+	// source's does not.
+	ErrWider = errors.New("agentworkspace: request is wider than its source")
+)
+
+// DeriveRequest asks a Deriver for a place made from a snapshot of a running
+// place. The derived place keeps the source's image, runtime, user and
+// ecosystems and is always in clone mode.
+type DeriveRequest struct {
+	// Workdir is the directory the derived place starts in, relative to the
+	// location, as MakeRequest.Workdir. "" keeps the source's.
+	Workdir string `json:"workdir,omitempty"`
+	// Limits are the resource limits of the derived place. Zero fields keep the
+	// source's. A field above the source's is ErrWider.
+	Limits MakeLimits `json:"limits"`
+	// Network is the network of the derived place. Nil keeps the source's. A
+	// network wider than the source's is ErrWider.
+	Network *PlaceNetwork `json:"network,omitempty"`
+	// Labels are labels the derived place's container carries.
+	Labels map[string]string `json:"labels,omitempty"`
+	// Baseline names the cache the derived place's per-place caches lie over.
+	// Nil means those caches start empty.
+	Baseline *Baseline `json:"baseline,omitempty"`
+}
+
+// Baseline names the cache a derived place's per-place caches lie over: the
+// commands that fill them, run by the maker at the pin.
+type Baseline struct {
+	// Build are the commands that fill the caches, run in order at the pin.
+	Build [][]string `json:"build"`
+	// Dir is the directory they run in, relative to the location.
+	Dir string `json:"dir,omitempty"`
+	// Env is the environment they run with, each entry as NAME=value.
+	Env []string `json:"env,omitempty"`
+}
+
+// Plan is what a PlanRunner runs over a snapshot of a place: a build step, a
+// run step and the layout of the tree they run over. Commands and environment
+// may hold PlanOut.
+type Plan struct {
+	// Baseline names the cache the per-place caches of the build step lie over.
+	// Nil means they start empty.
+	Baseline *Baseline `json:"baseline,omitempty"`
+	// Build is step one, run in order in one container: no project code is
+	// meant to run in it.
+	Build [][]string `json:"build,omitempty"`
+	// Run is step two, where project code runs, each command in a container of
+	// its own. It holds at least one command.
+	Run [][]string `json:"run"`
+	// Dir is the directory the commands run in, relative to the location.
+	Dir string `json:"dir,omitempty"`
+	// Env is the environment of the commands, each entry as NAME=value.
+	Env []string `json:"env,omitempty"`
+	// Restore are path patterns laid over the tree from the pin.
+	Restore []string `json:"restore,omitempty"`
+	// Remove are path patterns removed from the tree.
+	Remove []string `json:"remove,omitempty"`
+	// TimeoutSeconds bounds both steps together. Zero is the maker's.
+	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
+	// MaxOutputBytes bounds each step's output. Zero is the maker's.
+	MaxOutputBytes int64 `json:"max_output_bytes,omitempty"`
+}
+
+// RunResult is what a PlanRunner reports: how each step ended and what the
+// layout did to the tree.
+type RunResult struct {
+	// Build is how the build step ended.
+	Build StepResult `json:"build"`
+	// Run is how the run step ended.
+	Run StepResult `json:"run"`
+	// Restored are the paths laid over, as found at the pin.
+	Restored []string `json:"restored,omitempty"`
+	// Removed are the paths removed that were present.
+	Removed []string `json:"removed,omitempty"`
+	// Changed are the paths that differ from the pin and matched no Restore
+	// pattern.
+	Changed []string `json:"changed,omitempty"`
+	// Unsplit is set when the plan gave no Build, so nothing was split.
+	Unsplit bool `json:"unsplit,omitempty"`
+	// NoPin is set when the source has no pin of the person's: nothing was
+	// restored and there was no baseline.
+	NoPin bool `json:"no_pin,omitempty"`
+	// Notes say what the maker found, such as a baseline command that failed.
+	Notes []string `json:"notes,omitempty"`
+}
+
+// StepResult is how one step of a plan ended.
+type StepResult struct {
+	// Ran is whether the step ran.
+	Ran bool `json:"ran,omitempty"`
+	// Exit is the exit status of each command that ran, in order.
+	Exit []int `json:"exit,omitempty"`
+	// Output is the host path of the step's output file, with standard output
+	// and standard error in order.
+	Output string `json:"output,omitempty"`
+	// Bytes is the size of the output.
+	Bytes int64 `json:"bytes,omitempty"`
+	// Overflow is whether the output passed the limit, so the step was ended and
+	// failed.
+	Overflow bool `json:"overflow,omitempty"`
+	// TimedOut is whether the plan's timeout ended the step.
+	TimedOut bool `json:"timed_out,omitempty"`
+}
+
+// Brought is what a Bringer wrote into a running place.
+type Brought struct {
+	// Repos are the repositories that received refs.
+	Repos []BroughtRepo `json:"repos,omitempty"`
+}
+
+// BroughtRepo is one repository's part of a Bring.
+type BroughtRepo struct {
+	// Path is the repository's path relative to the location, as Repo.Path.
+	Path string `json:"path"`
+	// Refs are the refs written in the place.
+	Refs []BroughtRef `json:"refs,omitempty"`
+}
+
+// BroughtRef is one ref a Bring wrote.
+type BroughtRef struct {
+	// Name is the ref written in the place, refs/remotes/derived/<from>/<branch>.
+	Name string `json:"name"`
+	// OID is the oid of the ref's head as the host listed it, not as the place
+	// reports it.
+	OID string `json:"oid"`
+}
+
+// Check reports every way b breaks the baseline rules, joined. It returns nil
+// for a sound baseline. It must hold at least one command; every command must
+// be non-empty, start with a non-empty element and hold no NUL. Dir must be
+// empty or a local, clean path in the location. Each Env entry must be
+// NAME=value with a non-empty NAME that holds no "=" and no NUL.
+func (b Baseline) Check() error {
+	var errs []error
+	if len(b.Build) == 0 {
+		errs = append(errs, errors.New("agentworkspace: a baseline has no command"))
+	}
+	errs = append(errs, checkCommands("baseline", b.Build)...)
+	errs = append(errs, checkPlanDir("baseline", b.Dir)...)
+	errs = append(errs, checkPlanEnv("baseline", b.Env)...)
+	return errors.Join(errs...)
+}
+
+// Check reports every way r breaks the derive request rules, joined. It returns
+// nil for a sound request. The workdir and the limits are held to the rules of
+// MakeRequest.Check, a network must check as PlaceNetwork does, and a baseline
+// must check as Baseline does.
+func (r DeriveRequest) Check() error {
+	var errs []error
+	if r.Workdir != "" && (!filepath.IsLocal(r.Workdir) || filepath.Clean(r.Workdir) != r.Workdir) {
+		errs = append(errs, fmt.Errorf("agentworkspace: workdir %q is not a local, clean path in the location", r.Workdir))
+	}
+	// The limits are checked by MakeRequest.Check, over a location that is sound.
+	errs = append(errs, MakeRequest{Location: "/", Limits: r.Limits}.Check())
+	if r.Network != nil {
+		errs = append(errs, r.Network.check())
+	}
+	if r.Baseline != nil {
+		errs = append(errs, r.Baseline.Check())
+	}
+	return errors.Join(errs...)
+}
+
+// Check reports every way p breaks the plan rules, joined. It returns nil for a
+// sound plan. Run must hold at least one command, and every Build and Run
+// command is held to Baseline's rules, as are Dir and Env. A Baseline, when
+// given, must check. The timeout and the output bound must not be negative.
+// Each Restore and Remove pattern must be non-empty and relative, with no NUL,
+// no backslash, no empty segment and no "." or ".." segment, so that it cannot
+// name a path outside the location; a pattern in both lists is a fault. Check
+// does not match patterns: that is done where the tree is, with the grammar of
+// the fetch package.
+func (p Plan) Check() error {
+	var errs []error
+	if len(p.Run) == 0 {
+		errs = append(errs, errors.New("agentworkspace: a plan has no run command"))
+	}
+	errs = append(errs, checkCommands("plan build", p.Build)...)
+	errs = append(errs, checkCommands("plan run", p.Run)...)
+	errs = append(errs, checkPlanDir("plan", p.Dir)...)
+	errs = append(errs, checkPlanEnv("plan", p.Env)...)
+	if p.Baseline != nil {
+		errs = append(errs, p.Baseline.Check())
+	}
+	if p.TimeoutSeconds < 0 {
+		errs = append(errs, fmt.Errorf("agentworkspace: plan timeout_seconds %d is negative", p.TimeoutSeconds))
+	}
+	if p.MaxOutputBytes < 0 {
+		errs = append(errs, fmt.Errorf("agentworkspace: plan max_output_bytes %d is negative", p.MaxOutputBytes))
+	}
+	restore := map[string]bool{}
+	for _, pat := range p.Restore {
+		restore[pat] = true
+		if err := checkPattern("restore", pat); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for _, pat := range p.Remove {
+		if err := checkPattern("remove", pat); err != nil {
+			errs = append(errs, err)
+		}
+		if restore[pat] {
+			errs = append(errs, fmt.Errorf("agentworkspace: plan pattern %q is both restored and removed", pat))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// checkCommands reports the faults of a list of commands, named by what.
+func checkCommands(what string, cmds [][]string) []error {
+	var errs []error
+	for i, c := range cmds {
+		if len(c) == 0 || c[0] == "" {
+			errs = append(errs, fmt.Errorf("agentworkspace: %s command %d is empty", what, i))
+		}
+		for _, a := range c {
+			if strings.ContainsRune(a, 0) {
+				errs = append(errs, fmt.Errorf("agentworkspace: %s command %d holds a NUL", what, i))
+				break
+			}
+		}
+	}
+	return errs
+}
+
+// checkPlanDir reports a directory that is not local and clean.
+func checkPlanDir(what, dir string) []error {
+	if dir != "" && (!filepath.IsLocal(dir) || filepath.Clean(dir) != dir) {
+		return []error{fmt.Errorf("agentworkspace: %s dir %q is not a local, clean path in the location", what, dir)}
+	}
+	return nil
+}
+
+// checkPlanEnv reports every environment entry that is not NAME=value.
+func checkPlanEnv(what string, env []string) []error {
+	var errs []error
+	for _, e := range env {
+		name, _, ok := strings.Cut(e, "=")
+		if !ok || name == "" || strings.ContainsRune(e, 0) {
+			errs = append(errs, fmt.Errorf("agentworkspace: %s environment entry %q is not NAME=value", what, e))
+		}
+	}
+	return errs
+}
+
+// checkPattern reports a restore or remove pattern that could name a path
+// outside the location, or none at all.
+func checkPattern(what, pat string) error {
+	bad := pat == "" || strings.HasPrefix(pat, "/") || strings.ContainsRune(pat, 0) || strings.Contains(pat, "\\")
+	if !bad {
+		for _, seg := range strings.Split(pat, "/") {
+			if seg == "" || seg == "." || seg == ".." {
+				bad = true
+				break
+			}
+		}
+	}
+	if bad {
+		return fmt.Errorf("agentworkspace: plan %s pattern %q is not a relative path pattern inside the location", what, pat)
+	}
+	return nil
+}

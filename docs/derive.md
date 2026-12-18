@@ -55,8 +55,8 @@ type Baseline struct {
 
 type Plan struct {
     Baseline *Baseline
-    Build    [][]string // step one: no project code is meant to run
-    Run      [][]string // step two: project code runs
+    Build    [][]string // step one, in one container: no project code is meant to run
+    Run      [][]string // step two: project code runs, each command in a container of its own
     Dir      string     // relative to the location
     Env      []string
     Restore  []string   // paths laid over the tree from the pin
@@ -70,13 +70,14 @@ type RunResult struct {
     Restored   []string // paths laid over, as found at the pin
     Removed    []string // paths removed that were present
     Changed    []string // paths that differ from the pin, outside Restore
+    NoPin      bool     // the source has no pin of the person's: nothing was restored, no baseline
     Unsplit    bool     // the plan gave no Build, so nothing was split
     Notes      []string
 }
 
 type StepResult struct {
     Ran      bool
-    Exit     []int  // one for each command that ran; a step stops at the first non-zero
+    Exit     []int  // one for each command that ran
     Output   string // host path of the step's output file, stdout and stderr in order
     Bytes    int64
     Overflow bool   // the output passed MaxOutput; the step was ended and failed
@@ -84,7 +85,7 @@ type StepResult struct {
 }
 
 type Brought struct {
-    Repos []BroughtRepo // path, the refs written in the place, each one's oid
+    Repos []BroughtRepo // path, the refs written in the place, each one's oid as the host read it
 }
 ```
 
@@ -93,16 +94,52 @@ has for manifests (a literal, `**/name`, `dir/**`). A pattern that
 leaves the location is refused. `Plan.Check` and `DeriveRequest.Check`
 report every fault joined, as `MakeRequest.Check` does.
 
-Errors: `ErrNotDerivable` (the source is not a clone-mode place that is
-running), `ErrTooManyPlaces`, `ErrWider` (a request asks for more than
-the source has), and the existing sentinel errors of a place that is
-gone or busy.
+In a plan's commands and environment, `{out}` is a directory the maker
+gives the plan: writable in the build step, read-only in the run step.
+
+Errors: `ErrNotDerivable`, wrapped with its reason (the source is in rw
+mode, is itself derived, is not running, or was made before pins were
+kept), `ErrNoPin` (a `Restore` or a baseline asked of a source with no
+pin of the person's), `ErrTooManyPlaces`, `ErrWider` (a request asks
+for more than the source has), and the existing sentinel errors of a
+place that is gone or busy.
+
+## The pin
+
+Restoring a file "from the pin" needs the pin's content somewhere a
+place cannot write. Today it is not: a clone-mode place starts from the
+person's working tree (`StartTree`: HEAD, the tracked changes of
+`stash create`, and the untracked files `Make` copies in), and the
+objects of the untracked files exist only in the clone's own object
+directory, which the place writes.
+
+So `Make` keeps a pin for each repository, before the place starts:
+
+- A bare repository `StateDir/<id>/pin/<clone>.git` with an empty
+  template, whose alternates name the person's object directory. `Make`
+  writes a commit of `StartTree` in the clone (host git runs there
+  before start, as now) and fetches it into the pin repository as
+  `refs/pin/start`. Only the host writes it afterwards, and it is
+  removed with the place.
+- The manifest gains `pin: true` for the repository. A place made
+  before this is `ErrNotDerivable`.
+- **A resumed place has no pin of the person's.** With `From`, the start
+  is the tip of a branch an earlier agent wrote. Its pin repository is
+  kept all the same, for `Changed` and for deriving, but the manifest
+  marks it `pin_from: true`: a `Restore` or a baseline asked of it is
+  `ErrNoPin`, since restoring from it would restore an agent's file and
+  a baseline at it would run an agent's code over a cache others share.
+  Carrying the original pin through a return is left for later.
+
+`Restore`, `Changed` and the baseline read the pin repository, never the
+clone and never by the start oid in the person's repository.
 
 ## The snapshot
 
 For each repository of the source place, in manifest order:
 
-1. **In the place** (`livePlace.Exec`, the in-place git of `pack.go`):
+1. **In the place** (`livePlace.Exec`, with the in-place git scripts of
+   `pack.go` and the bundle stream of `return.go`):
    `GIT_INDEX_FILE=<tmp> git read-tree HEAD`, `git add -A` under that
    index, `git write-tree`, `git commit-tree <tree> -p HEAD` with the
    maker's identity and a fixed date, then `git bundle create - <start>..<commit>`
@@ -112,13 +149,16 @@ For each repository of the source place, in manifest order:
    the temporary index is removed. A repository with no commit since the
    start and a clean tree is taken at its start oid with no bundle.
 2. **On the host:** the existing head listing and name checks
-   (`listHeads`), then a quarantine as `lander.quarantine` makes one: a
-   bare repository with an empty template whose alternates name the
-   person's object directory alone. The bundle is not unbundled into it
-   but fetched, with `fetch.fsckObjects` and `transfer.fsckObjects` on,
-   so the objects that are new are checked as they arrive and nothing
-   walks the person's history. `checkGitlinks` runs as it does for a
-   return. The snapshot is held as `refs/derive/<n>`.
+   (`listHeads`), then two repositories. A scratch quarantine as
+   `lander.quarantine` makes one (bare, empty template, alternates on
+   the person's object directory alone), into which the bundle is
+   unbundled; then a fetch from it into the kept quarantine, with
+   `fetch.fsckObjects` and `transfer.fsckObjects` on, as a return
+   fetches into the person's repository. The new objects are checked as
+   they cross and nothing walks the person's history. (A fetch straight
+   from a bundle is not relied on to check objects.) `checkGitlinks`
+   runs as it does for a return. The snapshot is held in the kept
+   quarantine as `refs/derive/<n>`; the scratch one is removed.
 3. The quarantine lives at `StateDir/<derived id>/quarantine/<clone>` and
    is removed with the derived place. Nothing is written to the person's
    repository: no ref, no object.
@@ -129,6 +169,11 @@ directory only the host writes. It never runs in the source place's
 clone, and the derived place never has the source place's objects as an
 alternate.
 
+A repository is clean when its tree is the pin's tree, not when it
+matches HEAD. Nested clones and gitlinks are snapshotted as `TreeOfWith`
+takes them for a return, and the in-place git runs with the settings
+the return's pack uses.
+
 A snapshot holds tracked changes and untracked files that are not
 ignored. Ignored files are not in it. Files outside the repositories
 (the outside overlay) are not carried.
@@ -137,15 +182,26 @@ ignored. Ignored files are not in it. Files outside the repositories
 
 `Derive` makes a place as `Make` does, with these differences:
 
-- **Its clones** are cloned from the quarantines, with the person's
-  object directories as their alternates, exactly as `Make`'s clones
-  have them (`Clone`, then `WithHostObjects` at start). The work tree is
-  the snapshot's tree; HEAD is a branch `derived/<id>` at the snapshot.
-- **Its pin** is the source's: the start oids and start refs in its
-  manifest are copied from the source's manifest, not taken from the
-  snapshot. `Restore` reads from them.
-- **Its mode** is clone. A source in rw mode is `ErrNotDerivable` in
-  this stage.
+- **Its clones** are made as `Make` makes a clone, from the kept
+  quarantine instead of the person's repository, with the person's
+  object directories and the kept quarantine as alternates. The work
+  tree is the snapshot's tree; HEAD is a branch `derived/<id>` at the
+  snapshot.
+- **Its checkout runs none of the person's programs.** The tree is one
+  an agent wrote, attributes file included, and host git keeps the
+  person's global configuration, where filter drivers such as lfs are
+  defined. So every host git call that writes or reads the derived work
+  tree runs with no global and no system configuration
+  (`GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` at `/dev/null`), so a
+  `filter=` attribute names a driver that does not exist and the
+  content is written as it is stored. (`Make`'s resume from a `From`
+  branch checks an agent's tip out with the person's configuration
+  today; that is noted as a finding for its own fix, not changed here.)
+- **Its pin** is the source's: its pin repository is made by fetching
+  the source's `refs/pin/start`, and its manifest copies the source's
+  start members and `pin_from`. `Restore` reads from it.
+- **Its mode** is clone. A source in rw mode, and a source that is
+  itself derived, are `ErrNotDerivable` in this stage.
 - **Its image, runtime, user and ecosystems** are the source's. Limits
   and network are the source's or narrower (`ErrWider` otherwise): no
   limit above the source's, and a network whose hosts are a subset.
@@ -157,11 +213,16 @@ ignored. Ignored files are not in it. Files outside the repositories
   when there is no baseline.
 - **Its manifest** records `derived_from: <source id>`, and the source's
   manifest lists its derived places.
-- **Its return** (`Return`, `Abandon`) packs and checks as any place's
-  does, but lands in the maker's state, not in the person's repository:
-  the checked bundle is kept at `StateDir/<id>/returned/<clone>.bundle`
-  with its heads, for `Bring`. `Returned` says so. A derived place is
-  never persistent.
+- **Its return** (`Return`, `Abandon`) packs in the place as any
+  place's does. On the host the bundle is checked through a scratch
+  quarantine whose alternates name the person's objects and the kept
+  snapshot quarantine (the bundle's prerequisite is the snapshot, which
+  the person's repository does not hold), then fetched with object
+  checks into `StateDir/<id>/returned/<clone>.git`. Nothing is written
+  to the person's repository. `Returned` carries, for each repository,
+  the heads and `Landed: false`. A derived place is never persistent.
+  The objects are kept by the maker until the source place ends; the
+  person's objects they lean on are held by the source's own pins.
 - **Its life** ends with `Return` or `Abandon`, and `Sweep` unmakes one
   whose source is gone. Returning or abandoning the source ends its
   derived places first, abandoning those not returned and saying which.
@@ -177,16 +238,17 @@ start from them. It starts from a baseline: caches filled by commands
 the caller names, run by the maker at the pin, in a place nothing else
 writes.
 
-- **Key.** The hash of: each repository's start oid, the image digest,
+- **Key.** The hash of: each repository's pin tree, the image digest,
   the runtime, the ecosystems, and the baseline's commands, directory
   and environment. It is held at `StateDir/baselines/<key>/`, with one
   directory for each per-place cache and a `done` file.
 - **Built once.** The first `Derive` or `Run` that names a baseline with
   no `done` file builds it, under a lock on the key, so a second caller
-  waits and then finds it. The maker makes a place from the pin itself
-  (clones at the start oids, no snapshot, no network), mounts the
-  baseline's cache directories read-write as its per-place caches, runs
-  the commands, and unmakes the place. A command that exits non-zero
+  waits and then finds it. The maker checks the pin's tree out of the
+  pin repository (with no configuration of the person's, as above) and
+  runs the commands in a one-shot container over it, with no network
+  and the baseline's cache directories read-write as its per-place
+  caches, then removes the tree. A command that exits non-zero
   does not fail the baseline: what was built is kept, and the exit
   statuses are recorded beside `done` and repeated in the result's
   notes. (A pin whose tests do not all compile is the ordinary case.)
@@ -198,79 +260,121 @@ writes.
   is older than a day.
 
 What runs in a baseline build is the person's code at the pin, in a
-place of its own. Nothing an agent wrote is in it.
+container of its own. Nothing an agent wrote is in it, which is why a
+source marked `pin_from` has none (`ErrNoPin`).
+
+Lock order, everywhere: the source's turn is taken for the snapshot and
+released; then the baseline's lock, if one must be built; then the
+state lock for the count and the new place's directory. A baseline is
+never built while a turn or the state lock is held, and at most one
+baseline builds at a time in a maker.
 
 ## Running a plan
 
-`Run(from, plan)`:
+`Run` starts no long-lived container. It derives a tree and runs
+one-shot containers over it (`container.Run`, as a return's rerun
+does), in the source's image, user, runtime and limits, with no
+network whatever the source's is.
 
-1. Checks the plan, counts against the cap, snapshots `from` and derives
-   a place with the plan's baseline and no network, whatever the
-   source's network is.
-2. **Lays the tree out**, on the host, in the derived clone before the
-   container starts (the one moment host file writes into a clone are
-   allowed, as `Make`'s own): removes every path matching `Remove`, then
-   for every path matching `Restore` at the pin writes the pin's content
-   over it (read with `git cat-file` from the person's repository). A
-   path whose parent in the tree is a symbolic link has that link
-   replaced by a directory first. Writes go through an `os.Root` on the
-   clone. `Changed` is every path that differs from the pin and matched
-   no `Restore` pattern, from `git diff --name-only` in the quarantine.
-3. **Build step:** runs `plan.Build` in order in the container, in
-   `plan.Dir`, with the place's cache environment and `plan.Env`. Output
-   goes to `StateDir/<id>/runs/build.out`.
-4. **Run step:** runs `plan.Run` in the same container with every
-   per-place cache's variable pointed at a fresh empty directory under
-   the place's temporary directory. Output goes to `runs/run.out`.
-   Nothing reads the build step's overlay after this point: it is
-   removed with the place.
-5. Unmakes the place, keeping the output files, which are moved to
-   `StateDir/<from>/runs/<n>/` and live as long as the source place.
+1. Checks the plan, snapshots `from` (under its turn), builds the
+   baseline if it must, counts against the cap, and makes the derived
+   clones.
+2. **Lays the tree out**, on the host, in the derived clones: removes
+   every path matching `Remove`, then for every path matching `Restore`
+   in the pin's tree writes the pin's content over it, read from the
+   pin repository. A path whose parent in the tree is a symbolic link
+   has that link replaced by a directory first. Writes go through an
+   `os.Root` on the clone, as `Fetch`'s do. `Changed` is every path
+   whose content differs from the pin's and matched no `Restore`
+   pattern, from a tree diff in the kept quarantine against the pin.
+3. **Build step:** one container runs `plan.Build` in order, in
+   `plan.Dir`, stopping at the first non-zero exit. It has the derived
+   tree read-write, `{out}` read-write, shared caches as a place has
+   them, and each per-place cache as a fresh overlay over the baseline.
+   Output goes to a file.
+4. **Run step:** each command of `plan.Run` runs in a container of its
+   own, whatever the others exited with. It has the tree as a private
+   overlay over the built tree (it may write; what it writes is its
+   own and is thrown away), `{out}` read-only, shared caches as a place
+   has them with a fresh upper layer, and each per-place cache as a
+   fresh empty directory. The build step's cache overlay is not
+   mounted. Output of all commands goes to one file, each command's
+   part marked with a line the maker writes.
+5. Removes the derived clones, overlays and quarantine, and keeps the
+   output files at `StateDir/<from>/runs/<n>/`, which live as long as
+   the source place.
 
-A step stops at its first command that exits non-zero; the run step
-runs even when the build step failed, since a build that fails for one
-package is the ordinary case and the commands themselves decide what to
-do with what was built. A step whose output passes `MaxOutput`, or the
-plan's `Timeout`, is ended by the ladder the container already has and
-marked. With no `Build`, the run step is the whole plan and `Unsplit` is
-set.
+The run step runs even when the build step failed, since a build that
+fails for one package is the ordinary case and the commands decide what
+to do with what was built. A step whose output passes `MaxOutput`, or
+the plan's `Timeout`, is ended and marked. With no `Build`, the run step
+is the whole plan, over the laid-out tree, and `Unsplit` is set.
 
 `Run` returns exit statuses and paths. It parses nothing: reading the
 output is the caller's.
 
-What the split is for: project code must not be able to write a cache
-that a later build reads. Within one `Run`, the build step finishes
-before any project code runs, and each `Run` has an overlay of its own.
-It does not stop one command of the run step from leaving something for
-a later command of the same step; a caller that needs that gives one
-command, or runs twice.
+What this gives: project code first runs in the run step, and there
+each command sees the built tree and `{out}` as the build left them and
+can change neither for another command, nor any cache a build reads. A
+caller chooses the grain: one command for all the tests costs one
+container start and lets one test disturb another; a command for each
+package costs a start each (about half a second on runc) and does not.
 
 ## Bringing work in
 
 `Bring(into, from)` gives a running place the work a derived place
 returned:
 
-1. `from` must be a returned derived place whose bundles are held, and
-   `into` a running place that holds the same repositories (by path).
-2. For each repository, the host copies the checked bundle into the
-   `into` place's clone at `.git/workspace-in/<from>.bundle`, through an
-   `os.Root` on the clone, as `Fetch` writes files in.
-3. In the place, `git fetch <bundle> 'refs/heads/*:refs/remotes/derived/<from>/*'`
-   runs with the in-place git, and the bundle file is removed.
-4. `Brought` lists the refs written. Merging them is the agent's, with
-   git in its place.
+1. `from` must be a returned derived place whose repositories are held,
+   and `into` a running clone-mode place that holds the same
+   repositories (by path). An `into` in rw mode is refused: its `.git`
+   is over the person's tree.
+2. For each repository, the host makes a bundle from the returned
+   repository of every returned head against the `into` place's start
+   oid, which the place holds through its alternates. (The bundle the
+   place packed has the snapshot as its prerequisite, an object no ref
+   of the place keeps.)
+3. The host writes it into the `into` place's clone under
+   `.git/workspace-in/`, through an `os.Root` on the clone, as a new
+   file of a random name created exclusively and without blocking, so a
+   link, a FIFO or a file put there beforehand is refused, not
+   followed.
+4. In the place, `git fetch <bundle> 'refs/heads/*:refs/remotes/derived/<from>/*'`
+   runs with the in-place git, and the file is removed.
+5. `Brought` lists the refs, with the oids of the bundle's heads as the
+   host listed them, not as the place reports. Merging is the agent's,
+   with git in its place.
 
-The bundle was checked on the host when `from` returned, so what enters
-is a file the host made from objects it checked. Host git does not run
+The objects were checked on the host when `from` returned, so what
+enters is a file the host made from objects it checked. Host git does not run
 in the `into` clone.
 
 ## The cap
 
 `DockerOptions.MaxPlaces` bounds the places a maker holds at once:
-made, derived, and the places `Run` and a baseline build make. Zero is
-the default of 8. `Make`, `Derive` and `Run` past it return
-`ErrTooManyPlaces`, counted under the state lock from the manifests of
-places whose containers run. A baseline build counts as one.
+made, derived, and one for each `Run` in progress. Zero is the default
+of 8. `Make`, `Derive` and `Run` past it return `ErrTooManyPlaces`. The
+count is taken under the state directory's lock (`lockStateWait`),
+which every process of the maker shares, from the place directories
+whose lock is held or whose container runs. A baseline build is not
+counted and is taken before the count, so runs waiting on one baseline
+cannot hold every slot it needs.
+
+## After a crash
+
+`Sweep` already unmakes a place whose `Make` did not finish. It also
+removes: a derived place whose source is gone; a `Run`'s clones,
+overlays and quarantine whose lock nobody holds (a `Run` holds its
+directory's lock for its whole life, so a dead one does not count
+against the cap); a scratch quarantine; and a baseline directory with
+no `done` file whose lock nobody holds.
+
+## The manifest
+
+New members, each absent on a place made before: for a repository
+`pin`, `pin_from`; for a place `derived_from`, `derived` (ids),
+`baseline_key`, `returned` (a derived place's returned heads), and
+`runs` (count).
 
 ## Where the code goes
 
@@ -278,10 +382,11 @@ places whose containers run. A baseline build counts as one.
 | --- | --- |
 | `maker.go` | the three interfaces, the types, their `Check`s, the errors |
 | `checkout/snapshot.go` | the in-place snapshot and its bundle |
-| `checkout/quarantine.go` | a quarantine that is kept, fetched into with object checks; `lander.quarantine` stays for landing |
+| `checkout/pin.go` | the pin repository at `Make`, reading a path and a tree diff from it |
+| `checkout/quarantine.go` | a kept quarantine filled by a checked fetch from a scratch one, with host-only alternates; `lander.quarantine` stays for landing |
 | `checkout/derive.go` | `DockerMaker.Derive`, the derived manifest, narrowing checks |
 | `checkout/baseline.go` | the key, the lock, the build, the sweep |
-| `checkout/plan.go` | `DockerMaker.Run`, the tree layout, the two steps, output files |
+| `checkout/plan.go` | `DockerMaker.Run`, the tree layout, the one-shot containers of both steps, output files |
 | `checkout/bring.go` | `DockerMaker.Bring`, and a derived place's return into state |
 | `checkout/docker.go`, `place.go`, `manifest.go` | the cap, `derived_from`, sweep and end-of-source rules |
 | `docs/checkout.md` | a section pointing here, and the manifest's new members |
@@ -296,6 +401,12 @@ Without docker:
 - a snapshot holds a committed change, an uncommitted change and an
   untracked file, and leaves the source's index, branch and status as
   they were;
+- the pin repository holds the person's uncommitted and untracked start
+  content, `Restore` of such a file gives the person's version, and a
+  place resumed with `From` answers `ErrNoPin`;
+- a derived checkout of a tree whose attributes name a filter the
+  person's global configuration defines runs no filter (a driver that
+  writes a marker file proves it);
 - the quarantine's alternates name the person's objects alone, and a
   bundle holding a corrupt object, a gitlink added at a new path, or a
   ref name outside the charset is refused;
@@ -308,15 +419,19 @@ Without docker:
 - the baseline key changes with each of its inputs; two callers build
   it once; a non-zero command leaves a usable baseline and a note;
 - the cap refuses the ninth place and counts a place again once one is
-  unmade;
-- a returned derived place writes nothing to the person's repository,
-  and `Bring` writes only under `refs/remotes/derived/<from>/`.
+  unmade, and a dead `Run`'s directory does not count;
+- a returned derived place writes nothing to the person's repository;
+  `Bring` writes only under `refs/remotes/derived/<from>/`, works after
+  the source place has pruned unreferenced objects, and refuses a FIFO,
+  a link and an existing file at its target.
 
 With docker:
 - `Run` over a Go module: a change in the source place is in the run,
   a file restored from the pin is the pin's, a cache entry planted in
-  the source place's build cache is not used, and a cache entry written
-  by the run step is gone from the next `Run`;
+  the source place's build cache is not used, a cache entry written
+  by the run step is gone from the next `Run`, and a run command that
+  overwrites a file in the tree or in `{out}` does not change what the
+  next run command sees;
 - a step that passes `MaxOutput`, and one that passes `Timeout`, ends
   and is marked;
 - the source place is unchanged and still running afterwards;
@@ -335,7 +450,8 @@ numbers.
 
 ## Not in this stage
 
-- A source in rw mode.
+- A source in rw mode, and deriving from a derived place.
+- A pin of the person's for a place resumed with `From`.
 - Carrying ignored files into a derived place.
 - Services beside a derived place (stage 5).
 - What a plan's commands are and what their output means (stage 3,

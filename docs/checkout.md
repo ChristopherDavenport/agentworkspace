@@ -527,6 +527,31 @@ returns the `docker exec` argv, which the harness starts itself.
   process and never offers it over a wire. The caller owns the process it
   starts: `Return` and `Abandon` end it with the container.
 
+## Derived places
+
+`Derive` makes a place from a snapshot of a running one, and `DockerOptions.MaxPlaces`
+bounds how many places a maker holds. The design is `docs/derive.md`.
+
+- `DockerMaker` is a `Deriver`. The source must be a running clone-mode place with a
+  pin for each repository; a source in rw mode, one that is itself derived, one being
+  returned or ended, one made before pins were kept, and one with nested repositories
+  are `ErrNotDerivable`. Limits and network are the source's or narrower
+  (`ErrWider` otherwise). A request with a `Baseline` is refused for now.
+- The snapshot of each repository is taken in the source's container (`snapshotRepo`),
+  checked on the host into a kept quarantine (`takeBundle`) under
+  `quarantine/<clone>.git`, and the clone is made from it with none of the person's
+  git configuration over its tree. The derived place has its own pin, fetched from the
+  source's. Ignored files and files outside the repositories are not carried.
+- Manifest members: a place's `derived_from` and `derived` (ids of the places derived
+  from it and not yet ended), and for a repository `pin`, `pin_from` and `snapshot`.
+- `Return` of a derived place is refused for now (`Abandon` works, and `Sweep` abandons
+  one). `Return` and `Abandon` of a source first abandon each derived place that was
+  not returned, and say so in `Returned.Notes`.
+- `MaxPlaces` (default `DefaultMaxPlaces`, 8) counts the place directories whose lock is
+  held: made places, derived places and a `Make` or `Derive` in progress. `Make` and
+  `Derive` past it return `ErrTooManyPlaces`. The count is taken under the state
+  directory's lock.
+
 ## Persistent places
 
 A place made with `MakeRequest.Persistent` lives across sessions, where the

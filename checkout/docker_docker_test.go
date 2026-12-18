@@ -747,3 +747,86 @@ func TestDockerFetchRunsAfterFetch(t *testing.T) {
 		t.Errorf("Fetch = %+v, want the fetch to run and its after-fetch step to pass", res)
 	}
 }
+
+// TestDockerDerive makes a place over one repository on real docker, leaves a
+// committed change, an uncommitted change and an untracked file in it, derives a
+// place from it, and runs git inside the derived container: git status is clean,
+// git log -1 names the snapshot commit on derived/<id>, and the files are there.
+// The source is still running. The image is AGENTWORKSPACE_CHECKOUT_IMAGE and the
+// runtime AGENTWORKSPACE_CHECKOUT_RUNTIME (runsc when unset); the test is skipped
+// when the image is unset.
+func TestDockerDerive(t *testing.T) {
+	image := os.Getenv("AGENTWORKSPACE_CHECKOUT_IMAGE")
+	if image == "" {
+		t.Skip("AGENTWORKSPACE_CHECKOUT_IMAGE is unset: name an image with sh and git to run it")
+	}
+	runtime := agentworkspace.Runtime(os.Getenv("AGENTWORKSPACE_CHECKOUT_RUNTIME"))
+	if runtime == "" {
+		runtime = agentworkspace.RuntimeRunsc
+	}
+	ctx := context.Background()
+	g := testGit(t)
+	root := t.TempDir()
+	repo := filepath.Join(root, "app")
+	newRepo(t, g, repo)
+	state := filepath.Join(root, "state")
+	m, err := NewDocker(DockerOptions{StateDir: state, LockDir: filepath.Join(root, "lock"), Git: g})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var containers []*container.Container
+	madeContainer = func(c *container.Container) { containers = append(containers, c) }
+	t.Cleanup(func() { madeContainer = func(*container.Container) {} })
+
+	src, err := m.Make(ctx, agentworkspace.MakeRequest{Location: repo, Image: image, Runtime: runtime})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cctx := context.WithoutCancel(ctx)
+		if _, err := m.Abandon(cctx, src.ID); err != nil {
+			t.Errorf("abandon the source: %v", err)
+		}
+	})
+	evalRepo, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcC := containers[0]
+	script := `cd ` + evalRepo + ` && git -c user.name=t -c user.email=t@example.com commit --allow-empty -q -m committed && echo changed > README && echo untracked > u.txt`
+	if _, e, code, err := srcC.Exec(ctx, []string{"sh", "-c", script}, nil, "", nil); err != nil || code != 0 {
+		t.Fatalf("work in the source: exit %d, %v, stderr %q", code, err, e)
+	}
+
+	derived, err := m.Derive(ctx, src.ID, agentworkspace.DeriveRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(containers) != 2 {
+		t.Fatalf("containers made = %d, want the source and the derived place", len(containers))
+	}
+	dC := containers[1]
+	run := func(argv ...string) string {
+		t.Helper()
+		o, e, code, err := dC.Exec(ctx, argv, nil, "", nil)
+		if err != nil || code != 0 {
+			t.Fatalf("exec %q in the derived place: exit %d, %v, stderr %q", argv, code, err, e)
+		}
+		return string(o)
+	}
+	if out := run("git", "-C", evalRepo, "status", "--porcelain"); out != "" {
+		t.Errorf("git status in the derived place = %q, want clean", out)
+	}
+	if out := run("git", "-C", evalRepo, "log", "-1", "--format=%s"); !strings.Contains(out, "agentworkspace: snapshot") {
+		t.Errorf("git log -1 in the derived place = %q, want the snapshot commit", out)
+	}
+	if out := run("git", "-C", evalRepo, "symbolic-ref", "HEAD"); strings.TrimSpace(out) != "refs/heads/derived/"+derived.ID {
+		t.Errorf("HEAD in the derived place = %q", out)
+	}
+	if out := run("cat", filepath.Join(evalRepo, "u.txt")); out != "untracked\n" {
+		t.Errorf("u.txt in the derived place = %q", out)
+	}
+	if _, err := m.Abandon(ctx, derived.ID); err != nil {
+		t.Errorf("abandon the derived place: %v", err)
+	}
+}

@@ -45,6 +45,10 @@ const (
 // offeringPath is where the workspace offering binary is mounted, read-only.
 const offeringPath = "/usr/local/bin/workspace-offer"
 
+// DefaultMaxPlaces is the most places a maker holds at once when
+// DockerOptions.MaxPlaces is zero.
+const DefaultMaxPlaces = 8
+
 // defaultMaxBundle is the largest bundle a return may write, in bytes. Return
 // enforces it through DockerOptions.MaxBundle.
 const defaultMaxBundle = 2 << 30
@@ -152,6 +156,10 @@ type DockerOptions struct {
 	// Offering is a host path of a binary mounted read-only at
 	// /usr/local/bin/workspace-offer in every place. Default: none.
 	Offering string
+	// MaxPlaces is the most places the maker's state directory may hold at once:
+	// made, derived, and being made. Make and Derive past it fail with
+	// ErrTooManyPlaces. Default: DefaultMaxPlaces; it may not be negative.
+	MaxPlaces int
 	// MaxBundle is the largest bundle a return may write, in bytes, used by
 	// Return. Default: 2 GiB.
 	MaxBundle int64
@@ -216,7 +224,10 @@ type livePlace struct {
 }
 
 // The docker maker is a Maker.
-var _ agentworkspace.Maker = (*DockerMaker)(nil)
+var (
+	_ agentworkspace.Maker   = (*DockerMaker)(nil)
+	_ agentworkspace.Deriver = (*DockerMaker)(nil)
+)
 
 // NewDocker resolves the options' defaults and returns the maker. The
 // directories it names must be absolute; the others are checked when a place
@@ -248,6 +259,12 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 	}
 	if opts.MaxBundle < 0 {
 		return nil, fmt.Errorf("checkout: max bundle %d is negative", opts.MaxBundle)
+	}
+	if opts.MaxPlaces < 0 {
+		return nil, fmt.Errorf("checkout: max places %d is negative", opts.MaxPlaces)
+	}
+	if opts.MaxPlaces == 0 {
+		opts.MaxPlaces = DefaultMaxPlaces
 	}
 	if opts.IngestTimeout < 0 {
 		return nil, fmt.Errorf("checkout: ingest timeout %v is negative", opts.IngestTimeout)
@@ -472,6 +489,9 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		return agentworkspace.Made{}, err
 	}
 	defer func() { err = errors.Join(err, stateLock.Unlock()) }()
+	if err := m.checkCap(stateDir); err != nil {
+		return agentworkspace.Made{}, err
+	}
 	// One rw place per tree: an rw location may not overlap any un-ended place, and
 	// no location may overlap an un-ended rw place (rwOverlap).
 	if err := m.rwOverlap(ctx, stateDir, location, req.Mode == agentworkspace.ModeRW, req.Persistent); err != nil {
@@ -904,70 +924,13 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		}
 	}
 
-	// Step 7: the container, with the mounts above, its labels and limits.
-	labels := map[string]string{}
-	maps.Copy(labels, req.Labels)
-	labels[checkoutLabel] = id
-	if m.o.Offering != "" {
-		mounts = append(mounts, container.Mount{Source: m.o.Offering, Target: offeringPath, ReadOnly: true})
-	}
-	crt, crtName := containerRuntime(req.Runtime)
-	c, err := container.New(ctx, container.Config{
-		Image:       req.Image,
-		Runtime:     crt,
-		RuntimeName: crtName,
-		Name:        name,
-		User:        m.o.User,
-		WorkDir:     filepath.Join(location, req.Workdir),
-		Env:         placeEnv(slices.Concat(m.o.Env, cacheVars)),
-		Mounts:      mounts,
-		Tmpfs:       append(containerTmpfs(tmpfs), cm.tmpfs...),
-		Network:     netw,
-		Proxy:       m.placeProxy(netw),
-		Limits: container.Limits{
-			CPUs:        req.Limits.CPUs,
-			MemoryBytes: req.Limits.MemoryBytes,
-			PIDs:        int64(req.Limits.PIDs),
-		},
-		Labels: labels,
-	}, container.WithDocker(m.o.Docker), container.WithLockDir(lockDir))
+	// Steps 7 to 9: the container, its checks and the pid of its sleep.
+	c, desc, err := m.startPlace(ctx, st, startSpec{
+		image: req.Image, imageID: imageID, runtime: req.Runtime, limits: req.Limits, labels: req.Labels,
+		location: location, workdir: req.Workdir, env: slices.Concat(m.o.Env, cacheVars),
+		mounts: mounts, tmpfs: append(containerTmpfs(tmpfs), cm.tmpfs...), netw: netw,
+	})
 	if err != nil {
-		return agentworkspace.Made{}, err
-	}
-	st.container = c
-	madeContainer(c)
-	desc := c.Descriptor()
-	if desc.Ref != imageID {
-		return agentworkspace.Made{}, fmt.Errorf("checkout: the image %s changed while the place was made: its id was %s and the container runs %s", req.Image, imageID, desc.Ref)
-	}
-	if err = UpdateManifest(dir, func(mf *Manifest) { mf.ContainerID, mf.Workdir = c.ID(), req.Workdir }); err != nil {
-		return agentworkspace.Made{}, err
-	}
-
-	// Step 8: the image needs sh, git and rm.
-	_, _, exit, xerr := c.Exec(ctx, []string{"/bin/sh", "-c", placePath + "command -v git && command -v sh && command -v rm"}, nil, "", nil)
-	if xerr != nil {
-		return agentworkspace.Made{}, fmt.Errorf("checkout: check the image: %w", xerr)
-	}
-	if exit != 0 {
-		return agentworkspace.Made{}, fmt.Errorf("checkout: the image %s lacks git or sh, or rm, which a place needs", req.Image)
-	}
-
-	// Step 9: the real sleep's pid, recorded before anything else runs in the
-	// place.
-	out, _, exit, xerr := c.Exec(ctx, []string{"/bin/sh", "-c", sleepScript}, nil, "", nil)
-	if xerr != nil {
-		return agentworkspace.Made{}, fmt.Errorf("checkout: find the place's sleep: %w", xerr)
-	}
-	pids := strings.Fields(string(out))
-	if exit != 0 || len(pids) != 1 {
-		return agentworkspace.Made{}, fmt.Errorf("checkout: the place has %d sleep processes under PID 1, want one (exit %d)", len(pids), exit)
-	}
-	pid, perr := strconv.Atoi(pids[0])
-	if perr != nil {
-		return agentworkspace.Made{}, fmt.Errorf("checkout: the place's sleep pid %q: %w", pids[0], perr)
-	}
-	if err = UpdateManifest(dir, func(mf *Manifest) { mf.SleepPID = pid }); err != nil {
 		return agentworkspace.Made{}, err
 	}
 
@@ -998,6 +961,99 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	m.keep(id, &livePlace{c: c, lock: lock})
 	kept = true
 	return statement, nil
+}
+
+// startSpec is what startPlace makes a place's container from.
+type startSpec struct {
+	image    string // what the container runs: the request's image, or an image id
+	imageID  string // the content id the image had when the place's manifest recorded it
+	runtime  agentworkspace.Runtime
+	limits   agentworkspace.MakeLimits
+	labels   map[string]string // the request's; the place's own label is added
+	location string
+	workdir  string   // relative to location
+	env      []string // the maker's environment and the caches' variables
+	mounts   []container.Mount
+	tmpfs    []container.Tmpfs
+	netw     container.Network
+}
+
+// startPlace makes and starts the container of the place st describes, checks
+// that the image has git, sh and rm, records the container and the pid of its
+// keep-alive sleep in the manifest, and returns the container and its
+// descriptor. st.container is set as soon as the container exists, so a failure
+// unmakes it. Make and Derive share it.
+func (m *DockerMaker) startPlace(ctx context.Context, st *makeState, s startSpec) (*container.Container, agentworkspace.Descriptor, error) {
+	labels := map[string]string{}
+	maps.Copy(labels, s.labels)
+	labels[checkoutLabel] = st.id
+	mounts := s.mounts
+	if m.o.Offering != "" {
+		mounts = append(slices.Clone(mounts), container.Mount{Source: m.o.Offering, Target: offeringPath, ReadOnly: true})
+	}
+	lockDir, err := resolvedDir(m.o.LockDir)
+	if err != nil {
+		return nil, agentworkspace.Descriptor{}, err
+	}
+	crt, crtName := containerRuntime(s.runtime)
+	c, err := container.New(ctx, container.Config{
+		Image:       s.image,
+		Runtime:     crt,
+		RuntimeName: crtName,
+		Name:        st.name,
+		User:        m.o.User,
+		WorkDir:     filepath.Join(s.location, s.workdir),
+		Env:         placeEnv(s.env),
+		Mounts:      mounts,
+		Tmpfs:       s.tmpfs,
+		Network:     s.netw,
+		Proxy:       m.placeProxy(s.netw),
+		Limits: container.Limits{
+			CPUs:        s.limits.CPUs,
+			MemoryBytes: s.limits.MemoryBytes,
+			PIDs:        int64(s.limits.PIDs),
+		},
+		Labels: labels,
+	}, container.WithDocker(m.o.Docker), container.WithLockDir(lockDir))
+	if err != nil {
+		return nil, agentworkspace.Descriptor{}, err
+	}
+	st.container = c
+	madeContainer(c)
+	desc := c.Descriptor()
+	if desc.Ref != s.imageID {
+		return nil, agentworkspace.Descriptor{}, fmt.Errorf("checkout: the image %s changed while the place was made: its id was %s and the container runs %s", s.image, s.imageID, desc.Ref)
+	}
+	if err := UpdateManifest(st.dir, func(mf *Manifest) { mf.ContainerID, mf.Workdir = c.ID(), s.workdir }); err != nil {
+		return nil, agentworkspace.Descriptor{}, err
+	}
+
+	// The image needs sh, git and rm.
+	_, _, exit, xerr := c.Exec(ctx, []string{"/bin/sh", "-c", placePath + "command -v git && command -v sh && command -v rm"}, nil, "", nil)
+	if xerr != nil {
+		return nil, agentworkspace.Descriptor{}, fmt.Errorf("checkout: check the image: %w", xerr)
+	}
+	if exit != 0 {
+		return nil, agentworkspace.Descriptor{}, fmt.Errorf("checkout: the image %s lacks git or sh, or rm, which a place needs", s.image)
+	}
+
+	// The real sleep's pid, recorded before anything else runs in the place.
+	out, _, exit, xerr := c.Exec(ctx, []string{"/bin/sh", "-c", sleepScript}, nil, "", nil)
+	if xerr != nil {
+		return nil, agentworkspace.Descriptor{}, fmt.Errorf("checkout: find the place's sleep: %w", xerr)
+	}
+	pids := strings.Fields(string(out))
+	if exit != 0 || len(pids) != 1 {
+		return nil, agentworkspace.Descriptor{}, fmt.Errorf("checkout: the place has %d sleep processes under PID 1, want one (exit %d)", len(pids), exit)
+	}
+	pid, perr := strconv.Atoi(pids[0])
+	if perr != nil {
+		return nil, agentworkspace.Descriptor{}, fmt.Errorf("checkout: the place's sleep pid %q: %w", pids[0], perr)
+	}
+	if err := UpdateManifest(st.dir, func(mf *Manifest) { mf.SleepPID = pid }); err != nil {
+		return nil, agentworkspace.Descriptor{}, err
+	}
+	return c, desc, nil
 }
 
 // placeDir is the state directory of the place id, under the resolved state

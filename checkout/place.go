@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ChristopherDavenport/agentworkspace"
@@ -507,7 +508,8 @@ func (m *DockerMaker) sweepFinish(ctx context.Context, id, dir string, lp *liveP
 	action := sweepReturned
 	var out agentworkspace.Returned
 	var err error
-	if mf.Abandoning {
+	if mf.Abandoning || mf.DerivedFrom != "" {
+		// A derived place's return is not built yet, so a sweep abandons it.
 		action = sweepAbandoned
 		out, err = m.abandonPlace(ctx, id, dir, lp, mf)
 	} else {
@@ -575,6 +577,7 @@ func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Re
 	if err != nil {
 		return agentworkspace.Returned{}, err
 	}
+	release = sync.OnceFunc(release)
 	defer release()
 	lp, mf, err := m.placeHeld(ctx, id, true)
 	if err != nil {
@@ -587,7 +590,14 @@ func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Re
 	if err != nil {
 		return agentworkspace.Returned{}, err
 	}
-	return m.abandonPlace(ctx, id, dir, lp, mf)
+	out, err := m.abandonPlace(ctx, id, dir, lp, mf)
+	if err == nil && mf.DerivedFrom != "" {
+		// The source's turn is taken after this place's is given back, so two
+		// calls on the two places never wait for each other.
+		release()
+		m.unlistDerived(ctx, mf.DerivedFrom, id)
+	}
+	return out, err
 }
 
 // abandonPlace is Abandon's work on the made place id, which the caller holds with
@@ -595,6 +605,15 @@ func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Re
 // in the middle leaves a place that a sweep abandons, never returns. Its pack runs as
 // a return's does (stopAndPack), with the same fallback to fresh containers.
 func (m *DockerMaker) abandonPlace(ctx context.Context, id, dir string, lp *livePlace, mf Manifest) (agentworkspace.Returned, error) {
+	notes := m.abandonDerived(ctx, mf)
+	out, err := m.abandonSource(ctx, id, dir, lp, mf)
+	out.Notes = append(notes, out.Notes...)
+	return out, err
+}
+
+// abandonSource is abandonPlace after the places derived from the place have
+// been abandoned.
+func (m *DockerMaker) abandonSource(ctx context.Context, id, dir string, lp *livePlace, mf Manifest) (agentworkspace.Returned, error) {
 	if mf.Mode == rwModeName {
 		return m.rwAbandonPlace(ctx, id, dir, lp, mf)
 	}

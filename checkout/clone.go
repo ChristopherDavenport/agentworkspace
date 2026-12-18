@@ -256,31 +256,7 @@ func Clone(ctx context.Context, g *Git, id, repo, cloneDir string, slots *Object
 
 	// Step 5: the identity, hooks off, and the excludes the repository and
 	// the user's global file name.
-	for _, key := range []string{"user.name", "user.email"} {
-		v, ok, err := configGet(ctx, g, top, key)
-		if err != nil {
-			return rc, err
-		}
-		if ok {
-			if _, err := gitText(ctx, g, cloneDir, "config", key, v); err != nil {
-				return rc, err
-			}
-		}
-	}
-	if _, err := gitText(ctx, g, cloneDir, "config", "core.hooksPath", "/dev/null"); err != nil {
-		return rc, err
-	}
-	excludes := []string{filepath.Join(common, "info", "exclude")}
-	global, ok, err := configGet(ctx, g, top, "core.excludesFile", "--type=path")
-	if err != nil {
-		return rc, err
-	}
-	if ok {
-		excludes = append(excludes, global)
-	} else if def := defaultExcludes(g.Env); def != "" {
-		excludes = append(excludes, def)
-	}
-	if err := appendExcludes(filepath.Join(cloneDir, ".git", "info", "exclude"), excludes...); err != nil {
+	if err := placeSettings(ctx, g, top, common, cloneDir); err != nil {
 		return rc, err
 	}
 
@@ -333,6 +309,41 @@ func Clone(ctx context.Context, g *Git, id, repo, cloneDir string, slots *Object
 		return rc, err
 	}
 	return rc, nil
+}
+
+// placeSettings gives the clone in cloneDir the settings every place's clone
+// has: the person's identity from the repository at top, hooks off, and the
+// excludes the repository (common is its git directory) and the person's global
+// file name. g reads the person's own repository for them.
+func placeSettings(ctx context.Context, g *Git, top, common, cloneDir string) error {
+	for _, key := range []string{"user.name", "user.email"} {
+		v, ok, err := configGet(ctx, g, top, key)
+		if err != nil {
+			return err
+		}
+		if ok {
+			if _, err := gitText(ctx, g, cloneDir, "config", key, v); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := gitText(ctx, g, cloneDir, "config", "core.hooksPath", "/dev/null"); err != nil {
+		return err
+	}
+	excludes := []string{filepath.Join(common, "info", "exclude")}
+	global, ok, err := configGet(ctx, g, top, "core.excludesFile", "--type=path")
+	if err != nil {
+		return err
+	}
+	if ok {
+		excludes = append(excludes, global)
+	} else if def := defaultExcludes(g.Env); def != "" {
+		excludes = append(excludes, def)
+	}
+	if err := appendExcludes(filepath.Join(cloneDir, ".git", "info", "exclude"), excludes...); err != nil {
+		return err
+	}
+	return nil
 }
 
 // WithHostObjects runs fn with cloneDir's alternates naming the host object

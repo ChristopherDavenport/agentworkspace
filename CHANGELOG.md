@@ -22,6 +22,16 @@ versions may break the API.
   their `Check` methods, `PlanOut` and the errors `ErrNotDerivable`, `ErrNoPin`,
   `ErrTooManyPlaces` and `ErrWider`. Nothing implements them yet. The design is
   `docs/derive.md`.
+- Added: `checkout`'s `DockerMaker` is a `Deriver`: `Derive` makes a clone-mode place
+  from a snapshot of a running one, with the source's image, runtime, user and
+  ecosystems and its limits and network or narrower ones, and the source keeps
+  running. A request with a `Baseline`, a source in rw mode or itself derived and
+  a source with nested repositories are refused. `Abandon` and `Return` of a source
+  first abandon the places derived from it, and a derived place's own `Return` is
+  refused for now. See `docs/derive.md`.
+- Added: `DockerOptions.MaxPlaces` (default `DefaultMaxPlaces`, 8) bounds the places a
+  maker's state directory holds at once; `Make` and `Derive` past it return
+  `ErrTooManyPlaces`.
 - Added: `checkout`'s `Make` keeps a pin of each clone's start tree: a bare
   repository `pin/<clone>.git` in the place's state directory, with the start
   tree as `refs/pin/start`, written by the host before the place starts. The

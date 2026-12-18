@@ -416,6 +416,10 @@ func (m *DockerMaker) packRepo(ctx context.Context, ex placeExec, dir string, mf
 	}
 	mr := mf.Repos[i]
 	starts := startOIDs(mr.StartRefs, mr.StartHead)
+	if mr.Snapshot != "" && !slices.Contains(starts, mr.Snapshot) {
+		// A derived place's work starts at its snapshot, which is not its own.
+		starts = append(starts, mr.Snapshot)
+	}
 	current, err := m.listRefs(ctx, ex, mr.Path)
 	if err != nil {
 		var big *refsTooLarge
@@ -818,6 +822,18 @@ func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Ret
 // no repository is left to retry, the place ends and lp's lock is released; when
 // the return must be tried again, or fails, the place stays held.
 func (m *DockerMaker) returnPlace(ctx context.Context, id string, lp *livePlace, mf Manifest) (agentworkspace.Returned, error) {
+	if mf.DerivedFrom != "" {
+		return agentworkspace.Returned{}, fmt.Errorf("checkout: place %s is derived from %s, and a derived place's return is not built yet: Abandon it", id, mf.DerivedFrom)
+	}
+	notes := m.abandonDerived(ctx, mf)
+	out, err := m.returnSource(ctx, id, lp, mf)
+	out.Notes = append(notes, out.Notes...)
+	return out, err
+}
+
+// returnSource is returnPlace for a place that is not derived, after the places
+// derived from it have been abandoned.
+func (m *DockerMaker) returnSource(ctx context.Context, id string, lp *livePlace, mf Manifest) (agentworkspace.Returned, error) {
 	dir, err := m.placeDir(id)
 	if err != nil {
 		return agentworkspace.Returned{}, err

@@ -166,8 +166,9 @@ For each repository of the source place, in manifest order:
    `refs/workspace-detached/snapshot-<random>` for the length of the
    call and removes it again, also when the step fails: no ref is left in
    the place. Its index, branch and stash are untouched; the temporary
-   index is removed. A repository with no commit since the
-   start and a clean tree is taken at its start oid with no bundle.
+   index is removed. A repository whose tree is the start tree is clean:
+   it has no bundle, and the derived clone starts at a commit of the pin's
+   tree on the start head.
 2. **On the host:** the existing head listing and name checks
    (`listHeads`), then two repositories. A scratch quarantine as
    `lander.quarantine` makes one (bare, empty template, alternates on
@@ -203,11 +204,17 @@ ignored. Ignored files are not in it. Files outside the repositories
 
 `Derive` makes a place as `Make` does, with these differences:
 
-- **Its clones** are made as `Make` makes a clone, from the kept
-  quarantine instead of the person's repository, with the person's
-  object directories and the kept quarantine as alternates. The work
-  tree is the snapshot's tree; HEAD is a branch `derived/<id>` at the
-  snapshot.
+- **Its clones** are made as `Make` makes a clone, but from the kept
+  quarantine instead of the person's repository: the snapshot's objects
+  are fetched from the quarantine into the clone, so the clone borrows
+  the person's object directories alone (an alternate that names the
+  quarantine would lead git in the place through the quarantine's own
+  alternates, host paths the place does not have). The work tree is the
+  snapshot's tree; HEAD is a branch `derived/<id>` at the snapshot. A
+  snapshot with nothing to carry has no bundle, and the clone starts at a
+  commit of the start tree, made on the host from the pin, with the start
+  head as its parent. Either commit is recorded as the repository's
+  `snapshot` in the manifest.
 - **Its checkout runs none of the person's programs.** The tree is one
   an agent wrote, attributes file included, and host git keeps the
   person's global configuration, where filter drivers such as lfs are
@@ -233,7 +240,8 @@ ignored. Ignored files are not in it. Files outside the repositories
   source place's upper layer is not read.
 - **Per-place caches** are an overlay with a fresh upper layer over the
   baseline's directory for that cache (below), or an empty directory
-  when there is no baseline.
+  when there is no baseline. Until the baseline is built (stage 7), a
+  request with one is refused with `ErrNotDerivable`.
 - **Its manifest** records `derived_from: <source id>`, and the source's
   manifest lists its derived places.
 - **Its return** (`Return`, `Abandon`) packs in the place as any
@@ -408,7 +416,7 @@ no `done` file whose lock nobody holds.
 ## The manifest
 
 New members, each absent on a place made before: for a repository
-`pin`, `pin_from`; for a place `derived_from`, `derived` (ids),
+`pin`, `pin_from`, `snapshot` (the commit a derived clone began at); for a place `derived_from`, `derived` (ids),
 `baseline_key`, `returned` (a derived place's returned heads), and
 `runs` (count).
 

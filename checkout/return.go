@@ -822,9 +822,6 @@ func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Ret
 // no repository is left to retry, the place ends and lp's lock is released; when
 // the return must be tried again, or fails, the place stays held.
 func (m *DockerMaker) returnPlace(ctx context.Context, id string, lp *livePlace, mf Manifest) (agentworkspace.Returned, error) {
-	if mf.DerivedFrom != "" {
-		return agentworkspace.Returned{}, fmt.Errorf("checkout: place %s is derived from %s, and a derived place's return is not built yet: Abandon it", id, mf.DerivedFrom)
-	}
 	notes := m.abandonDerived(ctx, mf)
 	out, err := m.returnSource(ctx, id, lp, mf)
 	out.Notes = append(notes, out.Notes...)
@@ -1043,6 +1040,10 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 		// for a repository that is not clean. A return that must be tried again
 		// removes nothing; otherwise cleanup removes every clone keepsClone does
 		// not name.
+		if len(mr.Returned) > 0 {
+			rr.Held = true
+			rr.Head = heldHead(mr)
+		}
 		if !isClean(mr) {
 			if pending || keepsClone(mr) {
 				rr.Clone = mr.Clone
@@ -1097,6 +1098,18 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 		errs = append(errs, err)
 	}
 	kept := false
+	if mf.DerivedFrom != "" {
+		// The kept quarantine's work is in returned/ now. The directory stays while
+		// work is held, with the pin and the manifest, until the source ends or the
+		// place is abandoned.
+		errs = append(errs, removeTree(filepath.Join(dir, quarantineDir)))
+		for _, mr := range mf.Repos {
+			if len(mr.Returned) > 0 {
+				kept = true
+				out.Notes = append(out.Notes, heldNotes(mr)...)
+			}
+		}
+	}
 	for _, mr := range mf.Repos {
 		if isClean(mr) {
 			if err := Unpin(cctx, m.o.Git, mr.Path, id); err != nil {
@@ -1165,6 +1178,9 @@ func (m *DockerMaker) endOverlays(ctx context.Context, id string, mf *Manifest, 
 // landing's error and whether another return may get past it. A request Land
 // refuses outright is an error.
 func (m *DockerMaker) land(ctx context.Context, dir, id string, mf *Manifest, i int) (Landed, error) {
+	if mf.DerivedFrom != "" {
+		return m.holdReturned(ctx, dir, mf, i)
+	}
 	mr := mf.Repos[i]
 	scratch := filepath.Join(dir, scratchDir, repoName(mr, i))
 	if err := os.MkdirAll(scratch, 0o700); err != nil {

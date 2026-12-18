@@ -253,8 +253,12 @@ ignored. Ignored files are not in it. Files outside the repositories
   name the person's objects alone: the fetch therefore copies the
   snapshot's objects in with the work, and the returned repository
   needs nothing of the snapshot quarantine once it is made. Nothing is written
-  to the person's repository. `Returned` carries, for each repository,
-  the heads and `Landed: false`. A derived place is never persistent.
+  to the person's repository. `Returned` reports each repository with
+  `Held: true` and no landed `Branch`, and the manifest records each head as the
+  host listed it (`returned`). The place's container, volumes, clones and
+  kept quarantine are removed at the return; its directory, with
+  `returned/`, `pin/` and the manifest, stays while work is held. A derived
+  place is never persistent.
   The objects are kept by the maker until the source place ends; the
   person's objects they lean on are held by the source's own pins.
 - **Its life** ends with `Return` or `Abandon`, and `Sweep` unmakes one
@@ -383,8 +387,10 @@ returned:
    file of a random name created exclusively and without blocking, so a
    link, a FIFO or a file put there beforehand is refused, not
    followed.
-4. In the place, `git fetch <bundle> 'refs/heads/*:refs/remotes/derived/<from>/*'`
-   runs with the in-place git, and the file is removed.
+4. In the place, `git fetch <bundle> '+refs/returned/heads/<name>:refs/remotes/derived/<from>/<name>'`
+   (one refspec for each head, which the host built from the bundle's own
+   listing; a detached head is `detached/<n>`) runs with the in-place git, and the
+   file is removed.
 5. `Brought` lists the refs, with the oids of the bundle's heads as the
    host listed them, not as the place reports. Merging is the agent's,
    with git in its place.

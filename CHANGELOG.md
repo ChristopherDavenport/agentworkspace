@@ -30,6 +30,10 @@ versions may break the API.
   first abandon the places derived from it, and a derived place's own `Return` is
   refused for now. A source whose location holds several sibling repositories derives;
   `Sweep` removes the temporary directory of a `Derive` that died. See `docs/derive.md`.
+- Added: `Return` of a derived place holds its work in `returned/<clone>.git` instead of
+  landing it, with the person's repository untouched (`ReturnedRepo.Held`), and
+  `DockerMaker` is a `Bringer`: `Bring` writes the held work into a running place's clone
+  as `refs/remotes/derived/<from>/<name>`. Ending the source drops work not brought.
 - Added: `DockerOptions.MaxPlaces` (default `DefaultMaxPlaces`, 8) bounds the places a
   maker's state directory holds at once; `Make` and `Derive` past it return
   `ErrTooManyPlaces`.

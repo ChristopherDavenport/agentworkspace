@@ -536,9 +536,16 @@ func (m *DockerMaker) deriveRepo(ctx context.Context, id, dir, srcDir, cloneDir 
 		}
 	}
 	if s.snap.Clean {
+		// Nothing to carry: the quarantine holds a commit of the start tree on the
+		// start head, made on the host from the pin, which is the snapshot.
 		if err := makeKept(ctx, g, intake{Dest: quar, DestAlternates: rc.Objects}); err != nil {
 			return ManifestRepo{}, err
 		}
+		commit, err := startCommit(ctx, g, quar, pin, rc)
+		if err != nil {
+			return ManifestRepo{}, fmt.Errorf("checkout: start of %s: %w", rc.Path, err)
+		}
+		s.snap.Commit, ref = commit, "refs/derive/snapshot"
 	} else {
 		scratch := filepath.Join(dir, scratchDir)
 		if err := os.MkdirAll(scratch, 0o700); err != nil {
@@ -560,7 +567,7 @@ func (m *DockerMaker) deriveRepo(ctx context.Context, id, dir, srcDir, cloneDir 
 			return ManifestRepo{}, err
 		}
 	}
-	commit, err := deriveClone(ctx, g, id, cloneDir, quar, ref, pin, rc, s.snap, slots)
+	commit, err := deriveClone(ctx, g, id, cloneDir, quar, ref, rc, s.snap, slots)
 	if err != nil {
 		return ManifestRepo{}, fmt.Errorf("checkout: derive the clone of %s: %w", rc.Path, err)
 	}
@@ -590,6 +597,30 @@ func fetchPin(ctx context.Context, g *Git, src, dest string, objects []string) e
 	return nil
 }
 
+// startCommit makes, in the kept quarantine quar, a commit of the repository's
+// start tree on its start head, from the pin repository, and holds it as
+// refs/derive/snapshot. It is the snapshot of a place with nothing to carry.
+func startCommit(ctx context.Context, g *Git, quar, pin string, rc ManifestRepo) (string, error) {
+	if _, err := g.Run(ctx, quar, fsckFetch("+"+pinRef+":refs/derive/pin", pin)...); err != nil {
+		return "", err
+	}
+	out, err := g.RunWith(ctx, quar, pinIdentity, "-c", "commit.gpgsign=false", "commit-tree", rc.StartTree, "-p", rc.StartHead, "-m", "start")
+	if err != nil {
+		return "", err
+	}
+	commit := strings.TrimSpace(string(out))
+	if !validOID(commit, rc.StartHead) {
+		return "", fmt.Errorf("commit-tree gave %q, not an oid", commit)
+	}
+	if _, err := g.Run(ctx, quar, "update-ref", "refs/derive/snapshot", commit); err != nil {
+		return "", err
+	}
+	if _, err := g.Run(ctx, quar, "update-ref", "-d", "refs/derive/pin"); err != nil {
+		return "", err
+	}
+	return commit, nil
+}
+
 // fsckFetch is the arguments of a host-to-host fetch of refspec from repo with
 // the fetched objects checked.
 func fsckFetch(refspec, repo string) []string {
@@ -607,7 +638,7 @@ func fsckFetch(refspec, repo string) []string {
 // into the clone from the kept quarantine, so the clone borrows the person's
 // objects alone. A snapshot with nothing to carry starts at a commit of the start
 // tree, from the pin, on the start head.
-func deriveClone(ctx context.Context, g *Git, id, cloneDir, quar, quarRef, pin string, rc ManifestRepo, snap snapshot, slots *ObjectSlots) (commit string, err error) {
+func deriveClone(ctx context.Context, g *Git, id, cloneDir, quar, quarRef string, rc ManifestRepo, snap snapshot, slots *ObjectSlots) (commit string, err error) {
 	plain := g.NoPersonConfig()
 	branch := "refs/heads/derived/" + id
 	if err := os.MkdirAll(filepath.Dir(cloneDir), 0o700); err != nil {
@@ -625,27 +656,10 @@ func deriveClone(ctx context.Context, g *Git, id, cloneDir, quar, quarRef, pin s
 	if err := writeAltFile(alt, rc.Objects); err != nil {
 		return "", err
 	}
-	if !snap.Clean {
-		if _, err := plain.Run(ctx, cloneDir, fsckFetch("+"+quarRef+":"+branch, quar)...); err != nil {
-			return "", err
-		}
-		commit = snap.Commit
-	} else {
-		if _, err := plain.Run(ctx, cloneDir, fsckFetch("+"+pinRef+":"+branch, pin)...); err != nil {
-			return "", err
-		}
-		out, err := plain.RunWith(ctx, cloneDir, pinIdentity, "-c", "commit.gpgsign=false", "commit-tree", rc.StartTree, "-p", rc.StartHead, "-m", "start")
-		if err != nil {
-			return "", err
-		}
-		commit = strings.TrimSpace(string(out))
-		if !validOID(commit, rc.StartHead) {
-			return "", fmt.Errorf("commit-tree gave %q, not an oid", commit)
-		}
-		if _, err := plain.Run(ctx, cloneDir, "update-ref", branch, commit); err != nil {
-			return "", err
-		}
+	if _, err := plain.Run(ctx, cloneDir, fsckFetch("+"+quarRef+":"+branch, quar)...); err != nil {
+		return "", err
 	}
+	commit = snap.Commit
 	if got, err := gitText(ctx, plain, cloneDir, "rev-parse", "--verify", branch+"^{commit}"); err != nil || got != commit {
 		return "", fmt.Errorf("the clone's %s is %q, not the snapshot %s (%v)", branch, got, commit, err)
 	}
@@ -702,6 +716,14 @@ func (m *DockerMaker) abandonDerived(ctx context.Context, mf Manifest) []string 
 		release, err := m.takeTurn(ctx, did)
 		if err != nil {
 			notes = append(notes, fmt.Sprintf("checkout: the derived place %s was not abandoned: %v", did, err))
+			continue
+		}
+		if dropped, _, handled, rerr := m.removeReturnedDerived(ctx, did, mf.ID); handled || rerr != nil {
+			release()
+			notes = append(notes, dropped...)
+			if rerr != nil {
+				notes = append(notes, fmt.Sprintf("checkout: the returned derived place %s was not removed: %v", did, rerr))
+			}
 			continue
 		}
 		lp, dmf, err := m.placeHeld(ctx, did, true)

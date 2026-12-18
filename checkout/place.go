@@ -582,6 +582,15 @@ func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Re
 	}
 	release = sync.OnceFunc(release)
 	defer release()
+	// A derived place that was returned holds its work for Bring: abandoning it
+	// drops that work.
+	if dropped, source, handled, rerr := m.removeReturnedDerived(ctx, id, ""); handled || rerr != nil {
+		release()
+		if rerr == nil {
+			m.unlistDerived(ctx, source, id)
+		}
+		return agentworkspace.Returned{Notes: dropped}, rerr
+	}
 	lp, mf, err := m.placeHeld(ctx, id, true)
 	if err != nil {
 		return agentworkspace.Returned{}, err

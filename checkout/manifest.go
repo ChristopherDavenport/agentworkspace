@@ -300,6 +300,11 @@ type ManifestRepo struct {
 	// the source place's work, or, when that had none, a commit of the start
 	// tree on the start head. It is "" for a clone Make made.
 	Snapshot string `json:"snapshot,omitempty"`
+	// Returned are the heads a derived place's return holds for this repository,
+	// as the host listed them in returned/<clone>.git: each ref's name there and
+	// its oid. It is empty for a place that is not derived, and for a derived one
+	// with no work.
+	Returned []HeldHead `json:"returned,omitempty"`
 	// PinFrom is whether the pin's start tree is the tip of a branch an earlier
 	// place wrote (the clone was made with From), not the person's own working
 	// tree. Such a pin is not to restore files from.
@@ -349,6 +354,13 @@ type ManifestRepo struct {
 	// LandedReview is the review items the landing raised, which a later return
 	// reports again with the rest.
 	LandedReview []agentworkspace.ReviewItem `json:"landed_review,omitempty"`
+}
+
+// HeldHead is one head of a derived place's returned work: the ref it is held
+// under in the place's returned repository, and the commit it names.
+type HeldHead struct {
+	Ref string `json:"ref"`
+	OID string `json:"oid"`
 }
 
 // WriteManifest writes m to dir/manifest.json. It writes the format version

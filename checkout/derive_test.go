@@ -44,7 +44,7 @@ func (d *localDocker) Run(ctx context.Context, args []string, stdin io.Reader, s
 		if script == KillScript {
 			return 0, nil
 		}
-		if !isPackScript(script) && script != SnapshotScript && script != SnapshotBundleScript && script != snapshotDropScript {
+		if !isPackScript(script) && script != SnapshotScript && script != SnapshotBundleScript && script != snapshotDropScript && script != BringScript {
 			break
 		}
 		mf, err := ReadManifest(filepath.Join(d.state, d.placeOf(args[i-1])))
@@ -56,6 +56,8 @@ func (d *localDocker) Run(ctx context.Context, args []string, stdin io.Reader, s
 			for _, r := range mf.Repos {
 				if a == r.Path {
 					mapped[k] = r.Clone
+				} else if rest, ok := strings.CutPrefix(a, r.Path+"/"); ok {
+					mapped[k] = filepath.Join(r.Clone, rest)
 				}
 			}
 		}
@@ -472,18 +474,6 @@ func TestAbandoningTheSourceAbandonsItsDerivedPlaces(t *testing.T) {
 	}
 	if f.m.live[made.ID] != nil {
 		t.Error("the derived place is still held")
-	}
-}
-
-func TestReturnOfADerivedPlaceIsRefusedForNow(t *testing.T) {
-	ctx := context.Background()
-	f := newDeriveFixture(t)
-	made, err := f.m.Derive(ctx, f.srcID, agentworkspace.DeriveRequest{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.m.Return(ctx, made.ID); err == nil || !strings.Contains(err.Error(), "derived") {
-		t.Fatalf("err = %v, want a refusal naming the derived place", err)
 	}
 }
 

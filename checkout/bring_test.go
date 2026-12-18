@@ -1,0 +1,313 @@
+package checkout
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/ChristopherDavenport/agentworkspace"
+)
+
+// deriveWork derives a place from the fixture's source, has the "agent" commit
+// agent.txt in the derived clone of a, returns the derived place, and returns its
+// id and the result.
+func (f *deriveFixture) deriveWork(t *testing.T) (string, agentworkspace.Returned) {
+	t.Helper()
+	ctx := context.Background()
+	made, err := f.m.Derive(ctx, f.srcID, agentworkspace.DeriveRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	da := repoNamed(t, mustManifest(t, filepath.Join(filepath.Dir(f.srcDir), made.ID)), "a")
+	inHost(t, da, func() { commit(t, f.g, da.Clone, "agent.txt", "the agent's work\n") })
+	out, err := f.m.Return(ctx, made.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return made.ID, out
+}
+
+// personState is the person's repository as a return must leave it: its refs and
+// every file in its object store.
+func personState(t *testing.T, g *Git, repo string) string {
+	t.Helper()
+	var files []string
+	err := filepath.WalkDir(filepath.Join(repo, ".git", "objects"), func(p string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			files = append(files, p)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return gitRun(t, g, repo, "for-each-ref") + "\n" + strings.Join(files, "\n")
+}
+
+func TestReturnOfADerivedPlaceHoldsItsWorkAndWritesNothingToThePerson(t *testing.T) {
+	f := newDeriveFixture(t)
+	a := f.repo(t, "a")
+	before := personState(t, f.g, a.Path)
+	id, out := f.deriveWork(t)
+	if after := personState(t, f.g, a.Path); after != before {
+		t.Errorf("the person's repository changed:\nbefore %s\nafter  %s", before, after)
+	}
+	var got agentworkspace.ReturnedRepo
+	for _, r := range out.Repos {
+		if r.Path == "a" {
+			got = r
+		}
+		if r.Path == "b" && r.Held {
+			t.Error("b has no work and is reported held")
+		}
+	}
+	if !got.Held || got.Branch != "" || got.Err != "" || got.Head == "" {
+		t.Errorf("a's result = %+v, want held work with no landed branch", got)
+	}
+	if !strings.Contains(strings.Join(out.Notes, "\n"), "held for Bring") {
+		t.Errorf("notes = %q, want the held heads named", out.Notes)
+	}
+
+	dir := filepath.Join(filepath.Dir(f.srcDir), id)
+	mf := mustManifest(t, dir)
+	da := repoNamed(t, mf, "a")
+	if !mf.Ended || len(da.Returned) != 1 || da.Returned[0].OID != got.Head {
+		t.Fatalf("manifest after the return: ended %t, returned %+v, head %s", mf.Ended, da.Returned, got.Head)
+	}
+	if _, err := os.Stat(filepath.Join(dir, quarantineDir)); err == nil {
+		t.Error("the kept quarantine is still there")
+	}
+	if _, err := os.Stat(da.Clone); err == nil {
+		t.Error("the clone is still there")
+	}
+	held := filepath.Join(dir, returnedDir, "a.git")
+	if oid := gitRun(t, f.g, held, "rev-parse", da.Returned[0].Ref); oid != got.Head {
+		t.Errorf("held head = %s, want %s", oid, got.Head)
+	}
+	alt, err := os.ReadFile(filepath.Join(held, "objects", "info", "alternates"))
+	if err != nil || strings.TrimSpace(string(alt)) != strings.Join(da.Objects, "\n") {
+		t.Errorf("held repository alternates = %q, %v; want the person's objects alone", alt, err)
+	}
+	// Its objects stand without the quarantine: the snapshot is in there too.
+	gitRun(t, f.g, held, "fsck", "--connectivity-only")
+	if f.m.live[id] != nil {
+		t.Error("the returned place is still held by the maker")
+	}
+}
+
+func TestReturnOfADerivedPlaceWithNoWorkHoldsNothing(t *testing.T) {
+	f := newDeriveFixture(t)
+	f.work(t)
+	made, err := f.m.Derive(context.Background(), f.srcID, agentworkspace.DeriveRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := f.m.Return(context.Background(), made.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range out.Repos {
+		if r.Held {
+			t.Errorf("%s is held with no work done in the derived place", r.Path)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(f.srcDir), made.ID)); err == nil {
+		t.Error("a derived place with nothing to hold left its directory")
+	}
+}
+
+func TestBringPutsTheWorkInARunningPlace(t *testing.T) {
+	ctx := context.Background()
+	f := newDeriveFixture(t)
+	a := f.repo(t, "a")
+	id, out := f.deriveWork(t)
+	var head string
+	for _, r := range out.Repos {
+		if r.Path == "a" {
+			head = r.Head
+		}
+	}
+	gitRun(t, f.g, a.Clone, "gc", "--prune=now", "--quiet")
+
+	brought, err := f.m.Bring(ctx, f.srcID, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(brought.Repos) != 1 || brought.Repos[0].Path != "a" || len(brought.Repos[0].Refs) != 1 {
+		t.Fatalf("brought = %+v", brought)
+	}
+	ref := brought.Repos[0].Refs[0]
+	if want := "refs/remotes/derived/" + id + "/derived/" + id; ref.Name != want || ref.OID != head {
+		t.Errorf("brought ref = %+v, want %s at %s", ref, want, head)
+	}
+	if oid := gitRun(t, f.g, a.Clone, "rev-parse", ref.Name); oid != ref.OID {
+		t.Errorf("the place's %s = %s, the host listed %s", ref.Name, oid, ref.OID)
+	}
+	gitRun(t, f.g, a.Clone, "merge", "--no-edit", "--quiet", ref.Name)
+	if got, err := os.ReadFile(filepath.Join(a.Clone, "agent.txt")); err != nil || string(got) != "the agent's work\n" {
+		t.Errorf("after the merge agent.txt = %q, %v", got, err)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(a.Clone, ".git", "workspace-in")); len(entries) != 0 {
+		t.Errorf("the bundle file is still in the place: %d entries", len(entries))
+	}
+	// A second bring of the same place updates the same refs.
+	again, err := f.m.Bring(ctx, f.srcID, id)
+	if err != nil || !reflect.DeepEqual(again, brought) {
+		t.Errorf("second bring = %+v, %v; want %+v", again, err, brought)
+	}
+	// Brought round-trips through JSON.
+	data, err := json.Marshal(brought)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back agentworkspace.Brought
+	if err := json.Unmarshal(data, &back); err != nil || !reflect.DeepEqual(back, brought) {
+		t.Errorf("round trip = %+v, %v", back, err)
+	}
+}
+
+func TestBringRefusals(t *testing.T) {
+	ctx := context.Background()
+	f := newDeriveFixture(t)
+	id, _ := f.deriveWork(t)
+	live, err := f.m.Derive(ctx, f.srcID, agentworkspace.DeriveRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name         string
+		into, from   string
+		mutate, undo func()
+		want         string
+	}{
+		{"itself", id, id, nil, nil, "itself"},
+		{"not a place id", "nope", id, nil, nil, "twelve"},
+		{"from is running", f.srcID, live.ID, nil, nil, "not a returned derived place"},
+		{"from is no derived place", f.srcID, f.srcID, nil, nil, "itself"},
+		{"into is rw", f.srcID, id, func() {
+			mustUpdate(t, f.srcDir, func(m *Manifest) { m.Mode = rwModeName })
+		}, func() { mustUpdate(t, f.srcDir, func(m *Manifest) { m.Mode = "" }) }, "rw mode"},
+		{"into is returning", f.srcID, id, func() {
+			mustUpdate(t, f.srcDir, func(m *Manifest) { m.Returning = true })
+		}, func() { mustUpdate(t, f.srcDir, func(m *Manifest) { m.Returning = false }) }, "being returned"},
+		{"into lacks the repository", f.srcID, id, func() {
+			mustUpdate(t, f.srcDir, func(m *Manifest) { m.Repos[0].Clone = "" })
+		}, func() {}, "holds no repository"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "into lacks the repository" {
+				saved := mustManifest(t, f.srcDir)
+				t.Cleanup(func() { mustUpdate(t, f.srcDir, func(m *Manifest) { *m = saved }) })
+			}
+			if tc.mutate != nil {
+				tc.mutate()
+				defer tc.undo()
+			}
+			_, err := f.m.Bring(ctx, tc.into, tc.from)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want one naming %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestBringRefusesAPlaceThatHoldsNoWork(t *testing.T) {
+	f := newDeriveFixture(t)
+	made, err := f.m.Derive(context.Background(), f.srcID, agentworkspace.DeriveRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.Return(context.Background(), made.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.Bring(context.Background(), f.srcID, made.ID); err == nil {
+		t.Error("Bring of a place with no held work succeeded")
+	}
+}
+
+// TestBringWritesNothingThroughWhatThePlacePutAtTheTarget makes the bundle's
+// directory a link, a FIFO and a plain file in the place: each is refused, none
+// is followed or waited on.
+func TestBringWritesNothingThroughWhatThePlacePutAtTheTarget(t *testing.T) {
+	f := newDeriveFixture(t)
+	a := f.repo(t, "a")
+	id, _ := f.deriveWork(t)
+	in := filepath.Join(a.Clone, ".git", "workspace-in")
+	outside := t.TempDir()
+	for name, plant := range map[string]func(){
+		"link": func() { symlink(t, outside, in) },
+		"fifo": func() {
+			if err := syscall.Mkfifo(in, 0o600); err != nil {
+				t.Skipf("no FIFOs: %v", err)
+			}
+		},
+		"file": func() { writeFile(t, in, "in the way") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			os.Remove(in)
+			plant()
+			defer os.Remove(in)
+			done := make2(func() error { _, err := f.m.Bring(context.Background(), f.srcID, id); return err })
+			select {
+			case err := <-done:
+				if err == nil || !strings.Contains(err.Error(), "not a directory") {
+					t.Fatalf("err = %v, want a refusal", err)
+				}
+			case <-time.After(30 * time.Second):
+				t.Fatal("Bring hung")
+			}
+			if entries, _ := os.ReadDir(outside); len(entries) != 0 {
+				t.Errorf("something was written through the link: %d entries", len(entries))
+			}
+		})
+	}
+}
+
+// make2 runs fn on its own goroutine and gives its error on the returned channel.
+func make2(fn func() error) <-chan error {
+	c := make(chan error, 1)
+	go func() { c <- fn() }()
+	return c
+}
+
+func TestAbandoningADerivedPlaceThatWasReturnedDropsItsWork(t *testing.T) {
+	ctx := context.Background()
+	f := newDeriveFixture(t)
+	id, _ := f.deriveWork(t)
+	out, err := f.m.Abandon(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(out.Notes, "\n"), "not brought") {
+		t.Errorf("notes = %q, want the dropped work named", out.Notes)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(f.srcDir), id)); err == nil {
+		t.Error("the place's directory is still there")
+	}
+	if got := mustManifest(t, f.srcDir).Derived; len(got) != 0 {
+		t.Errorf("the source still lists %v", got)
+	}
+}
+
+func TestEndingTheSourceDropsWhatWasHeldAndNotBrought(t *testing.T) {
+	ctx := context.Background()
+	f := newDeriveFixture(t)
+	id, _ := f.deriveWork(t)
+	out, err := f.m.Abandon(ctx, f.srcID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if notes := strings.Join(out.Notes, "\n"); !strings.Contains(notes, id) || !strings.Contains(notes, "not brought") {
+		t.Errorf("notes do not name the dropped work of %s:\n%s", id, notes)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(f.srcDir), id)); err == nil {
+		t.Error("the held work's directory is still there")
+	}
+}

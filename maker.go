@@ -398,6 +398,10 @@ type ReturnedRepo struct {
 	// its uncommitted work or its refs are not lost. It is set whether or not
 	// a bundle of earlier commits was kept.
 	Clone string `json:"clone,omitempty"`
+	// Held says the work is held by the maker for Bring and is not in the
+	// person's repository. It is set for a derived place's return, whose Branch
+	// is empty: nothing landed.
+	Held bool `json:"held,omitempty"`
 }
 
 // DiscardList is the files changed outside the repositories, which a

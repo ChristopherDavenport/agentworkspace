@@ -544,9 +544,22 @@ bounds how many places a maker holds. The design is `docs/derive.md`.
   source's. Ignored files and files outside the repositories are not carried.
 - Manifest members: a place's `derived_from` and `derived` (ids of the places derived
   from it and not yet ended), and for a repository `pin`, `pin_from` and `snapshot`.
-- `Return` of a derived place is refused for now (`Abandon` works, and `Sweep` abandons
-  one). `Return` and `Abandon` of a source first abandon each derived place that was
-  not returned, and say so in `Returned.Notes`.
+- `Return` of a derived place packs it as any place's, and then holds the work: each
+  bundle is taken, with its objects checked, into `returned/<clone>.git`, which leans on
+  the person's objects alone, and the heads are recorded in the manifest (`returned`) as the
+  host listed them. Nothing is written to the person's repository. `ReturnedRepo.Held` says
+  so, and `Branch` is empty. The place's container, volumes, clones and kept quarantine are
+  removed; its directory, with `returned/`, `pin/` and the manifest, stays while work is held.
+  `Abandon` of a returned derived place drops the work.
+- `Bring(into, from)` brings the work a returned derived place holds into a running
+  clone-mode place that holds the same repositories: the host bundles the held heads against
+  the start head of `into`'s clone, writes the bundle into the clone's `.git/workspace-in/`
+  through an `os.Root` (created exclusively and without blocking, so a link or a FIFO is
+  refused), and the in-place git fetches it into `refs/remotes/derived/<from>/<name>`. `Brought`
+  lists the refs with the oids the host read from the bundle.
+- `Return` and `Abandon` of a source first abandon each derived place that was not
+  returned, and drop the held work of those that were, saying so in `Returned.Notes`.
+  `Sweep` abandons a derived place.
 - A `Derive` keeps its snapshot bundles in `derive-tmp-*` under the state directory, locked
   for its life; `Sweep` removes one that no process holds. A `Derive` that fails after its
   container started removes the container, the volumes and the place, and leaves the

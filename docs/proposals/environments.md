@@ -397,6 +397,46 @@ per place or that the shipped ones are the whole list.
   speaks for, and a file lower in the tree speaks over one above it for
   its own directory, as instruction files do.
 
+## Everything is offered over MCP
+
+Nothing here is dax's alone. Each part is a library in `agentworkspace`
+or `agentlanguages` and is served by workspace-mcp (`serve` for a
+directory, `box` for a made place, and the one-call command line for a
+host with a shell and no MCP), and dax takes it from there as it takes
+the box today. A harness that knows less still gets the part, in a
+plainer form. The floor is a tool and its result, which every harness
+has; anything better is used only where the client says it can.
+
+| Part | Any MCP client (tools only) | Where the client can do more |
+| --- | --- | --- |
+| place statement, `workspace.md`'s body | the server's instructions and the `workspace:///place` resource | - |
+| checks | a tool that returns when the run ends | a task (the MCP tasks extension), so it runs in the background |
+| services | in the place statement; logs, restart and reset as tools | a service ending by itself as an event |
+| language server queries | tools | - |
+| diagnostics | attached to the result of the server's own write, edit and command tools: what is new and resolved for the files the call changed, after a bounded wait for their versions; and a tool to ask | events (the MCP events extension), with nothing attached to results, delivered by the harness when it chooses, as dax does |
+| protected set | refused writes in the server's own tools; the definitive run is the check tool | - |
+| consent for a project's commands in a local directory | given beforehand, in the server's flags or config; else those commands are not offered | asked through elicitation |
+| peer places | tools to derive a place, name the place a call acts in, bring a derived place's branch back, and end it | a connection of its own for each derived place |
+
+- **The plainer form is chosen by the server, from what the client
+  declared,** never by the model, and the place statement says which
+  form is in force (that diagnostics come attached, that a check will
+  hold the call).
+- **Diagnostics attached to a result are still the tool's own result:**
+  the server that ran the write is the one that waited. It is the form
+  for a harness with no events, and costs context on every changing
+  call, which is why a harness with events does not use it.
+- **What stays the harness's,** because only it can do it: when events
+  are given to the model, how they are presented, what is recorded in
+  the session, which place a sub-agent is given, and loading
+  instruction files down to a working directory. For peer places this
+  matters: a server can keep derived places apart, but a harness that
+  gives every sub-agent the same connection and lets each name any
+  place has not isolated them, and the server cannot tell.
+- **A test for each stage:** the part is driven through workspace-mcp by
+  a plain MCP client with no extension, and by the command line, before
+  dax uses it.
+
 ## What was measured
 
 **Diagnostics and versions** (gopls v0.24.0, a three-file module, one
@@ -449,6 +489,8 @@ services.
 ## Stages
 
 Each stage is a release of its own; later ones name what they wait on.
+A stage is done when workspace-mcp serves it to a plain MCP client, not
+when dax has it.
 Language servers and the derive line are independent and may run side
 by side.
 

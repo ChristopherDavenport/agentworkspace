@@ -174,6 +174,12 @@ request stays serialisable and a caller cannot widen them.
   (`prepare.go:39-43`), and
   pinned in the person's repository (`refs/workspace-pin/<id>/...`) until its
   return lands.
+- The place's state directory also holds `pin/<clone>.git` for each clone: a
+  bare repository, written by the host before the place starts and never
+  after, that keeps the clone's start tree as `refs/pin/start`, so the
+  person's start content is somewhere the place cannot write. The manifest
+  marks it `pin`, and `pin_from` when the clone was resumed with `From`.
+  `docs/derive.md` says what reads it.
 - When the Location is not itself one repository, the place gets an overlay of
   the Location (#283 `prepare.go:215-224`) with the clones mounted over it.
   `Discards` lists that overlay's upper directory only, without following

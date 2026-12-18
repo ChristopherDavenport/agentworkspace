@@ -283,6 +283,15 @@ type ManifestRepo struct {
 	From string `json:"from,omitempty"`
 	// ReadOnly is whether the repository is bound read-only, not cloned.
 	ReadOnly bool `json:"read_only,omitempty"`
+	// Pin is whether the place's state directory holds a pin repository for the
+	// clone (pin/<clone>.git), which keeps the clone's start tree where the place
+	// cannot write it. A place made before pins were kept has none, and so is not
+	// one to derive from.
+	Pin bool `json:"pin,omitempty"`
+	// PinFrom is whether the pin's start tree is the tip of a branch an earlier
+	// place wrote (the clone was made with From), not the person's own working
+	// tree. Such a pin is not to restore files from.
+	PinFrom bool `json:"pin_from,omitempty"`
 	// Gitlinks are the nested clones inside this one, by path, each at the
 	// commit it started at: the gitlinks TreeOfWith took for StartTree. It is
 	// empty when no nested clone is mounted in this one.

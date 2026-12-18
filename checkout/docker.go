@@ -699,6 +699,29 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		return agentworkspace.Made{}, err
 	}
 
+	// Step 5b: the pin of each clone: a host-only repository that holds its start
+	// tree. Host git runs in the clones here, as it did to make them, because
+	// no container has started yet.
+	for i, r := range tree.Repos {
+		if r.Unclonable != "" {
+			continue
+		}
+		if err = makePin(ctx, m.o.Git, pinPathOf(dir, works[i].clone), rcs[i]); err != nil {
+			return agentworkspace.Made{}, err
+		}
+		rcs[i].Pin, rcs[i].PinFrom = true, rcs[i].From != ""
+		clone, pinFrom := works[i].clone, rcs[i].PinFrom
+		if err = UpdateManifest(dir, func(mf *Manifest) {
+			for k := range mf.Repos {
+				if mf.Repos[k].Clone == clone {
+					mf.Repos[k].Pin, mf.Repos[k].PinFrom = true, pinFrom
+				}
+			}
+		}); err != nil {
+			return agentworkspace.Made{}, err
+		}
+	}
+
 	// Step 6: the overlays and the mounts. The Location's overlay comes first,
 	// when the Location is not itself a repository; then each clonable
 	// repository's ignored directories and small files, in walk order.

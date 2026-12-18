@@ -13,6 +13,12 @@ versions may break the API.
   their `Check` methods, `PlanOut` and the errors `ErrNotDerivable`, `ErrNoPin`,
   `ErrTooManyPlaces` and `ErrWider`. Nothing implements them yet. The design is
   `docs/derive.md`.
+- Added: `checkout`'s `Make` keeps a pin of each clone's start tree: a bare
+  repository `pin/<clone>.git` in the place's state directory, with the start
+  tree as `refs/pin/start`, written by the host before the place starts. The
+  manifest gains `pin` and `pin_from` for each repository. A place made before
+  has neither, and loads as before. Nothing reads the pin yet; it is the base
+  of `Derive` (`docs/derive.md`).
 
 ## v0.0.19 - 2026-12-16
 

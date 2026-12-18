@@ -138,9 +138,15 @@ A protected set is a parameter of the place, not a kind of place:
   name, location and clipped output. Passing tests are counted, not
   listed.
 
-Open: services for a definitive run (proposed: its own, made from the
-same compose file, so database state from the working place is not in
-it), and whether a run may be started in the background as a task.
+- **Services are an option of the check.** A check says which of the
+  compose file's services it needs, by name, and the default is none: a
+  run with none starts no service and is quicker. A definitive run that
+  names services gets its own, made anew from the same compose file, so
+  no state from the working place's services is in it. The call may
+  also turn them off for one run of a check that names them, and the
+  result says that it ran without them.
+
+Open: whether a run may be started in the background as a task.
 
 ## Part 3: language servers
 
@@ -201,8 +207,9 @@ Root addition for the shared case: a view of a `Workspace` rooted at a
 directory inside it, which keeps every rule of RFC 0001 (a name that
 leaves the view is `ErrOutside`) and runs `workspacetest.Run`.
 
-Open: whether the parent may read a clone peer's place while it works
-(proposed: no; it reads the returned branch).
+- **The parent does not read a clone peer's place.** While the peer
+  works, what the parent knows of it is what the peer says: it talks to
+  it as a peer. The files reach the parent as the returned branch.
 
 ## A repository for languages: `agentlanguages`
 
@@ -276,9 +283,15 @@ per place or that the shipped ones are the whole list.
   the place statement as recognised and unserved, not dropped, so the
   model and the person see why its checks are not offered.
 
-Open: the project file's name and place (proposed: one file at each
-root it speaks for), and whether a project's check may ask for a
-service from the compose file by name.
+- **The project file is Markdown with front matter,** as a skill's is:
+  the front matter is what the maker reads (ecosystems, checks,
+  servers, the compose file's path), and the body is context for the
+  model about working in this place. One file sits at each root it
+  speaks for, and a file lower in the tree speaks over one above it for
+  its own directory, as instruction files do.
+
+Open: the file's name. `AGENTWORKSPACE.md` is the working name; a
+quieter one is `.agents/workspace.md`, beside where skills already sit.
 
 ## Stages
 

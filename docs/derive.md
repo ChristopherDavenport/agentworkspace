@@ -159,11 +159,14 @@ For each repository of the source place, in manifest order:
    `pack.go` and the bundle stream of `return.go`):
    `GIT_INDEX_FILE=<tmp> git read-tree HEAD`, `git add -A` under that
    index, `git write-tree`, `git commit-tree <tree> -p HEAD` with the
-   maker's identity and a fixed date, then `git bundle create - <start>..<commit>`
+   maker's identity and a fixed date, then `git bundle create - <ref> ^<start>`
    streamed out through the existing `bundleSink`, so `MaxBundle` holds.
-   `<start>` is the repository's start oid from the manifest. No ref is
-   written in the place, and its index, branch and stash are untouched;
-   the temporary index is removed. A repository with no commit since the
+   `<start>` is the repository's start oid from the manifest. git bundle
+   takes no bare oid, so the bundle step holds the commit under a ref
+   `refs/workspace-detached/snapshot-<random>` for the length of the
+   call and removes it again, also when the step fails: no ref is left in
+   the place. Its index, branch and stash are untouched; the temporary
+   index is removed. A repository with no commit since the
    start and a clean tree is taken at its start oid with no bundle.
 2. **On the host:** the existing head listing and name checks
    (`listHeads`), then two repositories. A scratch quarantine as

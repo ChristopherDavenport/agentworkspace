@@ -682,25 +682,37 @@ func (m *DockerMaker) bundle(ctx context.Context, ex placeExec, dir, name string
 		return "", fmt.Errorf("checkout: bundles directory: %w", err)
 	}
 	final := filepath.Join(bdir, name+".bundle")
+	argv := append([]string{"/bin/sh", "-c", BundleScript, "sh"}, BundleArgs(mr.Path)...)
+	if err := m.streamBundle(ctx, ex, mr.Path, argv, bytes.NewReader(BundleInput(moved, starts)), final); err != nil {
+		return "", err
+	}
+	return final, nil
+}
+
+// streamBundle runs argv in the place and streams its standard output, a
+// bundle, to a temporary file beside final, which is renamed to final when the
+// script has exited 0 and the file is synced. A bundle larger than MaxBundle
+// cancels the exec and returns errTooLarge. Any other failure removes the
+// temporary file. repo names the repository in messages.
+func (m *DockerMaker) streamBundle(ctx context.Context, ex placeExec, repo string, argv []string, stdin io.Reader, final string) error {
 	tmp := final + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
-		return "", fmt.Errorf("checkout: bundle %s: %w", mr.Path, err)
+		return fmt.Errorf("checkout: bundle %s: %w", repo, err)
 	}
 	bctx, cancel := context.WithTimeout(ctx, bundleTimeout)
 	defer cancel()
 	sink := &bundleSink{w: f, max: m.o.MaxBundle, cancel: cancel}
 	var stderr boundedBuf
 	stderr.max = maxBundleStderr
-	argv := append([]string{"/bin/sh", "-c", BundleScript, "sh"}, BundleArgs(mr.Path)...)
-	exit, err := ex.ExecStream(bctx, argv, nil, "", bytes.NewReader(BundleInput(moved, starts)), sink, &stderr)
-	if terr := timedOut(ctx, bctx, "the bundle of "+mr.Path, bundleTimeout); terr != nil {
+	exit, err := ex.ExecStream(bctx, argv, nil, "", stdin, sink, &stderr)
+	if terr := timedOut(ctx, bctx, "the bundle of "+repo, bundleTimeout); terr != nil {
 		f.Close()
 		os.Remove(tmp)
-		return "", terr
+		return terr
 	}
 	if err == nil && exit != 0 {
-		err = fmt.Errorf("checkout: bundle %s: the script exited %d: %s", mr.Path, exit, lastLine(string(stderr.buf)))
+		err = fmt.Errorf("checkout: bundle %s: the script exited %d: %s", repo, exit, lastLine(string(stderr.buf)))
 	}
 	if err == nil {
 		err = f.Sync()
@@ -708,20 +720,20 @@ func (m *DockerMaker) bundle(ctx context.Context, ex placeExec, dir, name string
 	cerr := f.Close()
 	if sink.over {
 		os.Remove(tmp)
-		return "", errTooLarge
+		return errTooLarge
 	}
 	if err == nil {
 		err = cerr
 	}
 	if err != nil {
 		os.Remove(tmp)
-		return "", fmt.Errorf("checkout: bundle %s: %w", mr.Path, err)
+		return fmt.Errorf("checkout: bundle %s: %w", repo, err)
 	}
 	if err := os.Rename(tmp, final); err != nil {
 		os.Remove(tmp)
-		return "", fmt.Errorf("checkout: bundle %s: %w", mr.Path, err)
+		return fmt.Errorf("checkout: bundle %s: %w", repo, err)
 	}
-	return final, nil
+	return nil
 }
 
 // bundleSink writes a bundle's bytes to w. Past max bytes it cancels the exec

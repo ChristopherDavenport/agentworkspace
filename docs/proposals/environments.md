@@ -39,7 +39,7 @@ grows from a container to an environment:
 | services | none | containers beside the box, from a compose file |
 | ecosystems | names | unchanged; the implementations move to `agentlanguages` |
 | protected set | none | paths the place refuses to write |
-| origin | a location, or `From` to resume a branch | also another place at a commit (`Derive`) |
+| origin | a location, or `From` to resume a branch | also a snapshot of another place (`Derive`) |
 
 Proposed additions to `MakeRequest` (every field still serialises, since
 the request crosses MCP):
@@ -47,16 +47,63 @@ the request crosses MCP):
 ```go
 Services  *ServiceSpec  // a compose file, read and checked by the maker
 Protected []Protect     // what the place refuses to write
-Derive    *DeriveFrom   // place id + commit per repository, in place of Location
+Derive    *DeriveFrom   // a place and a snapshot of it, in place of Location
 ```
 
 `Workdir` is already there and is what a peer's working directory uses.
 
-`Derive` makes a place whose repositories are clones of another place's
-at named commits, by the same alternates-and-fetch path `Make` uses for
-a location, and whose caches are the source's, read-only. It is what the
-definitive test run (part 2) and a peer's clone (part 4) are built on,
-so it is built first.
+`Derive` makes a place from another place as it stands, uncommitted
+work included, since that is what a test run and a peer both need.
+
+- **A snapshot is a commit no branch holds.** In the source place, for
+  each repository, the maker writes the working tree (tracked changes
+  and untracked files that are not ignored) to a tree through an index
+  of its own and commits it under a ref of the maker's. The agent's
+  index, branch and stash are not touched.
+- **It crosses as work does.** The snapshot is packed in the source
+  place and checked on the host before the derived place fetches it:
+  the channel `Return` already uses, so deriving opens no new way out
+  of a place.
+- **What is not carried:** ignored files (build output, vendored
+  dependency trees) and files outside the repositories. Dependencies
+  reach the derived place through the source's caches, mounted
+  read-only; a build cache is the derived place's own, seeded from the
+  source's where the ecosystem says it may be.
+- **Cost is the question.** A derived place that compiles from cold on
+  every run will not be used. The measurements are in "What was
+  measured" below, and the design of the build cache follows them.
+- **A cap.** A maker has a limit on the environments it holds at once
+  (peers' places, runs of checks, their services). Past it a `Make` is
+  refused with the reason, and a background check waits its turn.
+
+`Derive` is what the definitive run (part 2) and a peer's clone (part 4)
+are built on, so it is built first.
+
+## Which places each part applies to
+
+Everything above is the maker's, so it holds where the harness made the
+place. A local directory and a remote workspace are places too, with
+what their own space gives, and each part says what it is there:
+
+| Part | Made place (container) | Local directory | Remote workspace |
+| --- | --- | --- | --- |
+| services | from the compose file | not started; the person's own, if any | what the serving side offers |
+| protected set | refused writes and the definitive run | refused writes by the file tools only; stated as not definitive | as the serving side's place |
+| checks | in place, or definitive | in place only | as the serving side's place |
+| language servers | in the box | on the host | on the serving side |
+| peer `clone` | a derived environment | refused: there is no maker | as the serving side's place |
+| peer `workdir` | yes | yes | yes |
+
+- **A project's commands need consent outside a made place.** In a box,
+  a command named by `workspace.md` runs inside the isolation the
+  person already chose. In a local directory the same line is a command
+  on the person's machine, from a file that arrived with a clone. So
+  there a project's commands (a check, a language server, an offered
+  tool) run only after the person has agreed to that file, by its
+  content: a changed file asks again. Shipped and program ecosystems
+  need no asking, as they are the program's.
+- **The place statement says which column it is in,** so the model is
+  not told a result is definitive when it is not.
 
 ## Part 1: services from a compose file
 
@@ -110,15 +157,25 @@ A protected set is a parameter of the place, not a kind of place:
 
 | Set | The agent | Use |
 | --- | --- | --- |
-| tests | changes source, adds test files, cannot change the original tests or the harness files | implement against given tests |
+| tests | changes source, adds test files, cannot change the original tests or the test runner's own files | implement against given tests |
 | source | changes and adds tests, cannot change source | write tests for given code |
 | none | changes anything | today |
 
 - **What is in a set** is per ecosystem and lives in `agentlanguages`:
-  globs for test files, for the harness files that decide how tests run
-  (`go.mod`, `conftest.py`, a jest config, a `Makefile`), and for
-  source. A set is those globs resolved against a pinned commit, plus
-  any paths the person adds.
+  globs for test files, for the test runner's own files (`conftest.py`,
+  `pytest.ini`, a jest config file, test fixtures), and for source. A
+  set is those globs resolved against a pinned commit, plus any paths
+  the person adds.
+- **Manifests are not protected.** An implementation may need a
+  dependency, so `go.mod`, `package.json`, `Cargo.toml` and a `Makefile`
+  stay writable, though each can bend a run (a `replace` line, a test
+  script, a runner key inside the manifest). Two things answer that. A
+  check's command comes from the pinned `workspace.md` or the
+  ecosystem, never from a script the manifest names, where the
+  ecosystem allows it. And a definitive run's result lists every file
+  outside the source globs that differs from the pinned commit, so what
+  could have bent the run is in front of whoever reads the result. The
+  person may add a manifest to the set where no dependency is expected.
 - **In the working place** a write to a protected path is refused with
   an error that names the set, by the place's write tools and, for a
   container, by read-only mounts where the layout allows. This is a
@@ -206,7 +263,7 @@ Two independent options where a program creates a peer or sub-agent
 
 | | shared | clone |
 | --- | --- | --- |
-| no workdir | today | an environment derived from the parent's at a commit |
+| no workdir | today | an environment derived from a snapshot of the parent's |
 | workdir | the same place, rooted lower | a derived environment that may carry only that directory |
 
 - **Shared with a workdir is focus, not isolation.** The peer's file
@@ -217,7 +274,10 @@ Two independent options where a program creates a peer or sub-agent
   says so.
 - **Clone is isolation.** The peer's work comes back as `Return` brings
   any place's work back: packed, checked on the host, onto a branch the
-  host names. The parent merges it with a tool; nothing else crosses.
+  host names. A tool of the parent's brings that branch into the
+  parent's place, and nothing else crosses. Merging it is git in the
+  parent's place, as any merge is: a conflict is files with markers for
+  the parent to resolve, not a state of the tool.
 - **No wider than the parent.** A derived place's network, limits,
   services and protected set are the parent's or narrower, checked by
   the maker, as a child's tools and grants are.
@@ -252,10 +312,14 @@ library alone.
 - **Why the contract stays:** `checkout` is in the root module and
   imports `ecosystem`, which imports `fetch` and the root. A contract
   that moved out would have the two repositories import each other.
-- **The contract grows** by optional interfaces, as `Starter` is to
-  `Workspace`: one for tests (globs, command, reader) and one for a
-  language server (command, settle rule), so an ecosystem with neither
-  is still an ecosystem.
+- **The contract does not grow.** Checks and language servers add no
+  interface here. `agentlanguages` resolves the ecosystems and the
+  project files into plain data, and that is what crosses: a check
+  reaches the maker as a plan (command, directory, environment,
+  protected paths, reader name, services), which serialises as every
+  maker type does, and a language server is a `Command` for `Start`.
+  This repository learns what a check needs from a place, not what a
+  test is.
 - **Importers to move:** workspace-mcp (`command/box.go`,
   `offer/serve.go`, `place/observe.go`, `place/statement.go`) and dax
   (`agent/place.go`, `internal/boxplace`), which call `Shipped` and
@@ -281,8 +345,7 @@ per place or that the shipped ones are the whole list.
   file in the repository. A project may redefine one part of a shipped
   ecosystem (its test command, say) and keep the rest, or declare an
   ecosystem no one ships.
-- **Checks generalise tests.** The tests part of the contract is one
-  case of a named check: a command, where it runs, the globs it
+- **Checks generalise tests.** A test run is one case of a named check: a command, where it runs, the globs it
   protects and a reader for its result. A project declares its own
   (`lint`, `make check`, a code generator's verify step) and each is
   offered through the same operation as `test`, with the same
@@ -315,19 +378,30 @@ per place or that the shipped ones are the whole list.
   speaks for, and a file lower in the tree speaks over one above it for
   its own directory, as instruction files do.
 
+## What was measured
+
+To be filled from two spikes before this is reviewed: what a derived
+run costs, and whether a language server's diagnostics say which
+version of a file they are for.
+
 ## Stages
 
 Each stage is a release of its own; later ones name what they wait on.
+Language servers and the derive line are independent and may run side
+by side.
 
-1. `agentlanguages` created; implementations moved; workspace-mcp and
-   dax changed to import it. No behaviour change.
-2. `Derive` in the maker contract and `checkout`.
-3. Protected sets, the tests part of the contract and the `test`
-   operation (needs 1 and 2).
+1. `agentlanguages` created, holding the language server client and the
+   round's diagnostics event. New code only; nothing moves yet. Works
+   in a local directory first.
+2. `Derive` (snapshot, cap) in the maker contract and `checkout`.
+3. The implementations move to `agentlanguages`, with protected sets,
+   check plans, readers and the `test` operation, and workspace-mcp and
+   dax change their imports in the same step (needs 2). The move waits
+   for here because this is the first stage that needs it.
 4. The workspace view and peer places in workspace-mcp and dax
    (needs 2).
-5. Services from compose.
-6. Language servers (needs 1; independent of 2 to 5).
+5. Services from compose, with the real docker tests on gVisor and
+   Kata.
 
 ## What this does not do
 

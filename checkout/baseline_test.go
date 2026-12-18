@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ChristopherDavenport/agentworkspace"
 )
@@ -36,7 +37,7 @@ func newBaselineFixture(t *testing.T, prep func(ws string)) *deriveFixture {
 		hostAlternates(t, r)
 	}
 	// The build writes a file into each per-place cache it is given.
-	ld.build = func(mounts map[string]buildMount) ([]int, string, error) {
+	ld.build = func(_ context.Context, mounts map[string]buildMount) ([]int, string, error) {
 		for _, m := range mounts {
 			if !m.readOnly && !m.volume && strings.Contains(m.src, string(filepath.Separator)+baselinesDir+string(filepath.Separator)) && strings.Contains(m.src, string(filepath.Separator)+cachesDir+string(filepath.Separator)) {
 				if err := os.WriteFile(filepath.Join(m.src, "built.txt"), []byte("from the baseline\n"), 0o600); err != nil {
@@ -203,8 +204,8 @@ func TestANonZeroBaselineCommandKeepsTheBaselineAndSaysSo(t *testing.T) {
 	ctx := context.Background()
 	f := newBaselineFixture(t, nil)
 	prev := f.ld.build
-	f.ld.build = func(m map[string]buildMount) ([]int, string, error) {
-		_, out, err := prev(m)
+	f.ld.build = func(ctx context.Context, m map[string]buildMount) ([]int, string, error) {
+		_, out, err := prev(ctx, m)
 		return []int{0, 3}, out, err
 	}
 	b := &agentworkspace.Baseline{Build: [][]string{{"a"}, {"b"}, {"c"}}}
@@ -249,13 +250,13 @@ func TestTheBaselineChecksOutThePinWithNoFilterDriverAndTheStartContent(t *testi
 	m[0], m[1], m[2] = filterDrivers(t)
 	var readme, untracked string
 	prev := f.ld.build
-	f.ld.build = func(mounts map[string]buildMount) ([]int, string, error) {
+	f.ld.build = func(ctx context.Context, mounts map[string]buildMount) ([]int, string, error) {
 		repo := f.repo(t, "a").Path
 		src := mounts[repo].src
 		r, _ := os.ReadFile(filepath.Join(src, "README"))
 		u, _ := os.ReadFile(filepath.Join(src, "new.txt"))
 		readme, untracked = string(r), string(u)
-		return prev(mounts)
+		return prev(ctx, mounts)
 	}
 	for _, p := range m {
 		os.Remove(p) // what Make ran over the person's own tree does not count
@@ -275,7 +276,7 @@ func TestAnInterruptedBaselineIsRebuiltFromNothing(t *testing.T) {
 	ctx := context.Background()
 	f := newBaselineFixture(t, nil)
 	good := f.ld.build
-	f.ld.build = func(mounts map[string]buildMount) ([]int, string, error) {
+	f.ld.build = func(_ context.Context, mounts map[string]buildMount) ([]int, string, error) {
 		for _, m := range mounts {
 			if strings.Contains(m.src, string(filepath.Separator)+cachesDir+string(filepath.Separator)) && !m.volume {
 				os.WriteFile(filepath.Join(m.src, "stale.txt"), []byte("half"), 0o600)
@@ -358,5 +359,54 @@ func TestABaselineDoesNotCountAgainstTheCap(t *testing.T) {
 	f.m.o.MaxPlaces = 2 // the source and one derived place
 	if _, err := f.m.Derive(context.Background(), f.srcID, agentworkspace.DeriveRequest{Baseline: twoCommands}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestABaselineWhoseOutputPassesTheBoundIsEndedAndRecorded(t *testing.T) {
+	f := newBaselineFixture(t, nil)
+	f.m.o.MaxPlanOutput = 64
+	prev := f.ld.build
+	f.ld.build = func(ctx context.Context, m map[string]buildMount) ([]int, string, error) {
+		exits, _, err := prev(ctx, m)
+		return exits[:1], strings.Repeat("z", 1000), err
+	}
+	made, err := f.m.Derive(context.Background(), f.srcID, agentworkspace.DeriveRequest{Baseline: twoCommands})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirs := baselineDirs(t, f)
+	bdir := filepath.Join(filepath.Dir(f.srcDir), baselinesDir, dirs[0])
+	res, ok := readBaseline(bdir)
+	if !ok || !res.Overflow {
+		t.Fatalf("result = %+v, %t, want an overflow recorded", res, ok)
+	}
+	if fi, err := os.Stat(filepath.Join(bdir, "build.out")); err != nil || fi.Size() > 64 {
+		t.Errorf("build.out = %v, %v; want it cut at the bound", fi, err)
+	}
+	if notes := strings.Join(made.Notes, "\n"); !strings.Contains(notes, "output passed the bound") {
+		t.Errorf("notes = %q", made.Notes)
+	}
+}
+
+func TestABaselineThatPassesItsTimeoutIsEndedAndRecorded(t *testing.T) {
+	old := baselineTimeout
+	baselineTimeout = 200 * time.Millisecond
+	defer func() { baselineTimeout = old }()
+	f := newBaselineFixture(t, nil)
+	f.ld.build = func(ctx context.Context, _ map[string]buildMount) ([]int, string, error) {
+		<-ctx.Done()
+		return nil, "", ctx.Err()
+	}
+	made, err := f.m.Derive(context.Background(), f.srcID, agentworkspace.DeriveRequest{Baseline: twoCommands})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirs := baselineDirs(t, f)
+	res, ok := readBaseline(filepath.Join(filepath.Dir(f.srcDir), baselinesDir, dirs[0]))
+	if !ok || !res.TimedOut {
+		t.Fatalf("result = %+v, %t, want a timeout recorded", res, ok)
+	}
+	if notes := strings.Join(made.Notes, "\n"); !strings.Contains(notes, "timed out") {
+		t.Errorf("notes = %q", made.Notes)
 	}
 }

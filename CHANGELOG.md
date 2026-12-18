@@ -34,6 +34,12 @@ versions may break the API.
   landing it, with the person's repository untouched (`ReturnedRepo.Held`), and
   `DockerMaker` is a `Bringer`: `Bring` writes the held work into a running place's clone
   as `refs/remotes/derived/<from>/<name>`. Ending the source drops work not brought.
+- Added: `DockerMaker` is a `PlanRunner`: `Run` derives a tree from a running place, lays out
+  the paths a plan removes and restores from the pin, runs its build step in one container and
+  each run command in a container of its own over a private overlay of the built tree, all with
+  no network, and keeps the steps' output and the regular files of `{out}` in the place's
+  `runs/<n>/` (`RunResult.Dir`). New option: `DockerOptions.PlanTimeout`. `Sweep` removes a
+  run's directory nobody holds, and ending the place removes its runs.
 - Added: `Derive` takes a `Baseline`: per-place caches filled by commands the caller names, run
   at the pin in a container with no network and kept under `StateDir/baselines/<key>`, which a
   derived place's per-place caches lie over as overlays and which is never written again. New

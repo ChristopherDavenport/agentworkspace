@@ -360,6 +360,30 @@ is the whole plan, over the laid-out tree, and `Unsplit` is set.
 `Run` returns exit statuses and paths. It parses nothing: reading the
 output is the caller's.
 
+As built (`checkout/plan.go`, `checkout/planrun.go`):
+
+- `from` is any place that can be derived from (a running clone-mode place that
+  is not itself derived), as for `Derive`. Runs on one place go one at a time, by
+  a turn of their own, so the snapshot's short turn on the place is all a run holds
+  of it, and a baseline is built with neither held.
+- The run has a state directory of its own, locked for its life, counted against
+  the cap and marked `run` in its manifest, so `Sweep` removes one nobody holds. The
+  output is kept in the place's `runs/<n>/`, which `Return`, `Abandon` and the end
+  of the place remove: `build.out`, `run.out` (each command's part marked by a line
+  the maker writes), and `out/`, the regular files the plan left in `{out}`, within
+  `MaxPlanOutput` in all. `RunResult.Dir` names that directory. The root `Plan` has
+  no list of files to keep, so `{out}` is what is kept; a file that is not regular
+  or would pass the bound is named in `Notes` and left behind.
+- `TimeoutSeconds` and `MaxOutputBytes` may not pass the maker's
+  (`DockerOptions.PlanTimeout`, default 30 minutes, and `MaxPlanOutput`); zero is
+  the maker's. The output bound is one for each step, not for each command. A step
+  that passes it is ended and marked `Overflow`; a timeout is marked `TimedOut`
+  and is not an exit status, and a run command it ended has none. When the build
+  step spends the plan's time, the run step does not run, and a note says so.
+- Not built: a bound on the disk an overlay's upper layer or `{out}` may use.
+  Docker's local overlay volumes take none, and the note states none. What
+  `MaxPlanOutput` bounds is the output kept, not what a command writes while it runs.
+
 What this gives: project code first runs in the run step, and there
 each command sees the built tree and `{out}` as the build left them and
 can change neither for another command, nor any cache a build reads. A

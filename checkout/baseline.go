@@ -37,9 +37,10 @@ const (
 	defaultMaxPlanOutput = 64 << 20
 	// defaultBaselineMaxAge is how long Sweep keeps a baseline no place names.
 	defaultBaselineMaxAge = 24 * time.Hour
-	// baselineTimeout ends a build.
-	baselineTimeout = 30 * time.Minute
 )
+
+// baselineTimeout ends a build. It is a variable so a test can shorten it.
+var baselineTimeout = 30 * time.Minute
 
 // baselineResult is what a build recorded, in result.json.
 type baselineResult struct {
@@ -90,10 +91,15 @@ func shellWord(s string) string {
 
 // baselineScript runs each command of b in order, writes the exit status of each
 // to the status directory and stops at the first non-zero one.
-func baselineScript(b *agentworkspace.Baseline) string {
+func baselineScript(b *agentworkspace.Baseline) string { return commandScript(b.Build) }
+
+// commandScript runs each command in order, writes the exit status of each to the
+// status directory and stops at the first non-zero one. Each word is quoted, so the
+// commands are argument lists and no shell syntax in them is read.
+func commandScript(cmds [][]string) string {
 	var sb strings.Builder
 	sb.WriteString(placePath)
-	for _, c := range b.Build {
+	for _, c := range cmds {
 		words := make([]string, len(c))
 		for i, w := range c {
 			words[i] = shellWord(w)

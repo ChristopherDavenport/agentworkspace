@@ -581,6 +581,18 @@ bounds how many places a maker holds. The design is `docs/derive.md`.
   with no `done` that nobody holds, and a finished one that no place's manifest names once it
   is older than `DockerOptions.BaselineMaxAge` (default 24 hours; negative is no wait). A
   baseline does not count against `MaxPlaces`.
+- `Run(from, plan)` runs a plan over a snapshot of a running place. The tree is derived into a
+  run directory of its own (locked, counted against `MaxPlaces`), the paths the plan removes
+  and restores are laid out through an `os.Root` on each clone (restored from the pin, a
+  symlinked parent replaced by a directory), and `Changed` is what differs from the pin outside
+  `Restore`, by git on the host. The build step is one container with no network, the tree and
+  `{out}` writable and the per-place caches over the baseline; each run command is a container
+  of its own over a private overlay of the built tree (no metacopy), `{out}` read-only and
+  empty per-place caches. Commands go one after another; a non-zero build exit does not stop
+  the run step. The steps' output files and the regular files of `{out}` are kept in the
+  place's `runs/<n>/`, and everything else the run made is removed at its end, also on failure.
+  `DockerOptions.PlanTimeout` and `MaxPlanOutput` bound a run. Two runs on one place go one at
+  a time.
 - `MaxPlaces` (default `DefaultMaxPlaces`, 8) counts the place directories whose lock is
   held: made places, derived places and a `Make` or `Derive` in progress. `Make` and
   `Derive` past it return `ErrTooManyPlaces`. The count is taken under the state

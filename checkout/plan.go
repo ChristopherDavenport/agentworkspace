@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/ChristopherDavenport/agentworkspace"
 )
@@ -91,6 +92,9 @@ func (m *DockerMaker) validatePlan(plan agentworkspace.Plan, src Manifest) (plan
 	var pp planPatterns
 	if plan.MaxOutputBytes > m.o.MaxPlanOutput {
 		return pp, fmt.Errorf("checkout: plan max_output_bytes %d is over the maker's %d", plan.MaxOutputBytes, m.o.MaxPlanOutput)
+	}
+	if d := time.Duration(plan.TimeoutSeconds) * time.Second; d > m.o.PlanTimeout {
+		return pp, fmt.Errorf("checkout: plan timeout_seconds %d is over the maker's %v", plan.TimeoutSeconds, m.o.PlanTimeout)
 	}
 	if strings.Contains(plan.Dir, agentworkspace.PlanOut) {
 		return pp, fmt.Errorf("checkout: plan dir %q: %s is for commands and environment only", plan.Dir, agentworkspace.PlanOut)
@@ -517,3 +521,7 @@ func (m *DockerMaker) endRun(ctx context.Context, id, dir, image string) error {
 	}
 	return errors.Join(errs...)
 }
+
+// syscallNonblock is O_NONBLOCK, so opening a file the run's container made never
+// waits on a FIFO.
+const syscallNonblock = syscall.O_NONBLOCK

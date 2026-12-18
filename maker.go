@@ -641,8 +641,12 @@ type RunResult struct {
 	// NoPin is set when the source has no pin of the person's: nothing was
 	// restored and there was no baseline.
 	NoPin bool `json:"no_pin,omitempty"`
-	// Notes say what the maker found, such as a baseline command that failed.
+	// Notes say what the maker found, such as a baseline command that failed, or a
+	// file of {out} that was not kept.
 	Notes []string `json:"notes,omitempty"`
+	// Dir is the host path of the directory that keeps the run's output: the two
+	// steps' output files and, in out/, the regular files the plan left in {out}.
+	Dir string `json:"dir,omitempty"`
 }
 
 // StepResult is how one step of a plan ended.

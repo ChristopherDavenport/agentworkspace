@@ -49,6 +49,10 @@ const offeringPath = "/usr/local/bin/workspace-offer"
 // DockerOptions.MaxPlaces is zero.
 const DefaultMaxPlaces = 8
 
+// defaultPlanTimeout is how long a Run may take when DockerOptions.PlanTimeout is
+// zero.
+const defaultPlanTimeout = 30 * time.Minute
+
 // defaultMaxBundle is the largest bundle a return may write, in bytes. Return
 // enforces it through DockerOptions.MaxBundle.
 const defaultMaxBundle = 2 << 30
@@ -160,6 +164,9 @@ type DockerOptions struct {
 	// made, derived, and being made. Make and Derive past it fail with
 	// ErrTooManyPlaces. Default: DefaultMaxPlaces; it may not be negative.
 	MaxPlaces int
+	// PlanTimeout is the longest a Run's two steps may take together, and what a
+	// plan that names no timeout takes. Default: 30 minutes.
+	PlanTimeout time.Duration
 	// MaxPlanOutput is the most output, in bytes, a baseline build keeps. A build
 	// that passes it is ended and recorded as overflowing. Default: 64 MiB.
 	MaxPlanOutput int64
@@ -231,8 +238,9 @@ type livePlace struct {
 
 // The docker maker is a Maker.
 var (
-	_ agentworkspace.Maker   = (*DockerMaker)(nil)
-	_ agentworkspace.Deriver = (*DockerMaker)(nil)
+	_ agentworkspace.Maker      = (*DockerMaker)(nil)
+	_ agentworkspace.Deriver    = (*DockerMaker)(nil)
+	_ agentworkspace.PlanRunner = (*DockerMaker)(nil)
 )
 
 // NewDocker resolves the options' defaults and returns the maker. The
@@ -265,6 +273,12 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 	}
 	if opts.MaxBundle < 0 {
 		return nil, fmt.Errorf("checkout: max bundle %d is negative", opts.MaxBundle)
+	}
+	if opts.PlanTimeout < 0 {
+		return nil, fmt.Errorf("checkout: plan timeout %v is negative", opts.PlanTimeout)
+	}
+	if opts.PlanTimeout == 0 {
+		opts.PlanTimeout = defaultPlanTimeout
 	}
 	if opts.MaxPlanOutput < 0 {
 		return nil, fmt.Errorf("checkout: max plan output %d is negative", opts.MaxPlanOutput)

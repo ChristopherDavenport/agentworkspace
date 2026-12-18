@@ -34,7 +34,13 @@ type localDocker struct {
 	bmu       sync.Mutex
 	builds    int
 	lastBuild string
-	build     func(mounts map[string]buildMount) (exits []int, out string, err error)
+	build     func(ctx context.Context, mounts map[string]buildMount) (exits []int, out string, err error)
+	// step plays a run command's container, which has no status directory: it gets
+	// the docker command line, the mounts and the command, and returns the exit
+	// status, the output and an error for a container that fails. Every call is kept
+	// in steps.
+	step  func(ctx context.Context, args []string, mounts map[string]buildMount, cmd []string) (exit int, out string, err error)
+	steps []string
 }
 
 // buildMount is one --mount of a docker run line.
@@ -70,8 +76,25 @@ func parseMounts(args []string) map[string]buildMount {
 	return out
 }
 
+// runStep plays a run command's container.
+func (d *localDocker) runStep(ctx context.Context, args, cmd []string, stdout io.Writer) (int, error) {
+	d.bmu.Lock()
+	d.steps = append(d.steps, strings.Join(args, " "))
+	step := d.step
+	d.bmu.Unlock()
+	exit, out := 0, ""
+	if step != nil {
+		var err error
+		if exit, out, err = step(ctx, args, parseMounts(args), cmd); err != nil {
+			return -1, err
+		}
+	}
+	io.WriteString(stdout, out)
+	return exit, nil
+}
+
 // runBuild plays a baseline build's container.
-func (d *localDocker) runBuild(args []string, stdout io.Writer) (int, error) {
+func (d *localDocker) runBuild(ctx context.Context, args []string, stdout io.Writer) (int, error) {
 	joined := strings.Join(args, " ")
 	d.bmu.Lock()
 	d.builds++
@@ -83,7 +106,7 @@ func (d *localDocker) runBuild(args []string, stdout io.Writer) (int, error) {
 	exits, out := []int{0}, "built\n"
 	if build != nil {
 		var err error
-		if exits, out, err = build(mounts); err != nil {
+		if exits, out, err = build(ctx, mounts); err != nil {
 			return -1, err
 		}
 	}
@@ -109,8 +132,18 @@ func (d *localDocker) placeOf(cid string) string {
 }
 
 func (d *localDocker) Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
-	if len(args) > 0 && args[0] == "run" && slices.Contains(args, "--rm") && strings.Contains(strings.Join(args, " "), baselineStatusTarget) {
-		return d.runBuild(args, stdout)
+	if len(args) > 0 && args[0] == "run" && slices.Contains(args, "--rm") {
+		if strings.Contains(strings.Join(args, " "), baselineStatusTarget) {
+			return d.runBuild(ctx, args, stdout)
+		}
+		// A run command's container: not the one that empties an overlay directory.
+		if i := slices.Index(args, "sha256:"+strings.Repeat("a", 64)); i >= 0 && !slices.Contains(args, "--cap-add") {
+			cmd := slices.Clone(args[i+1:])
+			if e := slices.Index(args, "--entrypoint"); e >= 0 && e+1 < len(args) {
+				cmd = append([]string{args[e+1]}, cmd...)
+			}
+			return d.runStep(ctx, args, cmd, stdout)
+		}
 	}
 	for i := 1; i+3 < len(args); i++ {
 		if args[i] != "/bin/sh" || args[i+1] != "-c" || d.placeOf(args[i-1]) == "" {

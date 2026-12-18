@@ -303,6 +303,12 @@ func (m *DockerMaker) sweepPlace(ctx context.Context, id string) (sweepOutcome, 
 		return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: the manifest cannot be read, so nothing is touched: %w", id, err)), true
 	}
 	switch {
+	case mf.Run:
+		// A run's directory that nobody holds: what it made goes with it.
+		if err := m.endRun(ctx, id, dir, mf.ImageID); err != nil {
+			return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: remove the run, so a later sweep can try again: %w", id, err)), true
+		}
+		return sweepDone(lock, sweepUnmade, nil), true
 	case !mf.Made:
 		if err := m.unmakeRecorded(ctx, id, dir, mf); err != nil {
 			if errors.Is(err, container.ErrLocked) {
@@ -716,7 +722,7 @@ func (m *DockerMaker) abandonSource(ctx context.Context, id, dir string, lp *liv
 			errs = append(errs, removeTree(mr.Clone))
 		}
 	}
-	errs = append(errs, removeTree(filepath.Join(dir, scratchDir)))
+	errs = append(errs, removeTree(filepath.Join(dir, scratchDir)), removeTree(filepath.Join(dir, runsDir)))
 	// The bundles directory goes only when every bundle in it was removed.
 	os.Remove(filepath.Join(dir, bundlesDir))
 	// As Return does, the place ends only when its cleanup had no error.

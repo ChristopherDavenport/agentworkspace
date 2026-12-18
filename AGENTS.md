@@ -30,6 +30,16 @@ interface.
   work directory's bind source as its files. Secrets are passed by name
   (`Config.SecretEnv`, `EnvDocker`), never in a command line. Its networks are `none` and `allow` (an egress proxy sidecar on runc, an
   internal network with an isolated gateway, Docker 28 or newer).
+- `checkout` (`github.com/ChristopherDavenport/agentworkspace/checkout`):
+  the docker maker, in the root module and the standard library alone. A
+  `DockerMaker` makes places over a location (`Make`, clone mode and rw
+  mode), returns them (`Return`, `Abandon`, `Sweep`) and, as optional
+  interfaces of the root (`Deriver`, `PlanRunner`, `Bringer`), derives a
+  place from a snapshot of a running one, runs a plan over such a snapshot
+  and brings a derived place's returned work into a running place; the design
+  is `docs/checkout.md` and `docs/derive.md`. Host git over a tree an agent
+  wrote (a resume branch, a snapshot, a derived clone, a baseline's checkout)
+  runs with `Git.NoPersonConfig`, so no filter driver of the person's runs.
 - `fetch` (`github.com/ChristopherDavenport/agentworkspace/fetch`):
   brings files from outside into a place with no network. A request's
   commands run in a runner that reaches only its hosts, and the changed

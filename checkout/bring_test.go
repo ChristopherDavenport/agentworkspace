@@ -311,3 +311,85 @@ func TestEndingTheSourceDropsWhatWasHeldAndNotBrought(t *testing.T) {
 		t.Error("the held work's directory is still there")
 	}
 }
+
+// TestAReturnWhoseBundleIsRefusedHoldsNothing is a derived place whose agent left a
+// commit with a tree that names git's own directory. The return keeps the bundle,
+// as a landing does, holds nothing, and writes nothing to the person's repository.
+func TestAReturnWhoseBundleIsRefusedHoldsNothing(t *testing.T) {
+	ctx := context.Background()
+	f := newDeriveFixture(t)
+	a := f.repo(t, "a")
+	before := personState(t, f.g, a.Path)
+	made, err := f.m.Derive(ctx, f.srcID, agentworkspace.DeriveRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(filepath.Dir(f.srcDir), made.ID)
+	da := repoNamed(t, mustManifest(t, dir), "a")
+	inHost(t, da, func() {
+		blob := gitInput(t, f.g, da.Clone, "x", "hash-object", "-w", "--stdin")
+		inner := gitInput(t, f.g, da.Clone, "100644 blob "+blob+"\tconfig\n", "mktree")
+		outer := gitInput(t, f.g, da.Clone, "040000 tree "+inner+"\t.git\n", "mktree")
+		hostile := gitInput(t, f.g, da.Clone, "", "commit-tree", outer, "-p", "HEAD", "-m", "hostile")
+		gitRun(t, f.g, da.Clone, "update-ref", "refs/heads/derived/"+made.ID, hostile)
+	})
+	out, err := f.m.Return(ctx, made.ID)
+	if err != nil {
+		t.Fatalf("Return: %v", err)
+	}
+	var got agentworkspace.ReturnedRepo
+	for _, r := range out.Repos {
+		if r.Path == "a" {
+			got = r
+		}
+	}
+	if got.Err == "" || got.Retryable || got.Held || got.Bundle == "" {
+		t.Errorf("a's result = %+v, want a terminal refusal that keeps its bundle and holds nothing", got)
+	}
+	if _, err := os.Stat(got.Bundle); err != nil {
+		t.Errorf("the kept bundle: %v", err)
+	}
+	if mf := mustManifest(t, dir); len(repoNamed(t, mf, "a").Returned) != 0 {
+		t.Errorf("a refused bundle's heads were recorded: %+v", repoNamed(t, mf, "a").Returned)
+	}
+	if refs, err := os.ReadDir(filepath.Join(dir, returnedDir)); err == nil {
+		for _, r := range refs {
+			if gitRun(t, f.g, filepath.Join(dir, returnedDir, r.Name()), "for-each-ref") != "" {
+				t.Errorf("%s holds refs after a refusal", r.Name())
+			}
+		}
+	}
+	if after := personState(t, f.g, a.Path); after != before {
+		t.Errorf("the person's repository changed:\nbefore %s\nafter  %s", before, after)
+	}
+	if _, err := f.m.Bring(ctx, f.srcID, made.ID); err == nil {
+		t.Error("Bring of a refused return succeeded")
+	}
+}
+
+// TestSweepLeavesAReturnedDerivedPlaceWithItsHeldWork lists the place as kept and
+// touches nothing: Bring still works afterwards.
+func TestSweepLeavesAReturnedDerivedPlaceWithItsHeldWork(t *testing.T) {
+	ctx := context.Background()
+	f := newDeriveFixture(t)
+	id, _ := f.deriveWork(t)
+	swept, err := f.m.Sweep(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, s := range swept {
+		if s.ID == id {
+			found = true
+			if s.Action != sweepKept {
+				t.Errorf("sweep of the returned derived place: %+v, want kept", s)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("sweep did not list the returned derived place: %+v", swept)
+	}
+	if _, err := f.m.Bring(ctx, f.srcID, id); err != nil {
+		t.Errorf("Bring after the sweep: %v", err)
+	}
+}

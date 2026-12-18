@@ -881,3 +881,89 @@ func TestDockerDeriveWithABaseline(t *testing.T) {
 		t.Errorf("the baseline's cache directory holds %v, want only first", names)
 	}
 }
+
+// moduleRunPlace is a real place over a small Go module whose pinned test fails, with the
+// agent's edit that makes it pass already made in the place's clone.
+func moduleRunPlace(t *testing.T) *realPlace {
+	t.Helper()
+	p := newRealPlace(t, nil)
+	commit(t, p.g, p.repo, "go.mod", "module example.test/run\n\ngo 1.22\n")
+	commit(t, p.g, p.repo, "a_test.go", "package run\n\nimport \"testing\"\n\nfunc TestPinned(t *testing.T) { t.Fatal(\"the pinned test\") }\n")
+	p.make(agentworkspace.MakeRequest{})
+	_, _, code, err := p.c.Exec(p.ctx, []string{"sh", "-c", `printf 'package run\n\nimport "testing"\n\nfunc TestPinned(t *testing.T) {}\n' > a_test.go`}, nil, p.evalRepo, nil)
+	if err != nil || code != 0 {
+		t.Fatalf("the agent's edit: exit %d, %v", code, err)
+	}
+	return p
+}
+
+// TestDockerRunRestoresThePinnedTest runs go test over a place whose agent edited
+// the test to pass. The plan restores the test from the pin, so the run reports the
+// pinned test's result, a failure, and not the agent's.
+func TestDockerRunRestoresThePinnedTest(t *testing.T) {
+	p := moduleRunPlace(t)
+	plan := agentworkspace.Plan{
+		Run:     [][]string{{"go", "test", "./..."}},
+		Env:     []string{"GOCACHE=/tmp/gocache", "GOFLAGS=-mod=mod"},
+		Restore: []string{"a_test.go"},
+	}
+	res, err := p.m.Run(p.ctx, p.id, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Run.Exit) != 1 || res.Run.Exit[0] == 0 {
+		t.Fatalf("run exits = %v, want the pinned test's failure", res.Run.Exit)
+	}
+	out, err := os.ReadFile(res.Run.Output)
+	if err != nil || !strings.Contains(string(out), "the pinned test") {
+		t.Errorf("run output = %q, %v; want the pinned test's message", out, err)
+	}
+	if len(res.Restored) != 1 || res.Restored[0] != "a_test.go" {
+		t.Errorf("Restored = %v", res.Restored)
+	}
+	// The place itself still holds the agent's edit.
+	o, _, code, err := p.c.Exec(p.ctx, []string{"sh", "-c", "cat a_test.go"}, nil, p.evalRepo, nil)
+	if err != nil || code != 0 || strings.Contains(string(o), "t.Fatal") {
+		t.Errorf("the place's own test = %q, %v", o, err)
+	}
+}
+
+// TestDockerRunHoldsOutReadOnlyInTheRunStep: the build step writes {out}, and a run
+// command that tries to write it fails.
+func TestDockerRunHoldsOutReadOnlyInTheRunStep(t *testing.T) {
+	p := moduleRunPlace(t)
+	plan := agentworkspace.Plan{
+		Build: [][]string{{"sh", "-c", "echo built > {out}/b"}},
+		Run:   [][]string{{"sh", "-c", "cat {out}/b"}, {"sh", "-c", "echo again > {out}/c"}},
+	}
+	res, err := p.m.Run(p.ctx, p.id, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Build.Exit) != 1 || res.Build.Exit[0] != 0 {
+		t.Errorf("build exits = %v", res.Build.Exit)
+	}
+	if len(res.Run.Exit) != 2 || res.Run.Exit[0] != 0 || res.Run.Exit[1] == 0 {
+		t.Errorf("run exits = %v, want the read to pass and the write to fail", res.Run.Exit)
+	}
+	if got, err := os.ReadFile(filepath.Join(res.Dir, "out", "b")); err != nil || string(got) != "built\n" {
+		t.Errorf("kept out/b = %q, %v", got, err)
+	}
+}
+
+// TestDockerRunCommandsDoNotSeeEachOthersWrites: a run command writes into the tree,
+// and the next run command does not find the file.
+func TestDockerRunCommandsDoNotSeeEachOthersWrites(t *testing.T) {
+	p := moduleRunPlace(t)
+	plan := agentworkspace.Plan{Run: [][]string{
+		{"sh", "-c", "echo leak > " + p.evalRepo + "/leak"},
+		{"sh", "-c", "test ! -e " + p.evalRepo + "/leak"},
+	}}
+	res, err := p.m.Run(p.ctx, p.id, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Run.Exit) != 2 || res.Run.Exit[0] != 0 || res.Run.Exit[1] != 0 {
+		t.Errorf("run exits = %v, want both 0: the second command found the first's file", res.Run.Exit)
+	}
+}

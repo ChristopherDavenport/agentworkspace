@@ -215,51 +215,48 @@ A protected set is a parameter of the place, not a kind of place:
 - **Queries are tools:** definition, references, hover, document and
   workspace symbols, rename, and diagnostics for a file or the place.
   Results are locations and clipped text, bounded.
-- **Diagnostics are an event at the end of a round, not a wait in a
-  call.** A round is one response's tool calls and their outputs. When
-  a round held a call that may have changed files (a write, an edit, a
-  command), the client tells the servers which files changed, and one
-  `agenttool:event` item is appended after the round's outputs, under
-  the server's trigger, before the next request: what is new and what
-  was resolved since the last event, for the files the round touched
-  and the files those changes broke. A round that changed nothing, or
-  whose changes moved no diagnostic, appends nothing. So ten edits in
-  one response cost one event, and the states the server published
-  between them are never items.
-- **What this needs from agentturn.** A language server is a watched
-  source (`Agent.Watch`), so its events are recorded under a source's
-  trigger with no tool call behind each. Today (agentturn v0.0.56) a
-  source's events are taken at a run's start and when the model answers
+- **Diagnostics are an event, not a wait in a call.** A language server
+  is a watched source (`Agent.Watch`), so what it reports is recorded as
+  `agenttool:event` items under the source's trigger, with no tool call
+  behind each. An event holds what is new and what was resolved since
+  the last one, for the files changed and the files those changes
+  broke; a change that moves no diagnostic makes none.
+- **First: delivered when the model would stop.** agentturn (v0.0.56)
+  takes a source's events at a run's start and when the model answers
   with no calls, where they keep the run going; after a round that made
-  calls only steered input is taken (`run.go`, the drain after a
-  response). So as built, diagnostics would reach the model once, when
-  it believes it is done, which is a useful floor and costs nothing.
-  Delivery at each round's end needs one addition there: a source may
-  ask that its events be taken with the steered input. `BeforeTurn`
-  could append items at that point today, but as hook input, not as
-  the server's event, which is the second level this proposal avoids.
+  calls it takes steered input only. So with nothing added there, the
+  model works through its rounds and, at the point it believes it is
+  done, is given the diagnostics its changes left, once, and goes on if
+  there are any. Every state the server published along the way is
+  never sent. While it works, the diagnostics tool is there to ask.
+- **Kept as the return point: delivery at each round's end.** If runs
+  show the model building on broken code for many rounds, or seldom
+  asking, the next step is one addition to agentturn: a source may ask
+  that its events be taken with the steered input, after the outputs
+  of a round that changed files. Ten edits in one response would still
+  cost one event. What to measure to decide: rounds between a
+  diagnostic appearing and the model acting on it, and the extra rounds
+  a run takes after its first would-be end. `BeforeTurn` could append
+  items at a round's end today, but as hook input, not as the server's
+  event, which is the second level this proposal avoids.
 - **Settled is a version for the files the client has open.** The
-  client opens every file a round changed and sends each change with a
+  client opens every file a change touched and sends each change with a
   version; a server's diagnostics for an open file name the version
-  they are for, so the event for those files is made when a publish for
+  they are for, so an event for those files is made when a publish for
   that version or a later one has come (a server answers a burst of
   changes once, for the last). Measured on gopls, below.
-- **Files the round did not touch have no such signal.** A change that
-  breaks a file nobody opened is published with no version and later
-  (about a second on gopls, for a three-file module), and nothing marks
-  it as the last. So the event is not held for them: they are a further
-  event when they arrive, gathered over a short quiet period so one
-  change does not become several events. This is why delivery is an
-  event and not a wait inside a call: nothing has to guess when a
-  server is done.
-- **A bound** exists only so a server that never answers for an open
-  file cannot hold a round's end; the event then names the files still
-  being checked.
-- **No event wakes the model.** Diagnostics that arrive when no round
-  is running (a background build, a peer's work merged, a slow server
-  after the last response) wait for the next request and go with it.
-  The record keeps each event; what is sent is the latest per file,
-  which is a presentation's job.
+- **Files the changes did not touch have no such signal.** A change
+  that breaks a file nobody opened is published with no version and
+  later (about a second on gopls, for a three-file module), and nothing
+  marks it as the last. They are gathered over a short quiet period, so
+  one change does not become several events. Delivery when the model
+  would stop makes this easy: by then a server has had the whole run to
+  catch up, and the last drain waits only that quiet period, bounded.
+- **No event starts a run.** Diagnostics that arrive when no run is
+  going (a background build, a peer's work merged) wait for the next
+  input and go with it; the source is given no consent to wake the
+  model. The record keeps each event; what is sent is the latest per
+  file, which is a presentation's job.
 - **A command's changes** are found by the place, not declared: after a
   command, the files that differ are the ones the servers are told of.
 - **Rename and other edits a server proposes.** A server asked to rename
@@ -426,9 +423,9 @@ by side.
 
 1. `agentlanguages` created, holding the language server client and the
    diagnostics event. New code only; nothing moves yet. Works in a
-   local directory first, with the event at the run's last drain;
-   delivery at each round follows an agentturn release that lets a
-   source ask for it.
+   local directory first, with the event delivered when the model would
+   stop, which needs nothing from agentturn. Delivery at each round is
+   taken up only if that measures badly.
 2. `Derive` (snapshot, cap) in the maker contract and `checkout`.
 3. The implementations move to `agentlanguages`, with protected sets,
    check plans, readers and the `test` operation, and workspace-mcp and

@@ -325,8 +325,16 @@ long-running filter process on checkout, add, status, diff and update-index,
 and a driver the person's configuration defines would run on the host over the
 agent's files. The checkout of a resume branch's tip, and the index and tree
 calls that follow it in `Clone`, are such calls, so a resumed place gets a file
-a filter keeps, such as one kept by lfs, as it is stored. The person's own
-tree, which is not an agent's, is still checked out with their configuration.
+a filter keeps, such as one kept by lfs, as it is stored. So is the recomputing of
+the start tree of a resumed repository that holds nested clones (`add -A`
+reads the tree's content). The person's own tree, which is not an agent's, is
+still read and checked out with their configuration. In rw mode no host git
+call reads or writes the agent's work tree content: `Make` reads the person's
+tree before the place exists, and the return's host git calls only move refs,
+reset the index to HEAD without reading files (`reset --no-refresh`) and compare
+the index with HEAD (`diff --cached`), so no filter driver runs; the agent's
+files are read by git inside the place, which has none of the person's
+configuration. A test pins it (`TestRWMakeAndReturnRunNoFilterDriverOverTheAgentsWrites`).
 
 ## Return
 

@@ -11,7 +11,9 @@ versions may break the API.
   on the host with the person's git configuration, so a filter driver of theirs,
   such as git-lfs's, could run over files an earlier agent chose. The checkout
   and the index and tree calls after it now run with none of the person's
-  configuration (`Git.NoPersonConfig`). A resumed place therefore gets a file
+  configuration (`Git.NoPersonConfig`), and so does the recomputing of the start
+  tree of a resumed repository that holds nested clones, which also ran their
+  clean and process drivers. A resumed place therefore gets a file
   that a filter keeps, such as one kept by lfs, as its stored pointer. The
   person's own tree, with no resume, is checked out as before.
 - Added: the root package gains the optional maker interfaces `Deriver`,

@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/ChristopherDavenport/agentworkspace"
 )
 
 // filterDrivers writes the person's global git configuration (under the HOME
@@ -101,5 +103,80 @@ func TestACloneOfThePersonsOwnTreeRunsTheirFilters(t *testing.T) {
 	}
 	if ran := markers(t, smudge); len(ran) == 0 {
 		t.Error("the person's smudge driver did not run on their own tree")
+	}
+}
+
+// nestedResumeFixture is a folder ws with a repository a that holds a nested
+// repository at a/inner, and a branch of a, workspace/x/main, whose tip tracks
+// inner as a gitlink and adds the filter files. The person's filter drivers are
+// defined after that commit, so only a later git call can run them.
+func nestedResumeFixture(t *testing.T) (*dockerFixture, [3]string) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	f := newDockerFixtureOver(t, "a")
+	a := filepath.Join(f.ws, "a")
+	inner := filepath.Join(a, "inner")
+	newRepo(t, f.g, inner)
+	innerHead := gitRun(t, f.g, inner, "rev-parse", "HEAD")
+	gitRun(t, f.g, a, "checkout", "--quiet", "-b", "workspace/x/main")
+	gitRun(t, f.g, a, "update-index", "--add", "--cacheinfo", "160000,"+innerHead+",inner")
+	filterFiles(t, f.g, a)
+	gitRun(t, f.g, a, "checkout", "--quiet", "main")
+	smudge, clean, process := filterDrivers(t)
+	return f, [3]string{smudge, clean, process}
+}
+
+// TestAResumeWithANestedCloneRunsNoFilterDriver is a resumed repository that
+// holds a nested clone, so Make recomputes its start tree after the clones are
+// made. That add -A over the agent's tree must run none of the person's drivers.
+func TestAResumeWithANestedCloneRunsNoFilterDriver(t *testing.T) {
+	f, m := nestedResumeFixture(t)
+	req := makeRequest(f.ws)
+	req.From = []agentworkspace.ResumeFrom{{Path: "a", Branch: "workspace/x/main"}}
+	if _, err := f.m.Make(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if ran := markers(t, m[:]...); len(ran) > 0 {
+		t.Errorf("the person's filter drivers ran over a resumed tree: %v", ran)
+	}
+}
+
+// TestRWMakeAndReturnRunNoFilterDriverOverTheAgentsWrites is an rw place over a
+// repository whose files carry the person's filter drivers. Make reads the
+// person's own tree before the place exists, so a driver may run then. Once the
+// place has started and the agent has written a file, the return's host git
+// calls (a mixed reset and a cached diff, neither of which reads work tree
+// content) run none.
+func TestRWMakeAndReturnRunNoFilterDriverOverTheAgentsWrites(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	var m []string
+	p := newRWPlacedScripts(t, func(app string) {
+		g := testGit(t)
+		writeFile(t, filepath.Join(app, ".gitattributes"), "a.smudge filter=fsmudge\nb.clean filter=fclean\nc.proc filter=fproc\n")
+		for _, f := range []string{"a.smudge", "b.clean", "c.proc"} {
+			writeFile(t, filepath.Join(app, f), f+"\n")
+		}
+		gitRun(t, g, app, "add", "-A", ".gitattributes", "a.smudge", "b.clean", "c.proc")
+		gitRun(t, g, app, "commit", "--quiet", "-m", "filters")
+		s, c, pr := filterDrivers(t)
+		m = []string{s, c, pr}
+	})
+	for _, f := range m {
+		os.Remove(f) // what Make ran over the person's own tree does not count
+	}
+	for _, f := range []string{"a.smudge", "b.clean", "c.proc"} {
+		writeFile(t, filepath.Join(p.app, f), "agent wrote "+f+"\n")
+	}
+	p.release(t)
+	if _, err := p.m.Return(ctx, p.id); err != nil {
+		t.Fatalf("Return: %v", err)
+	}
+	if ran := markers(t, m...); len(ran) > 0 {
+		t.Errorf("host git ran the person's filter drivers over the agent's writes: %v", ran)
 	}
 }

@@ -1222,9 +1222,16 @@ func (m *DockerMaker) refreshStartTrees(ctx context.Context, dir, location strin
 		if len(links) == 0 {
 			continue
 		}
+		// A resumed clone's tree is an agent's: none of the person's filter drivers
+		// may run over it (Git.NoPersonConfig). The person's own tree keeps their
+		// configuration, as in Clone.
+		g := m.o.Git
+		if rcs[i].From != "" {
+			g = g.NoPersonConfig()
+		}
 		var tree string
 		if err := WithHostObjects(works[i].clone, rcs[i].Objects, func() (err error) {
-			tree, err = TreeOfWith(ctx, m.o.Git, works[i].clone, links)
+			tree, err = TreeOfWith(ctx, g, works[i].clone, links)
 			return err
 		}); err != nil {
 			return err

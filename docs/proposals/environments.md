@@ -231,6 +231,55 @@ library alone.
   (`agent/place.go`, `internal/boxplace`), which call `Shipped` and
   `Detect`.
 
+## Several languages, and a project's own tooling
+
+A repository may hold several languages, and may run its tests, checks
+and language server its own way. Nothing above may assume one ecosystem
+per place or that the shipped ones are the whole list.
+
+- **An ecosystem is in force at a root, not for the place.** Detection
+  yields a list of (ecosystem, directory) pairs: a Go module at the top,
+  a pnpm package in `web/`, a second Go module in `tools/`. Two
+  ecosystems may share a directory. A file belongs to every ecosystem
+  whose root is above it and whose globs match it; a test run, a
+  protected set and a language server are each resolved per pair, and a
+  write's diagnostics come from the servers of the pairs its file
+  belongs to. The place statement lists the pairs.
+- **Three sources of an ecosystem, later ones over earlier, part by
+  part:** the shipped config in `agentlanguages`; the program's own
+  (config or a Go implementation it registers); the project's, in a
+  file in the repository. A project may redefine one part of a shipped
+  ecosystem (its test command, say) and keep the rest, or declare an
+  ecosystem no one ships.
+- **Checks generalise tests.** The tests part of the contract is one
+  case of a named check: a command, where it runs, the globs it
+  protects and a reader for its result. A project declares its own
+  (`lint`, `make check`, a code generator's verify step) and each is
+  offered through the same operation as `test`, with the same
+  definitive run when a protected set is in force. Readers are named
+  and shipped (`go-test-json`, `junit`, `tap`, and `exit`, which is the
+  exit code and clipped output); a program may register more in Go, a
+  project file may only name one.
+- **A project's own language server or tool** is a command in the same
+  file: started in the place through `Starter`, spoken to by the shipped
+  client. A tool that is not a language server but should be the
+  model's to call is an MCP server the place offers, which
+  `ServerProvider` already carries.
+- **Project text never widens the place.** A project's file is read from
+  the pinned commit, not the working tree, so the agent cannot rewrite
+  the rules it runs under. What it declares runs inside the place, with
+  the place's network and limits. It may not add fetch hosts, registry
+  hosts, host-side commands or secrets: those parts are the program's
+  and the person's alone, and a project file naming one is refused with
+  the reason. A protected set always includes the project's file.
+- **Toolchains.** A pair whose toolchain the image lacks is reported in
+  the place statement as recognised and unserved, not dropped, so the
+  model and the person see why its checks are not offered.
+
+Open: the project file's name and place (proposed: one file at each
+root it speaks for), and whether a project's check may ask for a
+service from the compose file by name.
+
 ## Stages
 
 Each stage is a release of its own; later ones name what they wait on.

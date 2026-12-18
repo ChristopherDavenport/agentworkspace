@@ -129,10 +129,14 @@ directory, which the place writes.
 So `Make` keeps a pin for each repository, before the place starts:
 
 - A bare repository `StateDir/<id>/pin/<clone>.git` with an empty
-  template, whose alternates name the person's object directory. `Make`
-  writes a commit of `StartTree` in the clone (host git runs there
-  before start, as now) and fetches it into the pin repository as
-  `refs/pin/start`. Only the host writes it afterwards, and it is
+  template, whose alternates name the person's object directory. After
+  the start trees are final (`refreshStartTrees`, so a clone that holds
+  nested clones pins the tree its manifest records), `Make` writes a
+  commit of `StartTree` in the clone (host git runs there before start,
+  as now) and fetches it into the pin repository as `refs/pin/start`.
+  A gitlink in the tree is fetched as the entry it is; a nested clone
+  has a pin repository of its own, and a path inside it is read from
+  that one. Only the host writes it afterwards, and it is
   removed with the place.
 - The manifest gains `pin: true` for the repository. A place made
   before this is `ErrNotDerivable`.
@@ -173,7 +177,8 @@ For each repository of the source place, in manifest order:
    runs as it does for a return. The snapshot is held in the kept
    quarantine as `refs/derive/<n>`; the scratch one is removed.
 3. The quarantine lives at `StateDir/<derived id>/quarantine/<clone>` and
-   is removed with the derived place. Nothing is written to the person's
+   is removed with the derived place. Nothing that outlives the derived
+   place leans on it (see its return, below). Nothing is written to the person's
    repository: no ref, no object.
 
 The rule of `docs/checkout.md` holds as it stands: host git runs in the
@@ -207,7 +212,9 @@ ignored. Ignored files are not in it. Files outside the repositories
   tree runs with no global and no system configuration
   (`GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` at `/dev/null`), so a
   `filter=` attribute names a driver that does not exist and the
-  content is written as it is stored. (`Make`'s resume from a `From`
+  content is written as it is stored. A file kept by lfs is therefore
+  its pointer in a derived tree, and the result's notes say so when the
+  tree's attributes name a filter. (`Make`'s resume from a `From`
   branch checks an agent's tip out with the person's configuration
   today; that is noted as a finding for its own fix, not changed here.)
 - **Its pin** is the source's: its pin repository is made by fetching
@@ -231,7 +238,10 @@ ignored. Ignored files are not in it. Files outside the repositories
   quarantine whose alternates name the person's objects and the kept
   snapshot quarantine (the bundle's prerequisite is the snapshot, which
   the person's repository does not hold), then fetched with object
-  checks into `StateDir/<id>/returned/<clone>.git`. Nothing is written
+  checks into `StateDir/<id>/returned/<clone>.git`, whose own alternates
+  name the person's objects alone: the fetch therefore copies the
+  snapshot's objects in with the work, and the returned repository
+  needs nothing of the snapshot quarantine once it is made. Nothing is written
   to the person's repository. `Returned` carries, for each repository,
   the heads and `Landed: false`. A derived place is never persistent.
   The objects are kept by the maker until the source place ends; the
@@ -308,14 +318,24 @@ network whatever the source's is.
 4. **Run step:** each command of `plan.Run` runs in a container of its
    own, whatever the others exited with. It has the tree as a private
    overlay over the built tree (it may write; what it writes is its
-   own and is thrown away), `{out}` read-only, shared caches as a place
+   own and is thrown away; the overlay is made without `metacopy`,
+   since its lower layer is a tree a container wrote), `{out}` read-only, shared caches as a place
    has them with a fresh upper layer, and each per-place cache as a
    fresh empty directory. The build step's cache overlay is not
    mounted. Output of all commands goes to one file, each command's
    part marked with a line the maker writes.
 5. Removes the derived clones, overlays and quarantine, and keeps the
    output files at `StateDir/<from>/runs/<n>/`, which live as long as
-   the source place.
+   the source place. What a container wrote may not be the host user's
+   to remove, so the removal runs in a one-shot container where the
+   host's fails, as a rerun's does, and `Sweep` does the same.
+
+Every one-shot container mounts the person's object directories and the
+kept quarantine read-only at the slots the derived clone's alternates
+name, as a place's container does, so git works in it. The upper layer
+of each overlay and `{out}` are bounded in size by the maker
+(`DockerOptions`), and a step that passes the bound fails as one that
+passes `MaxOutputBytes` does.
 
 The run step runs even when the build step failed, since a build that
 fails for one package is the ordinary case and the commands decide what

@@ -124,6 +124,11 @@ func TestServiceRunArgsRefuse(t *testing.T) {
 		"an unclean tmpfs":        func(s *ServiceSpec) { s.Service.Tmpfs = []string{"/a/../b"} },
 		"no limits":               func(s *ServiceSpec) { s.Limits = Limits{} },
 		"a user that is a flag":   func(s *ServiceSpec) { s.Service.User = "--privileged" },
+		"a volume at /proc":       func(s *ServiceSpec) { s.Service.Volumes = []workspace.ServiceVolume{{Name: "d", Target: "/proc/x"}} },
+		"a relative volume":       func(s *ServiceSpec) { s.Service.Volumes = []workspace.ServiceVolume{{Name: "d", Target: "data"}} },
+		"a volume name with a dot": func(s *ServiceSpec) {
+			s.Service.Volumes = []workspace.ServiceVolume{{Name: "d.x", Target: "/data"}}
+		},
 	}
 	for name, mod := range cases {
 		s := svcSpec(workspace.Service{Name: "db", Image: "x"})

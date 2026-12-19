@@ -7,6 +7,15 @@ versions may break the API.
 
 ## Unreleased
 
+- Changed: a service restart starts the service empty: `ServiceEnv.Restart` and `RestartService` remove the service's
+  container and the volumes only it mounts and make them again from the recorded image id, since docker drops a memory-backed
+  volume's contents when its last container stops. `ServiceEnv.Reset` and `ServiceRunner.ResetService` are removed (they
+  were never released). `container.MaxServiceReadyWithin` (5 minutes) bounds `ReadyWithin`; a place name holding `-svc-` or
+  `-vol-`, or ending in `-svc`, a service network that is not internal with IPv6 off, and a volume target or name a spec
+  cannot make safely are refused; a service container or volume is found by its owner and place labels as well as its
+  name; bidirectional controls in a service's output are replaced; a vanished container reads as failed with the health
+  note `container is gone`. Added `ServiceNameError`.
+
 - Added: services, part A3. A place derived from one with services gets fresh instances of its own by default, on a
   network of its own, from the recorded image ids and started before its container (`DeriveRequest.WithoutServices`
   turns it off); they count against `MaxHeld`, and a derive past it is refused with nothing left. A rest removes them (their
@@ -17,11 +26,10 @@ versions may break the API.
   that failed after its services started gave their share of `MaxHeld` back twice.
 
 - Added: services, part A2. `checkout.DockerMaker` runs a request's `Services` beside the place (clone and rw mode) and
-  implements the new optional root interface `ServiceRunner` (`Services`, `ServiceLogs`, `RestartService`,
-  `ResetService`, with `ServiceStatus`, `ServiceLog`, `ErrNoService`, `ErrServiceStarting`). `DockerOptions.Services`
+  implements the new optional root interface `ServiceRunner` (`Services`, `ServiceLogs`, `RestartService`, with `ServiceStatus`, `ServiceLog`, `ErrNoService`, `ErrServiceStarting`). `DockerOptions.Services`
   (`ServiceOptions`: caps and the image list, `ReadyWithin`, `VolumeBytes`, `MaxHeld`). The `container` package makes the
   environment (`StartServices`, `AttachServices`, `SweepServices`, `RemoveServices`, `ServiceSpec`): an internal `<name>-svc`
-  network, size-capped volumes, each service by its image's content id, with a state read, logs, restart and reset;
+  network, size-capped volumes, each service by its image's content id, with a state read, logs and restart;
   `Config.ServiceNetwork` and `ServiceNames` put a place on it. The place statement lists `Place.Services` and a place with
   services and network none reports the new network mode `internal`, which a consumer that checks the mode must accept.
   `<name>-net` is now made with `--ipv6=false`. Not yet: services for derived places and plan runs, and pulling.

@@ -437,6 +437,9 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 	if opts.Services.MaxHeld < 0 || opts.Services.ReadyWithin < 0 || opts.Services.VolumeBytes < 0 {
 		return nil, errors.New("checkout: the services' bounds may not be negative")
 	}
+	if opts.Services.ReadyWithin > container.MaxServiceReadyWithin {
+		return nil, fmt.Errorf("checkout: the services' ReadyWithin %s is over %s", opts.Services.ReadyWithin, container.MaxServiceReadyWithin)
+	}
 	if opts.Services.MaxHeld == 0 {
 		opts.Services.MaxHeld = DefaultMaxHeldServices
 	}

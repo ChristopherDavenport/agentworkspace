@@ -119,6 +119,14 @@ func (s ServiceSpec) check() error {
 	if u := s.Service.User; u != "" && (strings.HasPrefix(u, "-") || strings.ContainsAny(u, " \t\n")) {
 		return fmt.Errorf("container: service %s: user %q is not a user", s.Service.Name, u)
 	}
+	for _, v := range s.Service.Volumes {
+		if err := workspace.ServiceNameError(v.Name); err != nil {
+			return fmt.Errorf("container: service %s: volume name: %w", s.Service.Name, err)
+		}
+		if err := workspace.ServicePathError(v.Target); err != nil {
+			return fmt.Errorf("container: service %s: volume %s: %w", s.Service.Name, v.Name, err)
+		}
+	}
 	for _, p := range slices.Concat(s.ImageVolumes, s.Service.Tmpfs, []string{s.Service.WorkingDir}) {
 		if p == "" {
 			continue
@@ -307,7 +315,7 @@ func networkCreateArgs(name, owner string, labels map[string]string) []string {
 // ServiceVolumeCreateArgs are docker's arguments that make the volume named volume of the
 // place's environment: a memory-backed local volume of size bytes, so what a service
 // writes there is capped and gone with the volume. It carries the owner's label, the
-// service label naming every service that mounts it (a comma list, for the reset's
+// service label naming every service that mounts it (a comma list, for a restart's
 // refusal) and labels.
 func ServiceVolumeCreateArgs(place, volume, owner string, bytes int64, mountedBy []string, labels map[string]string) []string {
 	if bytes <= 0 {

@@ -175,3 +175,53 @@ func TestDockerPlanRunUsesItsOwnServices(t *testing.T) {
 		t.Errorf("a run without services reached web: %+v", res.Run.Commands)
 	}
 }
+
+// TestDockerRestAndReopenRestartsServices rests a derived place with services and reopens it: the
+// child's services are gone while it rests, the parent's are untouched, and they are fresh again
+// after the reopen, counted as a second start.
+func TestDockerRestAndReopenRestartsServices(t *testing.T) {
+	p := svcPlace(t, 60*time.Second, 0, nil)
+	makeWithServices(t, p, []agentworkspace.Service{webService()}, nil)
+	madeContainer = func(*container.Container) {}
+	made, err := p.m.Derive(p.ctx, p.id, agentworkspace.DeriveRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	childName := placePrefix + made.ID
+	t.Cleanup(func() {
+		ctx := context.WithoutCancel(p.ctx)
+		p.m.Abandon(ctx, made.ID)
+		container.RemoveServices(ctx, childName, container.WithLockDir(p.lock))
+	})
+	// The child's container keeps its name across a rest, so docker exec reaches it before and after.
+	inChild := func(script string) (string, int) {
+		t.Helper()
+		return dockerOut(t, "exec", childName, "sh", "-c", script)
+	}
+	if out, code := inChild("wget -q -T 3 -O- http://web:8080/"); code != 0 || !strings.Contains(out, "hello-from-service") {
+		t.Fatalf("the child's wget of web: %d %q", code, out)
+	}
+	childWeb := container.ServiceContainerName(childName, "web")
+	if err := p.m.Rest(p.ctx, made.ID); err != nil {
+		t.Fatal(err)
+	}
+	if dockerExists(t, "container", childWeb) {
+		t.Error("the child's service container remains after Rest")
+	}
+	if st := p.status(t, "web"); st.State != agentworkspace.ServiceStateReady {
+		t.Errorf("the parent's web after the child rested = %+v", st)
+	}
+	if _, err := p.m.Reopen(p.ctx, made.ID); err != nil {
+		t.Fatal(err)
+	}
+	if out, code := inChild("wget -q -T 3 -O- http://web:8080/"); code != 0 || !strings.Contains(out, "hello-from-service") {
+		t.Errorf("the child's wget of web after Reopen: %d %q", code, out)
+	}
+	st, err := p.m.Services(p.ctx, made.ID)
+	if err != nil || len(st) != 1 || st[0].State != agentworkspace.ServiceStateReady || st[0].Starts != 2 {
+		t.Errorf("the child's services after Reopen = %+v, %v", st, err)
+	}
+	if st := p.status(t, "web"); st.State != agentworkspace.ServiceStateReady || st.Starts != 1 {
+		t.Errorf("the parent's web = %+v", st)
+	}
+}

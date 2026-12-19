@@ -36,8 +36,7 @@ type ServiceStatus struct {
 	Expose []int `json:"expose,omitempty"`
 	// Image is the image reference as the file named it.
 	Image string `json:"image"`
-	// Starts counts the times the service was started: 1 after make, one more for each restart
-	// and reset.
+	// Starts counts the times the service was started: 1 after make, one more for each restart.
 	Starts int `json:"starts"`
 	// Since is when the service took its state's container up (the last start).
 	Since time.Time `json:"since,omitzero"`
@@ -77,7 +76,7 @@ var (
 	// ErrNoService is the error for a service the place has none of: an unknown name, or a place
 	// that has no services.
 	ErrNoService = errors.New("agentworkspace: no such service")
-	// ErrServiceStarting is the error for a restart or a reset of a service that is starting.
+	// ErrServiceStarting is the error for a restart of a service that is starting.
 	ErrServiceStarting = errors.New("agentworkspace: the service is starting")
 )
 
@@ -88,12 +87,12 @@ type ServiceRunner interface {
 	Services(ctx context.Context, placeID string) ([]ServiceStatus, error)
 	// ServiceLogs reads a service's output.
 	ServiceLogs(ctx context.Context, placeID, name string, opts ServiceLogOptions) (ServiceLog, error)
-	// RestartService restarts a service in its container, which keeps its volumes. It returns
-	// when the service is ready again, or fails, within the maker's bound.
+	// RestartService ends a service's container and starts a new one from the image it was
+	// made with, empty: every directory a service writes is in memory, so a restart starts the
+	// service with none of what it wrote. The volumes only it mounts are made anew; a volume
+	// another running service mounts too keeps its contents. Dependents are not restarted.
+	// It returns when the service is ready again, or fails, within the maker's bound.
 	RestartService(ctx context.Context, placeID, name string) (ServiceStatus, error)
-	// ResetService removes a service's container and the volumes only it mounts and starts it
-	// again, so it begins empty. A volume that two services mount refuses the reset, naming both.
-	ResetService(ctx context.Context, placeID, name string) (ServiceStatus, error)
 }
 
 // PlaceService is a service as the place statement lists it: what the place may count on,

@@ -40,7 +40,7 @@ type ServiceOptions struct {
 	MaxHeld int
 }
 
-// ManifestServices is what a place records of its services, so a restart or a reset, and
+// ManifestServices is what a place records of its services, so a restart, and
 // a new maker over the same state directory, use the same images: the services as the
 // request gave them, each image's content id and declared volumes at make, and the labels
 // the services carry.
@@ -49,8 +49,7 @@ type ManifestServices struct {
 	ImageIDs     map[string]string        `json:"image_ids"`
 	ImageVolumes map[string][]string      `json:"image_volumes,omitempty"`
 	Labels       map[string]string        `json:"labels,omitempty"`
-	// Starts counts the times each service was started: written at make, restart and
-	// reset, so a second maker reports the same counts.
+	// Starts counts the times each service was started: written at make and restart, so a second maker reports the same counts.
 	Starts map[string]int `json:"starts,omitempty"`
 }
 
@@ -345,16 +344,6 @@ func (m *DockerMaker) RestartService(ctx context.Context, id, name string) (agen
 		return agentworkspace.ServiceStatus{}, err
 	}
 	status, err := env.Restart(ctx, name)
-	return status, errors.Join(err, m.recordStarts(id, env))
-}
-
-// ResetService removes a service's container and its own volumes and starts it again.
-func (m *DockerMaker) ResetService(ctx context.Context, id, name string) (agentworkspace.ServiceStatus, error) {
-	env, err := m.serviceEnv(id)
-	if err != nil {
-		return agentworkspace.ServiceStatus{}, err
-	}
-	status, err := env.Reset(ctx, name)
 	return status, errors.Join(err, m.recordStarts(id, env))
 }
 

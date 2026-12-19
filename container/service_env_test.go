@@ -33,6 +33,8 @@ type engine struct {
 	healthy    map[string]int  // inspects before a container with a healthcheck is healthy
 	unhealthy  map[string]bool // a container that never becomes healthy
 	nextID     int
+	// openNetworks makes the networks created not internal, as a network made by another hand.
+	openNetworks bool
 }
 
 type engContainer struct {
@@ -176,7 +178,7 @@ func (e *engine) RunEnv(ctx context.Context, env, args []string, stdin io.Reader
 				st["Health"] = map[string]any{"Status": h, "Log": []map[string]string{{"Output": "pg \x1b[31mnot ready\x00"}}}
 			}
 			b, _ := json.Marshal(st)
-			fmt.Fprintf(stdout, "%s\t%s\t%s\n", b, c.labels[OwnerLabel], c.labels[serviceLabel])
+			fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n", b, c.labels[OwnerLabel], c.labels[serviceLabel], c.labels[servicePlaceLabel])
 			break
 		}
 		lb, _ := json.Marshal(c.labels)
@@ -267,12 +269,23 @@ func (e *engine) network(args []string, stdout, stderr io.Writer) (int, error) {
 		}
 		e.networks[name] = labelsOf(args)
 		e.networks[name]["gateway"] = "isolated"
+		if e.openNetworks {
+			e.networks[name]["open"] = "1"
+		}
 		fmt.Fprintln(stdout, "net-"+name)
 	case "inspect":
 		n, ok := e.networks[args[len(args)-1]]
 		if !ok {
 			io.WriteString(stderr, "Error: No such network: "+args[len(args)-1]+"\n")
 			return 1, nil
+		}
+		if slices.Contains(args, "{{.Internal}} {{.EnableIPv6}}") {
+			if n["open"] != "" {
+				fmt.Fprintln(stdout, "false false")
+			} else {
+				fmt.Fprintln(stdout, "true false")
+			}
+			break
 		}
 		fmt.Fprintln(stdout, n["gateway"])
 	case "ls":
@@ -488,7 +501,7 @@ func TestStartServicesRefusesAnotherOwnersLeftovers(t *testing.T) {
 	}
 }
 
-func TestServiceLogsRestartAndReset(t *testing.T) {
+func TestServiceLogsAndRestart(t *testing.T) {
 	fastServicePolls(t)
 	e := newEngine()
 	opts := svcOpts(t, e)
@@ -538,34 +551,31 @@ func TestServiceLogsRestartAndReset(t *testing.T) {
 	if _, err := env.Restart(ctx, "db"); !errors.Is(err, workspace.ErrServiceStarting) {
 		t.Errorf("restart of a starting service: %v", err)
 	}
-	if _, err := env.Reset(ctx, "db"); !errors.Is(err, workspace.ErrServiceStarting) {
-		t.Errorf("reset of a starting service: %v", err)
-	}
 	e.mu.Lock()
 	e.healthy["aw-place-svc-db"] = 0
 	e.mu.Unlock()
-	// Reset removes the container and its volume and makes both again.
+	// Restart removes the container and its own volume and makes both again.
 	before := e.containers["aw-place-svc-db"].id
 	e.mu.Lock()
 	n := len(e.calls)
 	e.mu.Unlock()
-	st, err = env.Reset(ctx, "db")
+	st, err = env.Restart(ctx, "db")
 	if err != nil || st.State != workspace.ServiceStateReady || st.Starts != 2 {
-		t.Fatalf("reset = %+v, %v", st, err)
+		t.Fatalf("restart = %+v, %v", st, err)
 	}
 	if e.containers["aw-place-svc-db"].id == before {
 		t.Error("the container was kept")
 	}
 	got := strings.Join(e.calls[n:], "\n")
 	if !strings.Contains(got, "volume rm -f aw-place-vol-data") || !strings.Contains(got, "volume create") {
-		t.Errorf("reset calls:\n%s", got)
+		t.Errorf("restart calls:\n%s", got)
 	}
 	if err := env.Close(ctx); err != nil || !e.empty() {
 		t.Errorf("close = %v, left %s", err, e.left())
 	}
 }
 
-func TestResetRefusesASharedVolume(t *testing.T) {
+func TestRestartLeavesASharedVolumeAsItIs(t *testing.T) {
 	fastServicePolls(t)
 	cfg := svcConfig()
 	cfg.Services[2].Volumes = []workspace.ServiceVolume{{Name: "data", Target: "/x"}}
@@ -575,12 +585,19 @@ func TestResetRefusesASharedVolume(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer env.Close(context.Background())
-	_, err = env.Reset(context.Background(), "db")
-	if err == nil || !strings.Contains(err.Error(), "db") || !strings.Contains(err.Error(), "cache") || !strings.Contains(err.Error(), "data") {
-		t.Errorf("err = %v", err)
+	before := e.containers["aw-place-svc-db"].id
+	e.mu.Lock()
+	n := len(e.calls)
+	e.mu.Unlock()
+	st, err := env.Restart(context.Background(), "db")
+	if err != nil || st.State != workspace.ServiceStateReady || st.Starts != 2 {
+		t.Fatalf("restart = %+v, %v", st, err)
 	}
-	if len(e.containers) != 3 {
-		t.Errorf("the reset removed something: %s", e.left())
+	if len(e.containers) != 3 || e.containers["aw-place-svc-db"].id == before {
+		t.Errorf("after the restart: %s", e.left())
+	}
+	if got := strings.Join(e.calls[n:], "\n"); strings.Contains(got, "volume rm") || strings.Contains(got, "volume create") {
+		t.Errorf("the shared volume was touched:\n%s", got)
 	}
 }
 
@@ -723,5 +740,121 @@ func TestStartServicesRefusesNamesOverTheLimit(t *testing.T) {
 	_, err = StartServices(context.Background(), cfg, svcOpts(t, e)...)
 	if err == nil || !strings.Contains(err.Error(), cfg.Services[1].Name) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestRestartStartsTheServiceEmpty(t *testing.T) {
+	fastServicePolls(t)
+	e := newEngine()
+	env, err := StartServices(context.Background(), svcConfig(), svcOpts(t, e)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer env.Close(context.Background())
+	// The other services are not restarted.
+	ids := map[string]string{}
+	for n, c := range e.containers {
+		ids[n] = c.id
+	}
+	if _, err := env.Restart(context.Background(), "db"); err != nil {
+		t.Fatal(err)
+	}
+	for _, other := range []string{"aw-place-svc-cache", "aw-place-svc-worker"} {
+		if e.containers[other].id != ids[other] {
+			t.Errorf("%s was restarted", other)
+		}
+	}
+	if e.containers["aw-place-svc-db"].id == ids["aw-place-svc-db"] {
+		t.Error("db kept its container")
+	}
+}
+
+func TestAServiceOfAnotherPlaceOrVolumeIsNotTouched(t *testing.T) {
+	fastServicePolls(t)
+	e := newEngine()
+	env, err := StartServices(context.Background(), svcConfig(), svcOpts(t, e)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer env.Close(context.Background())
+	ctx := context.Background()
+	// A container under the service's name that belongs to another place: not read, not removed.
+	e.mu.Lock()
+	e.containers["aw-place-svc-cache"].labels[servicePlaceLabel] = "other"
+	e.mu.Unlock()
+	if _, err := env.state(ctx, "cache"); err == nil {
+		t.Error("the state of another place's container was read")
+	}
+	if _, err := env.Logs(ctx, "cache", workspace.ServiceLogOptions{}); err == nil {
+		t.Error("the logs of another place's container were read")
+	}
+	if _, err := env.Restart(ctx, "cache"); err == nil || e.containers["aw-place-svc-cache"] == nil {
+		t.Errorf("restart = %v, and the container is %v", err, e.containers["aw-place-svc-cache"])
+	}
+	e.mu.Lock()
+	e.containers["aw-place-svc-cache"].labels[servicePlaceLabel] = "aw-place"
+	// A volume under the name that belongs to another place is kept.
+	e.volumes["aw-place-vol-data"][servicePlaceLabel] = "other"
+	e.mu.Unlock()
+	if _, err := env.Restart(ctx, "db"); err == nil || !strings.Contains(err.Error(), "not of the place") || e.volumes["aw-place-vol-data"] == nil {
+		t.Errorf("restart with another place's volume = %v", err)
+	}
+	e.mu.Lock()
+	e.volumes["aw-place-vol-data"][servicePlaceLabel] = "aw-place"
+	e.mu.Unlock()
+}
+
+func TestAServiceEnvironmentIsRefusedForItsNamesAndWait(t *testing.T) {
+	e := newEngine()
+	for _, place := range []string{"aw-svc", "aw-svc-x", "aw-vol-x"} {
+		cfg := svcConfig()
+		cfg.Place = place
+		if _, err := StartServices(context.Background(), cfg, svcOpts(t, e)...); err == nil {
+			t.Errorf("place %q was accepted", place)
+		}
+	}
+	cfg := svcConfig()
+	cfg.ReadyWithin = MaxServiceReadyWithin + time.Second
+	if _, err := StartServices(context.Background(), cfg, svcOpts(t, e)...); err == nil || !strings.Contains(err.Error(), "ReadyWithin") {
+		t.Errorf("a wait over the bound: %v", err)
+	}
+	if len(e.calls) != 0 {
+		t.Errorf("docker was called: %v", e.calls)
+	}
+}
+
+func TestANetworkThatIsNotInternalIsRefused(t *testing.T) {
+	e := newEngine()
+	e.openNetworks = true
+	_, err := StartServices(context.Background(), svcConfig(), svcOpts(t, e)...)
+	if err == nil || !strings.Contains(err.Error(), "not internal") {
+		t.Fatalf("err = %v", err)
+	}
+	if !e.empty() {
+		t.Errorf("left: %s", e.left())
+	}
+}
+
+func TestAVanishedContainerSaysSo(t *testing.T) {
+	fastServicePolls(t)
+	e := newEngine()
+	env, err := StartServices(context.Background(), svcConfig(), svcOpts(t, e)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer env.Close(context.Background())
+	e.mu.Lock()
+	delete(e.containers, "aw-place-svc-cache")
+	e.mu.Unlock()
+	st, err := env.state(context.Background(), "cache")
+	if err != nil || st.State != workspace.ServiceStateFailed || st.Health != "container is gone" {
+		t.Errorf("state = %+v, %v", st, err)
+	}
+}
+
+func TestCleanTextReplacesBidirectionalControls(t *testing.T) {
+	in := "a\u202ebc\u2066d\u2069e\u200ef\u200fg\u202ah\nok\t"
+	if got, want := cleanText(in), "a?bc?d?e?f?g?h\nok\t"; got != want {
+		t.Errorf("cleanText = %q, want %q", got, want)
 	}
 }

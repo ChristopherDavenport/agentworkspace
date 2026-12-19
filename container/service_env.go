@@ -2,7 +2,7 @@ package container
 
 // The lifecycle of a place's services: the environment's network and volumes, the
 // services' containers started in dependency order and waited for, their state, output,
-// restart and reset, and their removal. service.go has the command lines. Everything a
+// restart, and their removal. service.go has the command lines. Everything a
 // service makes carries the owner's label and serviceLabel+".place" with the place's
 // name, so it is found, and removed, by label and by the exact name, never by a prefix.
 
@@ -32,6 +32,11 @@ const servicePlaceLabel = serviceLabel + ".place"
 // of a place with no lock file must be for SweepServices to remove them: a make that has
 // started its services holds no lock until its place exists, and is not over in minutes.
 const ServiceOrphanAge = 15 * time.Minute
+
+// MaxServiceReadyWithin is the most ServiceEnvConfig.ReadyWithin may be: a make's wait is
+// always well under ServiceOrphanAge, so the sweep never takes the services of a make that
+// is still waiting.
+const MaxServiceReadyWithin = 5 * time.Minute
 
 // maxServiceObjectName bounds the name of a service's container, of the network and of a
 // volume, so each is a valid DNS label for the names a place resolves.
@@ -98,7 +103,7 @@ type ServiceEnv struct {
 
 	mu     sync.Mutex
 	starts map[string]int
-	busy   map[string]bool // services being started, restarted or reset
+	busy   map[string]bool // services being started or restarted
 }
 
 // ServiceNames are the names of the services, in the order given: the place's proxy
@@ -169,6 +174,12 @@ func (c ServiceEnvConfig) volumeUsers() map[string][]string {
 func (c ServiceEnvConfig) check() error {
 	if err := nameError(c.Place); err != nil {
 		return err
+	}
+	if strings.Contains(c.Place, "-svc-") || strings.HasSuffix(c.Place, "-svc") || strings.Contains(c.Place, "-vol-") {
+		return fmt.Errorf("container: the place name %q holds -svc- or -vol-, or ends in -svc, which would make its parts' names ambiguous", c.Place)
+	}
+	if c.ReadyWithin < 0 || c.ReadyWithin > MaxServiceReadyWithin {
+		return fmt.Errorf("container: ReadyWithin %s is over %s or negative", c.ReadyWithin, MaxServiceReadyWithin)
 	}
 	if len(c.Services) == 0 {
 		return errors.New("container: an environment needs a service")
@@ -342,6 +353,13 @@ func (e *ServiceEnv) start(ctx context.Context) error {
 	if got := strings.TrimSpace(string(out)); got != "isolated" {
 		return fmt.Errorf("container: docker did not isolate the network's gateway (its gateway mode is %q)", got)
 	}
+	out, err = dockerOutput(ctx, e.d, []string{"network", "inspect", "--format", `{{.Internal}} {{.EnableIPv6}}`, netName}, nil)
+	if err != nil {
+		return fmt.Errorf("container: the kind of %s: %w", netName, err)
+	}
+	if got := strings.TrimSpace(string(out)); got != "true false" {
+		return fmt.Errorf("container: the network %s is not internal with IPv6 off (docker says internal and IPv6 are %q)", netName, got)
+	}
 	users := cfg.volumeUsers()
 	for _, v := range slices.Sorted(maps.Keys(users)) {
 		if _, err := dockerOutput(ctx, e.d, ServiceVolumeCreateArgs(cfg.Place, v, e.owner, cfg.VolumeBytes, users[v], cfg.labels()), nil); err != nil {
@@ -468,12 +486,12 @@ func (e *ServiceEnv) inspectState(ctx context.Context, name string) (dockerState
 	}
 	cname := ServiceContainerName(e.cfg.Place, s.Name)
 	out, err := dockerOutput(ctx, e.d, []string{"inspect", "--type", "container", "--format",
-		`{{json .State}}` + "\t" + `{{index .Config.Labels "` + OwnerLabel + `"}}` + "\t" + `{{index .Config.Labels "` + serviceLabel + `"}}`, cname}, nil)
+		`{{json .State}}` + "\t" + `{{index .Config.Labels "` + OwnerLabel + `"}}` + "\t" + `{{index .Config.Labels "` + serviceLabel + `"}}` + "\t" + `{{index .Config.Labels "` + servicePlaceLabel + `"}}`, cname}, nil)
 	if err != nil {
 		return dockerState{}, err
 	}
 	f := strings.Split(strings.TrimSpace(string(out)), "\t")
-	if len(f) != 3 || f[1] != e.owner || f[2] != s.Name {
+	if len(f) != 4 || f[1] != e.owner || f[2] != s.Name || f[3] != e.cfg.Place {
 		return dockerState{}, fmt.Errorf("container: %q is not service %s of this owner's environment", cname, name)
 	}
 	var st dockerState
@@ -501,7 +519,7 @@ func (e *ServiceEnv) state(ctx context.Context, name string) (workspace.ServiceS
 	ds, err := e.inspectState(ctx, name)
 	switch {
 	case err != nil && noSuchContainer(err):
-		st.State = workspace.ServiceStateFailed
+		st.State, st.Health = workspace.ServiceStateFailed, "container is gone"
 		return st, nil
 	case err != nil:
 		return st, err
@@ -565,12 +583,14 @@ func clipClean(s string, max int) string {
 	return strings.TrimSpace(s)
 }
 
-// cleanText replaces each control character other than newline and tab, and each byte that
-// is not UTF-8, with a "?".
+// cleanText replaces each control character other than newline and tab, each bidirectional
+// control (U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069), and each byte that is not
+// UTF-8, with a "?".
 func cleanText(s string) string {
 	return strings.Map(func(r rune) rune {
 		switch {
-		case r == utf8.RuneError, r != '\n' && r != '\t' && unicode.IsControl(r):
+		case r == utf8.RuneError, r != '\n' && r != '\t' && unicode.IsControl(r),
+			r == '\u200e' || r == '\u200f', r >= '\u202a' && r <= '\u202e', r >= '\u2066' && r <= '\u2069':
 			return '?'
 		}
 		return r
@@ -583,6 +603,10 @@ func (e *ServiceEnv) Logs(ctx context.Context, name string, opts workspace.Servi
 	s, ok := e.cfg.service(name)
 	if !ok {
 		return workspace.ServiceLog{}, workspace.ErrNoService
+	}
+	// The container under the name must be this environment's service, as for a state.
+	if _, err := e.inspectState(ctx, name); err != nil {
+		return workspace.ServiceLog{}, err
 	}
 	limit := opts.MaxBytes
 	if limit <= 0 {
@@ -680,7 +704,7 @@ func (t *tailBuffer) String() string {
 	return s
 }
 
-// claim marks the service busy, or refuses: a restart or a reset of a service that is
+// claim marks the service busy, or refuses: a restart of a service that is
 // starting, or that another call is restarting, is ErrServiceStarting.
 func (e *ServiceEnv) claim(name string) error {
 	e.mu.Lock()
@@ -698,9 +722,13 @@ func (e *ServiceEnv) release(name string) {
 	e.mu.Unlock()
 }
 
-// Restart restarts the service in its container, which keeps its volumes: a running one
-// with docker restart, an ended one with docker start. It returns once the service is ready
-// again, within ReadyWithin. ErrServiceStarting when the service is starting.
+// Restart ends the service's container and starts a new one from the recorded image id,
+// empty: every directory a service writes is in memory, and docker drops an unused
+// memory-backed volume's contents, so a restart in the same container would lose them
+// anyway. The volumes only this service mounts are removed and made again; one that another
+// service mounts too is left as it is, and is no reason to refuse. It returns once the
+// service is ready again, within ReadyWithin, and counts the start. Dependents are not
+// restarted. ErrServiceStarting when the service is starting.
 func (e *ServiceEnv) Restart(ctx context.Context, name string) (workspace.ServiceStatus, error) {
 	s, ok := e.cfg.service(name)
 	if !ok {
@@ -717,17 +745,28 @@ func (e *ServiceEnv) Restart(ctx context.Context, name string) (workspace.Servic
 	if st.State == workspace.ServiceStateStarting {
 		return st, workspace.ErrServiceStarting
 	}
-	cname := ServiceContainerName(e.cfg.Place, s.Name)
-	verb := []string{"restart", "-t", "10", cname}
-	if st.State == workspace.ServiceStateEnded || st.State == workspace.ServiceStateFailed {
-		verb = []string{"start", cname}
+	users := e.cfg.volumeUsers()
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), serviceRemoveWait)
+	defer cancel()
+	if err := e.removeContainer(rctx, s); err != nil {
+		return st, err
 	}
-	if _, err := dockerOutput(ctx, e.d, verb, nil); err != nil {
-		return st, fmt.Errorf("container: restarting service %s: %w", name, err)
+	done := map[string]bool{}
+	for _, v := range s.Volumes {
+		if done[v.Name] || len(users[v.Name]) > 1 {
+			continue
+		}
+		done[v.Name] = true
+		if err := removeOwnVolume(rctx, e.d, e.cfg.Place, e.owner, v.Name); err != nil {
+			return st, err
+		}
+		if _, err := dockerOutput(rctx, e.d, ServiceVolumeCreateArgs(e.cfg.Place, v.Name, e.owner, e.cfg.VolumeBytes, users[v.Name], e.cfg.labels()), nil); err != nil {
+			return st, fmt.Errorf("container: making the volume %s: %w", v.Name, err)
+		}
 	}
-	e.mu.Lock()
-	e.starts[name]++
-	e.mu.Unlock()
+	if err := e.run(ctx, s); err != nil {
+		return st, fmt.Errorf("service %s: %w", name, err)
+	}
 	return e.ready(ctx, name)
 }
 
@@ -744,49 +783,31 @@ func (e *ServiceEnv) ready(ctx context.Context, name string) (workspace.ServiceS
 	return st, errors.Join(err, serr)
 }
 
-// Reset removes the service's container and the volumes only it mounts, and starts it
-// again, so it begins empty. A volume another service mounts too refuses the reset, naming
-// both. ErrServiceStarting when the service is starting.
-func (e *ServiceEnv) Reset(ctx context.Context, name string) (workspace.ServiceStatus, error) {
-	s, ok := e.cfg.service(name)
-	if !ok {
-		return workspace.ServiceStatus{}, workspace.ErrNoService
+// removeOwnVolume removes the volume of the place's environment named volume, after checking
+// that it carries this owner's label and the place's, as the removal of the whole
+// environment does. A volume that is not there counts as removed.
+func removeOwnVolume(ctx context.Context, d Docker, place, owner, volume string) error {
+	vn := ServiceVolumeName(place, volume)
+	vowner, found, err := findVolume(ctx, d, vn)
+	switch {
+	case err != nil:
+		return err
+	case !found:
+		return nil
+	case vowner != owner:
+		return fmt.Errorf("container: the volume %q is not this owner's; not removed", vn)
 	}
-	users := e.cfg.volumeUsers()
-	for _, v := range s.Volumes {
-		if u := users[v.Name]; len(u) > 1 {
-			return workspace.ServiceStatus{}, fmt.Errorf("container: service %s cannot be reset: volume %s is mounted by %s", name, v.Name, strings.Join(u, " and "))
-		}
-	}
-	if err := e.claim(name); err != nil {
-		return workspace.ServiceStatus{}, err
-	}
-	defer e.release(name)
-	st, err := e.state(ctx, name)
+	out, err := dockerOutput(ctx, d, []string{"volume", "ls", "-q", "--filter", "name=" + vn, "--filter", "label=" + servicePlaceLabel + "=" + place}, nil)
 	if err != nil {
-		return st, err
+		return fmt.Errorf("container: listing the volume %s: %w", vn, err)
 	}
-	if st.State == workspace.ServiceStateStarting {
-		return st, workspace.ErrServiceStarting
+	if !slices.Contains(lines(out), vn) {
+		return fmt.Errorf("container: the volume %q is not of the place %s; not removed", vn, place)
 	}
-	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), serviceRemoveWait)
-	defer cancel()
-	if err := e.removeContainer(rctx, s); err != nil {
-		return st, err
+	if _, err := dockerOutput(ctx, d, []string{"volume", "rm", "-f", vn}, nil); err != nil && !missingVolume(err) {
+		return fmt.Errorf("container: removing the volume %s: %w", volume, err)
 	}
-	for _, v := range s.Volumes {
-		vn := ServiceVolumeName(e.cfg.Place, v.Name)
-		if _, err := dockerOutput(rctx, e.d, []string{"volume", "rm", "-f", vn}, nil); err != nil && !missingVolume(err) {
-			return st, fmt.Errorf("container: removing the volume %s: %w", v.Name, err)
-		}
-		if _, err := dockerOutput(rctx, e.d, ServiceVolumeCreateArgs(e.cfg.Place, v.Name, e.owner, e.cfg.VolumeBytes, users[v.Name], e.cfg.labels()), nil); err != nil {
-			return st, fmt.Errorf("container: making the volume %s: %w", v.Name, err)
-		}
-	}
-	if err := e.run(ctx, s); err != nil {
-		return st, fmt.Errorf("service %s: %w", name, err)
-	}
-	return e.ready(ctx, name)
+	return nil
 }
 
 func missingVolume(err error) bool {
@@ -796,12 +817,12 @@ func missingVolume(err error) bool {
 // removeContainer removes the service's container by its exact name, when it carries this
 // owner's label and the service's.
 func (e *ServiceEnv) removeContainer(ctx context.Context, s workspace.Service) error {
-	return removeServiceContainer(ctx, e.d, ServiceContainerName(e.cfg.Place, s.Name), e.owner)
+	return removeServiceContainer(ctx, e.d, ServiceContainerName(e.cfg.Place, s.Name), e.cfg.Place, e.owner)
 }
 
 // removeServiceContainer removes the container name by its id, after checking it is this
-// owner's service container.
-func removeServiceContainer(ctx context.Context, d Docker, name, owner string) error {
+// owner's service container of the place.
+func removeServiceContainer(ctx context.Context, d Docker, name, place, owner string) error {
 	n, err := findNamed(ctx, d, name)
 	if err != nil || n == nil {
 		return err
@@ -818,6 +839,9 @@ func removeServiceContainer(ctx context.Context, d Docker, name, owner string) e
 	}
 	if _, ok := in.Labels[serviceLabel]; !ok {
 		return fmt.Errorf("container: %q is not a service container; not removed", name)
+	}
+	if in.Labels[servicePlaceLabel] != place {
+		return fmt.Errorf("container: %q is not a service of the place %s; not removed", name, place)
 	}
 	if _, err := dockerOutput(ctx, d, []string{"rm", "-f", "-v", n.id}, nil); err != nil && !noSuchContainer(err) {
 		return fmt.Errorf("container: removing %s: %w", name, err)

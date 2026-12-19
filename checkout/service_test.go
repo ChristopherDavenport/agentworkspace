@@ -180,7 +180,11 @@ func (e *svcEngine) handle(args []string, joined string, stdout, stderr io.Write
 		case "create":
 			e.networks[last] = true
 		case "inspect":
-			fmt.Fprintln(stdout, "isolated")
+			if strings.Contains(joined, "{{.Internal}}") {
+				fmt.Fprintln(stdout, "true false")
+			} else {
+				fmt.Fprintln(stdout, "isolated")
+			}
 		case "ls":
 			for n := range e.networks {
 				if strings.Contains(joined, "{{.ID}}") {
@@ -241,7 +245,7 @@ func (e *svcEngine) handle(args []string, joined string, stdout, stderr io.Write
 			st["Health"] = health
 		}
 		b, _ := json.Marshal(st)
-		fmt.Fprintf(stdout, "%s\t%s\t%s\n", b, c.labels[svcOwnerLabel], c.labels["io.github.christopherdavenport.agentworkspace.container.service"])
+		fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n", b, c.labels[svcOwnerLabel], c.labels["io.github.christopherdavenport.agentworkspace.container.service"], c.labels["io.github.christopherdavenport.agentworkspace.container.service.place"])
 		return 0, true
 	case args[0] == "rm" && e.byIDorName(last) != nil:
 		delete(e.containers, e.byIDorName(last).name)
@@ -439,10 +443,10 @@ func TestAnotherMakerServesAPlacesServices(t *testing.T) {
 	if _, err := m2.ServiceLogs(ctx, made.ID, "nope", agentworkspace.ServiceLogOptions{}); !errors.Is(err, agentworkspace.ErrNoService) {
 		t.Errorf("ServiceLogs of an unknown service: %v", err)
 	}
-	if _, err := m2.ResetService(ctx, made.ID, "db"); err != nil {
+	if _, err := m2.RestartService(ctx, made.ID, "db"); err != nil {
 		t.Fatal(err)
 	}
-	// The reset ran the image the place was made with, not the one the tag names now.
+	// The restart ran the image the place was made with, not the one the tag names now.
 	runs := 0
 	for _, c := range f.e.calls {
 		if strings.HasPrefix(c, "run -d --init --pull never") && strings.Contains(c, "--name "+placePrefix+made.ID+"-svc-db") {
@@ -515,10 +519,10 @@ func TestAnotherMakerReportsTheSameStarts(t *testing.T) {
 	if _, err := f.m.RestartService(ctx, made.ID, "cache"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.m.ResetService(ctx, made.ID, "db"); err != nil {
+	if _, err := f.m.RestartService(ctx, made.ID, "db"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.m.ResetService(ctx, made.ID, "db"); err != nil {
+	if _, err := f.m.RestartService(ctx, made.ID, "db"); err != nil {
 		t.Fatal(err)
 	}
 	m2, err := NewDocker(f.opts)
@@ -535,5 +539,17 @@ func TestAnotherMakerReportsTheSameStarts(t *testing.T) {
 	// A restart through the second maker counts on from there.
 	if r, err := m2.RestartService(ctx, made.ID, "db"); err != nil || r.Starts != 4 {
 		t.Errorf("restart = %+v, %v", r, err)
+	}
+}
+
+func TestAMakerRefusesAServiceWaitOverTheBound(t *testing.T) {
+	f := newDockerFixture(t)
+	_, err := NewDocker(DockerOptions{
+		StateDir: f.state, LockDir: filepath.Join(filepath.Dir(f.state), "lock"), User: currentUser(), Docker: f.docker, Git: f.g,
+		ResolveCache: resolveTo(nil),
+		Services:     ServiceOptions{ReadyWithin: container.MaxServiceReadyWithin + time.Second},
+	})
+	if err == nil || !strings.Contains(err.Error(), "ReadyWithin") {
+		t.Errorf("NewDocker = %v", err)
 	}
 }

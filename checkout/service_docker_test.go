@@ -272,16 +272,16 @@ func TestDockerServiceEndsAndRestarts(t *testing.T) {
 	if err != nil || len(l.Text) > 5 || !l.Truncated {
 		t.Errorf("capped logs = %+v, %v", l, err)
 	}
-	// Reset: what the service wrote to its own volume before is gone.
-	if out, code := p.inService(t, "keep", "touch /data/old && ls /data"); code != 0 {
-		t.Fatalf("writing the marker: %d %q", code, out)
+	// A restart starts the service empty: what it wrote to its named volume and to /tmp is gone.
+	if out, code := p.inService(t, "keep", "touch /data/old /tmp/old && ls /data /tmp"); code != 0 {
+		t.Fatalf("writing the markers: %d %q", code, out)
 	}
-	st, err = p.m.ResetService(p.ctx, p.id, "keep")
+	st, err = p.m.RestartService(p.ctx, p.id, "keep")
 	if err != nil || st.State != agentworkspace.ServiceStateReady || st.Starts != 2 {
-		t.Errorf("reset = %+v, %v", st, err)
+		t.Errorf("restart = %+v, %v", st, err)
 	}
-	if out, code := p.inService(t, "keep", "test ! -e /data/old && echo gone"); code != 0 || out != "gone" {
-		t.Errorf("after the reset the marker is still there: %d %q", code, out)
+	if out, code := p.inService(t, "keep", "test ! -e /data/old && test ! -e /tmp/old && echo gone"); code != 0 || out != "gone" {
+		t.Errorf("after the restart a marker is still there: %d %q", code, out)
 	}
 }
 

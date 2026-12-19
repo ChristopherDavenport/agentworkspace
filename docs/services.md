@@ -89,7 +89,7 @@ bounds); the maker applies its own. `ServiceOrder` gives the start order as leve
 ## What a maker does with them
 
 `checkout.DockerMaker` runs a request's `Services` (clone and rw mode) and serves them as an
-`agentworkspace.ServiceRunner` (`Services`, `ServiceLogs`, `RestartService`, `ResetService`, keyed by place id). The
+`agentworkspace.ServiceRunner` (`Services`, `ServiceLogs`, `RestartService`, keyed by place id). The
 reader above never runs docker; the maker never runs `docker compose` either. It starts each service itself, with
 `container.StartServices`.
 
@@ -100,9 +100,10 @@ reader above never runs docker; the maker never runs `docker compose` either. It
 - A maker never pulls. Each image must be on the host already; a missing one fails the request with its name and the
   advice to pull it. Each image is read by its content id (`sha256:...`) and the services run by that id, so a tag that moves
   on afterwards changes nothing. The ids and each image's declared volumes are recorded in the place's manifest, with the
-  services as given and the count of starts, so a restart or a reset, from this maker or a new one over the same state
+  services as given and the count of starts, so a restart, from this maker or a new one over the same state
   directory, uses what was made.
-- `MaxHeld` (16): the most services one maker holds across its places. `ReadyWithin` (120 s) bounds the wait for every
+- `MaxHeld` (16): the most services one maker holds across its places. `ReadyWithin` (120 s, at most `container.MaxServiceReadyWithin`, 5 minutes, which is an error in `NewDocker` and
+  `container.StartServices`, so a make is always well under `ServiceOrphanAge`) bounds the wait for every
   service to be ready. `VolumeBytes` (256 MiB) is the size of a named volume and of a declared directory.
 - A `Persistent` place with services is refused for now.
 - A request that is refused leaves nothing behind. A service that does not become ready, or any later step of the make that
@@ -131,6 +132,16 @@ none and services reports its network as mode `internal`, since it has an intern
 says so; a place with network allow keeps `allow` and gains a note. `NetworkInternal` is a new value of
 `agentworkspace.NetworkMode`: **a consumer that validates the mode must accept it** (`Place.Validate` does). A place with
 no services has the statement it had before, byte for byte.
+
+**A restart starts the service empty.** Every directory a service writes is in memory, and docker unmounts a memory-backed
+volume when its last container stops, so a restart in the same container would lose the data anyway. `RestartService`
+therefore removes the service's container, removes and makes again the named volumes only that service mounts (a volume
+another service mounts too is left as it is, and is no reason to refuse), makes the container again from the recorded image
+id, waits for ready and counts the start. Dependents are not restarted. A volume is removed only when its owner and place
+labels are this environment's, and a container found by name is read or removed only when it carries the environment's
+service and place labels. A place name holding `-svc-` or `-vol-`, or ending in `-svc`, is refused, and so is a found
+`-svc` network that is not internal with IPv6 off. A service whose container has vanished reads as failed, with the health
+note `container is gone`; its output has control and bidirectional-control characters replaced.
 
 **Derived places.** A place made by `Derive` from a place with services gets its own, by default: fresh instances of the
 same services (the same data, the same recorded image content ids and declared volumes, never the tag again), made

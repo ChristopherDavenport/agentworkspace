@@ -539,6 +539,14 @@ func ServiceOrder(svcs []Service) ([][]string, error) {
 	return levels, nil
 }
 
+// ServiceNameError is the fault of n as the name of a service or of a named volume, or nil.
+func ServiceNameError(n string) error {
+	if !serviceNamePattern.MatchString(n) {
+		return fmt.Errorf("agentworkspace: %q is not a service or volume name: a lowercase letter, then lowercase letters, digits and '-', at most 63 in all", n)
+	}
+	return nil
+}
+
 // ServicePathError is why p cannot be a directory of a service (a working directory, a
 // tmpfs or a volume target, or a path an image declares as a volume), or nil: it must be
 // absolute and clean, not "/", with no ".." and no ":" or ",", and not /proc, /sys, /dev

@@ -276,11 +276,10 @@ command that is not in it (rule 4).
 | unhealthy | its health check passes | place | ready | - |
 | any | `services` | model | same | each service: state, address, exposed ports, how many times it was started, since when |
 | any | `service_logs` | model | same | what it printed, clipped, with a cursor for more |
-| ready, unhealthy, ended, failed | `service_restart` | model | starting | it waits for ready within the bound and returns the state reached |
-| ready, unhealthy, ended, failed | `service_reset` | model | starting | the same; its volumes were made anew |
+| ready, unhealthy, ended, failed | `service_restart` | model | starting | the service starts empty (its container and the volumes only it mounts are made anew); it waits for ready within the bound and returns the state reached |
 | starting | ready within the bound | place | ready | the waiting call's result |
 | starting | the bound passes or the process ends | place | failed | what it printed, clipped |
-| starting | `service_restart` or `service_reset` | model | starting | refused: already starting |
+| starting | `service_restart` | model | starting | refused: already starting |
 | any | the place ends (`return`, `abandon`, `sweep`, the parent's end) | harness | none | - |
 
 - **The compose file is plain data by the time the maker sees it.** A
@@ -337,8 +336,10 @@ command that is not in it (rule 4).
   timeout, start period and retries have floors and caps. A service
   with no health check is ready when it is running. An unhealthy
   service's last check output is in `services`, clipped and cleaned.
-- **Restart and reset touch one service.** Its dependents are not
-  restarted, and the result says so.
+- **A restart touches one service and starts it empty.** Every directory a
+  service writes is in memory, so nothing it wrote survives: a volume shared with
+  another running service keeps its contents, and dependents are not restarted
+  (the result says so).
 - **Nothing restarts behind the model's back.** The restart policy is
   the maker's: none. A service that ends is ended until a call starts
   it, and the count of starts is in `services`.
@@ -395,7 +396,7 @@ Applying the four rules to what stage 2 built and stage 1 planned:
 | `bring`, `derived` | 2 | yes | |
 | `language_server` (status, start, stop) | 3 | yes | |
 | `definition`, `references`, `hover`, `symbols`, `rename`, `diagnostics` | 3 | yes | |
-| `services`, `service_logs`, `service_restart`, `service_reset` | 4 | yes | |
+| `services`, `service_logs`, `service_restart` | 4 | yes | |
 
 "Harness only" is a set the client does not put in the model's tool
 list, as `make` and `return` are today.

@@ -606,6 +606,15 @@ func (c Config) Place() workspace.Place {
 		network = workspace.Network{Source: workspace.SourceMade, Mode: workspace.NetworkAllow, Hosts: slices.Clone(c.Network.Hosts)}
 		notes = []workspace.Note{{Source: workspace.SourceMade, Text: "only public addresses are reachable, through the egress proxy, on ports 80 and 443 unless a host names its port"}}
 	}
+	if c.ServiceNetwork {
+		const text = "services run beside the place on an internal network with no route out, and are reached by their names"
+		if c.Network.Mode == NetworkAllow {
+			notes = append(notes, workspace.Note{Source: workspace.SourceMade, Text: text + "; the egress proxy is not used for them"})
+		} else {
+			network.Mode = workspace.NetworkInternal
+			notes = append(notes, workspace.Note{Source: workspace.SourceMade, Text: text})
+		}
+	}
 	files := workspace.Files{Source: workspace.SourceMade}
 	for _, m := range c.Mounts {
 		role := m.Role

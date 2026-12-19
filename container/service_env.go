@@ -1050,3 +1050,22 @@ func partsOlderThanOrphanAge(ctx context.Context, o options, place, owner string
 	}
 	return len(ts) > 0
 }
+
+// RemoveServices removes the services, network and volumes of the place named place that
+// this owner made, found by label, whether or not the place's container exists. A part that
+// is not there counts as removed. A maker calls it when it ends a place whose container it
+// removed another way.
+func RemoveServices(ctx context.Context, place string, opts ...Option) error {
+	if err := nameError(place); err != nil {
+		return err
+	}
+	o := newOptions(opts)
+	_, owner, err := o.scope()
+	if err != nil {
+		return err
+	}
+	return removeServicesOf(ctx, o.docker, place, owner)
+}
+
+// Names are the names of the environment's services, in the order given.
+func (e *ServiceEnv) Names() []string { return e.cfg.ServiceNames() }

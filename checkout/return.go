@@ -1206,6 +1206,7 @@ func (m *DockerMaker) forget(id string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.live, id)
+	m.dropServicesLocked(id)
 }
 
 // endOverlays ends the overlays of place id, which a return or an abandon has

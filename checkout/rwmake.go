@@ -200,7 +200,7 @@ func (m *DockerMaker) rwOverlap(ctx context.Context, stateDir, location string, 
 // alternates name the slots as the last host step, and the container is started
 // with its mounts in parent-first order. A failed Make is unmade, as clone mode's
 // is.
-func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest, location, stateDir, lockDir, imageID string, hosts map[string][]string, netw container.Network, state *Lock) (made agentworkspace.Made, err error) {
+func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest, location, stateDir, lockDir, imageID string, hosts map[string][]string, netw container.Network, state *Lock, svcPlan *servicePlan) (made agentworkspace.Made, err error) {
 	if len(req.From) > 0 {
 		return agentworkspace.Made{}, errors.New("checkout: rw mode takes no resume branch: the person's own checkout is the work; clone mode resumes a branch")
 	}
@@ -299,6 +299,7 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 		Ecosystems:     slices.Clone(req.Ecosystems),
 		FetchHosts:     hosts,
 		Network:        placeNetworkRecord(netw),
+		Services:       svcPlan.manifest(),
 		RW:             &plan,
 		StartBareLike:  startBare,
 		StartBareState: rwStartBareState(location, startBare),
@@ -581,7 +582,12 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 		mounts = append(mounts, container.Mount{Source: m.o.Offering, Target: offeringPath, ReadOnly: true})
 	}
 	crt, crtName := containerRuntime(req.Runtime)
+	placeServices, err := m.startServices(ctx, st, svcPlan, req.Runtime)
+	if err != nil {
+		return agentworkspace.Made{}, err
+	}
 	c, err := container.New(ctx, container.Config{
+		ServiceNetwork: svcPlan != nil, ServiceNames: svcPlan.names(),
 		Image:       req.Image,
 		Runtime:     crt,
 		RuntimeName: crtName,
@@ -654,6 +660,7 @@ func (m *DockerMaker) makeRW(ctx context.Context, req agentworkspace.MakeRequest
 		repos = append(repos, r)
 	}
 	place := placeFiles(c.Config().Place(), mounts)
+	place.Services = placeServices
 	place.Notes = append(place.Notes, agentworkspace.Note{Source: agentworkspace.SourceMade, Text: rwNotIsolated})
 	statement := agentworkspace.Made{
 		ID:         id,

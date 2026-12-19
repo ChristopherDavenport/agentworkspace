@@ -10,7 +10,7 @@ MODULE := $(shell GOWORK=off $(GO) list -m)
 # dependencies out of it. Each requires the root at exactly the version
 # the whole repository is released at, and carries a replace pointing
 # at the tree; see replaces below.
-SUBMODULES = mcpworkspace tunnel
+SUBMODULES = mcpworkspace tunnel compose
 
 .PHONY: build deps replaces test vet fmt tidy tidy-check lint vuln check \
 	extracted guard-test release-guard release release-commit clean
@@ -20,7 +20,8 @@ build:
 	@for m in $(SUBMODULES); do (cd $$m && $(GO) build ./...) || exit 1; done
 
 # The root module must build from the standard library alone (tunnel's
-# WebSocket library and mcpworkspace's SDK stay in their modules), and
+# WebSocket library, mcpworkspace's SDK and compose's YAML library stay in
+# their modules), and
 # so must mcpworkspace/wire, which a program that only relays the
 # methods imports without the MCP SDK.
 deps:
@@ -106,7 +107,7 @@ RELEASE_TAGS = $(VERSION) $(patsubst %,%/$(VERSION),$(SUBMODULES))
 #
 # Every module is released at one version, from one commit, and a nested
 # module requires the root at exactly that version, so a consumer who
-# takes only mcpworkspace (or tunnel) at vX.Y.Z gets root vX.Y.Z, the commit it was
+# takes only mcpworkspace (or tunnel, or compose) at vX.Y.Z gets root vX.Y.Z, the commit it was
 # built and tested against. The first thing this does is point every
 # nested module at VERSION, a version that does not exist yet; the
 # replace makes that resolve to the tree.
@@ -142,8 +143,11 @@ release: release-commit
 #
 # GitHub creates no events for a push of more than three tags, so the
 # release workflow would silently never run. The root, mcpworkspace and
-# tunnel are three; a third nested module means choosing between the
-# atomic push and creating the releases with gh.
+# tunnel were three; compose is a third nested module, which makes four tags
+# and means choosing between the atomic push and creating the releases with
+# gh (the cut-release workflow already does the latter). Until that is
+# decided the guard below refuses, so a release is cut from the workflow
+# with the guard raised, or the push is split.
 release-commit:
 	@test -n "$(VERSION)" || { echo "usage: make release VERSION=vX.Y.Z"; exit 1; }
 	@test $(words $(RELEASE_TAGS)) -le 3 || { echo "$(words $(RELEASE_TAGS)) tags would be pushed at once, and GitHub creates no events for a push of more than three"; exit 1; }

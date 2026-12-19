@@ -5,6 +5,15 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added: services, part A1 (`docs/services.md`). The root has the plain data a maker is given to run services beside a
+  place: `Service`, `ServiceHealthcheck`, `ServiceDependency`, `ServiceVolume`, `MakeRequest.Services`,
+  `ValidateServices` with `ServiceCaps` (counts, per-service and total limits, the program's list of images, which fails
+  closed) and `DefaultServiceCaps`, and `ServiceOrder`. A new nested module `compose` (on `go.yaml.in/yaml/v3`) reads a
+  docker compose file into services by a closed list of honoured, overridden and refused keys (`Read`, `ReadFile`).
+  Nothing runs a service yet. A fourth release tag means `make release` refuses until the tag push is decided.
+
 ## v0.0.23 - 2026-12-19
 
 - Added: a peer's place (`docs/peer-place.md`). `PeerPlaces` in the root, implemented by `DockerMaker`: `Rest` (stop a

@@ -145,6 +145,14 @@ interface.
   counted until it has ended), not a client's. Offered MCP servers
   cross as remote carries them (`WithScopes` with
   `remote.ScopeServers`).
+- `compose` (nested module
+  `github.com/ChristopherDavenport/agentworkspace/compose`, on
+  `go.yaml.in/yaml/v3`): reads a docker compose file into
+  `[]agentworkspace.Service` (`Read`, `ReadFile`), the plain data the root
+  defines in `service.go` and checks with `ValidateServices`. The rule is a
+  closed list of honoured, overridden and refused keys, walked on the YAML
+  nodes; docker compose never runs. `docs/services.md` lists them. The
+  root stays standard-library only, so the YAML library lives here.
 - Releases are lockstep, as agenttool's: the root and every nested
   module at one version from one commit, a nested module requiring the
   root at exactly that version, with `replace ... => ..` in its go.mod
@@ -244,8 +252,8 @@ Mirror `../dax` and `../agentsmd`: a `Makefile` with `build`, `deps`,
 workflow shape (minimum and stable Go; lint on Go 1.26.x with
 `check-latest`, since staticcheck cannot read go1.27.2's export data
 yet), a `CHANGELOG.md` in Keep a Changelog form, and annotated `v*`
-tags whose message becomes the release notes (`mcpworkspace/vX.Y.Z`
-and `tunnel/vX.Y.Z` for the nested modules, written by the same `make
+tags whose message becomes the release notes (`mcpworkspace/vX.Y.Z`,
+`tunnel/vX.Y.Z` and `compose/vX.Y.Z` for the nested modules, written by the same `make
 release`). `make check` must pass before any commit; in this workspace
 run it as `GOWORK=off GOFLAGS=-mod=readonly make check`, and run `make
 extracted` before pushing a change to a nested module.

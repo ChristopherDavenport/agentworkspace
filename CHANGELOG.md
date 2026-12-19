@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.23 - 2026-12-19
 
 - Added: a peer's place (`docs/peer-place.md`). `PeerPlaces` in the root, implemented by `DockerMaker`: `Rest` (stop a
   derived place's container, keep the place), `Reopen` (start it again; `ErrNotResting` otherwise), `Drop` and `Derived`

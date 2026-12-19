@@ -34,9 +34,9 @@ interface.
   the docker maker, in the root module and the standard library alone. A
   `DockerMaker` makes places over a location (`Make`, clone mode and rw
   mode), returns them (`Return`, `Abandon`, `Sweep`) and, as optional
-  interfaces of the root (`Deriver`, `PlanRunner`, `Bringer`, `TreeNamer`, `PinReader`, `PeerPlaces`), derives a
+  interfaces of the root (`Deriver`, `PlanRunner`, `Bringer`, `TreeNamer`, `PinReader`, `PeerPlaces`, `ServiceRunner`), derives a
   place from a snapshot of a running one, runs a plan over such a snapshot
-  brings a derived place's returned work into a running place and names a
+  brings a derived place's returned work into a running place, runs a request's services beside a place (an internal network of its own, images by content id from the program's list, none pulled; `docs/services.md`) and names a
   running place's tree by ignore rules recorded at make; the design
   is `docs/checkout.md` and `docs/derive.md`. Host git over a tree an agent
   wrote (a resume branch, a snapshot, a derived clone, a baseline's checkout)

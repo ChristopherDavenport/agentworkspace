@@ -85,3 +85,53 @@ used once, dependencies that exist without a cycle, healthchecks, ports, and lim
 against a ceiling for each service and for the sum of all of them (a zero limit
 counts as the maker's default). The reader checks the shape only (`AnyImage`, no
 bounds); the maker applies its own. `ServiceOrder` gives the start order as levels.
+
+## What a maker does with them
+
+`checkout.DockerMaker` runs a request's `Services` (clone and rw mode) and serves them as an
+`agentworkspace.ServiceRunner` (`Services`, `ServiceLogs`, `RestartService`, `ResetService`, keyed by place id). The
+reader above never runs docker; the maker never runs `docker compose` either. It starts each service itself, with
+`container.StartServices`.
+
+**Before anything is made.** `DockerOptions.Services` (`ServiceOptions`) holds what a request may name:
+
+- `Caps` (`ServiceCaps`): counts and limits; zero numeric parts take `DefaultServiceCaps()`. `Caps.Images` lists the images
+  that may be used, as `ValidateServices` reads it, and with no list (and no `AnyImage`) no service is allowed.
+- A maker never pulls. Each image must be on the host already; a missing one fails the request with its name and the
+  advice to pull it. Each image is read by its content id (`sha256:...`) and the services run by that id, so a tag that moves
+  on afterwards changes nothing. The ids and each image's declared volumes are recorded in the place's manifest, with the
+  services as given and the count of starts, so a restart or a reset, from this maker or a new one over the same state
+  directory, uses what was made.
+- `MaxHeld` (16): the most services one maker holds across its places. `ReadyWithin` (120 s) bounds the wait for every
+  service to be ready. `VolumeBytes` (256 MiB) is the size of a named volume and of a declared directory.
+- A `Persistent` place with services is refused for now.
+- A request that is refused leaves nothing behind. A service that does not become ready, or any later step of the make that
+  fails, ends everything made: the services' containers, the network and the volumes.
+
+**Two networks.** The services and the place are on `<place>-svc`, an internal network (`--internal`, an isolated
+gateway, no IPv6) with no route out. With network none, that network is the place's network. With network allow, the
+place keeps its own network, where its egress proxy is, and is also connected to `<place>-svc`; the proxy's sidecar is
+never on it, and the place's `NO_PROXY` gains the service names, so a service is reached by name and not through the
+proxy. A service has no route to the proxy, to the network's gateway, to this machine's addresses or to the internet.
+
+**A service container** is made `--pull never` from the image's content id, under the place's runtime, with `--init`, a
+read-only root, `--cap-drop ALL` and only CHOWN, FOWNER, SETGID and SETUID back, `no-new-privileges`, no restart, memory
+(swap included), CPU and process limits, a bounded json-file log, and `--network-alias <service name>`. Its environment
+values are passed in docker's own environment, never in a command line. A service with no healthcheck of its own gets
+`--no-healthcheck`, so ready means running; one with a healthcheck is ready when it passes. Writes are bounded: a
+memory-backed directory (`VolumeBytes`) at each volume the image declares and at each `tmpfs` the file names, 64 MiB at
+`/run` and `/tmp`, and each named volume is a size-capped memory-backed docker volume.
+
+**Teardown.** `Return`, `Abandon`, a sweep of a gone place, and a failed make end the services, their network and their
+volumes, each by exact name and label. `Sweep` also removes the services of a place that has no lock file when they are
+older than `container.ServiceOrphanAge` (15 minutes), the leftovers of a make that crashed before its container was made.
+
+**The place statement.** `Place.Services` lists each service (name, exposed ports, state at make). A place with network
+none and services reports its network as mode `internal`, since it has an internal network with no route out, and a note
+says so; a place with network allow keeps `allow` and gains a note. `NetworkInternal` is a new value of
+`agentworkspace.NetworkMode`: **a consumer that validates the mode must accept it** (`Place.Validate` does). A place with
+no services has the statement it had before, byte for byte.
+
+**Not built yet:** services for derived places and for plan runs (a derived place's record and statement carry none),
+pulling an image, services for a persistent place, and a health or log event (the tools read state).
+

@@ -7,6 +7,16 @@ versions may break the API.
 
 ## Unreleased
 
+- Added: services, part A2. `checkout.DockerMaker` runs a request's `Services` beside the place (clone and rw mode) and
+  implements the new optional root interface `ServiceRunner` (`Services`, `ServiceLogs`, `RestartService`,
+  `ResetService`, with `ServiceStatus`, `ServiceLog`, `ErrNoService`, `ErrServiceStarting`). `DockerOptions.Services`
+  (`ServiceOptions`: caps and the image list, `ReadyWithin`, `VolumeBytes`, `MaxHeld`). The `container` package makes the
+  environment (`StartServices`, `AttachServices`, `SweepServices`, `RemoveServices`, `ServiceSpec`): an internal `<name>-svc`
+  network, size-capped volumes, each service by its image's content id, with a state read, logs, restart and reset;
+  `Config.ServiceNetwork` and `ServiceNames` put a place on it. The place statement lists `Place.Services` and a place with
+  services and network none reports the new network mode `internal`, which a consumer that checks the mode must accept.
+  `<name>-net` is now made with `--ipv6=false`. Not yet: services for derived places and plan runs, and pulling.
+
 - Added: services, part A1 (`docs/services.md`). The root has the plain data a maker is given to run services beside a
   place: `Service`, `ServiceHealthcheck`, `ServiceDependency`, `ServiceVolume`, `MakeRequest.Services`,
   `ValidateServices` with `ServiceCaps` (counts, per-service and total limits, the program's list of images, which fails

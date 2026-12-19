@@ -412,7 +412,7 @@ checks:
     build: ["go", "test", "-c", "-o", "{out}/it.test", "./integration"]
     run: ["{out}/it.test"]
     reader: exit
-    restore: ["integration/**/*_test.go", "integration/testdata/**"]
+    restore: ["**/*_test.go", "**/testdata/**"]
     services: [db]
     env: {DATABASE_URL: "postgres://postgres:example@db:5432/app"}
 services:

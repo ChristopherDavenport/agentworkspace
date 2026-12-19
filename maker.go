@@ -375,6 +375,10 @@ type Returned struct {
 	Review []ReviewItem `json:"review,omitempty"`
 	// Notes are short notes on the return.
 	Notes []string `json:"notes,omitempty"`
+	// Derived lists the derived places of the returned place and the state each was
+	// in when it ended with its parent, which a harness maps to the handles it gave.
+	// A held place's work is dropped with the parent. Empty for a place with none.
+	Derived []DerivedChild `json:"derived,omitempty"`
 }
 
 // ReturnedRepo is one repository's part of a return.
@@ -486,6 +490,11 @@ type Swept struct {
 	// repositories, discards, review items and notes. On a failed return it is
 	// the partial result. It is nil for an action that ran neither.
 	Returned *Returned `json:"returned,omitempty"`
+	// Why says why the action was taken, when the sweep judged it: a derived place
+	// that rests is kept "resting, the parent place lives" until it is older than the
+	// maker's bound, and one it ends is "its parent place is gone" or "the resting
+	// bound passed". Empty when there is nothing to say.
+	Why string `json:"why,omitempty"`
 }
 
 // Maker makes places over locations on the computer and carries their work

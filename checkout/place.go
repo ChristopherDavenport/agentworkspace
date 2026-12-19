@@ -222,7 +222,7 @@ func (m *DockerMaker) Sweep(ctx context.Context) ([]agentworkspace.Swept, error)
 		if !listed {
 			continue
 		}
-		s := agentworkspace.Swept{ID: id, Action: o.action, Returned: o.returned}
+		s := agentworkspace.Swept{ID: id, Action: o.action, Returned: o.returned, Why: o.why}
 		switch {
 		case o.err != nil:
 			s.Err = o.err.Error()
@@ -234,6 +234,7 @@ func (m *DockerMaker) Sweep(ctx context.Context) ([]agentworkspace.Swept, error)
 	}
 	// After the places are finished, so a baseline a place named is judged by the
 	// manifests that remain.
+	m.pruneTombstones()
 	if err := m.sweepBaselines(stateDir); err != nil {
 		errs = append(errs, fmt.Errorf("checkout: sweep: remove baselines: %w", err))
 	}
@@ -261,6 +262,7 @@ func (m *DockerMaker) holds(id string) bool {
 // failed action, the result of the return it ran (partial when that failed), and
 // the refusals a return that finished recorded, as a Swept's Err.
 type sweepOutcome struct {
+	why      string // why the sweep did what it did, when it judged
 	action   string
 	err      error
 	returned *agentworkspace.Returned
@@ -348,7 +350,15 @@ func (m *DockerMaker) sweepPlace(ctx context.Context, id string) (sweepOutcome, 
 		}
 		o := sweepDone(lock, sweepAbandoned, nil)
 		o.returned = &agentworkspace.Returned{Notes: notes}
+		o.why = "its parent place is gone, so nothing can bring its held work"
+		m.writeTombstone(tombstone{ID: id, Parent: mf.DerivedFrom, Kind: endParentGone})
 		return o, true
+	case mf.DerivedFrom != "" && mf.Ended && !mf.Abandoned:
+		o := sweepDone(lock, sweepKept, nil)
+		o.why = "its returned work is held for Bring while its parent place lives"
+		return o, true
+	case mf.DerivedFrom != "" && !mf.Ended && !mf.Abandoned && !mf.Abandoning && !mf.Returning && !mf.Rerun:
+		return m.sweepDerived(ctx, id, dir, lock, mf), true
 	case mf.Ended || mf.Abandoned:
 		return sweepDone(lock, sweepKept, nil), true
 	}
@@ -554,9 +564,7 @@ func (m *DockerMaker) sweepFinish(ctx context.Context, id, dir string, lp *liveP
 	action := sweepReturned
 	var out agentworkspace.Returned
 	var err error
-	if mf.Abandoning || mf.DerivedFrom != "" {
-		// A sweep abandons a derived place it finds with its container: nobody is
-		// left to bring its work in.
+	if mf.Abandoning {
 		action = sweepAbandoned
 		out, err = m.abandonPlace(ctx, id, dir, lp, mf)
 	} else {
@@ -640,6 +648,7 @@ func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Re
 	if dropped, source, handled, rerr := m.removeReturnedDerived(ctx, id, ""); handled || rerr != nil {
 		release()
 		if rerr == nil {
+			m.writeTombstone(tombstone{ID: id, Parent: source, Kind: endHeldDropped})
 			m.unlistDerived(ctx, source, id)
 		}
 		return agentworkspace.Returned{Notes: dropped}, rerr
@@ -660,6 +669,7 @@ func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Re
 		// The source's turn is taken after this place's is given back, so two
 		// calls on the two places never wait for each other.
 		release()
+		m.writeTombstone(tombstone{ID: id, Parent: mf.DerivedFrom, Kind: endAbandoned})
 		m.unlistDerived(ctx, mf.DerivedFrom, id)
 	}
 	return out, err
@@ -670,9 +680,10 @@ func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Re
 // in the middle leaves a place that a sweep abandons, never returns. Its pack runs as
 // a return's does (stopAndPack), with the same fallback to fresh containers.
 func (m *DockerMaker) abandonPlace(ctx context.Context, id, dir string, lp *livePlace, mf Manifest) (agentworkspace.Returned, error) {
-	notes := m.abandonDerived(ctx, mf)
+	notes, children := m.endChildren(ctx, mf, endParentAbandoned)
 	out, err := m.abandonSource(ctx, id, dir, lp, mf)
 	out.Notes = append(notes, out.Notes...)
+	out.Derived = children
 	return out, err
 }
 

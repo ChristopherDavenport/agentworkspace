@@ -239,3 +239,44 @@ func TestCloseOfAnAttachedAllowContainerStopsItsEgress(t *testing.T) {
 		t.Fatal("Close kept the lock")
 	}
 }
+
+func TestStopKeepsTheContainerAndAttachWithStartStartsIt(t *testing.T) {
+	f := &fakeDocker{}
+	dir, opts := testOpts(t, f)
+	owner := ownerIn(t, dir)
+	f.rules = append(attachRules(attachInspect(t, owner, "none", true)), &rule{prefix: "stop -t 10 abc123"})
+	ctx := context.Background()
+	c, err := Attach(ctx, "abc123", opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.callsWith("rm -f"); len(got) != 0 {
+		t.Errorf("Stop removed the container: %q", got)
+	}
+	if !lockFree(t, dir, "aw-test") {
+		t.Error("Stop kept the lock")
+	}
+	if err := c.Stop(ctx); err != nil {
+		t.Errorf("a second Stop: %v", err)
+	}
+	// Stopped: Attach refuses it, and Attach with WithStart starts it.
+	stopped := attachInspect(t, owner, "none", false)
+	f.rules = append(attachRules(stopped), &rule{prefix: "start abc123"})
+	if _, err := Attach(ctx, "abc123", opts...); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("Attach of a stopped container: %v", err)
+	}
+	f.rules = []*rule{
+		endpointRule(unixEndpoint),
+		{prefix: "inspect --type container -f {{json .}} abc123", replies: []reply{{out: stopped + "\n"}, {out: stopped + "\n"}, {out: attachInspect(t, owner, "none", true) + "\n"}}},
+		{prefix: "start abc123"},
+	}
+	if _, err := Attach(ctx, "abc123", append(opts, WithStart())...); err != nil {
+		t.Fatalf("Attach with WithStart: %v", err)
+	}
+	if got := f.callsWith("start abc123"); len(got) != 1 {
+		t.Errorf("start calls %q", got)
+	}
+}

@@ -278,6 +278,10 @@ func (m *DockerMaker) Bring(ctx context.Context, into, from string) (agentworksp
 		}
 		out.Repos = append(out.Repos, agentworkspace.BroughtRepo{Path: relTo(imf.Location, br.path), Refs: br.refs})
 	}
+	// The held work is brought; a later Bring of it leaves that as it is.
+	if err := UpdateManifest(fromDir, func(d *Manifest) { d.Brought = true }); err != nil {
+		return out, err
+	}
 	return out, nil
 }
 

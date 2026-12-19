@@ -113,6 +113,13 @@ type Option func(*options)
 type options struct {
 	docker  Docker
 	lockDir string
+	start   bool
+}
+
+// WithStart makes Attach start a container that is stopped, as Stop leaves one,
+// instead of refusing it with ErrNotRunning. Other calls ignore it.
+func WithStart() Option {
+	return func(o *options) { o.start = true }
 }
 
 // WithDocker runs the docker commands through d instead of the CLI. A test
@@ -798,6 +805,25 @@ func (c *Container) closeWith(ctx context.Context, forget bool) error {
 		err = nil
 	}
 	return errors.Join(err, c.releaseLocked())
+}
+
+// Stop stops the container with docker stop, by its id, and releases its lock,
+// without removing it: its writable layer, its volumes and its egress sidecar stay.
+// Attach with WithStart takes it back and starts it again, from any process.
+// The container's tmpfs mounts do not survive a stop. Stop of a closed or already
+// stopped container does nothing; when docker fails, the container keeps its lock
+// and a later Stop or Close can try again.
+func (c *Container) Stop(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
+	if _, err := dockerOutput(ctx, c.docker, []string{"stop", "-t", "10", c.id}, nil); err != nil && !noSuchContainer(err) {
+		return err
+	}
+	c.closed = true
+	return c.releaseLocked()
 }
 
 // abandon gives up c for a caller with no later Close, after a failed end: it

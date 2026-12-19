@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/ChristopherDavenport/agentworkspace"
 )
@@ -164,6 +165,17 @@ type Manifest struct {
 	// BaselineKey is the key of the baseline cache the place's per-place caches
 	// lie over (baseline.go), or "" for a place with none.
 	BaselineKey string `json:"baseline_key,omitempty"`
+	// RestingSince is when a derived place began to rest: its session ended
+	// unreturned, and the place is kept, with its container stopped, until it is
+	// reopened or the maker's resting bound passes. Zero for a place that is not
+	// resting.
+	RestingSince time.Time `json:"resting_since,omitzero"`
+	// Stopped is whether Rest, or a sweep that found the place unheld, stopped its
+	// container.
+	Stopped bool `json:"stopped,omitempty"`
+	// Brought is whether the work a derived place holds was brought into a running
+	// place (Bring), which a later Bring of the same place leaves as it is.
+	Brought bool `json:"brought,omitempty"`
 	// Recorded is the Made Make returned for the place, written when Make finished.
 	// DockerMaker.Persistent returns it as it is, so a found place has the place
 	// statement, descriptor, repositories and notes it was made with. It is nil for

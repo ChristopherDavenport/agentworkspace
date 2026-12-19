@@ -843,9 +843,10 @@ func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Ret
 // no repository is left to retry, the place ends and lp's lock is released; when
 // the return must be tried again, or fails, the place stays held.
 func (m *DockerMaker) returnPlace(ctx context.Context, id string, lp *livePlace, mf Manifest) (agentworkspace.Returned, error) {
-	notes := m.abandonDerived(ctx, mf)
+	notes, children := m.endChildren(ctx, mf, endParentReturned)
 	out, err := m.returnSource(ctx, id, lp, mf)
 	out.Notes = append(notes, out.Notes...)
+	out.Derived = children
 	return out, err
 }
 

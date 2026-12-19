@@ -4,6 +4,7 @@ package checkout
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -1068,5 +1069,145 @@ func TestDockerTreeOfAnUnchangedPlaceIsItsStart(t *testing.T) {
 	}
 	if got := p.treeOfPlace(); got != mf.Repos[0].StartTree {
 		t.Errorf("Tree = %s, the manifest's start tree = %s", got, mf.Repos[0].StartTree)
+	}
+}
+
+// peerPlace makes a real place over one repository and derives a child from it, and
+// returns the maker, the parent's and the child's ids and the repository's path as
+// the places see it. The child's container is kept in *c for the first exec.
+func peerPlace(t *testing.T) (m *DockerMaker, parent, child, repo string, g *Git) {
+	t.Helper()
+	image, runtime := realImage(t)
+	ctx := context.Background()
+	g = testGit(t)
+	root := t.TempDir()
+	loc := filepath.Join(root, "app")
+	newRepo(t, g, loc)
+	var err error
+	m, err = NewDocker(DockerOptions{StateDir: filepath.Join(root, "state"), LockDir: filepath.Join(root, "lock"), Git: g})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := m.Make(ctx, agentworkspace.MakeRequest{Location: loc, Image: image, Runtime: runtime})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cctx := context.WithoutCancel(ctx)
+		m.Abandon(cctx, src.ID) // ends its children too
+		os.RemoveAll(filepath.Join(root, "state"))
+	})
+	made, err := m.Derive(ctx, src.ID, agentworkspace.DeriveRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, err = filepath.EvalSymlinks(loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m, src.ID, made.ID, repo, g
+}
+
+// peerExec runs sh -c script in the live container of the place id, through ExecArgv.
+func peerExec(t *testing.T, m *DockerMaker, id, script string) string {
+	t.Helper()
+	argv, err := m.ExecArgv(context.Background(), id, ExecRequest{Argv: []string{"sh", "-c", script}})
+	if err != nil {
+		t.Fatalf("ExecArgv: %v", err)
+	}
+	out, err := exec.Command(argv[0], argv[1:]...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %v: %s", argv, err, out)
+	}
+	return string(out)
+}
+
+// TestDockerRestAndReopenKeepTheWork writes a file in a derived place, rests it (its
+// container is stopped), reopens it, and reads the file back. The container is the same
+// one, started again.
+func TestDockerRestAndReopenKeepTheWork(t *testing.T) {
+	m, parent, child, repo, _ := peerPlace(t)
+	ctx := context.Background()
+	peerExec(t, m, child, "echo before > "+repo+"/rested.txt")
+	state, err := resolvedDir(m.o.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cid := mustManifest(t, filepath.Join(state, child)).ContainerID
+	if err := m.Rest(ctx, child); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("docker", "inspect", "-f", "{{.State.Running}}", cid).Output()
+	if err != nil || strings.TrimSpace(string(out)) != "false" {
+		t.Fatalf("the rested container: running %q, %v; want it stopped and kept", out, err)
+	}
+	kids, err := m.Derived(ctx, parent)
+	if err != nil || len(kids) != 1 || kids[0].State != agentworkspace.StateResting {
+		t.Fatalf("Derived = %+v, %v", kids, err)
+	}
+	if _, err := m.Reopen(ctx, child); err != nil {
+		t.Fatal(err)
+	}
+	if got := peerExec(t, m, child, "cat "+repo+"/rested.txt"); got != "before\n" {
+		t.Errorf("rested.txt after Reopen = %q", got)
+	}
+	// The overlay's own writes survive too: the place's work tree is the clone, and the
+	// derived place's git state is as it was.
+	if got := peerExec(t, m, child, "git -C "+repo+" status --porcelain"); !strings.Contains(got, "rested.txt") {
+		t.Errorf("git status after Reopen = %q", got)
+	}
+}
+
+// TestDockerTheParentsEndStopsAWorkingChild abandons the parent while its child works:
+// the child's container is gone, and its holder's next call says the parent ended.
+func TestDockerTheParentsEndStopsAWorkingChild(t *testing.T) {
+	m, parent, child, _, _ := peerPlace(t)
+	ctx := context.Background()
+	state, err := resolvedDir(m.o.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cid := mustManifest(t, filepath.Join(state, child)).ContainerID
+	out, err := m.Abandon(ctx, parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Derived) != 1 || out.Derived[0].ID != child || out.Derived[0].State != agentworkspace.StateWorking {
+		t.Errorf("Derived = %+v", out.Derived)
+	}
+	if err := exec.Command("docker", "inspect", cid).Run(); err == nil {
+		t.Error("the child's container still exists")
+	}
+	if _, err := m.Status(ctx, child); !errors.Is(err, agentworkspace.ErrParentEnded) {
+		t.Errorf("Status of the child: %v", err)
+	}
+	if _, err := m.ExecArgv(ctx, child, ExecRequest{Argv: []string{"true"}}); !errors.Is(err, agentworkspace.ErrParentEnded) {
+		t.Errorf("ExecArgv of the child: %v", err)
+	}
+}
+
+// TestDockerDropEndsAChild drops a working child: its container and volumes go and the
+// parent lists it gone.
+func TestDockerDropEndsAChild(t *testing.T) {
+	m, parent, child, _, _ := peerPlace(t)
+	ctx := context.Background()
+	state, err := resolvedDir(m.o.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cid := mustManifest(t, filepath.Join(state, child)).ContainerID
+	d, err := m.Drop(ctx, child)
+	if err != nil || d.State != agentworkspace.StateWorking {
+		t.Fatalf("Drop = %+v, %v", d, err)
+	}
+	if err := exec.Command("docker", "inspect", cid).Run(); err == nil {
+		t.Error("the container still exists")
+	}
+	if out, _ := exec.Command("docker", "volume", "ls", "-q", "--filter", "label="+checkoutLabel+"="+child).Output(); strings.TrimSpace(string(out)) != "" {
+		t.Errorf("volumes left: %s", out)
+	}
+	kids, err := m.Derived(ctx, parent)
+	if err != nil || len(kids) != 1 || kids[0].State != agentworkspace.StateGone || kids[0].Reason != "dropped" {
+		t.Errorf("Derived = %+v, %v", kids, err)
 	}
 }

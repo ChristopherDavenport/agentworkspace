@@ -77,6 +77,7 @@ func makePin(ctx context.Context, g *Git, dest string, rc ManifestRepo) error {
 		_, err = g.Run(ctx, dest,
 			"-c", "fetch.fsckObjects=true",
 			"-c", "transfer.fsckObjects=true",
+			"-c", "gc.auto=0", "-c", "maintenance.auto=false",
 			"-c", "uploadpack.allowAnySHA1InWant=true",
 			"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no",
 			rc.Clone, "+"+commit+":"+pinRef)

@@ -126,6 +126,9 @@ func takeBundle(ctx context.Context, g *Git, in intake, forbidden []string) (hea
 	args := []string{
 		"-c", "fetch.fsckObjects=true",
 		"-c", "transfer.fsckObjects=true",
+		// No detached maintenance: it would write into a repository the
+		// maker may remove next.
+		"-c", "gc.auto=0", "-c", "maintenance.auto=false",
 		"fetch", "--quiet", "--no-tags", "--recurse-submodules=no", "--no-write-fetch-head",
 		q, "+refs/land/*:" + in.RefPrefix + "*",
 	}

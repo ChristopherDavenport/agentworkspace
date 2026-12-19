@@ -663,6 +663,7 @@ func startCommit(ctx context.Context, g *Git, quar, pin string, rc ManifestRepo)
 func fsckFetch(refspec, repo string) []string {
 	return []string{
 		"-c", "fetch.fsckObjects=true", "-c", "transfer.fsckObjects=true",
+		"-c", "gc.auto=0", "-c", "maintenance.auto=false",
 		"fetch", "--quiet", "--no-tags", "--update-head-ok", "--no-write-fetch-head", "--recurse-submodules=no",
 		repo, refspec,
 	}

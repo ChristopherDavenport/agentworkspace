@@ -511,6 +511,12 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 			}
 		}
 	}
+	var nameNotes []string
+	for _, rc := range rcs {
+		if rc.Excludes == nil {
+			nameNotes = append(nameNotes, noNameNote(relTo(src.Location, rc.Path)))
+		}
+	}
 	statement := agentworkspace.Made{
 		ID:         id,
 		Workdir:    plan.workdir,
@@ -518,7 +524,7 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 		Place:      placeFiles(c.Config().Place(), mounts),
 		Repos:      repos,
 		FetchHosts: src.FetchHosts,
-		Notes:      append([]string{fmt.Sprintf("derived from place %s", from)}, cm.notes...),
+		Notes:      append(append([]string{fmt.Sprintf("derived from place %s", from)}, cm.notes...), nameNotes...),
 	}
 	if note := baselineNote(blRes); note != "" {
 		statement.Notes = append(statement.Notes, note)
@@ -609,16 +615,11 @@ func (m *DockerMaker) deriveRepo(ctx context.Context, id, dir, srcDir, cloneDir 
 		return ManifestRepo{}, fmt.Errorf("checkout: derive the clone of %s: %w", rc.Path, err)
 	}
 	// The ignore rules the derived clone has now, recorded for its tree's name.
-	var excludes *string
-	if data, rerr := os.ReadFile(filepath.Join(cloneDir, ".git", "info", "exclude")); rerr == nil {
-		text := strings.ReplaceAll(string(data), "\x00", "")
-		excludes = &text
-	} else if errors.Is(rerr, os.ErrNotExist) {
-		empty := ""
-		excludes = &empty
-	} else {
+	data, rerr := os.ReadFile(filepath.Join(cloneDir, ".git", "info", "exclude"))
+	if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 		return ManifestRepo{}, rerr
 	}
+	excludes := excludesRecord(data)
 	return ManifestRepo{
 		Excludes: excludes,
 		Path:     rc.Path, Clone: cloneDir, Objects: rc.Objects,

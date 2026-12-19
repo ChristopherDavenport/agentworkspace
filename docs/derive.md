@@ -372,6 +372,13 @@ the name: committing without changing a file does not change it.
 - **Objects.** Naming writes loose objects for the changed and the untracked
   files into the place's object store, and nothing collects them. It writes no
   ref and leaves the place's index alone.
+- **Bound on the rules.** The recorded text reaches the place as one argument, which
+  a container caps at 128 KiB, so the maker records at most 64 KiB for a repository
+  (`maxRecordedExcludes`). A repository with more records none: `Make` and `Derive`
+  say in `Made.Notes` that it has no tree name, and it behaves as a place made before
+  rules were recorded: `Tree` is `ErrNoTreeName` naming it (and fails whole when only
+  one repository of several lacks rules), `Run` has no `Trees` and a note, and the
+  return commits it by the place's own rules.
 - An untracked nested repository is left out of the name; `git add -A` would
   take it as a gitlink, which an intake refuses as new.
 
@@ -389,7 +396,10 @@ The interfaces:
   a file the agent hid through its own exclude file now comes back, and an agent
   that deletes the maker's lines from that file no longer carries mount points or
   copied files back. A repository in rw mode, and a linked worktree, keep the
-  place's own rules (an rw place has no recorded rules).
+  place's own rules (an rw place has no recorded rules). `Tree` describes the main
+  head alone: `ReturnedRepo.Unnamed` lists the other refs the return carried, landed
+  or held, such as a branch committed in a linked worktree, which `Tree` does not
+  cover.
 - A place made before the rules were recorded has no name: `Tree` is
   `ErrNoTreeName`, and `Run` works as before with no `Trees` and a note; its return
   commits by the place's own rules.

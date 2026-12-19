@@ -144,6 +144,8 @@ name_tree() {
 		t_tree=$(gn -C "$t_dir" write-tree) || t_ok=0
 	fi
 	rm -f "$t_idx" "$t_idx.lock" "$t_list"
+	# This clears the caller's traps: no caller may rely on an EXIT trap across the call
+	# (CommitScript sets none).
 	trap - EXIT HUP INT TERM
 	unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 	[ "$t_ok" -eq 1 ]
@@ -409,7 +411,7 @@ func (m *DockerMaker) Tree(ctx context.Context, from string) ([]agentworkspace.R
 	}
 	for _, rc := range mf.Repos {
 		if rc.Excludes == nil {
-			return nil, fmt.Errorf("%w: the place was made before trees had names: it recorded no ignore rules", agentworkspace.ErrNoTreeName)
+			return nil, fmt.Errorf("%w: %s has no recorded ignore rules (the place was made before trees had names, or its rules were over the bound)", agentworkspace.ErrNoTreeName, relTo(mf.Location, rc.Path))
 		}
 	}
 	tctx, cancel := context.WithTimeout(ctx, m.o.TreeTimeout)

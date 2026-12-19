@@ -522,3 +522,83 @@ func TestMakeAndDeriveRecordTheExcludeTextTheyWrote(t *testing.T) {
 		t.Error("a derived place recorded no excludes")
 	}
 }
+
+// bigRules is an exclude file over the bound the maker records.
+func bigRules() string {
+	var b strings.Builder
+	for b.Len() <= maxRecordedExcludes {
+		b.WriteString("generated-file-pattern-that-fills-the-bound-*.tmp\n")
+	}
+	return b.String()
+}
+
+func TestARepositoryWithTooManyExcludeRulesHasNoTreeName(t *testing.T) {
+	ctx := context.Background()
+	f := newDeriveFixtureWith(t, func(ws string) {
+		appendFile(t, filepath.Join(ws, "a", ".git", "info", "exclude"), bigRules())
+	})
+	a, b := f.repo(t, "a"), f.repo(t, "b")
+	if a.Excludes != nil || b.Excludes == nil {
+		t.Fatalf("excludes: a %v, b %v; want none for a alone", a.Excludes != nil, b.Excludes != nil)
+	}
+	if notes := strings.Join(mustManifest(t, f.srcDir).Recorded.Notes, "\n"); !strings.Contains(notes, "a has no tree name") || !strings.Contains(notes, "over the") {
+		t.Errorf("the made place's notes = %q", notes)
+	}
+	// Tree fails whole, naming the repository.
+	if _, err := f.m.Tree(ctx, f.srcID); !errors.Is(err, agentworkspace.ErrNoTreeName) || !strings.Contains(err.Error(), "a has no recorded") {
+		t.Errorf("Tree err = %v, want ErrNoTreeName naming a", err)
+	}
+	// Run has no trees and says so; the return commits a by the place's own rules.
+	res, err := f.m.Run(ctx, f.srcID, agentworkspace.Plan{Run: []agentworkspace.PlanCommand{cmd("true")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Trees) != 0 || !strings.Contains(strings.Join(res.Notes, "\n"), "no tree name") {
+		t.Errorf("trees = %v, notes = %q", res.Trees, res.Notes)
+	}
+	writeFile(t, filepath.Join(a.Clone, "work.txt"), "w")
+	writeFile(t, filepath.Join(b.Clone, "work.txt"), "w")
+	made, err := f.m.Derive(ctx, f.srcID, agentworkspace.DeriveRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if notes := strings.Join(made.Notes, "\n"); !strings.Contains(notes, "a has no tree name") || strings.Contains(notes, "b has no tree name") {
+		t.Errorf("the derived place's notes = %q", made.Notes)
+	}
+	ret, err := f.m.Return(ctx, f.srcID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range ret.Repos {
+		if r.Tree == "" {
+			t.Errorf("%s carried no tree: %+v", r.Path, r)
+		}
+	}
+}
+
+func TestAReturnNamesTheMainHeadAndListsTheBranchesItDoesNotCover(t *testing.T) {
+	ctx := context.Background()
+	f := newDeriveFixture(t)
+	a := f.repo(t, "a")
+	wt := filepath.Join(filepath.Dir(a.Clone), "a-linked")
+	gitRun(t, f.g, a.Clone, "worktree", "add", "-q", "-b", "other", wt)
+	commit(t, f.g, wt, "linked.txt", "from the linked worktree")
+	writeFile(t, filepath.Join(a.Clone, "main.txt"), "main")
+	named := f.treeOf(t)
+	ret, err := f.m.Return(ctx, f.srcID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got agentworkspace.ReturnedRepo
+	for _, r := range ret.Repos {
+		if r.Path == "a" {
+			got = r
+		}
+	}
+	if got.Tree != named {
+		t.Errorf("Tree = %s, want the main tree's name %s", got.Tree, named)
+	}
+	if len(got.Unnamed) != 1 || !strings.HasSuffix(got.Unnamed[0], "/other") {
+		t.Errorf("Unnamed = %v, want the branch other", got.Unnamed)
+	}
+}

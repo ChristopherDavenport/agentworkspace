@@ -403,6 +403,10 @@ type ReturnedRepo struct {
 	// It is empty where no single head was carried: a repository with nothing to land,
 	// one that did not land, and one whose return holds no head.
 	Tree string `json:"tree,omitempty"`
+	// Unnamed are the refs this return carried, landed or held, other than the head
+	// Tree is of, as the host lists them: carried, and not covered by Tree. A branch
+	// the agent committed in a linked worktree is one.
+	Unnamed []string `json:"unnamed,omitempty"`
 	// Held says the work is held by the maker for Bring and is not in the
 	// person's repository. It is set for a derived place's return, whose Branch
 	// is empty: nothing landed.

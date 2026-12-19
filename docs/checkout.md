@@ -618,7 +618,7 @@ the head it carried as `ReturnedRepo.Tree`. A clone-mode return of a place with 
 rules commits leftover work by the same rules, so a file hidden through the place's own
 exclude file comes back. `DockerOptions.TreeTimeout` bounds a naming (`ErrTreeTooLarge`
 is that time bound), and a place made before the rules were recorded is
-`ErrNoTreeName`. Naming writes loose objects into the place's object store, which nothing
+`ErrNoTreeName`, as is one with a repository whose exclude text is over 64 KiB. Naming writes loose objects into the place's object store, which nothing
 collects. The design is `docs/derive.md`, "The tree's name".
 
 ## Persistent places

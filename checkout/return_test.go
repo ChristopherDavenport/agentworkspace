@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -628,7 +629,7 @@ func TestAnEarlierLandingIsReportedAgain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second return: %v", err)
 	}
-	if got, want := second.Repos[0], first.Repos[0]; got != want {
+	if got, want := second.Repos[0], first.Repos[0]; !reflect.DeepEqual(got, want) {
 		t.Errorf("second return reports a as %+v, want what the first return reported: %+v", got, want)
 	}
 	if !slices.Equal(second.Review, first.Review) {

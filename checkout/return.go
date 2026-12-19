@@ -1065,7 +1065,17 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 			rr.Held = true
 			rr.Head = heldHead(mr)
 			rr.Tree = m.hostTree(ctx, filepath.Join(dir, returnedDir, filepath.Base(mr.Clone)+".git"), rr.Head)
+			for _, h := range mr.Returned {
+				if h.OID != rr.Head {
+					rr.Unnamed = append(rr.Unnamed, h.Ref)
+				}
+			}
 		} else if mf.DerivedFrom == "" && mf.Mode != rwModeName && mr.LandedHead != "" {
+			for _, lr := range mr.LandedRefs {
+				if lr.Branch != mr.LandedBranch {
+					rr.Unnamed = append(rr.Unnamed, "refs/heads/"+lr.Branch)
+				}
+			}
 			// The tree of the commit the return landed, as the host lists it in the
 			// person's repository.
 			rr.Tree = m.hostTree(ctx, mr.Path, mr.LandedHead)

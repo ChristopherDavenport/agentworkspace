@@ -981,8 +981,13 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		if r.Unclonable != "" || left[i] {
 			continue
 		}
-		if err = recordExcludes(dir, works[i].clone); err != nil {
+		over, rerr := recordExcludes(dir, works[i].clone)
+		if rerr != nil {
+			err = rerr
 			return agentworkspace.Made{}, err
+		}
+		if over {
+			notes = append(notes, noNameNote(relTo(location, works[i].abs)))
 		}
 	}
 
@@ -1664,19 +1669,41 @@ func newPlaceID() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-// recordExcludes reads the clone's .git/info/exclude, as the maker has left it, and
-// records its text in the place's manifest for the clone. The place has not started,
-// so nothing else writes the file.
-func recordExcludes(dir, clone string) error {
-	data, err := os.ReadFile(filepath.Join(clone, ".git", "info", "exclude"))
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
+// maxRecordedExcludes is the most text of a clone's exclude file the maker records.
+// The recorded rules reach the place as one argument, which a container caps at 128 KiB
+// (MAX_ARG_STRLEN); a repository with more has no tree name.
+const maxRecordedExcludes = 64 << 10
+
+// excludesRecord is the text to record for the exclude file's contents data: nil when it
+// is over maxRecordedExcludes, else the text with any NUL removed (an argument cannot
+// hold one).
+func excludesRecord(data []byte) *string {
+	if len(data) > maxRecordedExcludes {
+		return nil
 	}
 	text := strings.ReplaceAll(string(data), "\x00", "")
-	return UpdateManifest(dir, func(mf *Manifest) {
+	return &text
+}
+
+// noNameNote is the note for a repository whose exclude rules were too large to record.
+func noNameNote(rel string) string {
+	return fmt.Sprintf("%s has no tree name: its exclude rules are over the %d bytes the maker records", rel, maxRecordedExcludes)
+}
+
+// recordExcludes reads the clone's .git/info/exclude, as the maker has left it, and
+// records its text in the place's manifest for the clone. The place has not started,
+// so nothing else writes the file. It reports whether the text was over the bound, and
+// so not recorded.
+func recordExcludes(dir, clone string) (tooLarge bool, err error) {
+	data, err := os.ReadFile(filepath.Join(clone, ".git", "info", "exclude"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	text := excludesRecord(data)
+	return text == nil, UpdateManifest(dir, func(mf *Manifest) {
 		for k := range mf.Repos {
 			if mf.Repos[k].Clone == clone {
-				mf.Repos[k].Excludes = &text
+				mf.Repos[k].Excludes = text
 			}
 		}
 	})

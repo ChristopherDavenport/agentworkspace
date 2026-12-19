@@ -20,7 +20,7 @@ versions may break the API.
   `PlanRunner` and `Bringer`, with their request and result types
   (`DeriveRequest`, `Baseline`, `Plan`, `RunResult`, `StepResult`, `Brought`),
   their `Check` methods, `PlanOut` and the errors `ErrNotDerivable`, `ErrNoPin`,
-  `ErrTooManyPlaces` and `ErrWider`. Nothing implements them yet. The design is
+  `ErrTooManyPlaces` and `ErrWider`. `checkout`'s `DockerMaker` implements them. The design is
   `docs/derive.md`.
 - Added: `checkout`'s `DockerMaker` is a `Deriver`: `Derive` makes a clone-mode place
   from a snapshot of a running one, with the source's image, runtime, user and

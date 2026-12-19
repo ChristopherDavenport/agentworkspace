@@ -6,6 +6,9 @@ import (
 	"path"
 	"regexp"
 	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // PlaceURI is the MCP resource an offering carries its place statement
@@ -32,6 +35,10 @@ type Place struct {
 	// Services are the services that run beside the place, reached by name.
 	Services []PlaceService `json:"services,omitempty"`
 	Notes    []Note         `json:"notes,omitempty"`
+	// ProjectText is text the project wrote about itself, such as the body
+	// of its workspace.md, as data to read, never the place's own words. It
+	// relaxes nothing.
+	ProjectText []ProjectText `json:"project_text,omitempty"`
 }
 
 // Source says who knows a member of the place statement (RFC 0001 §13,
@@ -191,6 +198,74 @@ type Note struct {
 	Text   string `json:"text"`
 }
 
+// Bounds of a place statement's project text.
+const (
+	// MaxProjectTexts is the most items a statement carries.
+	MaxProjectTexts = 16
+	// MaxProjectTextBytes is the most bytes one item's Text holds.
+	MaxProjectTextBytes = 4096
+	// MaxProjectTextTotal is the most bytes all items' Text hold together.
+	MaxProjectTextTotal = 16384
+)
+
+// ProjectText is text a project wrote for whoever works in it (RFC 0001
+// §13, project_text): declared. Path is the file's path in the project,
+// slash separated and relative. Text is the text as the reader cleaned
+// it. Clipped says the reader left some out.
+type ProjectText struct {
+	Source  Source `json:"source"`
+	Path    string `json:"path"`
+	Text    string `json:"text"`
+	Clipped bool   `json:"clipped,omitempty"`
+}
+
+// problem names what is wrong with t, or "" when it is valid. It never
+// quotes the path or the text.
+func (t ProjectText) problem() string {
+	if t.Source != SourceDeclared {
+		return "source is not declared"
+	}
+	switch {
+	case t.Path == "":
+		return "a path is empty"
+	case len(t.Path) > 256:
+		return "a path is over 256 bytes"
+	case !utf8.ValidString(t.Path) || strings.ContainsFunc(t.Path, unicode.IsControl):
+		return "a path holds an invalid or control character"
+	case path.IsAbs(t.Path) || path.Clean(t.Path) != t.Path:
+		return "a path is not relative and clean"
+	case slices.Contains(strings.Split(t.Path, "/"), ".."):
+		return "a path has a .. element"
+	case t.Text == "":
+		return "a text is empty"
+	case len(t.Text) > MaxProjectTextBytes:
+		return fmt.Sprintf("a text is over %d bytes", MaxProjectTextBytes)
+	case !utf8.ValidString(t.Text):
+		return "a text is not valid UTF-8"
+	}
+	for _, r := range t.Text {
+		if (unicode.IsControl(r) && r != '\n' && r != '\t') || (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) {
+			return "a text holds a control or bidirectional control character"
+		}
+	}
+	return ""
+}
+
+// fitProjectText drops items from the end until count and total fit.
+func fitProjectText(items []ProjectText) []ProjectText {
+	total := 0
+	for i, t := range items {
+		total += len(t.Text)
+		if i >= MaxProjectTexts || total > MaxProjectTextTotal {
+			if i == 0 {
+				return nil
+			}
+			return items[:i]
+		}
+	}
+	return items
+}
+
 // envName is an environment variable name, the shape every secret and
 // ecosystem variable name must have. A secret is named, never valued, so
 // a value that does not look like a name is refused.
@@ -330,6 +405,20 @@ func (p Place) Validate() error {
 		}
 	}
 
+	total := 0
+	for _, t := range p.ProjectText {
+		if msg := t.problem(); msg != "" {
+			bad("project_text: %s", msg)
+		}
+		total += len(t.Text)
+	}
+	if len(p.ProjectText) > MaxProjectTexts {
+		bad("project_text: more than %d items", MaxProjectTexts)
+	}
+	if total > MaxProjectTextTotal {
+		bad("project_text: texts total over %d bytes", MaxProjectTextTotal)
+	}
+
 	return errors.Join(errs...)
 }
 
@@ -342,7 +431,8 @@ func absoluteClean(p string) bool {
 // Made returns the made part of p: each member, and each list item,
 // whose source is made. A made cache loses its warm flag, which is
 // observed, so the result holds only what the maker may vouch for.
-// Made's result shares no slices with p.
+// Project text is never made, so Made drops it. Made's result shares no
+// slices with p.
 func (p Place) Made() Place {
 	var m Place
 	if i := p.Isolation; i != nil && i.Source == SourceMade {
@@ -415,6 +505,7 @@ func MergePlace(made, other Place) Place {
 		}
 	}
 	m.Notes = append(m.Notes, o.Notes...)
+	m.ProjectText = fitProjectText(append(made.kept().ProjectText, o.ProjectText...))
 	return m
 }
 
@@ -436,6 +527,11 @@ func (p Place) kept() Place {
 	for _, n := range p.Notes {
 		if n.Source != SourceMade && (Place{Notes: []Note{n}}).Validate() == nil {
 			o.Notes = append(o.Notes, n)
+		}
+	}
+	for _, t := range p.ProjectText {
+		if t.problem() == "" {
+			o.ProjectText = append(o.ProjectText, t)
 		}
 	}
 	return o

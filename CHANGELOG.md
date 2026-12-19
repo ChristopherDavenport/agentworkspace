@@ -7,6 +7,8 @@ versions may break the API.
 
 ## v0.0.24 - 2026-12-19
 
+- Added: `Place.ProjectText` (`ProjectText`: `Source`, `Path`, `Text`, `Clipped`), text a project wrote for whoever works in it, declared, bounded by `MaxProjectTexts`, `MaxProjectTextBytes` and `MaxProjectTextTotal`. `Validate` checks it, `Made` drops it, and `MergePlace` keeps made's and other's valid items, made's first, trimmed to the bounds.
+
 - Added: `ServiceError` (`Kind`, `Service`, `Image`, `State`, `Output`, `Err`) with the kinds `ServiceImageNotListed`,
   `ServiceImageMissing`, `ServiceNotReady`, `ServiceTooMany` and `ServiceUnknown`, and `ServiceErrors`, so a consumer tells a
   service failure apart without matching text. `ValidateServices`, `Make`, `Derive`, `Reopen`, `Run` and `RestartService`

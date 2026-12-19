@@ -2,6 +2,7 @@ package agentworkspace
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"reflect"
 	"strings"
@@ -137,6 +138,25 @@ func TestPlaceValidate(t *testing.T) {
 		{"a toolchain that is made", func(p *Place) { p.Toolchains[0].Source = SourceMade }, "toolchains: source"},
 		{"a toolchain with no version", func(p *Place) { p.Toolchains[0].Version = "" }, "needs a name and a version"},
 		{"a note that is observed", func(p *Place) { p.Notes[0].Source = SourceObserved }, "notes: source"},
+		{"project text valid", func(p *Place) { p.ProjectText = []ProjectText{ptx("docs/a.md", "hi\n\tthere")} }, ""},
+		{"project text made", func(p *Place) { x := ptx("a.md", "x"); x.Source = SourceMade; p.ProjectText = []ProjectText{x} }, "project_text: source"},
+		{"project text empty path", func(p *Place) { p.ProjectText = []ProjectText{ptx("", "x")} }, "path is empty"},
+		{"project text long path", func(p *Place) { p.ProjectText = []ProjectText{ptx(strings.Repeat("a", 257), "x")} }, "over 256"},
+		{"project text absolute path", func(p *Place) { p.ProjectText = []ProjectText{ptx("/a.md", "x")} }, "relative and clean"},
+		{"project text unclean path", func(p *Place) { p.ProjectText = []ProjectText{ptx("a//b.md", "x")} }, "relative and clean"},
+		{"project text dotdot path", func(p *Place) { p.ProjectText = []ProjectText{ptx("a/../../b", "x")} }, "relative and clean"},
+		{"project text leading dotdot", func(p *Place) { p.ProjectText = []ProjectText{ptx("../b", "x")} }, ".. element"},
+		{"project text control in path", func(p *Place) { p.ProjectText = []ProjectText{ptx("a\x07.md", "x")} }, "path holds"},
+		{"project text empty", func(p *Place) { p.ProjectText = []ProjectText{ptx("a.md", "")} }, "text is empty"},
+		{"project text too long", func(p *Place) { p.ProjectText = []ProjectText{ptx("a.md", strings.Repeat("a", MaxProjectTextBytes+1))} }, "text is over"},
+		{"project text at the bound", func(p *Place) { p.ProjectText = []ProjectText{ptx("a.md", strings.Repeat("a", MaxProjectTextBytes))} }, ""},
+		{"project text invalid utf-8", func(p *Place) { p.ProjectText = []ProjectText{ptx("a.md", "a\xffb")} }, "UTF-8"},
+		{"project text escape", func(p *Place) { p.ProjectText = []ProjectText{ptx("a.md", "a\x1b[31m")} }, "control"},
+		{"project text carriage return", func(p *Place) { p.ProjectText = []ProjectText{ptx("a.md", "a\r\n")} }, "control"},
+		{"project text bidi embedding", func(p *Place) { p.ProjectText = []ProjectText{ptx("a.md", "a\u202eb")} }, "bidirectional"},
+		{"project text bidi isolate", func(p *Place) { p.ProjectText = []ProjectText{ptx("a.md", "a\u2067b")} }, "bidirectional"},
+		{"too many project texts", func(p *Place) { p.ProjectText = manyTexts(MaxProjectTexts+1, 1) }, "more than"},
+		{"project texts total too large", func(p *Place) { p.ProjectText = manyTexts(5, MaxProjectTextBytes) }, "total over"},
 		{"an empty note", func(p *Place) { p.Notes[0].Text = "" }, "has no text"},
 	}
 	for _, tc := range tests {
@@ -152,6 +172,19 @@ func TestPlaceValidate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func ptx(p, text string) ProjectText {
+	return ProjectText{Source: SourceDeclared, Path: p, Text: text}
+}
+
+// manyTexts is n valid items of size bytes each, with distinct paths.
+func manyTexts(n, size int) []ProjectText {
+	var out []ProjectText
+	for i := range n {
+		out = append(out, ptx(fmt.Sprintf("f%d.md", i), strings.Repeat("a", size)))
+	}
+	return out
 }
 
 func TestPlaceMade(t *testing.T) {
@@ -186,6 +219,11 @@ func TestPlaceMade(t *testing.T) {
 				Ecosystems: []Ecosystem{{Name: "go", Source: SourceMade, Caches: []Cache{{Path: "/m", Access: AccessRO}}}},
 				Notes:      []Note{{Source: SourceMade, Text: "a"}},
 			},
+		},
+		{
+			name: "project text is never made",
+			p:    Place{Notes: []Note{{Source: SourceMade, Text: "a"}}, ProjectText: []ProjectText{ptx("a.md", "x")}},
+			want: Place{Notes: []Note{{Source: SourceMade, Text: "a"}}},
 		},
 	}
 	for _, tc := range tests {
@@ -284,6 +322,24 @@ func TestMergePlace(t *testing.T) {
 			}},
 			want: Place{Ecosystems: []Ecosystem{{Name: "node", Source: SourceDeclared, Detected: "package.json"}}},
 		},
+		{
+			name:  "project text of both sides stays in order, made's first, and invalid items go",
+			made:  Place{ProjectText: []ProjectText{ptx("a.md", "a")}},
+			other: Place{ProjectText: []ProjectText{ptx("b.md", "b"), ptx("../c.md", "c"), {Source: SourceMade, Path: "d.md", Text: "d"}, ptx("e.md", "e")}},
+			want:  Place{ProjectText: []ProjectText{ptx("a.md", "a"), ptx("b.md", "b"), ptx("e.md", "e")}},
+		},
+		{
+			name:  "project text is trimmed from the end to the count",
+			made:  Place{ProjectText: manyTexts(10, 1)},
+			other: Place{ProjectText: manyTexts(10, 1)},
+			want:  Place{ProjectText: append(manyTexts(10, 1), manyTexts(6, 1)...)},
+		},
+		{
+			name:  "project text is trimmed from the end to the total",
+			made:  Place{ProjectText: manyTexts(3, MaxProjectTextBytes)},
+			other: Place{ProjectText: manyTexts(3, MaxProjectTextBytes)},
+			want:  Place{ProjectText: append(manyTexts(3, MaxProjectTextBytes), manyTexts(1, MaxProjectTextBytes)...)},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -306,7 +362,8 @@ func TestPlaceUnknownMembersIgnored(t *testing.T) {
 		"gpu": {"source": "made", "kind": "a100"},
 		"isolation": {"source": "made", "runtime": "runc", "kernel": "6.6"},
 		"ecosystems": [{"name": "go", "source": "made", "future": true}],
-		"notes": [{"source": "made", "text": "x", "lang": "en"}]
+		"notes": [{"source": "made", "text": "x", "lang": "en"}],
+		"project_text": [{"source": "declared", "path": "a.md", "text": "x", "lang": "en"}]
 	}`)
 	p := decodePlace(t, data)
 	if err := p.Validate(); err != nil {
@@ -314,6 +371,9 @@ func TestPlaceUnknownMembersIgnored(t *testing.T) {
 	}
 	if p.Isolation == nil || p.Isolation.Runtime != RuntimeRunc || len(p.Ecosystems) != 1 || p.Ecosystems[0].Name != "go" {
 		t.Fatalf("the known members were not read: %+v", p)
+	}
+	if len(p.ProjectText) != 1 || p.ProjectText[0].Path != "a.md" {
+		t.Fatalf("project text was not read: %+v", p.ProjectText)
 	}
 	out, err := json.Marshal(p)
 	if err != nil {

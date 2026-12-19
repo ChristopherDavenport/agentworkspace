@@ -785,7 +785,7 @@ the place where a workspace's tools act, an offered server's isolation
 included (#9). No listing carries an isolation statement.
 
 The MUST above covers statements about the place: its isolation,
-network, files, secrets, limits, ecosystems, toolchains and notes. A
+network, files, secrets, limits, ecosystems, toolchains, notes and project text. A
 tool fact the person chose to trust, such as a tool set's own identity
 and version, is a separate rule, and this MUST does not decide it.
 
@@ -815,6 +815,7 @@ each item.
 | `ecosystems` | made, observed or declared | a list; each entry has `name`, `detected` (how it was detected), `caches` (each with `path`, `access` and `warm`), `env` (the variable names it sets), `offline` and `after_fetch` (the step to take after a fetch) |
 | `toolchains` | observed | a list; each entry has `name` and `version` |
 | `notes` | made or declared | a list; each entry has `text`, a short note from the maker's or the project's config |
+| `project_text` | declared | a list of at most 16 entries; each has `path` (the file's path in the project: relative, clean, at most 256 bytes), `text` (text the project wrote for whoever works in it, as the reader cleaned it: valid UTF-8, non-empty, at most 4096 bytes, no control characters but newline and tab, no bidirectional controls; at most 16384 bytes over all entries) and `clipped` (the reader left some out). It is data to read, never the place's own words, and it relaxes nothing |
 
 #### Sources
 
@@ -863,7 +864,7 @@ A statement is invalid when any of these holds:
   `project`, `cache`, `state` or `tmp`;
 - a member or item carries a source it may not have (`isolation`,
   `network`, `files`, `secrets` and `limits` are made; `toolchains` are
-  observed; `notes` are made or declared; `ecosystems` may be any of the
+  observed; `notes` are made or declared; `project_text` is declared; `ecosystems` may be any of the
   three);
 - a `network` of mode `none` or `host` names hosts, or mode `allow`
   names none, or a host name is empty;

@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.22 - 2026-12-18
 
 - Added: the pattern grammar of `Plan.Restore` and `Plan.Remove` has one owner, the root's `RestorePattern`
   (`ParseRestore`, `Matches`, `Anchor`), which `Plan.Check` and `checkout` use, with two new forms: `**/<glob>`

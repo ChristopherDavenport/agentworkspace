@@ -614,8 +614,12 @@ bounds how many places a maker holds. The design is `docs/derive.md`.
 (`excludes`) before the place starts. `Tree(from)` (a `TreeNamer`) names the running
 place's tree by those rules and the tracked `.gitignore` files, never the place's own
 exclude file; `Run` reports it as `RunResult.Trees`, and a return reports the tree of
-the head it carried as `ReturnedRepo.Tree`. `DockerOptions.TreeTimeout` bounds a
-naming. The design is `docs/derive.md`, "The tree's name".
+the head it carried as `ReturnedRepo.Tree`. A clone-mode return of a place with recorded
+rules commits leftover work by the same rules, so a file hidden through the place's own
+exclude file comes back. `DockerOptions.TreeTimeout` bounds a naming (`ErrTreeTooLarge`
+is that time bound), and a place made before the rules were recorded is
+`ErrNoTreeName`. Naming writes loose objects into the place's object store, which nothing
+collects. The design is `docs/derive.md`, "The tree's name".
 
 ## Persistent places
 

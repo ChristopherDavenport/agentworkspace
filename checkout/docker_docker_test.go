@@ -1037,6 +1037,19 @@ func TestDockerTreeSeesAFileThePlaceHides(t *testing.T) {
 	if len(res.Run.Commands) != 1 || !res.Run.Commands[0].Ran || res.Run.Commands[0].Exit != 0 {
 		t.Errorf("run = %+v, want test -f hidden.txt to pass: the file should be in the run's tree", res.Run.Commands)
 	}
+	// The return commits by the recorded rules, so the file the place hides comes back
+	// and the returned tree is the name.
+	named := p.treeOfPlace()
+	ret, err := p.m.Return(p.ctx, p.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ret.Repos) != 1 || ret.Repos[0].Tree != named {
+		t.Errorf("the return's tree = %+v, want the name %s", ret.Repos, named)
+	}
+	if out := gitRun(t, p.g, p.repo, "ls-tree", "-r", "--name-only", ret.Repos[0].Tree); !strings.Contains(out, "hidden.txt") {
+		t.Errorf("the returned tree lacks hidden.txt:\n%s", out)
+	}
 }
 
 // TestDockerTreeOfAnUnchangedPlaceIsItsStart: right after Make the place's tree is the

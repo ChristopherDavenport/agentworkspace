@@ -579,7 +579,7 @@ func TestCommitArgsGroupsEachRepo(t *testing.T) {
 		{Dir: "/w/b", StartTree: "t2", StartHead: "h2"},
 	}
 	args := CommitArgs(false, "", repos)
-	want := []string{"clone", "", "2", "/w/a", "t1", "h1", "2", "m", "om", "z", "oz", "/w/b", "t2", "h2", "0"}
+	want := []string{"clone", "", "2", "/w/a", "t1", "h1", "", "", "2", "m", "om", "z", "oz", "/w/b", "t2", "h2", "", "", "0"}
 	if !slices.Equal(args, want) {
 		t.Fatalf("args = %q, want %q", args, want)
 	}
@@ -1533,5 +1533,13 @@ func TestParseStatusOutput(t *testing.T) {
 				t.Fatalf("output %q was accepted", tt.out)
 			}
 		})
+	}
+}
+
+func TestCommitArgsCarryTheSuffixAndTheRules(t *testing.T) {
+	args := CommitArgs(false, "", []CommitRepo{{Dir: "/w/a", StartTree: "t", StartHead: "h", Suffix: "0123456789abcdef", Rules: "x\ny\n"}})
+	want := []string{"clone", "", "1", "/w/a", "t", "h", "0123456789abcdef", "x\ny\n", "0"}
+	if !slices.Equal(args, want) {
+		t.Errorf("args = %q, want %q", args, want)
 	}
 }

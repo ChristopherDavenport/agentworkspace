@@ -538,14 +538,17 @@ type RepoTree struct {
 }
 
 // TreeNamer is an optional interface of a Maker: it names a running place's tree.
+// It is a read of the place's files: no snapshot or bundle is kept.
 type TreeNamer interface {
 	// Tree names the tree of the running place from, one RepoTree for each
-	// repository, as it is now. It is a read: nothing is kept. The name depends on
+	// repository, as it is now. The name depends on
 	// the ignore rules the maker recorded when it made the place and on the tracked
 	// .gitignore files, never on the place's own exclude file, so the place cannot
 	// hide a file from it. A place made before rules were recorded is
-	// ErrNotDerivable. A tree that takes longer than the maker's bound to name is
-	// ErrTreeTooLarge.
+	// ErrNoTreeName. A naming that takes longer than the maker's time bound is
+	// ErrTreeTooLarge. Naming writes the objects of changed and untracked files into
+	// the place's object store, which nothing collects; it writes no ref and leaves
+	// the place's index alone.
 	Tree(ctx context.Context, from string) ([]RepoTree, error)
 }
 
@@ -585,9 +588,14 @@ var (
 	// ErrTooManyPlaces is the error Make, Derive and Run return when the maker
 	// already holds as many places as its cap allows.
 	ErrTooManyPlaces = errors.New("agentworkspace: too many places")
+	// ErrNoTreeName is the error Tree returns, wrapped with its reason, for a place
+	// made before the maker recorded ignore rules, which has no name for its tree.
+	// Test it with errors.Is.
+	ErrNoTreeName = errors.New("agentworkspace: place has no tree name")
 	// ErrTreeTooLarge is the error Tree returns, wrapped with the repository, when
-	// naming the tree takes longer than the maker's bound.
-	ErrTreeTooLarge = errors.New("agentworkspace: tree too large to name in time")
+	// naming the tree takes longer than the maker's time bound (TreeTimeout). The
+	// name is not what is too large: a slow disk or a busy place reaches it as well.
+	ErrTreeTooLarge = errors.New("agentworkspace: naming the tree took longer than the time bound")
 	// ErrWider is the error a Derive returns when its request asks for more than
 	// the source has: a limit above the source's, or a network reaching hosts the
 	// source's does not.

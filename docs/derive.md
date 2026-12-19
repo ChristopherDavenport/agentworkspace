@@ -335,36 +335,64 @@ can edit, so a line there hides a file. The maker therefore records, for each
 repository, the exact text it left in that file before the place started
 (`excludes` in the manifest, host side: the repository's and the person's
 excludes, the mount points and the copied files), and names the tree by a
-script (`NamedSnapshotScript`, `TreeScript`) that does not read the place's
-file or any global excludes: a temporary index from HEAD, the tracked files as
-`git add -u` takes them (edits and deletions), the untracked files that the
-tracked `.gitignore` files and the recorded rules leave, then the gitlinks the
-place started with. The recorded text is the script's standard input, passed as
-`-x` patterns: git reads an exclude file by its size, which a pipe has none of,
-and a file the script made is one the place could race. A `-x` pattern ranks
-above the `.gitignore` files', so a `!` in a `.gitignore` cannot undo a recorded
-rule (in the person's own repository the order is the other way). An untracked
-nested repository is left out of the name; `git add -A` would take it as a
-gitlink, which an intake refuses as new. The tree oid is the name: committing
-without changing a file does not change it.
+script (`name_tree`, in `NamedSnapshotScript`, `TreeScript` and the return's
+`CommitScript`) that does not read the place's file or any global excludes: a
+temporary index from HEAD, the tracked files as `git add -u` takes them (edits
+and deletions), the untracked files that the tracked `.gitignore` files and the
+recorded rules leave, then the gitlinks the place started with. The tree oid is
+the name: committing without changing a file does not change it.
 
-The script's temporary index and list file are in the place's `.git`, where a
-process in the place could delete and recreate them around the snapshot; no
-more is done about that, since such a process could equally change the files the
-snapshot is reading.
+- **The rules** are passed to the script as an argument and given to
+  `git ls-files` as `-x` patterns: git reads an exclude file by its size, which
+  a pipe has none of, and a file the script made is one the place could race.
+  Each line is read as git reads an exclude file (a trailing carriage return
+  dropped, blank and `#` lines dropped, trailing spaces trimmed unless a
+  backslash quotes them).
+- **Precedence is intended.** A `-x` pattern ranks above the tracked
+  `.gitignore` files', so a `!` there does not undo a recorded rule: a recorded
+  rule is the maker's (a mount point, a copied file), not the project's. The
+  person's own order is the other way round, and `StartTree` was computed with
+  git's own precedence, so a repository whose `.gitignore` un-ignores one of the
+  maker's lines has a start tree that holds the file and a name that does not:
+  it never reads as unchanged. Tests pin both.
+- **The place's `.git/config` does not bend it.** `.git` must be a directory (not
+  a link or a file), `GIT_DIR` and `GIT_WORK_TREE` are set, which beat
+  `core.worktree`, and `core.sparseCheckout`, `index.sparse`, `core.fileMode`,
+  `core.symlinks`, `core.autocrlf`, `core.eol` and `core.safecrlf` are fixed by
+  `-c`. The clean filters and attributes the repository's own files name stay in
+  force (so does `.git/info/attributes`).
+- **Scratch files.** The index and the list of untracked paths are in the place's
+  `.git` and carry a suffix of sixteen hex digits the host chose for this call
+  (`crypto/rand`); the script refuses a suffix of any other form or files already
+  there, and removes its own in a trap. A naming that outlives its caller's
+  timeout therefore cannot be under another call's files. A process in the place
+  could still delete and recreate them around the snapshot; no more is done
+  about that, since such a process could equally change the files the snapshot
+  is reading. A killed script leaves files of its own suffix, which nothing reads.
+- **Objects.** Naming writes loose objects for the changed and the untracked
+  files into the place's object store, and nothing collects them. It writes no
+  ref and leaves the place's index alone.
+- An untracked nested repository is left out of the name; `git add -A` would
+  take it as a gitlink, which an intake refuses as new.
 
-- `TreeNamer.Tree(from)` names the running place now, per repository, read-only
-  (nothing kept), within `DockerOptions.TreeTimeout` (30 s; past it
-  `ErrTreeTooLarge`).
+The interfaces:
+
+- `TreeNamer.Tree(from)` names the running place now, per repository, within
+  `DockerOptions.TreeTimeout` (30 s; past it `ErrTreeTooLarge`, which is the time
+  bound and not a size).
 - `RunResult.Trees` is the tree the run was of, from the snapshot the run made
   (`Derive` snapshots use the same script).
 - `ReturnedRepo.Tree` is the tree of the head the return carried, as the host
-  lists it. It is empty for a repository with nothing to land. The return's own
-  commit uses the place's rules, unchanged by this: when the agent has hidden a
-  file by editing its exclude file, `Tree` and `Run` hold the file and the
-  return's tree does not, and a test pins that difference.
+  lists it. It is empty for a repository with nothing to land. A clone-mode
+  repository with recorded rules is committed at the return by the same script, so
+  its tree is the name taken just before, with no write between. Two consequences:
+  a file the agent hid through its own exclude file now comes back, and an agent
+  that deletes the maker's lines from that file no longer carries mount points or
+  copied files back. A repository in rw mode, and a linked worktree, keep the
+  place's own rules (an rw place has no recorded rules).
 - A place made before the rules were recorded has no name: `Tree` is
-  `ErrNotDerivable`, and `Run` works as before with no `Trees` and a note.
+  `ErrNoTreeName`, and `Run` works as before with no `Trees` and a note; its return
+  commits by the place's own rules.
 
 ## Running a plan
 

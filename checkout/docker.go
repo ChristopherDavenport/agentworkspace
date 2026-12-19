@@ -1672,7 +1672,7 @@ func recordExcludes(dir, clone string) error {
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	text := string(data)
+	text := strings.ReplaceAll(string(data), "\x00", "")
 	return UpdateManifest(dir, func(mf *Manifest) {
 		for k := range mf.Repos {
 			if mf.Repos[k].Clone == clone {

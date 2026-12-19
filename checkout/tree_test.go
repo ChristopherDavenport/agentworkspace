@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -72,11 +73,9 @@ func TestTreeNamesTheWorkByTheRecordedRules(t *testing.T) {
 	}
 }
 
-// TestTheNameAgreesAcrossTreeRunAndReturn: with the place's exclude file as the maker
-// wrote it, the name Tree gives, the tree a Run was of and the tree a Return landed are
-// one. When the agent adds a line to its own exclude file to hide a new file, Tree and
-// Run still hold the file and the return's own commit, which uses the place's rules,
-// does not: that difference is what this test documents.
+// TestTheNameAgreesAcrossTreeRunAndReturn: the name Tree gives, the tree a Run was of and
+// the tree a Return landed are one, whether or not the agent added a line to its own
+// exclude file to hide a new file: the return commits by the recorded rules.
 func TestTheNameAgreesAcrossTreeRunAndReturn(t *testing.T) {
 	ctx := context.Background()
 	for _, hide := range []bool{false, true} {
@@ -125,10 +124,10 @@ func TestTheNameAgreesAcrossTreeRunAndReturn(t *testing.T) {
 			switch {
 			case returned == "":
 				t.Fatalf("the return carried no tree: %+v", ret.Repos)
-			case hide && returned == named:
-				t.Error("the return's tree holds the hidden file: its commit should use the place's own rules")
-			case !hide && returned != named:
-				t.Errorf("the return's tree %s is not the name %s", returned, named)
+			case returned != named:
+				// A place with recorded rules is committed by them, so the file the agent
+				// hid through its own exclude file is carried back too.
+				t.Errorf("the return's tree %s is not the name %s (hide=%t)", returned, named, hide)
 			}
 		})
 	}
@@ -162,8 +161,8 @@ func TestAPlaceMadeBeforeTreeNamesHasNoTreeButStillRuns(t *testing.T) {
 			m.Repos[i].Excludes = nil
 		}
 	})
-	if _, err := f.m.Tree(ctx, f.srcID); !errors.Is(err, agentworkspace.ErrNotDerivable) || !strings.Contains(err.Error(), "before trees had names") {
-		t.Fatalf("err = %v, want ErrNotDerivable saying the place predates tree names", err)
+	if _, err := f.m.Tree(ctx, f.srcID); !errors.Is(err, agentworkspace.ErrNoTreeName) || !strings.Contains(err.Error(), "before trees had names") {
+		t.Fatalf("err = %v, want ErrNoTreeName saying the place predates tree names", err)
 	}
 	res, err := f.m.Run(ctx, f.srcID, runPlan)
 	if err != nil {
@@ -210,7 +209,7 @@ func TestTheNamingScriptKeepsGitlinksAsTheSnapshotDoes(t *testing.T) {
 	commit(t, g, filepath.Join(repo, "loose"), "f", "f")
 
 	env := scriptEnv(t)
-	named, st := runSh(t, env, []byte(""), TreeScript, repo, "1", "sub", old)
+	named, st := runSh(t, env, nil, TreeScript, repo, suf(t), "", "1", "sub", old)
 	if st != 0 || !strings.HasPrefix(string(named), "tree ") {
 		t.Fatalf("TreeScript = %q, exit %d", named, st)
 	}
@@ -241,20 +240,259 @@ func TestTheNamingScriptNeverReadsThePlacesExcludeFile(t *testing.T) {
 	writeFile(t, filepath.Join(repo, "a.tmp"), "x")
 	writeFile(t, filepath.Join(repo, "b.dat"), "y")
 	appendFile2(t, filepath.Join(repo, ".git", "info", "exclude"), "a.tmp\n")
-	env := scriptEnv(t)
-	run := func(rules string) string {
-		out, st := runSh(t, env, []byte(rules), TreeScript, repo, "0")
-		if st != 0 {
-			t.Fatalf("exit %d", st)
-		}
-		tree := strings.TrimSpace(strings.TrimPrefix(string(out), "tree "))
-		return gitRun(t, g, repo, "ls-tree", "-r", "--name-only", tree)
+	list := func(rules string) string {
+		return gitRun(t, g, repo, "ls-tree", "-r", "--name-only", nameWith(t, g, repo, rules))
 	}
-	if got := run(""); !strings.Contains(got, "a.tmp") || !strings.Contains(got, "b.dat") {
+	if got := list(""); !strings.Contains(got, "a.tmp") || !strings.Contains(got, "b.dat") {
 		t.Errorf("no recorded rules, but the place's own file hid a.tmp:\n%s", got)
 	}
-	if got := run("b.dat\n"); strings.Contains(got, "b.dat") || !strings.Contains(got, "a.tmp") {
+	if got := list("b.dat\n"); strings.Contains(got, "b.dat") || !strings.Contains(got, "a.tmp") {
 		t.Errorf("the recorded rule b.dat did not apply:\n%s", got)
+	}
+}
+
+// suf is a fresh suffix for a script call.
+func suf(t *testing.T) string {
+	t.Helper()
+	s, err := treeSuffix()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// nameWith is the tree TreeScript names for repo under the recorded rules.
+func nameWith(t *testing.T, g *Git, repo, rules string) string {
+	t.Helper()
+	out, st := runSh(t, scriptEnv(t), nil, TreeScript, repo, suf(t), rules, "0")
+	if st != 0 || !strings.HasPrefix(string(out), "tree ") {
+		t.Fatalf("TreeScript = %q, exit %d", out, st)
+	}
+	return strings.TrimSpace(strings.TrimPrefix(string(out), "tree "))
+}
+
+func TestEachNamingHasScratchFilesOfItsOwn(t *testing.T) {
+	a, b := suf(t), suf(t)
+	if a == b || len(a) != 16 || strings.Trim(a, "0123456789abcdef") != "" {
+		t.Fatalf("suffixes %q and %q", a, b)
+	}
+	g := testGit(t)
+	repo := filepath.Join(t.TempDir(), "r")
+	newRepo(t, g, repo)
+	stale := []string{"agentworkspace-name." + a + ".index", "agentworkspace-name." + a + ".list", "agentworkspace-name." + a + ".index.lock"}
+	for _, n := range stale {
+		writeFile(t, filepath.Join(repo, ".git", n), "another call's")
+	}
+	env := scriptEnv(t)
+	// A suffix that is not sixteen hex digits is refused before anything is made.
+	for _, bad := range []string{"", "xyz", "0123456789abcdeg", "0123456789abcde", "../../../x0000000"} {
+		if _, st := runSh(t, env, nil, TreeScript, repo, bad, "", "0"); st == 0 {
+			t.Errorf("suffix %q was taken", bad)
+		}
+	}
+	if _, st := runSh(t, env, nil, TreeScript, repo, b, "", "0"); st != 0 {
+		t.Fatalf("exit %d", st)
+	}
+	for _, n := range stale {
+		if got, err := os.ReadFile(filepath.Join(repo, ".git", n)); err != nil || string(got) != "another call's" {
+			t.Errorf("%s of another call was touched: %q, %v", n, got, err)
+		}
+	}
+	for _, n := range []string{"agentworkspace-name." + b + ".index", "agentworkspace-name." + b + ".list", "agentworkspace-name." + b + ".index.lock"} {
+		if _, err := os.Lstat(filepath.Join(repo, ".git", n)); err == nil {
+			t.Errorf("%s is left behind", n)
+		}
+	}
+	// A file already at this call's name refuses the call, as does a link.
+	writeFile(t, filepath.Join(repo, ".git", "agentworkspace-name."+b+".list"), "x")
+	if _, st := runSh(t, env, nil, TreeScript, repo, b, "", "0"); st == 0 {
+		t.Error("a list file that was already there was taken")
+	}
+}
+
+func TestThePlacesConfigDoesNotBendTheName(t *testing.T) {
+	g := testGit(t)
+	repo := filepath.Join(t.TempDir(), "r")
+	newRepo(t, g, repo)
+	commit(t, g, repo, "lf.txt", "one\ntwo\n")
+	commit(t, g, repo, "keep.txt", "keep\n")
+	writeFile(t, filepath.Join(repo, "keep.txt"), "edited\n")
+	writeFile(t, filepath.Join(repo, "lf.txt"), "one\r\ntwo\r\n")
+	writeFile(t, filepath.Join(repo, "new.txt"), "new\n")
+	want := nameWith(t, g, repo, "")
+	tests := []struct {
+		name  string
+		setup func()
+	}{
+		{"core.worktree elsewhere", func() {
+			other := t.TempDir()
+			writeFile(t, filepath.Join(other, "README"), "elsewhere")
+			gitRun(t, g, repo, "config", "core.worktree", other)
+		}},
+		{"core.sparseCheckout", func() {
+			gitRun(t, g, repo, "config", "core.sparseCheckout", "true")
+			writeFile(t, filepath.Join(repo, ".git", "info", "sparse-checkout"), "nothing\n")
+		}},
+		{"index.sparse", func() { gitRun(t, g, repo, "config", "index.sparse", "true") }},
+		{"core.autocrlf", func() { gitRun(t, g, repo, "config", "core.autocrlf", "true") }},
+		{"core.eol", func() { gitRun(t, g, repo, "config", "core.eol", "crlf") }},
+		{"core.safecrlf", func() { gitRun(t, g, repo, "config", "core.safecrlf", "true") }},
+		{"core.fileMode", func() { gitRun(t, g, repo, "config", "core.fileMode", "false") }},
+		{"core.symlinks", func() { gitRun(t, g, repo, "config", "core.symlinks", "false") }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.setup()
+			if got := nameWith(t, g, repo, ""); got != want {
+				t.Errorf("the name is %s with %s, %s without", got, tc.name, want)
+			}
+		})
+	}
+}
+
+func TestANameRefusesAGitThatIsNotADirectory(t *testing.T) {
+	g := testGit(t)
+	dir := t.TempDir()
+	repo := filepath.Join(dir, "r")
+	newRepo(t, g, repo)
+	real := filepath.Join(dir, "real.git")
+	if err := os.Rename(filepath.Join(repo, ".git"), real); err != nil {
+		t.Fatal(err)
+	}
+	for name, plant := range map[string]func(){
+		"a link": func() { symlink(t, real, filepath.Join(repo, ".git")) },
+		"a file": func() { writeFile(t, filepath.Join(repo, ".git"), "gitdir: "+real+"\n") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			plant()
+			defer os.Remove(filepath.Join(repo, ".git"))
+			if _, st := runSh(t, scriptEnv(t), nil, TreeScript, repo, suf(t), "", "0"); st == 0 {
+				t.Error("the script named a tree through a .git that is not a directory")
+			}
+		})
+	}
+}
+
+// TestRecordedRulesAreReadAsGitReadsAnExcludeFile: each line of the table is a rule text
+// and the files it must hide, over files that exist.
+func TestRecordedRulesAreReadAsGitReadsAnExcludeFile(t *testing.T) {
+	g := testGit(t)
+	repo := filepath.Join(t.TempDir(), "r")
+	newRepo(t, g, repo)
+	files := []string{"foo", "foo ", "-dash", "#hash", "!bang", "keep", "a.log", "b.tmp"}
+	for _, f := range files {
+		writeFile(t, filepath.Join(repo, f), f)
+	}
+	tests := []struct {
+		name, rules string
+		hidden      []string
+	}{
+		{"plain", "a.log\nb.tmp\n", []string{"a.log", "b.tmp"}},
+		{"no newline at the end", "a.log\nb.tmp", []string{"a.log", "b.tmp"}},
+		{"CRLF", "a.log\r\nb.tmp\r\n", []string{"a.log", "b.tmp"}},
+		{"trailing spaces are trimmed", "a.log  \nb.tmp \n", []string{"a.log", "b.tmp"}},
+		{"an escaped trailing space is kept", "foo\\ \n", []string{"foo "}},
+		{"an escaped backslash does not quote the space", "foo\\\\ \n", nil},
+		{"a leading dash", "-dash\n", []string{"-dash"}},
+		{"a comment", "#hash\na.log\n", []string{"a.log"}},
+		{"an escaped hash", "\\#hash\n", []string{"#hash"}},
+		{"an escaped bang", "\\!bang\n", []string{"!bang"}},
+		{"a negation", "*.log\n*.tmp\n!b.tmp\n", []string{"a.log"}},
+		{"blank lines", "\n\n  \na.log\n", []string{"a.log"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			listed := strings.Split(gitRun(t, g, repo, "ls-tree", "-r", "--name-only", "-z", nameWith(t, g, repo, tc.rules)), "\x00")
+			var hidden []string
+			for _, f := range files {
+				if !slices.Contains(listed, f) {
+					hidden = append(hidden, f)
+				}
+			}
+			slices.Sort(hidden)
+			want := slices.Clone(tc.hidden)
+			slices.Sort(want)
+			if !slices.Equal(hidden, want) {
+				t.Errorf("hidden %q, want %q", hidden, want)
+			}
+		})
+	}
+}
+
+// TestARecordedRuleOutranksATrackedGitignoreNegation: a rule the maker recorded (a mount
+// point, a copied file) is not undone by a "!" in a tracked .gitignore.
+func TestARecordedRuleOutranksATrackedGitignoreNegation(t *testing.T) {
+	g := testGit(t)
+	repo := filepath.Join(t.TempDir(), "r")
+	newRepo(t, g, repo)
+	commit(t, g, repo, ".gitignore", "!copied.env\n")
+	writeFile(t, filepath.Join(repo, "copied.env"), "x")
+	if got := gitRun(t, g, repo, "ls-tree", "-r", "--name-only", nameWith(t, g, repo, "copied.env\n")); strings.Contains(got, "copied.env") {
+		t.Errorf("a tracked ! undid a recorded rule:\n%s", got)
+	}
+	if got := gitRun(t, g, repo, "ls-tree", "-r", "--name-only", nameWith(t, g, repo, "")); !strings.Contains(got, "copied.env") {
+		t.Errorf("with no recorded rule the file is missing:\n%s", got)
+	}
+}
+
+// TestAGitignoreThatUnIgnoresARecordedLineNeverReadsAsUnchanged: the start tree was made
+// with git's own precedence, where the tracked .gitignore's "!" wins over the person's
+// info/exclude, so the file is in it; the name uses the recorded rule, which wins, so the
+// file is not, and the place never reads as its start.
+func TestAGitignoreThatUnIgnoresARecordedLineNeverReadsAsUnchanged(t *testing.T) {
+	f := newDeriveFixtureWith(t, func(ws string) {
+		g := testGit(t)
+		a := filepath.Join(ws, "a")
+		commit(t, g, a, ".gitignore", "!keep.log\n")
+		appendFile(t, filepath.Join(a, ".git", "info", "exclude"), "*.log\n")
+		writeFile(t, filepath.Join(a, "keep.log"), "x")
+	})
+	a := f.repo(t, "a")
+	if got := gitRun(t, f.g, a.Clone, "ls-tree", "-r", "--name-only", a.StartTree); !strings.Contains(got, "keep.log") {
+		t.Fatalf("the start tree lacks keep.log, so the setup is wrong:\n%s", got)
+	}
+	if named := f.treeOf(t); named == a.StartTree {
+		t.Error("the name equals the start tree: the recorded rule did not outrank the .gitignore")
+	}
+}
+
+// TestAnAgentThatDeletesTheMakersLinesCarriesNoMountPointsOrCopiesBack: the return commits by
+// the recorded rules, so a file the maker excluded (here a recorded rule) stays out even
+// when the agent empties its own exclude file.
+func TestAnAgentThatDeletesTheMakersLinesCarriesNoMountPointsOrCopiesBack(t *testing.T) {
+	ctx := context.Background()
+	f := newDeriveFixture(t)
+	a := f.repo(t, "a")
+	// A rule the maker recorded, as for a copied file; the file is in the place.
+	text := *a.Excludes + "copied.env\n"
+	mustUpdate(t, f.srcDir, func(m *Manifest) {
+		for i := range m.Repos {
+			if m.Repos[i].Path == a.Path {
+				m.Repos[i].Excludes = &text
+			}
+		}
+	})
+	writeFile(t, filepath.Join(a.Clone, "copied.env"), "secret")
+	writeFile(t, filepath.Join(a.Clone, "work.txt"), "work")
+	if err := os.WriteFile(filepath.Join(a.Clone, ".git", "info", "exclude"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ret, err := f.m.Return(ctx, f.srcID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tree string
+	for _, r := range ret.Repos {
+		if r.Path == "a" {
+			tree = r.Tree
+		}
+	}
+	if tree == "" {
+		t.Fatalf("no tree: %+v", ret.Repos)
+	}
+	got := gitRun(t, f.g, a.Path, "ls-tree", "-r", "--name-only", tree)
+	if strings.Contains(got, "copied.env") || !strings.Contains(got, "work.txt") {
+		t.Errorf("the returned tree:\n%s", got)
 	}
 }
 

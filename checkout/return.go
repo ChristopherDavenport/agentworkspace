@@ -196,7 +196,19 @@ func (m *DockerMaker) commit(ctx context.Context, ex placeExec, dir string, mf *
 		if mr.ReadOnly || mr.Committed != "" {
 			continue
 		}
-		repos = append(repos, CommitRepo{Dir: mr.Path, StartTree: mr.StartTree, StartHead: mr.StartHead, Gitlinks: mr.Gitlinks})
+		cr := CommitRepo{Dir: mr.Path, StartTree: mr.StartTree, StartHead: mr.StartHead, Gitlinks: mr.Gitlinks}
+		// A clone-mode repository with recorded rules is committed by the tree's name
+		// (nameFuncs), under the rules the maker recorded, not the place's own: what a
+		// return carries is the tree Tree names. An rw repository, and a place made
+		// before rules were recorded, keep the place's own.
+		if mf.Mode != rwModeName && mr.Excludes != nil {
+			var serr error
+			if cr.Suffix, serr = treeSuffix(); serr != nil {
+				return serr
+			}
+			cr.Rules = *mr.Excludes
+		}
+		repos = append(repos, cr)
 		idx = append(idx, i)
 	}
 	if len(repos) == 0 {

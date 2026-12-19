@@ -247,6 +247,11 @@ type CommitRepo struct {
 	StartTree string
 	StartHead string
 	Gitlinks  map[string]string
+	// Suffix and Rules, when Suffix is not empty, make the script name the tree by the
+	// rules the maker recorded (nameFuncs) instead of the place's own: Suffix is the
+	// call's scratch-file suffix (treeSuffix) and Rules the recorded exclude text.
+	Suffix string
+	Rules  string
 }
 
 // treeFuncs are the shell functions that write a work tree's tree as a commit
@@ -353,6 +358,8 @@ tree_of() {
 // never run.
 const CommitScript = hostGit + `nl='
 '
+cr=$(printf '\r')
+c_suf= c_rules= c_main=
 failed_at() { printf 'failed %s: %s\n' "$1" "$2"; }
 
 # is_detached DIR: 0 when HEAD is detached, 1 when it names a branch, 2 when git fails.
@@ -366,7 +373,7 @@ is_detached() {
 	esac
 }
 
-` + treeFuncs + `
+` + treeFuncs + nameFuncs + `
 # unstage_new_nested WT: removes from WT's index each gitlink whose path is not
 # a gitlink in HEAD.
 unstage_new_nested() {
@@ -421,7 +428,16 @@ in_location() {
 commit_wt() {
 	w_repo=$1 w_wt=$2 w_start=$3 w_head=$4 w_n=$5
 	shift 5
-	if ! tree_of "$w_wt" "$w_n" "$@"; then
+	# A repository the maker recorded rules for is named by them, its main worktree
+	# alone; a linked worktree, and a place made before, by the place's own rules.
+	if [ -n "$c_suf" ] && [ "$w_wt" = "$c_main" ]; then
+		w_tree_ok=0
+		name_tree "$w_wt" "$c_suf" "$c_rules" "$w_n" "$@" || w_tree_ok=1
+	else
+		w_tree_ok=0
+		tree_of "$w_wt" "$w_n" "$@" || w_tree_ok=1
+	fi
+	if [ "$w_tree_ok" -ne 0 ]; then
 		failed_at "$w_repo" "git could not write the tree of $w_wt"
 		return 1
 	fi
@@ -701,8 +717,9 @@ m_count=$1
 shift
 m_bad=0
 while [ "$m_count" -gt 0 ]; do
-	m_dir=$1 m_start=$2 m_head=$3 m_n=$4
-	shift 4
+	m_dir=$1 m_start=$2 m_head=$3 m_suf=$4 m_rules=$5 m_n=$6
+	shift 6
+	c_suf=$m_suf c_rules=$m_rules c_main=$m_dir
 	commit_repo "$m_dir" "$m_start" "$m_head" "$m_n" "$@" || m_bad=1
 	shift $((2 * m_n))
 	m_count=$((m_count - 1))
@@ -716,8 +733,9 @@ exit 0
 // CommitArgs are the arguments of CommitScript for repos: the mode (rw when rw,
 // else clone), the location (the person's mounted path, which rw mode needs and
 // clone mode ignores), the count, then for each repository its directory, its
-// start tree, its start head (empty when it had none), the number of its
-// gitlinks, and each gitlink's path and commit, in path order.
+// start tree, its start head (empty when it had none), the suffix and the recorded
+// rules (empty to use the place's own), the number of its gitlinks, and each
+// gitlink's path and commit, in path order.
 func CommitArgs(rw bool, location string, repos []CommitRepo) []string {
 	mode := "clone"
 	if rw {
@@ -726,7 +744,7 @@ func CommitArgs(rw bool, location string, repos []CommitRepo) []string {
 	args := []string{mode, location, strconv.Itoa(len(repos))}
 	for _, r := range repos {
 		paths := slices.Sorted(maps.Keys(r.Gitlinks))
-		args = append(args, r.Dir, r.StartTree, r.StartHead, strconv.Itoa(len(paths)))
+		args = append(args, r.Dir, r.StartTree, r.StartHead, r.Suffix, r.Rules, strconv.Itoa(len(paths)))
 		for _, p := range paths {
 			args = append(args, p, r.Gitlinks[p])
 		}

@@ -611,7 +611,7 @@ func (m *DockerMaker) deriveRepo(ctx context.Context, id, dir, srcDir, cloneDir 
 	// The ignore rules the derived clone has now, recorded for its tree's name.
 	var excludes *string
 	if data, rerr := os.ReadFile(filepath.Join(cloneDir, ".git", "info", "exclude")); rerr == nil {
-		text := string(data)
+		text := strings.ReplaceAll(string(data), "\x00", "")
 		excludes = &text
 	} else if errors.Is(rerr, os.ErrNotExist) {
 		empty := ""

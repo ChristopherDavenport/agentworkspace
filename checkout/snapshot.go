@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"slices"
 	"strconv"
@@ -26,55 +25,113 @@ const snapshotTimeout = 10 * time.Minute
 // head, which an intake accepts.
 const snapshotRefPrefix = "refs/workspace-detached/snapshot-"
 
-// nameFuncs is the shell function that names a work tree: name_tree DIR N PATH OID...
-// sets t_tree to the tree of DIR's working tree over the tracked files and the
-// untracked files that the ignore rules decide, and leaves DIR's own index, refs and
-// work tree as they were. The rules are the tracked .gitignore files' (read from the
-// work tree, per directory) and the text on the script's standard input, which the
-// maker recorded when it made the place: the place's own .git/info/exclude and the
-// person's global excludes are never read, so a place cannot hide a file by editing
-// them. The temporary index starts from HEAD (which clears any assume-unchanged or
-// skip-worktree flag), takes the tracked files as git add -u does (edits and
-// deletions), then the untracked files, then sets the N gitlinks. An untracked
-// nested repository is listed with a trailing slash and left out, as a name for a
-// tree has no gitlink the maker did not start with. The list of untracked paths is
-// made with noclobber, so a file or link left at its name fails the script.
-const nameFuncs = `# list_untracked DIR: the untracked files of DIR that its .gitignore files and the
-# rules on standard input leave, NUL separated. The rules are passed as -x patterns,
-# not read from a file: git reads an exclude file by its size, which a pipe has none
-# of, and a file the script made is one the place could race. Blank and comment lines
-# are dropped and trailing spaces trimmed, as git does reading a file. A -x pattern
-# ranks above the tracked .gitignore files', so a "!" there cannot undo a recorded rule.
-list_untracked() {
-	lu_dir=$1
-	set --
-	while IFS= read -r lu_l || [ -n "$lu_l" ]; do
-		lu_l=${lu_l%"${lu_l##*[! ]}"}
-		case $lu_l in
-		'' | '#'*) continue ;;
+// nameFuncs are the shell functions that name a work tree.
+//
+// name_tree DIR SUFFIX RULES N PATH OID... sets t_tree to the tree of DIR's working
+// tree over the tracked files and the untracked files that the ignore rules decide,
+// and leaves DIR's own index, refs and work tree as they were. The rules are the
+// tracked .gitignore files' (read from the work tree, per directory) and RULES, the
+// text the maker recorded when it made the place: the place's own .git/info/exclude
+// and the person's global excludes are never read, so a place cannot hide a file by
+// editing them. The temporary index starts from HEAD (which clears any
+// assume-unchanged or skip-worktree flag), takes the tracked files as git add -u does
+// (edits and deletions), then the untracked files, then sets the N gitlinks. An
+// untracked nested repository is listed with a trailing slash and left out, as a name
+// for a tree has no gitlink the maker did not start with.
+//
+// The place's .git/config does not bend it: DIR/.git must be a directory (not a link
+// or a file), GIT_DIR and GIT_WORK_TREE are set to it and DIR, which beat
+// core.worktree, and the settings that change what a file's content or mode is
+// (sparse checkout, file mode, symlinks, autocrlf, eol, safecrlf) are set by -c. The
+// clean filters and attributes that the repository's own files name stay in force.
+// The files the script makes carry SUFFIX, sixteen hex digits the host chose for this
+// call, and are removed by a trap, so a script that outlives its caller's timeout
+// cannot be under another call's files; the index and the list are refused if they
+// are already there, the list by noclobber.
+//
+// list_untracked DIR RULES prints the untracked files of DIR that its .gitignore files
+// and RULES leave, NUL separated. RULES are passed as -x patterns, not read from a
+// file: a pattern ranks above the tracked .gitignore files', so a "!" there cannot
+// undo a rule the maker recorded (a rule is the maker's: a mount point, a copied
+// file). Each line is read as git reads an exclude file: a trailing carriage return is
+// dropped, a blank line and a line that starts with # are dropped, and trailing spaces
+// are trimmed unless a backslash quotes them.
+const nameFuncs = `# trim_pattern LINE: sets tp to LINE as git reads an exclude line.
+trim_pattern() {
+	tp=${1%"$cr"}
+	while :; do
+		case $tp in
+		*' ') ;;
+		*) break ;;
 		esac
-		set -- "$@" -x "$lu_l"
+		tp_c=${tp%' '}
+		tp_b=0 tp_t=$tp_c
+		while :; do
+			case $tp_t in
+			*'\') tp_b=$((tp_b + 1)) tp_t=${tp_t%'\'} ;;
+			*) break ;;
+			esac
+		done
+		if [ $((tp_b % 2)) -eq 1 ]; then
+			break
+		fi
+		tp=$tp_c
 	done
-	g -C "$lu_dir" ls-files -o -z --exclude-per-directory=.gitignore "$@"
 }
 
-# name_tree DIR N PATH OID...: the exclude text is on standard input.
+list_untracked() {
+	lu_dir=$1 lu_rest=$2
+	set --
+	while [ -n "$lu_rest" ]; do
+		lu_l=${lu_rest%%"$nl"*}
+		if [ "$lu_l" = "$lu_rest" ]; then
+			lu_rest=
+		else
+			lu_rest=${lu_rest#*"$nl"}
+		fi
+		trim_pattern "$lu_l"
+		case $tp in
+		'' | '#'*) continue ;;
+		esac
+		set -- "$@" -x "$tp"
+	done
+	gn -C "$lu_dir" ls-files -o -z --exclude-per-directory=.gitignore "$@"
+}
+
+# gn is g with the settings of the place's config that would change a name set.
+gn() {
+	g -c core.sparseCheckout=false -c index.sparse=false -c core.fileMode=true -c core.symlinks=true -c core.autocrlf=false -c core.eol=lf -c core.safecrlf=false "$@"
+}
+
 name_tree() {
-	t_dir=$1 t_n=$2
-	shift 2
-	t_gd=$(g -C "$t_dir" rev-parse --absolute-git-dir) || return 1
-	t_idx=$t_gd/agentworkspace-name.index
-	t_list=$t_gd/agentworkspace-name.list
-	rm -f "$t_idx" "$t_idx.lock" "$t_list"
-	GIT_INDEX_FILE=$t_idx
-	export GIT_INDEX_FILE
+	t_dir=$1 t_suf=$2 t_rules=$3 t_n=$4
+	shift 4
+	case $t_suf in
+	*[!0-9a-f]* | '') echo "the tree's suffix is not hex" >&2; return 1 ;;
+	esac
+	[ "${#t_suf}" -eq 16 ] || { echo "the tree's suffix is not sixteen digits" >&2; return 1; }
+	if [ -L "$t_dir/.git" ] || [ ! -d "$t_dir/.git" ]; then
+		echo "$t_dir/.git is not a directory" >&2
+		return 1
+	fi
+	t_gd=$t_dir/.git
+	t_idx=$t_gd/agentworkspace-name.$t_suf.index
+	t_list=$t_gd/agentworkspace-name.$t_suf.list
+	if [ -e "$t_idx" ] || [ -L "$t_idx" ] || [ -e "$t_idx.lock" ] || [ -e "$t_list" ] || [ -L "$t_list" ]; then
+		echo "the tree's scratch files are already there" >&2
+		return 1
+	fi
+	trap 'rm -f "$t_idx" "$t_idx.lock" "$t_list"' EXIT
+	trap 'exit 1' HUP INT TERM
+	GIT_DIR=$t_gd GIT_WORK_TREE=$t_dir GIT_INDEX_FILE=$t_idx
+	export GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 	t_ok=0
-	if g -C "$t_dir" read-tree HEAD && g -C "$t_dir" add -u &&
-		( set -C; list_untracked "$t_dir" > "$t_list" ) &&
-		g -C "$t_dir" update-index --add -z --stdin < "$t_list"; then
+	if gn -C "$t_dir" read-tree HEAD && gn -C "$t_dir" add -u &&
+		( set -C; list_untracked "$t_dir" "$t_rules" > "$t_list" ) &&
+		gn -C "$t_dir" update-index --add -z --stdin < "$t_list"; then
 		t_ok=1
 		while [ "$t_n" -gt 0 ]; do
-			if ! g -C "$t_dir" update-index --add --cacheinfo 160000 "$2" "$1"; then
+			if ! gn -C "$t_dir" update-index --add --cacheinfo 160000 "$2" "$1"; then
 				t_ok=0
 				break
 			fi
@@ -84,24 +141,26 @@ name_tree() {
 	fi
 	t_tree=
 	if [ "$t_ok" -eq 1 ]; then
-		t_tree=$(g -C "$t_dir" write-tree) || t_ok=0
+		t_tree=$(gn -C "$t_dir" write-tree) || t_ok=0
 	fi
 	rm -f "$t_idx" "$t_idx.lock" "$t_list"
-	unset GIT_INDEX_FILE
+	trap - EXIT HUP INT TERM
+	unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 	[ "$t_ok" -eq 1 ]
 }
 
 `
 
 // snapshotScript is the snapshot script that names the tree with the shell function
-// tree.
-func snapshotScript(funcs, tree string) string {
+// tree, called as call says. Its arguments are SnapshotArgs.
+func snapshotScript(funcs, call string) string {
 	return hostGit + `nl='
 '
-` + funcs + `dir=$1 start_tree=$2
-n=$3
-shift 3
-if ! ` + tree + ` "$dir" "$n" "$@"; then
+cr=$(printf '\r')
+` + funcs + `dir=$1 start_tree=$2 suffix=$3 rules=$4
+n=$5
+shift 5
+if ! ` + call + ` "$@"; then
 	echo "git could not write the tree of $dir" >&2
 	exit 1
 fi
@@ -129,23 +188,23 @@ printf 'commit %s %s\n' "$t_tree" "$commit"
 // are SnapshotArgs. Hooks never run. It reads the place's own ignore rules, so it
 // serves a place made before trees had names; NamedSnapshotScript is the same with
 // the recorded rules.
-var SnapshotScript = snapshotScript(treeFuncs, "tree_of")
+var SnapshotScript = snapshotScript(treeFuncs, `tree_of "$dir" "$n"`)
 
 // NamedSnapshotScript is SnapshotScript over the tree's name (nameFuncs): the
 // ignore rules are the tracked .gitignore files' and the text the maker recorded
 // at make, which is its standard input. The tree it prints is the tree's name.
-var NamedSnapshotScript = snapshotScript(nameFuncs, "name_tree")
+var NamedSnapshotScript = snapshotScript(nameFuncs, `name_tree "$dir" "$suffix" "$rules" "$n"`)
 
 // TreeScript prints "tree <oid>" for the tree of one repository of a running place,
-// by nameFuncs, with no commit and no bundle. Its arguments are SnapshotArgs without
-// the start tree (the directory, the number of gitlinks, then each gitlink's path
-// and commit); the recorded exclude text is its standard input.
+// by nameFuncs, with no commit and no bundle. Its arguments are the directory, the
+// call's suffix, the recorded rules, the number of gitlinks, then each gitlink's path
+// and commit (TreeArgs).
 var TreeScript = hostGit + `nl='
 '
-` + nameFuncs + `dir=$1
-n=$2
-shift 2
-if ! name_tree "$dir" "$n" "$@"; then
+cr=$(printf '\r')
+` + nameFuncs + `dir=$1 suffix=$2 rules=$3 n=$4
+shift 4
+if ! name_tree "$dir" "$suffix" "$rules" "$n" "$@"; then
 	echo "git could not write the tree of $dir" >&2
 	exit 1
 fi
@@ -153,15 +212,32 @@ printf 'tree %s\n' "$t_tree"
 `
 
 // SnapshotArgs are the arguments of SnapshotScript: the repository's directory,
-// its start tree, the number of its gitlinks, then each gitlink's path and
-// commit, in path order.
+// its start tree, the suffix and the recorded rules (which SnapshotScript does not
+// read), the number of its gitlinks, then each gitlink's path and commit, in path
+// order.
 func SnapshotArgs(r CommitRepo) []string {
 	paths := slices.Sorted(maps.Keys(r.Gitlinks))
-	args := []string{r.Dir, r.StartTree, strconv.Itoa(len(paths))}
+	args := []string{r.Dir, r.StartTree, r.Suffix, r.Rules, strconv.Itoa(len(paths))}
 	for _, p := range paths {
 		args = append(args, p, r.Gitlinks[p])
 	}
 	return args
+}
+
+// TreeArgs are the arguments of TreeScript for r: SnapshotArgs without the start tree.
+func TreeArgs(r CommitRepo) []string {
+	a := SnapshotArgs(r)
+	return append([]string{a[0]}, a[2:]...)
+}
+
+// treeSuffix is a fresh suffix for the scratch files of one naming: sixteen hex
+// digits from the system's random source.
+func treeSuffix() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
 }
 
 // SnapshotBundleScript holds the commit its second argument names under the
@@ -220,12 +296,15 @@ func (m *DockerMaker) snapshotRepo(ctx context.Context, ex placeExec, rc Manifes
 	// A place that recorded its ignore rules at make is named by them; one made
 	// before that is snapshotted by its own, and its tree has no name.
 	script, named := SnapshotScript, rc.Excludes != nil
-	var stdin io.Reader
 	if named {
-		script, stdin = NamedSnapshotScript, strings.NewReader(*rc.Excludes)
+		script = NamedSnapshotScript
+		if repo.Suffix, err = treeSuffix(); err != nil {
+			return snapshot{}, err
+		}
+		repo.Rules = *rc.Excludes
 	}
 	argv := append([]string{"/bin/sh", "-c", script, "sh"}, SnapshotArgs(repo)...)
-	out, _, exit, err := ex.Exec(sctx, argv, nil, "", stdin)
+	out, _, exit, err := ex.Exec(sctx, argv, nil, "", nil)
 	if terr := timedOut(ctx, sctx, "the snapshot of "+rc.Path, snapshotTimeout); terr != nil {
 		return snapshot{}, terr
 	}
@@ -305,7 +384,7 @@ func validOID(s, like string) bool {
 // tracked .gitignore files and the ignore rules recorded at make do not exclude, never
 // the place's own info/exclude. It is a read: no snapshot is kept, no bundle made,
 // no ref written. The place must be a running clone-mode place made with recorded
-// rules; one made before is ErrNotDerivable. Past DockerOptions.TreeTimeout the
+// rules; one made before is ErrNoTreeName. Past DockerOptions.TreeTimeout the
 // error wraps ErrTreeTooLarge.
 func (m *DockerMaker) Tree(ctx context.Context, from string) ([]agentworkspace.RepoTree, error) {
 	if !placeIDPattern.MatchString(from) {
@@ -330,7 +409,7 @@ func (m *DockerMaker) Tree(ctx context.Context, from string) ([]agentworkspace.R
 	}
 	for _, rc := range mf.Repos {
 		if rc.Excludes == nil {
-			return nil, notDerivable("the place was made before trees had names: it recorded no ignore rules")
+			return nil, fmt.Errorf("%w: the place was made before trees had names: it recorded no ignore rules", agentworkspace.ErrNoTreeName)
 		}
 	}
 	tctx, cancel := context.WithTimeout(ctx, m.o.TreeTimeout)
@@ -355,9 +434,13 @@ func (m *DockerMaker) Tree(ctx context.Context, from string) ([]agentworkspace.R
 // nameTree runs TreeScript in the place over the repository rc and returns the tree
 // it names, checked to be an object name.
 func (m *DockerMaker) nameTree(ctx context.Context, ex placeExec, rc ManifestRepo) (string, error) {
-	args := SnapshotArgs(CommitRepo{Dir: rc.Path, Gitlinks: rc.Gitlinks})
-	argv := append([]string{"/bin/sh", "-c", TreeScript, "sh", args[0]}, args[2:]...)
-	out, _, exit, err := ex.Exec(ctx, argv, nil, "", strings.NewReader(*rc.Excludes))
+	suffix, err := treeSuffix()
+	if err != nil {
+		return "", err
+	}
+	args := TreeArgs(CommitRepo{Dir: rc.Path, Gitlinks: rc.Gitlinks, Suffix: suffix, Rules: *rc.Excludes})
+	argv := append([]string{"/bin/sh", "-c", TreeScript, "sh"}, args...)
+	out, _, exit, err := ex.Exec(ctx, argv, nil, "", nil)
 	if err != nil {
 		return "", fmt.Errorf("checkout: name the tree of %s: %w", rc.Path, err)
 	}

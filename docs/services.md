@@ -132,6 +132,28 @@ says so; a place with network allow keeps `allow` and gains a note. `NetworkInte
 `agentworkspace.NetworkMode`: **a consumer that validates the mode must accept it** (`Place.Validate` does). A place with
 no services has the statement it had before, byte for byte.
 
-**Not built yet:** services for derived places and for plan runs (a derived place's record and statement carry none),
-pulling an image, services for a persistent place, and a health or log event (the tools read state).
+**Derived places.** A place made by `Derive` from a place with services gets its own, by default: fresh instances of the
+same services (the same data, the same recorded image content ids and declared volumes, never the tag again), made
+under the derived place's name on a network of its own, started before its container and recorded in its manifest. A
+shared database would be a channel between two places that may not read each other, so nothing is shared. They are served
+by `ServiceRunner` under the derived place's id and count against `MaxHeld`; a derive past it is refused with the reason
+and leaves nothing. `DeriveRequest.WithoutServices` gives a place with none. Its statement lists them as a made place's
+does. The services end with the place: `Drop`, the parent's end, a return and a sweep remove them. When the place
+**rests** (`PeerPlaces.Rest`) its services' containers and volumes are removed, so **a resting place's service data does
+not survive**, and what they held of `MaxHeld` is given back; the network stays, which the stopped container still points
+at. `Reopen` starts fresh instances on that network before the container starts (refused, and the place still resting, if
+the cap leaves no room), and the count of starts continues. While it rests the place has no services to read.
+
+**Plan runs.** `Plan.Services` names services of the place the run is made from (each must be one, and a place with none
+refuses a list); what they depend on is started too, in order. After the build step, which has no services and no
+network, and before the run commands, the maker starts fresh instances (recorded ids) under a name of the run's own
+(`<place container name of the run>-r`) on a network of the run's own; every run step container joins that network
+and no other. They count against `MaxHeld`, and a run past it is refused before anything starts. `RunResult.Services`
+is each one's state when the run steps ended, read before they were removed, so one that ended or was killed shows it.
+They are removed when the run ends, by any path (success, failure, timeout, a cancelled context). They are not visible
+through `ServiceRunner`, and the place's own services are never used by a run. A run that crashed leaves them under the run's
+name, which the sweep of orphaned services finds by its rule (no lock file, older than `container.ServiceOrphanAge`), and
+the run's cleanup by its label removes the containers and volumes.
+
+**Not built yet:** pulling an image, services for a persistent place, and a health or log event (the tools read state).
 

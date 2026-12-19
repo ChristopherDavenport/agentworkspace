@@ -294,6 +294,12 @@ The source place keeps running throughout. `Derive` takes the source's
 turn (`takeTurn`) only for the snapshot, so a `Fetch` or a second
 `Derive` waits for that and no longer.
 
+## Services
+
+A derived place gets fresh instances of its source's services, on a network of its own, unless
+`DeriveRequest.WithoutServices` is set; a plan run may name services (`Plan.Services`) and gets instances of its own for
+the run step. Neither shares anything with the source's services. See `docs/services.md`.
+
 ## The baseline cache
 
 A place can write its own per-place caches, so a derived place must not

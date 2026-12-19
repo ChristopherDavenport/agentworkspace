@@ -7,6 +7,15 @@ versions may break the API.
 
 ## Unreleased
 
+- Added: services, part A3. A place derived from one with services gets fresh instances of its own by default, on a
+  network of its own, from the recorded image ids and started before its container (`DeriveRequest.WithoutServices`
+  turns it off); they count against `MaxHeld`, and a derive past it is refused with nothing left. A rest removes them (their
+  data does not survive; the network stays for the stopped container) and a reopen starts them fresh, the starts
+  continuing. A plan run may name services (`Plan.Services`, with what they depend on): fresh instances on a network of
+  the run's own, started after the build step, joined by every run step (`container.Config.ServicesOf`), read into
+  `RunResult.Services` and removed however the run ends. The place's own services are never a run's. Also fixed: a make
+  that failed after its services started gave their share of `MaxHeld` back twice.
+
 - Added: services, part A2. `checkout.DockerMaker` runs a request's `Services` beside the place (clone and rw mode) and
   implements the new optional root interface `ServiceRunner` (`Services`, `ServiceLogs`, `RestartService`,
   `ResetService`, with `ServiceStatus`, `ServiceLog`, `ErrNoService`, `ErrServiceStarting`). `DockerOptions.Services`

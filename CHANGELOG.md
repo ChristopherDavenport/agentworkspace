@@ -5,6 +5,18 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added: the pattern grammar of `Plan.Restore` and `Plan.Remove` has one owner, the root's `RestorePattern`
+  (`ParseRestore`, `Matches`, `Anchor`), which `Plan.Check` and `checkout` use, with two new forms: `**/<glob>`
+  (`**/*_test.go`, `**/conftest.py`: a glob in the final segment, at any depth) and `**/<dir>/**`
+  (`**/testdata/**`). `Plan.Check` now refuses a glob character anywhere else, as `checkout` already did.
+- Changed: `RunResult.Changed` lists the paths that differ from the pin and were not restored, so a new file that
+  matches a `Restore` pattern but is not in the pin is kept and listed.
+- Added: `PinReader` (`PinHas`, at most `MaxPinPaths` paths): whether each path is a file in the pin of a running
+  place, read on the host with no container; `DockerMaker` implements it. `DockerMaker.KeptRuns()` says how many
+  runs' output a place keeps.
+
 ## v0.0.21 - 2026-12-18
 
 - Added: one name for a place's tree that the place cannot bend. `Make` and `Derive` record the text of each

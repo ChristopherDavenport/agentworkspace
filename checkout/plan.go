@@ -25,63 +25,9 @@ import (
 // of its runs, one directory for each, numbered by the manifest's Runs.
 const runsDir = "runs"
 
-// patternKind is how a restore or remove pattern matches: one path, a file name at
-// any depth, or everything under a directory.
-type patternKind int
-
-const (
-	patternLiteral patternKind = iota // a/b/c
-	patternName                       // **/name
-	patternUnder                      // dir/**
-)
-
-// parsePattern reads a pattern of the grammar fetch has for manifests: a literal
-// path, **/ and a file name, or a directory and /**. It refuses any other wildcard,
-// a .git element, and the placeholder PlanOut. It returns the kind and the text it
-// matches on: the path, the name, or the directory.
-func parsePattern(field, p string) (patternKind, string, error) {
-	if strings.Contains(p, agentworkspace.PlanOut) {
-		return 0, "", fmt.Errorf("checkout: %s %q: %s is for commands and environment only", field, p, agentworkspace.PlanOut)
-	}
-	kind, body := patternLiteral, p
-	switch {
-	case strings.HasPrefix(p, "**/"):
-		kind, body = patternName, strings.TrimPrefix(p, "**/")
-		if strings.Contains(body, "/") {
-			return 0, "", fmt.Errorf("checkout: %s %q: **/ takes a file name, with no /", field, p)
-		}
-	case strings.HasSuffix(p, "/**"):
-		kind, body = patternUnder, strings.TrimSuffix(p, "/**")
-	}
-	if body == "" || strings.ContainsAny(body, "*?[]{}") {
-		return 0, "", fmt.Errorf("checkout: %s %q: want a path, **/name or dir/**, with no other wildcard", field, p)
-	}
-	if slices.Contains(strings.Split(body, "/"), ".git") {
-		return 0, "", fmt.Errorf("checkout: %s %q names a .git element", field, p)
-	}
-	return kind, body, nil
-}
-
-// matches reports whether the location-relative path p is named by the pattern.
-func matches(kind patternKind, body, p string) bool {
-	switch kind {
-	case patternName:
-		return path.Base(p) == body
-	case patternUnder:
-		return strings.HasPrefix(p, body+"/")
-	}
-	return p == body
-}
-
 // planPatterns are a plan's restore and remove patterns, parsed.
 type planPatterns struct {
-	restore, remove []parsedPattern
-}
-
-type parsedPattern struct {
-	text string
-	kind patternKind
-	body string
+	restore, remove []agentworkspace.RestorePattern
 }
 
 // validatePlan checks a plan against what this maker allows and against the
@@ -114,17 +60,17 @@ func (m *DockerMaker) validatePlan(plan agentworkspace.Plan, src Manifest) (plan
 	for _, f := range []struct {
 		field string
 		in    []string
-		out   *[]parsedPattern
+		out   *[]agentworkspace.RestorePattern
 	}{{"restore", plan.Restore, &pp.restore}, {"remove", plan.Remove, &pp.remove}} {
 		for _, p := range f.in {
-			kind, body, err := parsePattern("plan "+f.field+" pattern", p)
+			rp, err := agentworkspace.ParseRestore(p)
 			if err != nil {
-				return pp, err
+				return pp, fmt.Errorf("checkout: plan %s pattern: %w", f.field, err)
 			}
-			if kind != patternName && !insideARepo(body, src) {
+			if anchor, ok := rp.Anchor(); ok && !insideARepo(anchor, src) {
 				return pp, fmt.Errorf("checkout: plan %s pattern %q names no path inside a repository of the place", f.field, p)
 			}
-			*f.out = append(*f.out, parsedPattern{text: p, kind: kind, body: body})
+			*f.out = append(*f.out, rp)
 		}
 	}
 	return pp, nil
@@ -143,9 +89,9 @@ func insideARepo(p string, src Manifest) bool {
 }
 
 // matchAny reports whether any of the patterns names the location-relative path p.
-func matchAny(ps []parsedPattern, p string) bool {
+func matchAny(ps []agentworkspace.RestorePattern, p string) bool {
 	for _, q := range ps {
-		if matches(q.kind, q.body, p) {
+		if q.Matches(p) {
 			return true
 		}
 	}
@@ -471,6 +417,12 @@ func (rp *runPlace) layOut(ctx context.Context, m *DockerMaker, pats planPattern
 		if err != nil {
 			return err
 		}
+		// A path that matches a restore pattern but that the pin does not hold (a new
+		// test file) is kept as the agent left it, so it is a change, not a restoration.
+		restored := map[string]bool{}
+		for _, r := range rp.res.Restored {
+			restored[r] = true
+		}
 		// What differs from the pin outside what was restored, by git on the host,
 		// from the trees the snapshot and the pin hold.
 		if _, err := m.o.Git.Run(ctx, quar, fsckFetch("+"+pinRef+":refs/derive/pin", pin)...); err != nil {
@@ -481,7 +433,7 @@ func (rp *runPlace) layOut(ctx context.Context, m *DockerMaker, pats planPattern
 			return fmt.Errorf("checkout: compare %s with the pin: %w", rc.Path, err)
 		}
 		for _, p := range strings.Split(string(out), "\x00") {
-			if p == "" || !filepath.IsLocal(p) || slices.Contains(strings.Split(p, "/"), ".git") || matchAny(pats.restore, at(p)) {
+			if p == "" || !filepath.IsLocal(p) || slices.Contains(strings.Split(p, "/"), ".git") || restored[at(p)] {
 				continue
 			}
 			rp.res.Changed = append(rp.res.Changed, at(p))

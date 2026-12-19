@@ -76,7 +76,7 @@ type RunResult struct {
     Run      StepResult `json:"run"`
     Restored []string   `json:"restored,omitempty"` // paths laid over, as found at the pin
     Removed  []string   `json:"removed,omitempty"`  // paths removed that were present
-    Changed  []string   `json:"changed,omitempty"`  // paths that differ from the pin, outside Restore
+    Changed  []string   `json:"changed,omitempty"`  // paths that differ from the pin and were not restored
     Unsplit  bool       `json:"unsplit,omitempty"`  // the plan gave no Build, so nothing was split
     NoPin    bool       `json:"no_pin,omitempty"`   // the source has no pin of the person's: nothing was restored, no baseline
     Notes    []string   `json:"notes,omitempty"`
@@ -112,10 +112,24 @@ type BroughtRef struct {
 }
 ```
 
-`Restore` and `Remove` are path patterns in the grammar `fetch` already
-has for manifests (a literal, `**/name`, `dir/**`). A pattern that
-leaves the location is refused. `Plan.Check` and `DeriveRequest.Check`
-report every fault joined, as `MakeRequest.Check` does.
+`Restore` and `Remove` are path patterns, and the grammar has one owner:
+`RestorePattern` in the root package (`ParseRestore`, `Matches`, `Anchor`), which
+`Plan.Check`, `checkout` and any caller that guards writes use. A pattern is one of
+five forms, every path relative to the location and slash-separated:
+
+| Form | Matches |
+| --- | --- |
+| `a/b/c` | that path |
+| `**/name` | a file called `name` at any depth, the top included |
+| `**/glob` | a file whose base name matches the glob (`*`, `?`, `[...]` as `path.Match`) at any depth: `**/*_test.go`, `**/conftest.py` |
+| `dir/**` | every file under the directory `dir` |
+| `**/dir/**` | every file under a directory called `dir` (a name) at any depth: `**/testdata/**`; not `p/testdata` as a file, not `p/mytestdata/f` |
+
+A glob character anywhere else, `..`, an absolute path, an empty or `.` segment,
+a NUL or a backslash, a `.git` element and `{out}` are refused, and a `.git`
+path never matches. A malformed glob is a parse error wrapping `path.ErrBadPattern`.
+`Plan.Check` and `DeriveRequest.Check` report every fault joined, as
+`MakeRequest.Check` does.
 
 In a plan's commands and environment, `{out}` is a directory the maker
 gives the plan: writable in the build step, read-only in the run step.
@@ -477,6 +491,15 @@ As built (`checkout/plan.go`, `checkout/planrun.go`):
   that passes it is ended and marked `Overflow`; a timeout is marked `TimedOut`
   and is not an exit status, and a run command it ended has none. When the build
   step spends the plan's time, the run step does not run, and a note says so.
+- `Changed` is what differs from the pin and was not restored: a file that matches a
+  `Restore` pattern but that the pin does not hold (a new test file) is kept as the
+  place has it, and is listed.
+- `PinReader.PinHas(from, paths)` tells, from the pin repositories on the host and
+  with no container, whether each location-relative path is a file in the pin of a
+  running place (at most 1000 a call; a path in a nested repository is read from its
+  own pin; a directory, a repository and an absent path are false; a place with no pin
+  of the person's is `ErrNoPin`). `DockerMaker.KeptRuns()` is the number of runs whose
+  output a place keeps (`DockerOptions.MaxKeptRuns` with its default).
 - Statuses. A run command has a container of its own, and the build step's
   commands are execs in the step's one container: each command's exit status is
   the one docker reports, never a file a container wrote. (A baseline's build

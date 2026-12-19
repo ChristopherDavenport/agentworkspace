@@ -903,18 +903,20 @@ func moduleRunPlace(t *testing.T) *realPlace {
 func TestDockerRunRestoresThePinnedTest(t *testing.T) {
 	p := moduleRunPlace(t)
 	plan := agentworkspace.Plan{
-		Run:     [][]string{{"go", "test", "./..."}},
-		Env:     []string{"GOCACHE=/tmp/gocache", "GOFLAGS=-mod=mod"},
+		Run: []agentworkspace.PlanCommand{{
+			Argv: []string{"go", "test", "./..."},
+			Env:  map[string]string{"GOCACHE": "/tmp/gocache", "GOFLAGS": "-mod=mod"},
+		}},
 		Restore: []string{"a_test.go"},
 	}
 	res, err := p.m.Run(p.ctx, p.id, plan)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Run.Exit) != 1 || res.Run.Exit[0] == 0 {
-		t.Fatalf("run exits = %v, want the pinned test's failure", res.Run.Exit)
+	if len(res.Run.Commands) != 1 || res.Run.Commands[0].Exit == 0 {
+		t.Fatalf("run = %+v, want the pinned test's failure", res.Run.Commands)
 	}
-	out, err := os.ReadFile(res.Run.Output)
+	out, err := os.ReadFile(res.Run.Commands[0].Output)
 	if err != nil || !strings.Contains(string(out), "the pinned test") {
 		t.Errorf("run output = %q, %v; want the pinned test's message", out, err)
 	}
@@ -933,18 +935,21 @@ func TestDockerRunRestoresThePinnedTest(t *testing.T) {
 func TestDockerRunHoldsOutReadOnlyInTheRunStep(t *testing.T) {
 	p := moduleRunPlace(t)
 	plan := agentworkspace.Plan{
-		Build: [][]string{{"sh", "-c", "echo built > {out}/b"}},
-		Run:   [][]string{{"sh", "-c", "cat {out}/b"}, {"sh", "-c", "echo again > {out}/c"}},
+		Build: []agentworkspace.PlanCommand{{Argv: []string{"sh", "-c", "echo built > {out}/b"}}},
+		Run: []agentworkspace.PlanCommand{
+			{Argv: []string{"sh", "-c", "cat {out}/b"}},
+			{Argv: []string{"sh", "-c", "echo again > {out}/c"}},
+		},
 	}
 	res, err := p.m.Run(p.ctx, p.id, plan)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Build.Exit) != 1 || res.Build.Exit[0] != 0 {
-		t.Errorf("build exits = %v", res.Build.Exit)
+	if len(res.Build.Commands) != 1 || res.Build.Commands[0].Exit != 0 {
+		t.Errorf("build = %+v", res.Build.Commands)
 	}
-	if len(res.Run.Exit) != 2 || res.Run.Exit[0] != 0 || res.Run.Exit[1] == 0 {
-		t.Errorf("run exits = %v, want the read to pass and the write to fail", res.Run.Exit)
+	if len(res.Run.Commands) != 2 || res.Run.Commands[0].Exit != 0 || res.Run.Commands[1].Exit == 0 {
+		t.Errorf("run = %+v, want the read to pass and the write to fail", res.Run.Commands)
 	}
 	if got, err := os.ReadFile(filepath.Join(res.Dir, "out", "b")); err != nil || string(got) != "built\n" {
 		t.Errorf("kept out/b = %q, %v", got, err)
@@ -955,15 +960,15 @@ func TestDockerRunHoldsOutReadOnlyInTheRunStep(t *testing.T) {
 // and the next run command does not find the file.
 func TestDockerRunCommandsDoNotSeeEachOthersWrites(t *testing.T) {
 	p := moduleRunPlace(t)
-	plan := agentworkspace.Plan{Run: [][]string{
-		{"sh", "-c", "echo leak > " + p.evalRepo + "/leak"},
-		{"sh", "-c", "test ! -e " + p.evalRepo + "/leak"},
+	plan := agentworkspace.Plan{Run: []agentworkspace.PlanCommand{
+		{Argv: []string{"sh", "-c", "echo leak > " + p.evalRepo + "/leak"}},
+		{Argv: []string{"sh", "-c", "test ! -e " + p.evalRepo + "/leak"}},
 	}}
 	res, err := p.m.Run(p.ctx, p.id, plan)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Run.Exit) != 2 || res.Run.Exit[0] != 0 || res.Run.Exit[1] != 0 {
-		t.Errorf("run exits = %v, want both 0: the second command found the first's file", res.Run.Exit)
+	if len(res.Run.Commands) != 2 || res.Run.Commands[0].Exit != 0 || res.Run.Commands[1].Exit != 0 {
+		t.Errorf("run = %+v, want both 0: the second command found the first's file", res.Run.Commands)
 	}
 }

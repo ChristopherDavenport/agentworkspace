@@ -55,16 +55,21 @@ type Baseline struct {
     Env   []string   `json:"env,omitempty"` // NAME=value
 }
 
+// PlanCommand is an argument list, never a shell line.
+type PlanCommand struct {
+    Argv []string          `json:"argv"`
+    Dir  string            `json:"dir,omitempty"` // relative to the place's work directory
+    Env  map[string]string `json:"env,omitempty"` // values may hold {out}
+}
+
 type Plan struct {
-    Baseline       *Baseline  `json:"baseline,omitempty"`
-    Build          [][]string `json:"build,omitempty"` // step one, in one container: no project code is meant to run
-    Run            [][]string `json:"run"`             // step two: project code runs, each command in a container of its own
-    Dir            string     `json:"dir,omitempty"`   // relative to the location
-    Env            []string   `json:"env,omitempty"`
-    Restore        []string   `json:"restore,omitempty"` // paths laid over the tree from the pin
-    Remove         []string   `json:"remove,omitempty"`  // paths removed from the tree
-    TimeoutSeconds int        `json:"timeout_seconds,omitempty"`  // both steps together; zero is the maker's
-    MaxOutputBytes int64      `json:"max_output_bytes,omitempty"` // each step's output; zero is the maker's
+    Baseline       *Baseline     `json:"baseline,omitempty"`
+    Build          []PlanCommand `json:"build,omitempty"` // step one, in one container: no project code is meant to run
+    Run            []PlanCommand `json:"run"`             // step two: project code runs, each command in a container of its own
+    Restore        []string      `json:"restore,omitempty"` // paths laid over the tree from the pin
+    Remove         []string      `json:"remove,omitempty"`  // paths removed from the tree
+    TimeoutSeconds int           `json:"timeout_seconds,omitempty"`  // both steps together; zero is the maker's
+    MaxOutputBytes int64         `json:"max_output_bytes,omitempty"` // each step's output, the commands' together; zero is the maker's
 }
 
 type RunResult struct {
@@ -76,14 +81,19 @@ type RunResult struct {
     Unsplit  bool       `json:"unsplit,omitempty"`  // the plan gave no Build, so nothing was split
     NoPin    bool       `json:"no_pin,omitempty"`   // the source has no pin of the person's: nothing was restored, no baseline
     Notes    []string   `json:"notes,omitempty"`
+    Dir      string     `json:"dir,omitempty"`      // the host directory that keeps the run's output
 }
 
 type StepResult struct {
-    Ran      bool   `json:"ran,omitempty"`
-    Exit     []int  `json:"exit,omitempty"`   // one for each command that ran
-    Output   string `json:"output,omitempty"` // host path of the step's output file, stdout and stderr in order
+    Ran      bool            `json:"ran,omitempty"`
+    Commands []CommandResult `json:"commands,omitempty"` // one for each command the step started, in order
+}
+
+type CommandResult struct {
+    Exit     int    `json:"exit"`               // docker's; meaningless when TimedOut or Overflow
+    Output   string `json:"output,omitempty"`   // host path of this command's own output file, stdout and stderr in order
     Bytes    int64  `json:"bytes,omitempty"`
-    Overflow bool   `json:"overflow,omitempty"` // the output passed MaxOutputBytes; the step was ended and failed
+    Overflow bool   `json:"overflow,omitempty"` // the step's output bound was passed here; the command and the step were ended
     TimedOut bool   `json:"timed_out,omitempty"`
 }
 
@@ -333,8 +343,9 @@ network whatever the source's is.
    `os.Root` on the clone, as `Fetch`'s do. `Changed` is every path
    whose content differs from the pin's and matched no `Restore`
    pattern, from a tree diff in the kept quarantine against the pin.
-3. **Build step:** one container runs `plan.Build` in order, in
-   `plan.Dir`, stopping at the first non-zero exit. It has the derived
+3. **Build step:** one container runs `plan.Build` in order, each
+   command with its own directory and environment, by an exec in it,
+   stopping at the first non-zero exit. It has the derived
    tree read-write, `{out}` read-write, shared caches as a place has
    them, and each per-place cache as a fresh overlay over the baseline.
    Output goes to a file.
@@ -345,8 +356,7 @@ network whatever the source's is.
    since its lower layer is a tree a container wrote), `{out}` read-only, shared caches as a place
    has them with a fresh upper layer, and each per-place cache as a
    fresh empty directory. The build step's cache overlay is not
-   mounted. Output of all commands goes to one file, each command's
-   part marked with a line the maker writes.
+   mounted. Each command's output goes to a file of its own.
 5. Removes the derived clones, overlays and quarantine, and keeps the
    output files at `StateDir/<from>/runs/<n>/`, which live as long as
    the source place. What a container wrote may not be the host user's
@@ -378,8 +388,7 @@ As built (`checkout/plan.go`, `checkout/planrun.go`):
 - The run has a state directory of its own, locked for its life, counted against
   the cap and marked `run` in its manifest, so `Sweep` removes one nobody holds. The
   output is kept in the place's `runs/<n>/`, which `Return`, `Abandon` and the end
-  of the place remove: `build.out`, `run.out` (each command's part marked by a line
-  the maker writes), and `out/`, the regular files the plan left in `{out}`, within
+  of the place remove: `build-<n>.out` and `run-<n>.out`, one file for each command, and `out/`, the regular files the plan left in `{out}`, within
   `MaxPlanOutput` in all. `RunResult.Dir` names that directory. The root `Plan` has
   no list of files to keep, so `{out}` is what is kept; a file that is not regular
   or would pass the bound is named in `Notes` and left behind.
@@ -389,16 +398,18 @@ As built (`checkout/plan.go`, `checkout/planrun.go`):
   that passes it is ended and marked `Overflow`; a timeout is marked `TimedOut`
   and is not an exit status, and a run command it ended has none. When the build
   step spends the plan's time, the run step does not run, and a note says so.
-- Statuses. A run command has a container of its own, and its exit status is the
-  one docker reports for that container. A build step runs its commands in one
-  container, which writes each status to a file in a status directory as it goes
-  (so does a baseline's build): those statuses are the step's own claim, and a
-  command in that container can write them too. The host reads the file through an
-  `os.Root`, without following a link or blocking, takes a regular file of at most 4 KiB
-  of integers, and reports anything else as `StatusUnknown`.
+- Statuses. A run command has a container of its own, and the build step's
+  commands are execs in the step's one container: each command's exit status is
+  the one docker reports, never a file a container wrote. (A baseline's build
+  runs its commands from one script in one container and records the statuses in
+  a file that script writes: they are the build's own claim, and a command in that
+  container can write them too. The host reads that file through an `os.Root`,
+  without following a link or blocking, takes a regular file of at most 4 KiB of
+  integers, and records anything else as unknown.)
 - Not built: a bound on the disk an overlay's upper layer or `{out}` may use.
   Docker's local overlay volumes take none, and the note states none. What
-  `MaxPlanOutput` bounds is the output kept, not what a command writes while it runs.
+  `MaxPlanOutput` bounds is the output kept, not what a command writes while it
+  runs: one run can fill the state disk.
 
 What this gives: project code first runs in the run step, and there
 each command sees the built tree and `{out}` as the build left them and

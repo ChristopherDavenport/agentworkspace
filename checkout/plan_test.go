@@ -62,7 +62,9 @@ func (f *planFixture) clone(rp *runPlace, name string) string {
 	return ""
 }
 
-var runPlan = agentworkspace.Plan{Run: [][]string{{"true"}}}
+func cmd(argv ...string) agentworkspace.PlanCommand { return agentworkspace.PlanCommand{Argv: argv} }
+
+var runPlan = agentworkspace.Plan{Run: []agentworkspace.PlanCommand{cmd("true")}}
 
 func TestRunLayoutRestoresThePinsTestOverTheAgentsEdit(t *testing.T) {
 	f := newPlanFixture(t)
@@ -136,7 +138,12 @@ func TestRunRefusesAPlanBeforeAnythingRuns(t *testing.T) {
 		{"other wildcard", func(p *agentworkspace.Plan) { p.Remove = []string{"a/*.go"} }, "wildcard"},
 		{"outside a repository", func(p *agentworkspace.Plan) { p.Restore = []string{"top.txt"} }, "inside a repository"},
 		{"out in a pattern", func(p *agentworkspace.Plan) { p.Restore = []string{"a/{out}"} }, "{out}"},
-		{"out in the dir", func(p *agentworkspace.Plan) { p.Dir = "{out}" }, "dir"},
+		{"out in a command's dir", func(p *agentworkspace.Plan) {
+			p.Run = []agentworkspace.PlanCommand{{Argv: []string{"x"}, Dir: "{out}"}}
+		}, "dir"},
+		{"out in an environment name", func(p *agentworkspace.Plan) {
+			p.Run = []agentworkspace.PlanCommand{{Argv: []string{"x"}, Env: map[string]string{"A{out}": "v"}}}
+		}, "environment"},
 		{"output over the maker's", func(p *agentworkspace.Plan) { p.MaxOutputBytes = f.m.o.MaxPlanOutput + 1 }, "max_output_bytes"},
 		{"no run command", func(p *agentworkspace.Plan) { p.Run = nil }, "no run command"},
 	}

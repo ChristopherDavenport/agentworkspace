@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -41,7 +42,12 @@ type localDocker struct {
 	// in steps.
 	step  func(ctx context.Context, args []string, mounts map[string]buildMount, cmd []string) (exit int, out string, err error)
 	steps []string
+	// stepBoxes are the mounts of each container a plan's build step started, by the
+	// container's id: its commands are execs in it, played by step too.
+	stepBoxes map[string]map[string]buildMount
 }
+
+var stepName = regexp.MustCompile(`-s[0-9]+$`)
 
 // buildMount is one --mount of a docker run line.
 type buildMount struct {
@@ -77,7 +83,7 @@ func parseMounts(args []string) map[string]buildMount {
 }
 
 // runStep plays a run command's container.
-func (d *localDocker) runStep(ctx context.Context, args, cmd []string, stdout io.Writer) (int, error) {
+func (d *localDocker) runStep(ctx context.Context, args, cmd []string, stdout io.Writer, boxMounts ...map[string]buildMount) (int, error) {
 	d.bmu.Lock()
 	d.steps = append(d.steps, strings.Join(args, " "))
 	step := d.step
@@ -85,7 +91,11 @@ func (d *localDocker) runStep(ctx context.Context, args, cmd []string, stdout io
 	exit, out := 0, ""
 	if step != nil {
 		var err error
-		if exit, out, err = step(ctx, args, parseMounts(args), cmd); err != nil {
+		mounts := parseMounts(args)
+		if len(boxMounts) > 0 {
+			mounts = boxMounts[0]
+		}
+		if exit, out, err = step(ctx, args, mounts, cmd); err != nil {
 			return -1, err
 		}
 	}
@@ -135,6 +145,38 @@ func (d *localDocker) placeOf(cid string) string {
 }
 
 func (d *localDocker) Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	// A build step's container: its mounts are kept, and the commands run in it.
+	if len(args) > 1 && args[0] == "run" && slices.Contains(args, "-d") && slices.Contains(args, "--init") {
+		if i := slices.Index(args, "--name"); i >= 0 && stepName.MatchString(args[i+1]) {
+			var buf bytes.Buffer
+			exit, err := d.sweepDocker.Run(ctx, args, stdin, &buf, stderr)
+			if err == nil && exit == 0 {
+				d.bmu.Lock()
+				if d.stepBoxes == nil {
+					d.stepBoxes = map[string]map[string]buildMount{}
+				}
+				d.stepBoxes[strings.TrimSpace(buf.String())] = parseMounts(args)
+				d.bmu.Unlock()
+			}
+			io.WriteString(stdout, buf.String())
+			return exit, err
+		}
+	}
+	if len(args) > 0 && args[0] == "exec" {
+		d.bmu.Lock()
+		var mounts map[string]buildMount
+		cmdAt := -1
+		for i, a := range args {
+			if m, ok := d.stepBoxes[a]; ok {
+				mounts, cmdAt = m, i+1
+				break
+			}
+		}
+		d.bmu.Unlock()
+		if cmdAt >= 0 {
+			return d.runStep(ctx, args, args[cmdAt:], stdout, mounts)
+		}
+	}
 	if len(args) > 0 && args[0] == "run" && slices.Contains(args, "--rm") {
 		if strings.Contains(strings.Join(args, " "), baselineStatusTarget) {
 			return d.runBuild(ctx, args, stdout)

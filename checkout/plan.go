@@ -96,8 +96,20 @@ func (m *DockerMaker) validatePlan(plan agentworkspace.Plan, src Manifest) (plan
 	if d := time.Duration(plan.TimeoutSeconds) * time.Second; d > m.o.PlanTimeout {
 		return pp, fmt.Errorf("checkout: plan timeout_seconds %d is over the maker's %v", plan.TimeoutSeconds, m.o.PlanTimeout)
 	}
-	if strings.Contains(plan.Dir, agentworkspace.PlanOut) {
-		return pp, fmt.Errorf("checkout: plan dir %q: %s is for commands and environment only", plan.Dir, agentworkspace.PlanOut)
+	for _, step := range []struct {
+		name string
+		cmds []agentworkspace.PlanCommand
+	}{{"build", plan.Build}, {"run", plan.Run}} {
+		for i, c := range step.cmds {
+			if strings.Contains(c.Dir, agentworkspace.PlanOut) {
+				return pp, fmt.Errorf("checkout: plan %s command %d dir %q: %s is for commands and environment only", step.name, i, c.Dir, agentworkspace.PlanOut)
+			}
+			for name := range c.Env {
+				if strings.Contains(name, agentworkspace.PlanOut) {
+					return pp, fmt.Errorf("checkout: plan %s command %d environment name %q: %s is for values only", step.name, i, name, agentworkspace.PlanOut)
+				}
+			}
+		}
 	}
 	if plan.Baseline != nil && strings.Contains(strings.Join(slices.Concat(plan.Baseline.Env, []string{plan.Baseline.Dir}), "\n"), agentworkspace.PlanOut) {
 		return pp, fmt.Errorf("checkout: plan baseline: %s is for the plan's commands and environment only", agentworkspace.PlanOut)

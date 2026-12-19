@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -26,21 +27,27 @@ import (
 // and read-only in the run step.
 const outTarget = "/checkout/out"
 
-// stepSink is a step's output: it writes to the step's output file, counts the
-// bytes, and past max ends the container running by cancelling it and refuses the
-// write. A step's commands share one, so the bound is the step's.
-type stepSink struct {
+// outBudget is a step's output bound, shared by the commands of the step.
+type outBudget struct {
 	mu     sync.Mutex
-	w      io.Writer
 	max, n int64
+}
+
+// cmdSink is one command's output: it writes to the command's output file, counts
+// its bytes against the step's budget, and once the budget is passed ends the
+// command by cancelling it and refuses the write.
+type cmdSink struct {
+	b      *outBudget
+	w      io.Writer
+	n      int64
 	over   bool
 	cancel context.CancelFunc
 }
 
-func (s *stepSink) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.over || s.n+int64(len(p)) > s.max {
+func (s *cmdSink) Write(p []byte) (int, error) {
+	s.b.mu.Lock()
+	defer s.b.mu.Unlock()
+	if s.over || s.b.n+int64(len(p)) > s.b.max {
 		s.over = true
 		if s.cancel != nil {
 			s.cancel()
@@ -48,34 +55,35 @@ func (s *stepSink) Write(p []byte) (int, error) {
 		return 0, errTooLarge
 	}
 	n, err := s.w.Write(p)
+	s.b.n += int64(n)
 	s.n += int64(n)
 	return n, err
 }
 
-// setCancel names the cancel func of the command now running.
-func (s *stepSink) setCancel(c context.CancelFunc) {
-	s.mu.Lock()
-	s.cancel = c
-	s.mu.Unlock()
-}
-
-func (s *stepSink) overflowed() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *cmdSink) overflowed() bool {
+	s.b.mu.Lock()
+	defer s.b.mu.Unlock()
 	return s.over
 }
 
 // replaceOut is s with {out} replaced by the directory the containers see it at.
 func replaceOut(s string) string { return strings.ReplaceAll(s, agentworkspace.PlanOut, outTarget) }
 
-// replaceOutAll is each word of each command with {out} replaced.
-func replaceOutAll(cmds [][]string) [][]string {
-	out := make([][]string, len(cmds))
-	for i, c := range cmds {
-		out[i] = make([]string, len(c))
-		for j, w := range c {
-			out[i][j] = replaceOut(w)
-		}
+// commandEnv is the environment entries a plan command adds, with {out} replaced in
+// the values, in name order.
+func commandEnv(c agentworkspace.PlanCommand) []string {
+	var env []string
+	for _, name := range slices.Sorted(maps.Keys(c.Env)) {
+		env = append(env, name+"="+replaceOut(c.Env[name]))
+	}
+	return env
+}
+
+// commandArgv is the command's argument list with {out} replaced.
+func commandArgv(c agentworkspace.PlanCommand) []string {
+	out := make([]string, len(c.Argv))
+	for i, w := range c.Argv {
+		out[i] = replaceOut(w)
 	}
 	return out
 }
@@ -115,7 +123,7 @@ func (m *DockerMaker) Run(ctx context.Context, from string, plan agentworkspace.
 // is the clones themselves and its per-place caches lie over the baseline; a run
 // command's tree is a private overlay of them and its per-place caches are empty.
 // {out} is read-only unless it is the build step. The container has no network.
-func (rp *runPlace) newStep(ctx context.Context, m *DockerMaker, k int, build bool, plan agentworkspace.Plan) (container.Config, string, error) {
+func (rp *runPlace) newStep(ctx context.Context, m *DockerMaker, k int, build bool) (container.Config, string, error) {
 	lockDir, err := resolvedDir(m.o.LockDir)
 	if err != nil {
 		return container.Config{}, "", err
@@ -165,13 +173,6 @@ func (rp *runPlace) newStep(ctx context.Context, m *DockerMaker, k int, build bo
 	for i, d := range rp.slots.Dirs() {
 		mounts = append(mounts, container.Mount{Source: d, Target: ObjectsMount + "/" + strconv.Itoa(i), ReadOnly: true})
 	}
-	if build {
-		status := filepath.Join(stepDir, "status")
-		if err := os.MkdirAll(status, 0o700); err != nil {
-			return container.Config{}, "", err
-		}
-		mounts = append(mounts, container.Mount{Source: status, Target: baselineStatusTarget})
-	}
 	caches, err := m.placeCaches(ctx, rp.src.Ecosystems, cachePlan{location: rp.src.Location, stateDir: stateDir, lockDir: lockDir, mounts: mounts})
 	if err != nil {
 		return container.Config{}, "", err
@@ -189,18 +190,14 @@ func (rp *runPlace) newStep(ctx context.Context, m *DockerMaker, k int, build bo
 	if err != nil {
 		return container.Config{}, "", err
 	}
-	var planEnv []string
-	for _, e := range plan.Env {
-		planEnv = append(planEnv, replaceOut(e))
-	}
 	crt, crtName := containerRuntime(rp.src.Runtime)
 	return container.Config{
 		Image:       rp.src.ImageID,
 		Runtime:     crt,
 		RuntimeName: crtName,
 		User:        rp.src.User,
-		WorkDir:     filepath.Join(rp.src.Location, plan.Dir),
-		Env:         placeEnv(slices.Concat(m.o.Env, vars, planEnv)),
+		WorkDir:     filepath.Join(rp.src.Location, rp.plan.workdir),
+		Env:         placeEnv(slices.Concat(m.o.Env, vars)),
 		Mounts:      mounts,
 		Tmpfs:       append(containerTmpfs(placeTmpfs()), cm.tmpfs...),
 		Network:     container.Network{Mode: container.NetworkNone},
@@ -247,6 +244,12 @@ func (rp *runPlace) endStep(ctx context.Context, m *DockerMaker, k int) error {
 	return removeTree(stepDir)
 }
 
+// openOutput makes the output file of command i of a step, in the run's output
+// directory, which must be there.
+func (rp *runPlace) openOutput(step string, i int) (*os.File, error) {
+	return os.OpenFile(filepath.Join(rp.keep, step+"-"+strconv.Itoa(i+1)+".out"), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+}
+
 // execute runs the plan's steps over the laid-out tree and fills res.
 func (rp *runPlace) execute(ctx context.Context, m *DockerMaker, plan agentworkspace.Plan, res *agentworkspace.RunResult) error {
 	timeout := m.o.PlanTimeout
@@ -260,41 +263,71 @@ func (rp *runPlace) execute(ctx context.Context, m *DockerMaker, plan agentworks
 	tctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	timedOut := func() bool { return tctx.Err() != nil && ctx.Err() == nil }
-	k := 0
-	opts := []container.Option{container.WithDocker(m.o.Docker)}
 	lockDir, err := resolvedDir(m.o.LockDir)
 	if err != nil {
 		return err
 	}
-	opts = append(opts, container.WithLockDir(lockDir))
+	opts := []container.Option{container.WithDocker(m.o.Docker), container.WithLockDir(lockDir)}
+	// finish records how one command ended, and reports whether the step goes on.
+	finish := func(cr *agentworkspace.CommandResult, sink *cmdSink, exit int, rerr error, cmd int, stopOnFail bool) (bool, error) {
+		cr.Bytes, cr.Overflow = sink.n, sink.overflowed()
+		cr.TimedOut = !cr.Overflow && timedOut()
+		switch {
+		case cr.Overflow || cr.TimedOut:
+			return false, nil
+		case ctx.Err() != nil:
+			return false, ctx.Err()
+		case rerr != nil:
+			return false, fmt.Errorf("checkout: command %d: %w", cmd, rerr)
+		}
+		cr.Exit = exit
+		return !(stopOnFail && exit != 0), nil
+	}
 
+	k := 0
 	if len(plan.Build) == 0 {
 		res.Unsplit = true
 	} else {
-		cfg, _, err := rp.newStep(ctx, m, k, true, plan)
+		res.Build.Ran = true
+		cfg, _, err := rp.newStep(ctx, m, k, true)
 		if err != nil {
 			return err
 		}
-		f, err := os.OpenFile(filepath.Join(rp.keep, "build.out"), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+		cfg.Name = placePrefix + rp.id + "-s" + strconv.Itoa(k)
+		c, err := container.New(tctx, cfg, opts...)
 		if err != nil {
-			return err
+			return fmt.Errorf("checkout: the build step: %w", err)
 		}
-		sctx, scancel := context.WithCancel(tctx)
-		sink := &stepSink{w: f, max: maxOut, cancel: scancel}
-		res.Build.Ran, res.Build.Output = true, f.Name()
-		_, rerr := container.RunStream(sctx, cfg, []string{"/bin/sh", "-c", commandScript(replaceOutAll(plan.Build)), "sh"}, nil, sink, sink, opts...)
-		scancel()
-		cerr := f.Close()
-		res.Build.Bytes, res.Build.Overflow = sink.n, sink.overflowed()
-		var known bool
-		res.Build.Exit, known = readExits(filepath.Join(rp.dir, "step-0", "status"), "exit")
-		res.Build.StatusUnknown = !known
-		res.Build.TimedOut = timedOut()
-		if rerr != nil && !res.Build.Overflow && !res.Build.TimedOut && ctx.Err() == nil {
-			return errors.Join(fmt.Errorf("checkout: the build step: %w", rerr), cerr)
+		budget := &outBudget{max: maxOut}
+		var stepErr error
+		for i, cmd := range plan.Build {
+			if timedOut() {
+				break
+			}
+			f, err := rp.openOutput("build", i)
+			if err != nil {
+				stepErr = err
+				break
+			}
+			cctx, ccancel := context.WithCancel(tctx)
+			sink := &cmdSink{b: budget, w: f, cancel: ccancel}
+			dir := filepath.Join(rp.src.Location, rp.plan.workdir, cmd.Dir)
+			exit, rerr := c.ExecStream(cctx, commandArgv(cmd), commandEnv(cmd), dir, nil, sink, sink)
+			ccancel()
+			cr := agentworkspace.CommandResult{Output: f.Name()}
+			more, ferr := finish(&cr, sink, exit, rerr, i+1, true)
+			res.Build.Commands = append(res.Build.Commands, cr)
+			if cerr := f.Close(); cerr != nil && ferr == nil {
+				ferr = cerr
+			}
+			if ferr != nil || !more {
+				stepErr = ferr
+				break
+			}
 		}
-		if err := errors.Join(cerr, ctx.Err(), rp.endStep(context.WithoutCancel(ctx), m, k)); err != nil {
-			return err
+		stepErr = errors.Join(stepErr, c.Close(context.WithoutCancel(ctx)), rp.endStep(context.WithoutCancel(ctx), m, k))
+		if stepErr != nil {
+			return stepErr
 		}
 		k++
 	}
@@ -306,47 +339,38 @@ func (rp *runPlace) execute(ctx context.Context, m *DockerMaker, plan agentworks
 		res.Notes = append(res.Notes, "the plan's time was spent in the build step, so the run step did not run")
 		return rp.keepOut(ctx, m, res, maxOut)
 	}
-	f, err := os.OpenFile(filepath.Join(rp.keep, "run.out"), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	sink := &stepSink{w: f, max: maxOut}
-	res.Run.Ran, res.Run.Output = true, f.Name()
-	var runErr error
-	for i, cmd := range replaceOutAll(plan.Run) {
-		if timedOut() || sink.overflowed() {
+	res.Run.Ran = true
+	budget := &outBudget{max: maxOut}
+	for i, cmd := range plan.Run {
+		if timedOut() {
 			break
 		}
-		cfg, _, err := rp.newStep(ctx, m, k, false, plan)
+		cfg, _, err := rp.newStep(ctx, m, k, false)
 		if err != nil {
-			runErr = err
-			break
+			return err
 		}
-		fmt.Fprintf(f, "[agentworkspace: command %d: %s]\n", i+1, cmd[0])
+		cfg.WorkDir = filepath.Join(rp.src.Location, rp.plan.workdir, cmd.Dir)
+		cfg.Env = append(cfg.Env, commandEnv(cmd)...)
+		f, err := rp.openOutput("run", i)
+		if err != nil {
+			return errors.Join(err, rp.endStep(context.WithoutCancel(ctx), m, k))
+		}
 		cctx, ccancel := context.WithCancel(tctx)
-		sink.setCancel(ccancel)
-		exit, rerr := container.RunStream(cctx, cfg, cmd, nil, sink, sink, opts...)
+		sink := &cmdSink{b: budget, w: f, cancel: ccancel}
+		argv := commandArgv(cmd)
+		exit, rerr := container.RunStream(cctx, cfg, argv, nil, sink, sink, opts...)
 		ccancel()
-		switch {
-		case sink.overflowed() || timedOut():
-			// The command was ended; its status is not one it chose.
-		case rerr != nil && ctx.Err() == nil:
-			runErr = fmt.Errorf("checkout: run command %d: %w", i+1, rerr)
-		case rerr == nil:
-			res.Run.Exit = append(res.Run.Exit, exit)
-		}
-		if eerr := rp.endStep(context.WithoutCancel(ctx), m, k); eerr != nil {
-			runErr = errors.Join(runErr, eerr)
-		}
+		cr := agentworkspace.CommandResult{Output: f.Name()}
+		more, ferr := finish(&cr, sink, exit, rerr, i+1, false)
+		res.Run.Commands = append(res.Run.Commands, cr)
+		ferr = errors.Join(ferr, f.Close(), rp.endStep(context.WithoutCancel(ctx), m, k))
 		k++
-		if runErr != nil {
+		if ferr != nil {
+			return ferr
+		}
+		if !more {
 			break
 		}
-	}
-	cerr := f.Close()
-	res.Run.Bytes, res.Run.Overflow, res.Run.TimedOut = sink.n, sink.overflowed(), timedOut()
-	if err := errors.Join(runErr, cerr, ctx.Err()); err != nil {
-		return err
 	}
 	return rp.keepOut(ctx, m, res, maxOut)
 }

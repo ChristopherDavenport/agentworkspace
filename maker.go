@@ -595,30 +595,40 @@ type Baseline struct {
 	Env []string `json:"env,omitempty"`
 }
 
+// PlanCommand is one command of a plan: an argument list, never a shell line, with
+// the directory it runs in and its environment. Argv and the values of Env may hold
+// PlanOut, which the maker replaces; Dir may not.
+type PlanCommand struct {
+	// Argv is the program and its arguments. It is not empty, and its first element
+	// is not.
+	Argv []string `json:"argv"`
+	// Dir is the directory the command runs in, relative to the place's work
+	// directory. "" is the work directory itself.
+	Dir string `json:"dir,omitempty"`
+	// Env is the environment the command has beyond the place's, by name.
+	Env map[string]string `json:"env,omitempty"`
+}
+
 // Plan is what a PlanRunner runs over a snapshot of a place: a build step, a
-// run step and the layout of the tree they run over. Commands and environment
-// may hold PlanOut.
+// run step and the layout of the tree they run over.
 type Plan struct {
 	// Baseline names the cache the per-place caches of the build step lie over.
 	// Nil means they start empty.
 	Baseline *Baseline `json:"baseline,omitempty"`
-	// Build is step one, run in order in one container: no project code is
-	// meant to run in it.
-	Build [][]string `json:"build,omitempty"`
+	// Build is step one, run in order in one container, and stopped at the first
+	// command that exits non-zero: no project code is meant to run in it.
+	Build []PlanCommand `json:"build,omitempty"`
 	// Run is step two, where project code runs, each command in a container of
 	// its own. It holds at least one command.
-	Run [][]string `json:"run"`
-	// Dir is the directory the commands run in, relative to the location.
-	Dir string `json:"dir,omitempty"`
-	// Env is the environment of the commands, each entry as NAME=value.
-	Env []string `json:"env,omitempty"`
+	Run []PlanCommand `json:"run"`
 	// Restore are path patterns laid over the tree from the pin.
 	Restore []string `json:"restore,omitempty"`
 	// Remove are path patterns removed from the tree.
 	Remove []string `json:"remove,omitempty"`
 	// TimeoutSeconds bounds both steps together. Zero is the maker's.
 	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
-	// MaxOutputBytes bounds each step's output. Zero is the maker's.
+	// MaxOutputBytes bounds each step's output, the commands' together. Zero is the
+	// maker's.
 	MaxOutputBytes int64 `json:"max_output_bytes,omitempty"`
 }
 
@@ -644,8 +654,8 @@ type RunResult struct {
 	// Notes say what the maker found, such as a baseline command that failed, or a
 	// file of {out} that was not kept.
 	Notes []string `json:"notes,omitempty"`
-	// Dir is the host path of the directory that keeps the run's output: the two
-	// steps' output files and, in out/, the regular files the plan left in {out}.
+	// Dir is the host path of the directory that keeps the run's output: one output
+	// file for each command and, in out/, the regular files the plan left in {out}.
 	Dir string `json:"dir,omitempty"`
 }
 
@@ -653,23 +663,29 @@ type RunResult struct {
 type StepResult struct {
 	// Ran is whether the step ran.
 	Ran bool `json:"ran,omitempty"`
-	// Exit is the exit status of each command that ran, in order. In a run step each
-	// command has a container of its own and its status is docker's. In a build step
-	// the commands share one container, which writes the statuses to a file as it goes,
-	// so they are the step's own claim: a command in that container can write them too.
-	Exit []int `json:"exit,omitempty"`
-	// StatusUnknown is whether the build step's status file was not what its script
-	// writes, so Exit is empty and not to be taken for "no command ran".
-	StatusUnknown bool `json:"status_unknown,omitempty"`
-	// Output is the host path of the step's output file, with standard output
+	// Commands are the commands the step started, in order, one result each. A
+	// build step stops at its first non-zero exit, so it may list fewer than the
+	// plan has. A run step lists every command it reached.
+	Commands []CommandResult `json:"commands,omitempty"`
+}
+
+// CommandResult is how one command of a plan ended. Each command has an output
+// file of its own, so what a command prints cannot change another's result. The
+// output bound is the step's: every command's bytes count against it.
+type CommandResult struct {
+	// Exit is the exit status docker reports for the command (a run command's
+	// container, or a build command's exec in the step's container). It means
+	// nothing when TimedOut or Overflow is set: the command was ended.
+	Exit int `json:"exit"`
+	// Output is the host path of the command's output file, with standard output
 	// and standard error in order.
 	Output string `json:"output,omitempty"`
-	// Bytes is the size of the output.
+	// Bytes is the size of the output kept.
 	Bytes int64 `json:"bytes,omitempty"`
-	// Overflow is whether the output passed the limit, so the step was ended and
-	// failed.
+	// Overflow is whether the step's output bound was passed in this command, which
+	// was ended, and ended the step.
 	Overflow bool `json:"overflow,omitempty"`
-	// TimedOut is whether the plan's timeout ended the step.
+	// TimedOut is whether the plan's timeout ended this command, and the step.
 	TimedOut bool `json:"timed_out,omitempty"`
 }
 
@@ -733,23 +749,26 @@ func (r DeriveRequest) Check() error {
 }
 
 // Check reports every way p breaks the plan rules, joined. It returns nil for a
-// sound plan. Run must hold at least one command, and every Build and Run
-// command is held to Baseline's rules, as are Dir and Env. A Baseline, when
-// given, must check. The timeout and the output bound must not be negative.
-// Each Restore and Remove pattern must be non-empty and relative, with no NUL,
-// no backslash, no empty segment and no "." or ".." segment, so that it cannot
-// name a path outside the location; a pattern in both lists is a fault. Check
-// does not match patterns: that is done where the tree is, with the grammar of
-// the fetch package.
+// sound plan. Run must hold at least one command. Each command of Build and Run
+// must have an argument list whose first element is not empty and that holds no
+// NUL, a Dir that is empty or a local, clean path (relative, no ".." element), and
+// an Env whose names are non-empty with no "=" and no NUL, and whose values hold
+// no NUL. A Baseline, when given, must check. The timeout and the output bound
+// must not be negative. Each Restore and Remove pattern must be non-empty and
+// relative, with no NUL, no backslash, no empty segment and no "." or ".." segment,
+// so that it cannot name a path outside the location; a pattern in both lists is a
+// fault. Check does not match patterns: that is done where the tree is.
 func (p Plan) Check() error {
 	var errs []error
 	if len(p.Run) == 0 {
 		errs = append(errs, errors.New("agentworkspace: a plan has no run command"))
 	}
-	errs = append(errs, checkCommands("plan build", p.Build)...)
-	errs = append(errs, checkCommands("plan run", p.Run)...)
-	errs = append(errs, checkPlanDir("plan", p.Dir)...)
-	errs = append(errs, checkPlanEnv("plan", p.Env)...)
+	for i, c := range p.Build {
+		errs = append(errs, c.check(fmt.Sprintf("plan build command %d", i))...)
+	}
+	for i, c := range p.Run {
+		errs = append(errs, c.check(fmt.Sprintf("plan run command %d", i))...)
+	}
 	if p.Baseline != nil {
 		errs = append(errs, p.Baseline.Check())
 	}
@@ -775,6 +794,27 @@ func (p Plan) Check() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// check reports the faults of one command, named by what.
+func (c PlanCommand) check(what string) []error {
+	var errs []error
+	if len(c.Argv) == 0 || c.Argv[0] == "" {
+		errs = append(errs, fmt.Errorf("agentworkspace: %s has no program", what))
+	}
+	for _, a := range c.Argv {
+		if strings.ContainsRune(a, 0) {
+			errs = append(errs, fmt.Errorf("agentworkspace: %s holds a NUL", what))
+			break
+		}
+	}
+	errs = append(errs, checkPlanDir(what, c.Dir)...)
+	for name, v := range c.Env {
+		if name == "" || strings.ContainsAny(name, "=\x00") || strings.ContainsRune(v, 0) {
+			errs = append(errs, fmt.Errorf("agentworkspace: %s environment entry %q is not a name and a value", what, name))
+		}
+	}
+	return errs
 }
 
 // checkCommands reports the faults of a list of commands, named by what.

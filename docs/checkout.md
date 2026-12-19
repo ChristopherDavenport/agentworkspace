@@ -589,7 +589,9 @@ bounds how many places a maker holds. The design is `docs/derive.md`.
   `{out}` writable and the per-place caches over the baseline; each run command is a container
   of its own over a private overlay of the built tree (no metacopy), `{out}` read-only and
   empty per-place caches. Commands go one after another; a non-zero build exit does not stop
-  the run step. The steps' output files and the regular files of `{out}` are kept in the
+  the run step. A plan's commands are argument lists with their own directory and environment.
+  Each command's output is a file of its own (`build-<n>.out`, `run-<n>.out`, bounded together
+  by the step's bound), and the regular files of `{out}` are kept in the
   place's `runs/<n>/`, and everything else the run made is removed at its end, also on failure.
   `DockerOptions.PlanTimeout` and `MaxPlanOutput` bound a run. Two runs on one place go one at
   a time.

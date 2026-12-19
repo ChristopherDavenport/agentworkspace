@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,9 +34,27 @@ func volumeCount(f *deriveFixture) int {
 }
 
 var splitPlan = agentworkspace.Plan{
-	Build: [][]string{{"go", "test", "-c", "-o", "{out}/bin", "./..."}},
-	Run:   [][]string{{"{out}/bin"}, {"echo", "two"}},
-	Env:   []string{"OUT={out}/x"},
+	Build: []agentworkspace.PlanCommand{cmd("go", "test", "-c", "-o", "{out}/bin", "./...")},
+	Run: []agentworkspace.PlanCommand{
+		{Argv: []string{"{out}/bin"}, Dir: "svc", Env: map[string]string{"OUT": "{out}/x", "A": "b"}},
+		cmd("echo", "two"),
+	},
+}
+
+// buildBoxes are the docker commands that started a build step's container.
+func buildBoxes(f *deriveFixture) []string { return f.docker.find("-s0 --label") }
+
+// execs and runs split the commands a fake docker played into the build step's
+// execs and the run commands' one-shot containers.
+func execs(f *deriveFixture) (execs, runs []string) {
+	for _, s := range f.ld.steps {
+		if strings.HasPrefix(s, "exec ") {
+			execs = append(execs, s)
+		} else {
+			runs = append(runs, s)
+		}
+	}
+	return
 }
 
 func TestRunContainersHaveNoNetworkAndTheMountsTheNoteGives(t *testing.T) {
@@ -44,30 +63,28 @@ func TestRunContainersHaveNoNetworkAndTheMountsTheNoteGives(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.ld.builds != 1 || len(f.ld.steps) != 2 {
-		t.Fatalf("containers: %d builds, %d run commands, want 1 and 2", f.ld.builds, len(f.ld.steps))
+	boxes := buildBoxes(f.deriveFixture)
+	exec, runs := execs(f.deriveFixture)
+	if len(boxes) != 1 || len(exec) != 1 || len(runs) != 2 {
+		t.Fatalf("containers: %d build containers, %d build commands, %d run commands, want 1, 1 and 2", len(boxes), len(exec), len(runs))
 	}
 	a := f.repo(t, "a")
-	build := f.ld.lastBuild
-	for _, want := range []string{"--network none", "--cpus 2", "--memory 1073741824", "--pids-limit 256", "dst=" + outTarget + ",volume-nocopy", "dst=" + baselineStatusTarget,
-		"dst=" + a.Path} {
-		if !strings.Contains(build, want) && !strings.Contains(build, strings.TrimSuffix(want, ",volume-nocopy")) {
+	build := boxes[0]
+	for _, want := range []string{"--network none", "--cpus 2", "--memory 1073741824", "--pids-limit 256", "dst=" + outTarget, "dst=" + a.Path} {
+		if !strings.Contains(build, want) {
 			t.Errorf("the build container lacks %q: %s", want, build)
 		}
 	}
 	if strings.Contains(build, "dst="+outTarget+",readonly") {
 		t.Error("{out} is read-only in the build step")
 	}
-	if strings.Contains(build, "type=volume") && strings.Contains(build, "dst="+a.Path) && strings.Contains(build, "type=volume,src=agentworkspace-checkout-") {
-		// The build's tree is the clones themselves, not an overlay.
-		for _, m := range []string{"dst=" + a.Path} {
-			i := strings.Index(build, m)
-			if i > 0 && strings.Contains(build[max(0, i-120):i], "type=volume") {
-				t.Errorf("the build's tree is an overlay: %s", build)
-			}
+	if strings.Contains(build, "type=volume,src=agentworkspace-checkout-") && strings.Contains(build, "-ov-") {
+		// The shared caches are overlays; the tree is not: it is the clones themselves.
+		if i := strings.Index(build, "dst="+a.Path); i > 0 && strings.Contains(build[max(0, i-140):i], "-ov-") {
+			t.Errorf("the build's tree is an overlay: %s", build)
 		}
 	}
-	for i, step := range f.ld.steps {
+	for i, step := range runs {
 		if !strings.Contains(step, "--network none") {
 			t.Errorf("run command %d has a network: %s", i+1, step)
 		}
@@ -77,15 +94,21 @@ func TestRunContainersHaveNoNetworkAndTheMountsTheNoteGives(t *testing.T) {
 		if !strings.Contains(step, "dst="+a.Path) || !strings.Contains(step, "type=volume,src=agentworkspace-checkout-") {
 			t.Errorf("run command %d has no private overlay of the tree: %s", i+1, step)
 		}
-		if !strings.Contains(step, "-e OUT="+outTarget+"/x") {
-			t.Errorf("run command %d does not carry the environment with {out} replaced: %s", i+1, step)
-		}
 		if !strings.Contains(step, "--cpus 2") {
 			t.Errorf("run command %d does not carry the place's limits: %s", i+1, step)
 		}
 	}
-	if !strings.Contains(f.ld.steps[0], "--entrypoint "+outTarget+"/bin ") {
-		t.Errorf("the first run command is %q, want {out} replaced", f.ld.steps[0])
+	// A command's own directory and environment, with {out} replaced.
+	if want := "-w " + filepath.Join(mustManifest(t, f.srcDir).Location, "svc") + " "; !strings.Contains(runs[0], want) {
+		t.Errorf("the first run command lacks %q: %s", want, runs[0])
+	}
+	for _, want := range []string{"-e OUT=" + outTarget + "/x", "-e A=b", "--entrypoint " + outTarget + "/bin "} {
+		if !strings.Contains(runs[0], want) {
+			t.Errorf("the first run command lacks %q: %s", want, runs[0])
+		}
+	}
+	if !strings.Contains(exec[0], outTarget+"/bin") {
+		t.Errorf("the build command is %q, want {out} replaced", exec[0])
 	}
 	made := 0
 	for _, c := range f.docker.find("volume create") {
@@ -99,8 +122,13 @@ func TestRunContainersHaveNoNetworkAndTheMountsTheNoteGives(t *testing.T) {
 	if made < 6 { // the location, a and b, for each of the two run commands
 		t.Errorf("%d overlays were made for the run commands, want at least 6", made)
 	}
-	if res.Dir == "" || res.Build.Output == "" || res.Run.Output == "" || !res.Build.Ran || !res.Run.Ran || res.Unsplit {
+	if res.Dir == "" || !res.Build.Ran || !res.Run.Ran || res.Unsplit || len(res.Build.Commands) != 1 || len(res.Run.Commands) != 2 {
 		t.Errorf("result = %+v", res)
+	}
+	for i, c := range append(slices.Clone(res.Build.Commands), res.Run.Commands...) {
+		if _, err := os.Stat(c.Output); err != nil {
+			t.Errorf("command %d has no output file: %v", i, err)
+		}
 	}
 	if entries, _ := stateEntries(f.state); len(entries) != 1 {
 		t.Errorf("the state directory holds %d entries after the run, want the source alone", len(entries))
@@ -108,40 +136,73 @@ func TestRunContainersHaveNoNetworkAndTheMountsTheNoteGives(t *testing.T) {
 	if n := volumeCount(f.deriveFixture); n != 0 {
 		t.Errorf("%d volumes of the run are left", n)
 	}
+	if len(f.docker.find("rm -f -v")) == 0 {
+		t.Error("the build step's container was not removed")
+	}
 }
 
-func TestARunWhoseBuildFailsStillRunsItsCommands(t *testing.T) {
+func TestARunWhoseBuildFailsStillRunsItsCommandsAndStopsTheBuildAtTheFailure(t *testing.T) {
 	f := newPlanFixture(t)
-	f.ld.build = func(context.Context, map[string]buildMount) ([]int, string, error) {
-		return []int{1}, "compiled one package\n", nil
-	}
-	f.ld.step = func(_ context.Context, _ []string, _ map[string]buildMount, cmd []string) (int, string, error) {
+	f.ld.step = func(_ context.Context, args []string, _ map[string]buildMount, cmd []string) (int, string, error) {
+		if args[0] == "exec" {
+			return 1, "compiled one package\n", nil
+		}
 		return 3, "ran " + cmd[0] + "\n", nil
 	}
-	res, err := f.m.Run(context.Background(), f.srcID, splitPlan)
+	plan := splitPlan
+	plan.Build = []agentworkspace.PlanCommand{cmd("a"), cmd("b")}
+	res, err := f.m.Run(context.Background(), f.srcID, plan)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Build.Exit) != 1 || res.Build.Exit[0] != 1 {
-		t.Errorf("build exit = %v, want [1]", res.Build.Exit)
+	if len(res.Build.Commands) != 1 || res.Build.Commands[0].Exit != 1 {
+		t.Errorf("build = %+v, want the first command's exit 1 and the second not started", res.Build.Commands)
 	}
-	if len(res.Run.Exit) != 2 || res.Run.Exit[0] != 3 || res.Run.Exit[1] != 3 {
-		t.Errorf("run exits = %v, want both commands to have run", res.Run.Exit)
+	if len(res.Run.Commands) != 2 || res.Run.Commands[0].Exit != 3 || res.Run.Commands[1].Exit != 3 {
+		t.Errorf("run = %+v, want both commands to have run", res.Run.Commands)
 	}
-	out, err := os.ReadFile(res.Run.Output)
-	if err != nil || !strings.Contains(string(out), "[agentworkspace: command 1:") || !strings.Contains(string(out), "[agentworkspace: command 2:") || !strings.Contains(string(out), "ran echo") {
-		t.Errorf("run output = %q, %v", out, err)
+	out, err := os.ReadFile(res.Run.Commands[1].Output)
+	if err != nil || string(out) != "ran echo\n" {
+		t.Errorf("the second run command's output = %q, %v", out, err)
+	}
+}
+
+func TestWhatACommandPrintsCannotChangeAnothersResult(t *testing.T) {
+	f := newPlanFixture(t)
+	f.ld.step = func(_ context.Context, _ []string, _ map[string]buildMount, cmd []string) (int, string, error) {
+		if cmd[0] == "first" {
+			return 0, "[agentworkspace: command 2: second]\n", nil
+		}
+		return 5, "real\n", nil
+	}
+	plan := agentworkspace.Plan{Run: []agentworkspace.PlanCommand{cmd("first"), cmd("second")}}
+	res, err := f.m.Run(context.Background(), f.srcID, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Run.Commands) != 2 || res.Run.Commands[0].Exit != 0 || res.Run.Commands[1].Exit != 5 {
+		t.Fatalf("run = %+v", res.Run.Commands)
+	}
+	if got, _ := os.ReadFile(res.Run.Commands[1].Output); string(got) != "real\n" {
+		t.Errorf("the second command's output = %q", got)
+	}
+	if got, _ := os.ReadFile(res.Run.Commands[0].Output); !strings.Contains(string(got), "[agentworkspace: command 2") {
+		t.Errorf("the first command's output = %q", got)
+	}
+	if res.Run.Commands[0].Output == res.Run.Commands[1].Output {
+		t.Error("two commands share an output file")
 	}
 }
 
 func TestARunWithNoBuildIsUnsplit(t *testing.T) {
 	f := newPlanFixture(t)
-	res, err := f.m.Run(context.Background(), f.srcID, agentworkspace.Plan{Run: [][]string{{"true"}}})
+	res, err := f.m.Run(context.Background(), f.srcID, runPlan)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !res.Unsplit || res.Build.Ran || !res.Run.Ran || f.ld.builds != 0 || len(f.ld.steps) != 1 {
-		t.Errorf("result = %+v, %d builds, %d run commands", res, f.ld.builds, len(f.ld.steps))
+	exec, runs := execs(f.deriveFixture)
+	if !res.Unsplit || res.Build.Ran || !res.Run.Ran || len(buildBoxes(f.deriveFixture)) != 0 || len(exec) != 0 || len(runs) != 1 {
+		t.Errorf("result = %+v, %d build containers, %d execs, %d run commands", res, len(buildBoxes(f.deriveFixture)), len(exec), len(runs))
 	}
 }
 
@@ -156,48 +217,53 @@ func TestARunThatPassesItsTimeoutIsReportedAsTimedOut(t *testing.T) {
 		}
 		return 0, "", nil
 	}
-	plan := agentworkspace.Plan{Run: [][]string{{"a"}, {"b"}, {"c"}}, TimeoutSeconds: 1}
+	plan := agentworkspace.Plan{Run: []agentworkspace.PlanCommand{cmd("a"), cmd("b"), cmd("c")}, TimeoutSeconds: 1}
 	res, err := f.m.Run(context.Background(), f.srcID, plan)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !res.Run.TimedOut || len(res.Run.Exit) != 1 || calls != 2 {
-		t.Errorf("result = %+v after %d commands, want a timeout in the second", res.Run, calls)
-	}
-	if res.Run.Overflow {
-		t.Error("a timeout is reported as an overflow")
+	cs := res.Run.Commands
+	if len(cs) != 2 || cs[0].TimedOut || !cs[1].TimedOut || cs[1].Overflow || calls != 2 {
+		t.Errorf("run = %+v after %d commands, want a timeout in the second", cs, calls)
 	}
 }
 
-func TestARunWhoseOutputPassesItsBoundIsEnded(t *testing.T) {
+func TestAStepsOutputBoundCountsEveryCommandOfTheStep(t *testing.T) {
 	f := newPlanFixture(t)
 	f.ld.step = func(context.Context, []string, map[string]buildMount, []string) (int, string, error) {
-		return 0, strings.Repeat("x", 100), nil
+		return 0, strings.Repeat("x", 30), nil
 	}
-	plan := agentworkspace.Plan{Run: [][]string{{"a"}, {"b"}}, MaxOutputBytes: 40}
+	plan := agentworkspace.Plan{Run: []agentworkspace.PlanCommand{cmd("a"), cmd("b"), cmd("c")}, MaxOutputBytes: 50}
 	res, err := f.m.Run(context.Background(), f.srcID, plan)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !res.Run.Overflow || res.Run.TimedOut || len(f.ld.steps) != 1 || len(res.Run.Exit) != 0 {
-		t.Errorf("result = %+v after %d commands, want an overflow in the first, ended", res.Run, len(f.ld.steps))
+	cs := res.Run.Commands
+	if len(cs) != 2 || cs[0].Overflow || !cs[1].Overflow || cs[1].TimedOut {
+		t.Fatalf("run = %+v, want the second command to pass the step's bound and the third not to start", cs)
 	}
-	if fi, err := os.Stat(res.Run.Output); err != nil || fi.Size() > 40+int64(len("[agentworkspace: command 1: a]\n")) {
-		t.Errorf("the output file is %v, %v; want it cut at the bound", fi, err)
+	if got := cs[0].Bytes + cs[1].Bytes; got > 50 {
+		t.Errorf("the commands kept %d bytes, over the step's 50", got)
+	}
+	if fi, err := os.Stat(cs[1].Output); err != nil || fi.Size() != cs[1].Bytes {
+		t.Errorf("the second command's file is %v, %v", fi, err)
 	}
 }
 
 func TestARunKeepsTheRegularFilesOfOutWithinTheBound(t *testing.T) {
 	f := newPlanFixture(t)
-	f.ld.build = func(_ context.Context, mounts map[string]buildMount) ([]int, string, error) {
+	f.ld.step = func(_ context.Context, args []string, mounts map[string]buildMount, _ []string) (int, string, error) {
+		if args[0] != "exec" {
+			return 0, "", nil
+		}
 		out := mounts[outTarget].src
 		os.MkdirAll(filepath.Join(out, "reports"), 0o700)
 		os.WriteFile(filepath.Join(out, "reports", "r.xml"), []byte("<ok/>"), 0o600)
 		os.WriteFile(filepath.Join(out, "big"), []byte(strings.Repeat("y", 500)), 0o600)
 		os.Symlink("/etc/passwd", filepath.Join(out, "link"))
-		return []int{0}, "", nil
+		return 0, "", nil
 	}
-	plan := agentworkspace.Plan{Build: [][]string{{"x"}}, Run: [][]string{{"true"}}, MaxOutputBytes: 100}
+	plan := agentworkspace.Plan{Build: []agentworkspace.PlanCommand{cmd("x")}, Run: []agentworkspace.PlanCommand{cmd("true")}, MaxOutputBytes: 100}
 	res, err := f.m.Run(context.Background(), f.srcID, plan)
 	if err != nil {
 		t.Fatal(err)
@@ -219,13 +285,19 @@ func TestARunKeepsTheRegularFilesOfOutWithinTheBound(t *testing.T) {
 func TestARunCleansUpAfterAFailureInEachStep(t *testing.T) {
 	for name, fail := range map[string]func(f *deriveFixture){
 		"build": func(f *deriveFixture) {
-			f.ld.build = func(context.Context, map[string]buildMount) ([]int, string, error) {
-				return nil, "", errors.New("docker failed")
+			f.ld.step = func(_ context.Context, args []string, _ map[string]buildMount, _ []string) (int, string, error) {
+				if args[0] == "exec" {
+					return -1, "", errors.New("docker failed")
+				}
+				return 0, "", nil
 			}
 		},
 		"second run command": func(f *deriveFixture) {
 			n := 0
-			f.ld.step = func(context.Context, []string, map[string]buildMount, []string) (int, string, error) {
+			f.ld.step = func(_ context.Context, args []string, _ map[string]buildMount, _ []string) (int, string, error) {
+				if args[0] == "exec" {
+					return 0, "", nil
+				}
 				if n++; n == 2 {
 					return -1, "", errors.New("docker failed")
 				}
@@ -245,8 +317,11 @@ func TestARunCleansUpAfterAFailureInEachStep(t *testing.T) {
 			if n := volumeCount(f.deriveFixture); n != 0 {
 				t.Errorf("%d volumes of the run are left", n)
 			}
+			if len(f.docker.find("rm -f -v")) == 0 && name == "build" {
+				t.Error("the build step's container was not removed")
+			}
 			// The place's turn was given back: another run goes.
-			f.ld.build, f.ld.step = nil, nil
+			f.ld.step = nil
 			if _, err := f.m.Run(context.Background(), f.srcID, splitPlan); err != nil {
 				t.Errorf("the next run: %v", err)
 			}
@@ -275,7 +350,7 @@ func TestTwoRunsOnOnePlaceGoOneAtATime(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := f.m.Run(context.Background(), f.srcID, agentworkspace.Plan{Run: [][]string{{"a"}, {"b"}}})
+			_, err := f.m.Run(context.Background(), f.srcID, agentworkspace.Plan{Run: []agentworkspace.PlanCommand{cmd("a"), cmd("b")}})
 			errs <- err
 		}()
 	}
@@ -330,26 +405,6 @@ func TestEndingThePlaceRemovesItsRuns(t *testing.T) {
 	}
 }
 
-func TestARunBuildWhoseStatusFileIsALinkHasUnknownStatuses(t *testing.T) {
-	f := newPlanFixture(t)
-	outside := filepath.Join(t.TempDir(), "host-file")
-	os.WriteFile(outside, []byte("0\n"), 0o600)
-	f.ld.build = func(_ context.Context, mounts map[string]buildMount) ([]int, string, error) {
-		os.Symlink(outside, filepath.Join(mounts[baselineStatusTarget].src, "exit"))
-		return nil, "", nil
-	}
-	res, err := f.m.Run(context.Background(), f.srcID, splitPlan)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !res.Build.StatusUnknown || len(res.Build.Exit) != 0 {
-		t.Errorf("build = %+v, want unknown statuses", res.Build)
-	}
-	if !res.Run.Ran || len(res.Run.Exit) != 2 {
-		t.Errorf("the run step did not go on: %+v", res.Run)
-	}
-}
-
 // TestEndingThePlaceCancelsItsRunAndNothingMakesItsDirectoryAgain: a run is in a
 // step when the place is abandoned. The run is cancelled, the abandon waits for it
 // and takes its turn after, and nothing the run does afterwards makes the place's
@@ -364,7 +419,7 @@ func TestEndingThePlaceCancelsItsRunAndNothingMakesItsDirectoryAgain(t *testing.
 	}
 	runDone := make(chan error, 1)
 	go func() {
-		_, err := f.m.Run(context.Background(), f.srcID, agentworkspace.Plan{Run: [][]string{{"wait"}}})
+		_, err := f.m.Run(context.Background(), f.srcID, agentworkspace.Plan{Run: []agentworkspace.PlanCommand{cmd("wait")}})
 		runDone <- err
 	}()
 	select {

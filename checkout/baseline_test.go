@@ -470,7 +470,7 @@ func TestABaselineANamedRunOrUsedRecentlyIsKept(t *testing.T) {
 	}
 
 	// A baseline a run names stays, however old.
-	plan := agentworkspace.Plan{Baseline: twoCommands, Run: [][]string{{"true"}}}
+	plan := agentworkspace.Plan{Baseline: twoCommands, Run: []agentworkspace.PlanCommand{cmd("true")}}
 	rp, err := f.m.prepareRun(ctx, f.srcID, plan)
 	if err != nil {
 		t.Fatal(err)

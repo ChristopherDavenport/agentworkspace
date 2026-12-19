@@ -308,13 +308,14 @@ func TestDeriveTypesRoundTrip(t *testing.T) {
 			Network: &PlaceNetwork{Mode: "none"}, Labels: map[string]string{"a": "b"}, Baseline: base,
 		}, &DeriveRequest{}},
 		{"plan", Plan{
-			Baseline: base, Build: [][]string{{"make"}}, Run: [][]string{{"make", "test"}}, Dir: "svc",
-			Env: []string{"X=" + PlanOut}, Restore: []string{"go.mod"}, Remove: []string{"dir/**"},
+			Baseline: base, Build: []PlanCommand{{Argv: []string{"make"}}},
+			Run:     []PlanCommand{{Argv: []string{"make", "test"}, Dir: "svc", Env: map[string]string{"X": PlanOut + "/x"}}},
+			Restore: []string{"go.mod"}, Remove: []string{"dir/**"},
 			TimeoutSeconds: 60, MaxOutputBytes: 1 << 20,
 		}, &Plan{}},
 		{"run result", RunResult{
-			Build:    StepResult{Ran: true, Exit: []int{0}, Output: "/s/b", Bytes: 3, Overflow: true, TimedOut: true},
-			Run:      StepResult{Ran: true, Exit: []int{0, 1}, Output: "/s/r", Bytes: 9},
+			Build:    StepResult{Ran: true, Commands: []CommandResult{{Exit: 0, Output: "/s/b-1", Bytes: 3, Overflow: true, TimedOut: true}}},
+			Run:      StepResult{Ran: true, Commands: []CommandResult{{Exit: 0, Output: "/s/r-1", Bytes: 9}, {Exit: 1, Output: "/s/r-2"}}},
 			Restored: []string{"a"}, Removed: []string{"b"}, Changed: []string{"c"},
 			Unsplit: true, NoPin: true, Notes: []string{"n"},
 		}, &RunResult{}},
@@ -334,11 +335,11 @@ func TestDeriveTypesRoundTrip(t *testing.T) {
 			}
 		})
 	}
-	data, err := json.Marshal(Plan{Run: [][]string{{"go", "test"}}})
+	data, err := json.Marshal(Plan{Run: []PlanCommand{{Argv: []string{"go", "test"}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(data) != `{"run":[["go","test"]]}` {
+	if string(data) != `{"run":[{"argv":["go","test"]}]}` {
 		t.Fatalf("zero plan marshals as %s", data)
 	}
 }
@@ -387,24 +388,28 @@ func TestBaselineDeriveAndPlanCheck(t *testing.T) {
 			return DeriveRequest{Workdir: "/x", Limits: MakeLimits{MemoryBytes: -1}, Baseline: &Baseline{}}.Check()
 		}, []string{"workdir", "memory_bytes", "no command"}},
 		{"plan sound", func() error {
-			return Plan{Baseline: good, Build: [][]string{{"a"}}, Run: [][]string{{"b"}}, Dir: "d", Env: []string{"A=" + PlanOut},
+			return Plan{Baseline: good, Build: []PlanCommand{{Argv: []string{"a"}}}, Run: []PlanCommand{{Argv: []string{"b"}, Dir: "d", Env: map[string]string{"A": PlanOut}}},
 				Restore: []string{"go.mod", "**/x", "d/**"}, Remove: []string{"y"}, TimeoutSeconds: 1, MaxOutputBytes: 1}.Check()
 		}, nil},
 		{"plan no run", func() error { return Plan{}.Check() }, []string{"no run command"}},
 		{"plan bad commands", func() error {
-			return Plan{Build: [][]string{{}}, Run: [][]string{{"a\x00"}}}.Check()
-		}, []string{"plan build command", "plan run command"}},
-		{"plan dir", func() error { return Plan{Run: [][]string{{"a"}}, Dir: ".."}.Check() }, []string{"dir"}},
-		{"plan env", func() error { return Plan{Run: [][]string{{"a"}}, Env: []string{"x"}}.Check() }, []string{"NAME=value"}},
-		{"plan baseline", func() error { return Plan{Run: [][]string{{"a"}}, Baseline: &Baseline{}}.Check() }, []string{"no command"}},
-		{"plan timeout", func() error { return Plan{Run: [][]string{{"a"}}, TimeoutSeconds: -1}.Check() }, []string{"timeout_seconds"}},
-		{"plan max output", func() error { return Plan{Run: [][]string{{"a"}}, MaxOutputBytes: -1}.Check() }, []string{"max_output_bytes"}},
+			return Plan{Build: []PlanCommand{{}}, Run: []PlanCommand{{Argv: []string{"a\x00"}}}}.Check()
+		}, []string{"plan build command 0 has no program", "plan run command 0 holds a NUL"}},
+		{"plan command dir", func() error { return Plan{Run: []PlanCommand{{Argv: []string{"a"}, Dir: ".."}}}.Check() }, []string{"dir"}},
+		{"plan command absolute dir", func() error { return Plan{Run: []PlanCommand{{Argv: []string{"a"}, Dir: "/x"}}}.Check() }, []string{"dir"}},
+		{"plan command unclean dir", func() error { return Plan{Run: []PlanCommand{{Argv: []string{"a"}, Dir: "a/../b"}}}.Check() }, []string{"dir"}},
+		{"plan command env", func() error {
+			return Plan{Run: []PlanCommand{{Argv: []string{"a"}, Env: map[string]string{"": "x", "A=B": "y", "C": "z\x00"}}}}.Check()
+		}, []string{"environment entry"}},
+		{"plan baseline", func() error { return Plan{Run: []PlanCommand{{Argv: []string{"a"}}}, Baseline: &Baseline{}}.Check() }, []string{"no command"}},
+		{"plan timeout", func() error { return Plan{Run: []PlanCommand{{Argv: []string{"a"}}}, TimeoutSeconds: -1}.Check() }, []string{"timeout_seconds"}},
+		{"plan max output", func() error { return Plan{Run: []PlanCommand{{Argv: []string{"a"}}}, MaxOutputBytes: -1}.Check() }, []string{"max_output_bytes"}},
 		{"plan patterns", func() error {
-			return Plan{Run: [][]string{{"a"}}, Restore: []string{"", "/abs", "a\x00", "a//b", "./a", "a/../b", "..", `a\b`}}.Check()
+			return Plan{Run: []PlanCommand{{Argv: []string{"a"}}}, Restore: []string{"", "/abs", "a\x00", "a//b", "./a", "a/../b", "..", `a\b`}}.Check()
 		}, []string{`""`, `"/abs"`, `"a//b"`, `"./a"`, `"a/../b"`, `".."`, `"a\\b"`}},
-		{"plan remove pattern", func() error { return Plan{Run: [][]string{{"a"}}, Remove: []string{"../x"}}.Check() }, []string{"remove pattern"}},
+		{"plan remove pattern", func() error { return Plan{Run: []PlanCommand{{Argv: []string{"a"}}}, Remove: []string{"../x"}}.Check() }, []string{"remove pattern"}},
 		{"plan both", func() error {
-			return Plan{Run: [][]string{{"a"}}, Restore: []string{"x"}, Remove: []string{"x"}}.Check()
+			return Plan{Run: []PlanCommand{{Argv: []string{"a"}}}, Restore: []string{"x"}, Remove: []string{"x"}}.Check()
 		}, []string{"both restored and removed"}},
 		{"plan several", func() error {
 			return Plan{TimeoutSeconds: -1, Restore: []string{"/a"}, Remove: []string{"/a"}}.Check()

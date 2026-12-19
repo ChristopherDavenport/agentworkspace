@@ -34,9 +34,14 @@ versions may break the API.
   landing it, with the person's repository untouched (`ReturnedRepo.Held`), and
   `DockerMaker` is a `Bringer`: `Bring` writes the held work into a running place's clone
   as `refs/remotes/derived/<from>/<name>`. Ending the source drops work not brought.
-- Changed: the host reads a build's status file through an `os.Root`, without following a link or
+- Changed (root API, before release): `Plan.Build` and `Plan.Run` are lists of `PlanCommand` (`Argv`, `Dir`
+  relative to the work directory, `Env` by name), and the plan-level `Dir` and `Env` are gone. A step's result
+  lists one `CommandResult` for each command it started (`Exit`, `Output`, `Bytes`, `Overflow`, `TimedOut`), each
+  command with an output file of its own and no marker lines; the output bound is still the step's, counting
+  every command. The build step's commands run by exec in its one container, so their statuses are docker's.
+- Changed: the host reads a baseline build's status file through an `os.Root`, without following a link or
   blocking on a FIFO, takes a regular file of at most 4 KiB, and reports anything else as unknown
-  (`StepResult.StatusUnknown`), since a container writes that directory. `Bring` no longer takes the
+  since a container writes that directory. `Bring` no longer takes the
   turn of the returned place, only the one it brings into, so it cannot wait on the end of its source.
 - Changed: ending a place (`Return`, `Abandon`) first cancels the runs on it and waits for them, and a run
   never makes the place's directory again; the cap counts from the manifests, not by probing locks; a

@@ -242,11 +242,14 @@ func TestSnapshotRefusesWhatThePlaceSaysIsNotAnOID(t *testing.T) {
 	}
 }
 
-// TestSnapshotIgnoresAForgedObjectInThePlace plants a loose object in the
-// clone under the id of a blob the person's repository holds, with other
-// content. The snapshot does not carry that blob (the start already has it), so
-// the kept quarantine reads the person's content.
-func TestSnapshotIgnoresAForgedObjectInThePlace(t *testing.T) {
+// TestSnapshotLeavesAForgedObjectOutOfItsBundle plants a loose object in the clone
+// under the id of a blob the person's repository holds, with other content. The
+// blob is in the start commit, so the snapshot's bundle, which is the commits past
+// it, does not carry it: the objects the bundle's pack would hold, listed in the
+// clone with the start as the exclusion, do not name the blob, and the kept
+// quarantine reads the person's content. The snapshot and the intake both succeed;
+// it is the bundle's range that keeps the forged object out.
+func TestSnapshotLeavesAForgedObjectOutOfItsBundle(t *testing.T) {
 	f := newSnapshotFixture(t)
 	blob := gitRun(t, f.g, f.person, "rev-parse", "HEAD:secret.txt")
 	var buf bytes.Buffer
@@ -264,12 +267,15 @@ func TestSnapshotIgnoresAForgedObjectInThePlace(t *testing.T) {
 	bundle := filepath.Join(t.TempDir(), "snap.bundle")
 	snap, err := f.m.snapshotRepo(context.Background(), f.ex, f.rc, bundle)
 	if err != nil {
-		t.Skipf("the snapshot itself refused the forged object (acceptable): %v", err)
+		t.Fatalf("the snapshot: %v", err)
+	}
+	sent := gitRun(t, f.g, f.rc.Clone, "rev-list", "--objects", snap.Commit, "^"+f.rc.StartHead)
+	if strings.Contains(sent, blob) {
+		t.Errorf("the forged blob %s is among the objects the bundle carries:\n%s", blob, sent)
 	}
 	dest, err := f.intakeOf(t, bundle)
 	if err != nil {
-		t.Logf("the intake refused the forged object (acceptable): %v", err)
-		return
+		t.Fatalf("the intake: %v", err)
 	}
 	if got := gitRun(t, f.g, dest, "show", snap.Commit+":secret.txt"); got != "original" {
 		t.Errorf("secret.txt in the kept quarantine = %q, want the person's content", got)

@@ -348,6 +348,11 @@ nested repository is left out of the name; `git add -A` would take it as a
 gitlink, which an intake refuses as new. The tree oid is the name: committing
 without changing a file does not change it.
 
+The script's temporary index and list file are in the place's `.git`, where a
+process in the place could delete and recreate them around the snapshot; no
+more is done about that, since such a process could equally change the files the
+snapshot is reading.
+
 - `TreeNamer.Tree(from)` names the running place now, per repository, read-only
   (nothing kept), within `DockerOptions.TreeTimeout` (30 s; past it
   `ErrTreeTooLarge`).

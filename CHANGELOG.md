@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.21 - 2026-12-18
 
 - Added: one name for a place's tree that the place cannot bend. `Make` and `Derive` record the text of each
   clone's `.git/info/exclude` in the manifest (`excludes`), and a new script names the tree from the tracked

@@ -26,9 +26,11 @@ const quarantineDir = "quarantine"
 // as the cap allows. The count is read from the manifests, and takes no lock on
 // another place's directory: a place counts when it is not ended and records a
 // container (so a persistent place whose process has exited counts, and so does a
-// Make or a Derive still making one), and a run counts while this maker holds its
-// directory. A returned derived place that holds work has no container and does not
-// count. The caller holds the state directory's lock, so two calls cannot both pass
+// Make or a Derive still making one, or one that crashed early, since the name is
+// recorded before the container exists), and so does each run directory, whichever
+// process made it. A crashed place or run therefore holds its slot until a Sweep
+// removes it. A returned derived place that holds work has no container and does
+// not count. The caller holds the state directory's lock, so two calls cannot both pass
 // at the last slot.
 func (m *DockerMaker) checkCap(stateDir string) error {
 	entries, err := os.ReadDir(stateDir)
@@ -45,14 +47,9 @@ func (m *DockerMaker) checkCap(stateDir string) error {
 		if err != nil {
 			continue // no manifest: a directory a crash left, which Sweep removes
 		}
-		m.mu.Lock()
-		liveRun := m.liveRuns[id]
-		m.mu.Unlock()
 		switch {
 		case mf.Run:
-			if liveRun {
-				n++
-			}
+			n++
 		case mf.Ended || mf.Abandoned:
 			// Over: a returned derived place that holds work has no container.
 		case mf.ContainerName != "":
@@ -60,7 +57,7 @@ func (m *DockerMaker) checkCap(stateDir string) error {
 		}
 	}
 	if n >= m.o.MaxPlaces {
-		return fmt.Errorf("%w: the maker holds %d places and its cap is %d", agentworkspace.ErrTooManyPlaces, n, m.o.MaxPlaces)
+		return fmt.Errorf("%w: the maker holds %d places and its cap is %d; a place or a run that a crash left holds its slot until a Sweep removes it", agentworkspace.ErrTooManyPlaces, n, m.o.MaxPlaces)
 	}
 	return nil
 }

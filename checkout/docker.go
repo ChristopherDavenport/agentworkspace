@@ -49,6 +49,10 @@ const offeringPath = "/usr/local/bin/workspace-offer"
 // DockerOptions.MaxPlaces is zero.
 const DefaultMaxPlaces = 8
 
+// defaultMaxKeptRuns is how many runs' output a place keeps when
+// DockerOptions.MaxKeptRuns is zero.
+const defaultMaxKeptRuns = 8
+
 // defaultPlanTimeout is how long a Run may take when DockerOptions.PlanTimeout is
 // zero.
 const defaultPlanTimeout = 30 * time.Minute
@@ -167,6 +171,9 @@ type DockerOptions struct {
 	// PlanTimeout is the longest a Run's two steps may take together, and what a
 	// plan that names no timeout takes. Default: 30 minutes.
 	PlanTimeout time.Duration
+	// MaxKeptRuns is how many runs' output a place keeps: when a run keeps its output,
+	// the place's oldest kept runs beyond this many are removed. Default: 8.
+	MaxKeptRuns int
 	// MaxPlanOutput is the most output, in bytes, a baseline build keeps. A build
 	// that passes it is ended and recorded as overflowing. Default: 64 MiB.
 	MaxPlanOutput int64
@@ -219,18 +226,41 @@ type DockerMaker struct {
 	// turns holds the turn of each place that a call holds or waits for, by id.
 	turns map[string]*placeTurn
 	// runs holds the cancel func of each Run in progress on a place, by the place's
-	// id, and liveRuns the ids of the run directories this maker holds. Ending a
-	// place cancels its runs first (cancelRuns).
-	runs     map[string]map[int]context.CancelFunc
-	runSeq   int
-	liveRuns map[string]bool
+	// id, and ending the places that are being ended. Ending a place marks it, then
+	// cancels its runs (cancelRuns); a run that starts on a marked place is refused.
+	runs   map[string]map[int]context.CancelFunc
+	runSeq int
+	ending map[string]int
+}
+
+// markEnding marks the place id as being ended, so no run starts on it until the
+// returned func clears the mark. The end path clears it on every exit.
+func (m *DockerMaker) markEnding(id string) func() {
+	m.mu.Lock()
+	if m.ending == nil {
+		m.ending = map[string]int{}
+	}
+	m.ending[id]++
+	m.mu.Unlock()
+	return func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.ending[id]--; m.ending[id] <= 0 {
+			delete(m.ending, id)
+		}
+	}
 }
 
 // registerRun records a Run in progress on the place from, so ending the place can
-// cancel it. It returns the func that forgets it.
-func (m *DockerMaker) registerRun(from string, cancel context.CancelFunc) func() {
+// cancel it. It refuses a place that is being ended, with an error saying so, and
+// otherwise returns the func that forgets the run. The mark and the registration
+// are under one lock, so a run is either cancelled by the end or refused by it.
+func (m *DockerMaker) registerRun(from string, cancel context.CancelFunc) (func(), error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.ending[from] > 0 {
+		return nil, fmt.Errorf("checkout: place %s is ending, so no run starts on it", from)
+	}
 	if m.runs == nil {
 		m.runs = map[string]map[int]context.CancelFunc{}
 	}
@@ -247,13 +277,13 @@ func (m *DockerMaker) registerRun(from string, cancel context.CancelFunc) func()
 		if len(m.runs[from]) == 0 {
 			delete(m.runs, from)
 		}
-	}
+	}, nil
 }
 
 // cancelRuns cancels this maker's Runs on the place id. A place is held by one
 // process (its directory's lock), so every run on it is this maker's. The caller
-// then takes the run turn (runTurnKey) before the place's turn, which waits until
-// they have ended.
+// has marked the place (markEnding) and then takes the run turn (runTurnKey) before
+// the place's turn, which waits until they have ended.
 func (m *DockerMaker) cancelRuns(id string) {
 	m.mu.Lock()
 	var cancels []context.CancelFunc
@@ -331,6 +361,12 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 	}
 	if opts.MaxBundle < 0 {
 		return nil, fmt.Errorf("checkout: max bundle %d is negative", opts.MaxBundle)
+	}
+	if opts.MaxKeptRuns < 0 {
+		return nil, fmt.Errorf("checkout: max kept runs %d is negative", opts.MaxKeptRuns)
+	}
+	if opts.MaxKeptRuns == 0 {
+		opts.MaxKeptRuns = defaultMaxKeptRuns
 	}
 	if opts.PlanTimeout < 0 {
 		return nil, fmt.Errorf("checkout: plan timeout %v is negative", opts.PlanTimeout)

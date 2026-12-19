@@ -843,7 +843,7 @@ func TestDockerDeriveWithABaseline(t *testing.T) {
 	var derivedC *container.Container
 	p.make(agentworkspace.MakeRequest{Ecosystems: []string{"go"}})
 	madeContainer = func(c *container.Container) { derivedC = c }
-	b := &agentworkspace.Baseline{Build: [][]string{{"sh", "-c", `echo first > "$GOCACHE/first"`}}}
+	b := &agentworkspace.Baseline{Build: []agentworkspace.PlanCommand{{Argv: []string{"sh", "-c", `echo first > "$GOCACHE/first"`}}}}
 	made, err := p.m.Derive(p.ctx, p.id, agentworkspace.DeriveRequest{Baseline: b})
 	if err != nil {
 		t.Fatal(err)

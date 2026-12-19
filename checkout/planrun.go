@@ -102,7 +102,11 @@ func (m *DockerMaker) Run(ctx context.Context, from string, plan agentworkspace.
 	// turn, which this run holds until it has ended: the lock order is in runTurnKey.
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	defer m.registerRun(from, cancel)()
+	unregister, err := m.registerRun(from, cancel)
+	if err != nil {
+		return agentworkspace.RunResult{}, err
+	}
+	defer unregister()
 	rp, err := m.prepareRun(rctx, from, plan)
 	if err != nil {
 		return agentworkspace.RunResult{}, err
@@ -115,7 +119,33 @@ func (m *DockerMaker) Run(ctx context.Context, from string, plan agentworkspace.
 	res = rp.res
 	res.Dir = rp.keep
 	err = rp.execute(rctx, m, plan, &res)
+	if err == nil {
+		m.pruneRuns(rp.srcDir, rp.n)
+	}
 	return res, err
+}
+
+// pruneRuns removes the oldest kept run directories of the place at srcDir beyond
+// DockerOptions.MaxKeptRuns, counting back from run n, which has just kept its
+// output. The removal goes through an os.Root on the place's directory, which is
+// opened and not made: a place that has ended has nothing to prune.
+func (m *DockerMaker) pruneRuns(srcDir string, n int) {
+	root, err := os.OpenRoot(srcDir)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	entries, err := fs.ReadDir(root.FS(), runsDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		k, err := strconv.Atoi(e.Name())
+		if err != nil || k > n-m.o.MaxKeptRuns {
+			continue
+		}
+		root.RemoveAll(runsDir + "/" + e.Name())
+	}
 }
 
 // newStep makes the configuration of the container number k of the run, and the
@@ -196,7 +226,7 @@ func (rp *runPlace) newStep(ctx context.Context, m *DockerMaker, k int, build bo
 		Runtime:     crt,
 		RuntimeName: crtName,
 		User:        rp.src.User,
-		WorkDir:     filepath.Join(rp.src.Location, rp.plan.workdir),
+		WorkDir:     rp.src.Location,
 		Env:         placeEnv(slices.Concat(m.o.Env, vars)),
 		Mounts:      mounts,
 		Tmpfs:       append(containerTmpfs(placeTmpfs()), cm.tmpfs...),
@@ -244,6 +274,15 @@ func (rp *runPlace) endStep(ctx context.Context, m *DockerMaker, k int) error {
 	return removeTree(stepDir)
 }
 
+// padCommands is the results of a step's commands with one result for each of the
+// n commands of the plan: the commands the step did not start have Ran unset.
+func padCommands(cs []agentworkspace.CommandResult, n int) []agentworkspace.CommandResult {
+	for len(cs) < n {
+		cs = append(cs, agentworkspace.CommandResult{})
+	}
+	return cs
+}
+
 // openOutput makes the output file of command i of a step, in the run's output
 // directory, which must be there.
 func (rp *runPlace) openOutput(step string, i int) (*os.File, error) {
@@ -270,6 +309,7 @@ func (rp *runPlace) execute(ctx context.Context, m *DockerMaker, plan agentworks
 	opts := []container.Option{container.WithDocker(m.o.Docker), container.WithLockDir(lockDir)}
 	// finish records how one command ended, and reports whether the step goes on.
 	finish := func(cr *agentworkspace.CommandResult, sink *cmdSink, exit int, rerr error, cmd int, stopOnFail bool) (bool, error) {
+		cr.Ran = true
 		cr.Bytes, cr.Overflow = sink.n, sink.overflowed()
 		cr.TimedOut = !cr.Overflow && timedOut()
 		switch {
@@ -311,20 +351,34 @@ func (rp *runPlace) execute(ctx context.Context, m *DockerMaker, plan agentworks
 			}
 			cctx, ccancel := context.WithCancel(tctx)
 			sink := &cmdSink{b: budget, w: f, cancel: ccancel}
-			dir := filepath.Join(rp.src.Location, rp.plan.workdir, cmd.Dir)
+			dir := filepath.Join(rp.src.Location, cmd.Dir)
 			exit, rerr := c.ExecStream(cctx, commandArgv(cmd), commandEnv(cmd), dir, nil, sink, sink)
 			ccancel()
 			cr := agentworkspace.CommandResult{Output: f.Name()}
+			ended := false
+			if rerr != nil && ctx.Err() == nil && !sink.overflowed() && !timedOut() {
+				// A failed exec is a command that ended the container (it killed the
+				// first process) or a docker failure: the container tells which.
+				if running, ierr := m.containerRunning(context.WithoutCancel(ctx), c.ID()); ierr == nil && !running {
+					ended, rerr = true, nil
+					exit = -1
+				}
+			}
 			more, ferr := finish(&cr, sink, exit, rerr, i+1, true)
 			res.Build.Commands = append(res.Build.Commands, cr)
 			if cerr := f.Close(); cerr != nil && ferr == nil {
 				ferr = cerr
+			}
+			if ended {
+				res.Notes = append(res.Notes, fmt.Sprintf("the build container ended during build command %d, so the commands after it did not run", i+1))
+				more = false
 			}
 			if ferr != nil || !more {
 				stepErr = ferr
 				break
 			}
 		}
+		res.Build.Commands = padCommands(res.Build.Commands, len(plan.Build))
 		stepErr = errors.Join(stepErr, c.Close(context.WithoutCancel(ctx)), rp.endStep(context.WithoutCancel(ctx), m, k))
 		if stepErr != nil {
 			return stepErr
@@ -337,9 +391,11 @@ func (rp *runPlace) execute(ctx context.Context, m *DockerMaker, plan agentworks
 	// was built. It does not run when the time is gone.
 	if timedOut() {
 		res.Notes = append(res.Notes, "the plan's time was spent in the build step, so the run step did not run")
+		res.Run.Commands = padCommands(nil, len(plan.Run))
 		return rp.keepOut(ctx, m, res, maxOut)
 	}
 	res.Run.Ran = true
+	defer func() { res.Run.Commands = padCommands(res.Run.Commands, len(plan.Run)) }()
 	budget := &outBudget{max: maxOut}
 	for i, cmd := range plan.Run {
 		if timedOut() {
@@ -349,7 +405,7 @@ func (rp *runPlace) execute(ctx context.Context, m *DockerMaker, plan agentworks
 		if err != nil {
 			return err
 		}
-		cfg.WorkDir = filepath.Join(rp.src.Location, rp.plan.workdir, cmd.Dir)
+		cfg.WorkDir = filepath.Join(rp.src.Location, cmd.Dir)
 		cfg.Env = append(cfg.Env, commandEnv(cmd)...)
 		f, err := rp.openOutput("run", i)
 		if err != nil {

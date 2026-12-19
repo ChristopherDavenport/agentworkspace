@@ -155,7 +155,7 @@ func TestARunWhoseBuildFailsStillRunsItsCommandsAndStopsTheBuildAtTheFailure(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Build.Commands) != 1 || res.Build.Commands[0].Exit != 1 {
+	if len(res.Build.Commands) != 2 || !res.Build.Commands[0].Ran || res.Build.Commands[0].Exit != 1 || res.Build.Commands[1].Ran {
 		t.Errorf("build = %+v, want the first command's exit 1 and the second not started", res.Build.Commands)
 	}
 	if len(res.Run.Commands) != 2 || res.Run.Commands[0].Exit != 3 || res.Run.Commands[1].Exit != 3 {
@@ -223,7 +223,7 @@ func TestARunThatPassesItsTimeoutIsReportedAsTimedOut(t *testing.T) {
 		t.Fatal(err)
 	}
 	cs := res.Run.Commands
-	if len(cs) != 2 || cs[0].TimedOut || !cs[1].TimedOut || cs[1].Overflow || calls != 2 {
+	if len(cs) != 3 || cs[0].TimedOut || !cs[1].TimedOut || cs[1].Overflow || cs[2].Ran || calls != 2 {
 		t.Errorf("run = %+v after %d commands, want a timeout in the second", cs, calls)
 	}
 }
@@ -239,7 +239,7 @@ func TestAStepsOutputBoundCountsEveryCommandOfTheStep(t *testing.T) {
 		t.Fatal(err)
 	}
 	cs := res.Run.Commands
-	if len(cs) != 2 || cs[0].Overflow || !cs[1].Overflow || cs[1].TimedOut {
+	if len(cs) != 3 || cs[0].Overflow || !cs[1].Overflow || cs[1].TimedOut || cs[2].Ran {
 		t.Fatalf("run = %+v, want the second command to pass the step's bound and the third not to start", cs)
 	}
 	if got := cs[0].Bytes + cs[1].Bytes; got > 50 {
@@ -465,5 +465,183 @@ func TestKeepingOutNeverMakesThePlacesDirectoryAgain(t *testing.T) {
 	}
 	if notes := strings.Join(res.Notes, "\n"); !strings.Contains(notes, "dropped because the place ended") {
 		t.Errorf("notes = %q", res.Notes)
+	}
+}
+
+func TestAPlanCommandsDirectoryIsRelativeToTheLocation(t *testing.T) {
+	f := newPlanFixture(t)
+	plan := agentworkspace.Plan{Run: []agentworkspace.PlanCommand{{Argv: []string{"x"}, Dir: "a/sub"}, cmd("y")}}
+	if _, err := f.m.Run(context.Background(), f.srcID, plan); err != nil {
+		t.Fatal(err)
+	}
+	loc := mustManifest(t, f.srcDir).Location
+	_, runs := execs(f.deriveFixture)
+	if !strings.Contains(runs[0], "-w "+filepath.Join(loc, "a", "sub")+" ") {
+		t.Errorf("the first command's directory is not under the location: %s", runs[0])
+	}
+	if !strings.Contains(runs[1], "-w "+loc+" ") {
+		t.Errorf("a command with no directory does not start in the location: %s", runs[1])
+	}
+}
+
+// ending a build step: a command that ends the container leaves the commands after it
+// with Ran unset and a note, and the real exit is told from a container that is gone.
+func TestABuildCommandThatEndsTheContainerLeavesTheRestNotRun(t *testing.T) {
+	f := newPlanFixture(t)
+	f.ld.step = func(_ context.Context, args []string, _ map[string]buildMount, cmd []string) (int, string, error) {
+		if args[0] == "exec" && cmd[0] == "kill1" {
+			// The command killed the container's first process: docker's exec fails
+			// and the container is not running.
+			f.ld.sweepDocker.mu.Lock()
+			for _, b := range f.ld.sweepDocker.boxes {
+				if stepName.MatchString(b.name) {
+					b.running = false
+				}
+			}
+			f.ld.sweepDocker.mu.Unlock()
+			return -1, "", errors.New("container is not running")
+		}
+		return 0, "", nil
+	}
+	plan := agentworkspace.Plan{Build: []agentworkspace.PlanCommand{cmd("ok"), cmd("kill1"), cmd("never")}, Run: []agentworkspace.PlanCommand{cmd("r")}}
+	res, err := f.m.Run(context.Background(), f.srcID, plan)
+	if err != nil {
+		t.Fatalf("the run failed on a build container that ended: %v", err)
+	}
+	b := res.Build.Commands
+	if len(b) != 3 || !b[0].Ran || !b[1].Ran || b[2].Ran {
+		t.Fatalf("build = %+v, want the first two started and the third not", b)
+	}
+	if notes := strings.Join(res.Notes, "\n"); !strings.Contains(notes, "build container ended") {
+		t.Errorf("notes = %q", res.Notes)
+	}
+	if !res.Run.Ran || len(res.Run.Commands) != 1 || !res.Run.Commands[0].Ran {
+		t.Errorf("the run step did not go on: %+v", res.Run)
+	}
+}
+
+func TestABuildFailureWithARunningContainerIsAnError(t *testing.T) {
+	f := newPlanFixture(t)
+	f.ld.step = func(_ context.Context, args []string, _ map[string]buildMount, _ []string) (int, string, error) {
+		if args[0] == "exec" {
+			return -1, "", errors.New("docker failed")
+		}
+		return 0, "", nil
+	}
+	plan := agentworkspace.Plan{Build: []agentworkspace.PlanCommand{cmd("a")}, Run: []agentworkspace.PlanCommand{cmd("r")}}
+	if _, err := f.m.Run(context.Background(), f.srcID, plan); err == nil {
+		t.Fatal("a docker failure with the container running gave a result")
+	}
+}
+
+func TestABuildCommandThatTimesOutLeavesTheRestAndTheRunStepUnrun(t *testing.T) {
+	f := newPlanFixture(t)
+	f.ld.step = func(ctx context.Context, args []string, _ map[string]buildMount, cmd []string) (int, string, error) {
+		if args[0] == "exec" && cmd[0] == "slow" {
+			<-ctx.Done()
+			return -1, "", ctx.Err()
+		}
+		return 0, "", nil
+	}
+	plan := agentworkspace.Plan{
+		Build:          []agentworkspace.PlanCommand{cmd("fast"), cmd("slow"), cmd("never")},
+		Run:            []agentworkspace.PlanCommand{cmd("r1"), cmd("r2")},
+		TimeoutSeconds: 1,
+	}
+	res, err := f.m.Run(context.Background(), f.srcID, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := res.Build.Commands
+	if len(b) != 3 || !b[0].Ran || b[0].TimedOut || !b[1].TimedOut || b[2].Ran {
+		t.Fatalf("build = %+v, want a timeout in the second and the third not run", b)
+	}
+	if res.Run.Ran || len(res.Run.Commands) != 2 || res.Run.Commands[0].Ran || res.Run.Commands[1].Ran {
+		t.Errorf("run = %+v, want the run step not to run once the time is spent", res.Run)
+	}
+	if notes := strings.Join(res.Notes, "\n"); !strings.Contains(notes, "run step did not run") {
+		t.Errorf("notes = %q", res.Notes)
+	}
+	if len(f.docker.find("rm -f -v")) == 0 {
+		t.Error("the build step's container was not closed")
+	}
+	if len(f.ld.steps) == 0 {
+		t.Fatal("no command ran")
+	}
+	if _, runs := execs(f.deriveFixture); len(runs) != 0 {
+		t.Errorf("%d run commands ran after the time was spent", len(runs))
+	}
+}
+
+func TestABuildCommandThatPassesTheStepsBoundEndsTheBuildButNotTheRun(t *testing.T) {
+	f := newPlanFixture(t)
+	f.ld.step = func(_ context.Context, args []string, _ map[string]buildMount, cmd []string) (int, string, error) {
+		if args[0] == "exec" && cmd[0] == "noisy" {
+			return 0, strings.Repeat("x", 100), nil
+		}
+		return 0, "ok", nil
+	}
+	plan := agentworkspace.Plan{
+		Build:          []agentworkspace.PlanCommand{cmd("quiet"), cmd("noisy"), cmd("never")},
+		Run:            []agentworkspace.PlanCommand{cmd("r1"), cmd("r2")},
+		MaxOutputBytes: 40,
+	}
+	res, err := f.m.Run(context.Background(), f.srcID, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := res.Build.Commands
+	if len(b) != 3 || !b[0].Ran || b[0].Overflow || !b[1].Overflow || b[2].Ran {
+		t.Fatalf("build = %+v, want an overflow in the second and the third not run", b)
+	}
+	if !res.Run.Ran || len(res.Run.Commands) != 2 || !res.Run.Commands[0].Ran || !res.Run.Commands[1].Ran {
+		t.Errorf("run = %+v, want the run step to go on with a bound of its own", res.Run)
+	}
+	if len(f.docker.find("rm -f -v")) == 0 {
+		t.Error("the build step's container was not closed")
+	}
+}
+
+func TestARunOnAPlaceThatIsEndingIsRefusedAndTheMarkIsCleared(t *testing.T) {
+	f := newPlanFixture(t)
+	end := f.m.markEnding(f.srcID)
+	_, err := f.m.Run(context.Background(), f.srcID, runPlan)
+	if err == nil || !strings.Contains(err.Error(), "ending") {
+		t.Fatalf("err = %v, want a refusal naming the ending place", err)
+	}
+	end()
+	if _, err := f.m.Run(context.Background(), f.srcID, runPlan); err != nil {
+		t.Errorf("after the end path cleared the mark: %v", err)
+	}
+	// A return that fails clears the mark too: a place that cannot be returned is not left refusing runs.
+	f.m.markEnding(f.srcID)()
+	if _, ok := f.m.ending[f.srcID]; ok {
+		t.Error("the mark is still there")
+	}
+}
+
+func TestARunPrunesTheKeptRunsBeyondTheBound(t *testing.T) {
+	f := newPlanFixture(t)
+	f.m.o.MaxKeptRuns = 2
+	var last agentworkspace.RunResult
+	for range 4 {
+		var err error
+		if last, err = f.m.Run(context.Background(), f.srcID, runPlan); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries, err := os.ReadDir(filepath.Join(f.srcDir, runsDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if !slices.Equal(names, []string{"3", "4"}) {
+		t.Errorf("kept runs = %v, want the newest two, 3 and 4", names)
+	}
+	if filepath.Base(last.Dir) != "4" {
+		t.Errorf("the last run's directory is %s", last.Dir)
 	}
 }

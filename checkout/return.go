@@ -797,7 +797,9 @@ func failRepo(dir string, mf *Manifest, i int, err error, retryable bool) error 
 // refused for good keeps its bundle and its pins, and its clone too when its
 // commit or its pack failed. The place takes no Fetch once a Return has begun.
 func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Returned, error) {
-	// The runs on the place end first (the lock order is in runTurnKey).
+	// The runs on the place end first (the lock order is in runTurnKey). The place is
+	// marked first, so a run that starts now is refused and not waited for.
+	defer m.markEnding(id)()
 	m.cancelRuns(id)
 	runTurn, err := m.takeTurn(ctx, runTurnKey(id))
 	if err != nil {

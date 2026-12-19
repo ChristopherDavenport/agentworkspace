@@ -297,7 +297,7 @@ func TestOptionalMakerInterfaces(t *testing.T) {
 }
 
 func TestDeriveTypesRoundTrip(t *testing.T) {
-	base := &Baseline{Build: [][]string{{"go", "build", "./..."}}, Dir: "svc", Env: []string{"A=b"}}
+	base := &Baseline{Build: []PlanCommand{{Argv: []string{"go", "build", "./..."}, Dir: "svc", Env: map[string]string{"A": "b"}}}}
 	tests := []struct {
 		name string
 		in   any
@@ -359,7 +359,7 @@ func TestDeriveErrors(t *testing.T) {
 }
 
 func TestBaselineDeriveAndPlanCheck(t *testing.T) {
-	good := &Baseline{Build: [][]string{{"go", "build"}}, Dir: "svc", Env: []string{"A=b", "C="}}
+	good := &Baseline{Build: []PlanCommand{{Argv: []string{"go", "build"}, Dir: "svc", Env: map[string]string{"A": "b", "C": ""}}}}
 	tests := []struct {
 		name  string
 		check func() error
@@ -367,15 +367,15 @@ func TestBaselineDeriveAndPlanCheck(t *testing.T) {
 	}{
 		{"baseline sound", func() error { return good.Check() }, nil},
 		{"baseline no command", func() error { return Baseline{}.Check() }, []string{"no command"}},
-		{"baseline empty command", func() error { return Baseline{Build: [][]string{{}}}.Check() }, []string{"is empty"}},
-		{"baseline empty first", func() error { return Baseline{Build: [][]string{{"", "x"}}}.Check() }, []string{"is empty"}},
-		{"baseline NUL", func() error { return Baseline{Build: [][]string{{"a\x00"}}}.Check() }, []string{"NUL"}},
-		{"baseline dir leaves", func() error { return Baseline{Build: [][]string{{"a"}}, Dir: "../x"}.Check() }, []string{"dir"}},
-		{"baseline dir abs", func() error { return Baseline{Build: [][]string{{"a"}}, Dir: "/x"}.Check() }, []string{"dir"}},
-		{"baseline dir unclean", func() error { return Baseline{Build: [][]string{{"a"}}, Dir: "a/../b"}.Check() }, []string{"dir"}},
-		{"baseline env no equals", func() error { return Baseline{Build: [][]string{{"a"}}, Env: []string{"A"}}.Check() }, []string{"NAME=value"}},
-		{"baseline env no name", func() error { return Baseline{Build: [][]string{{"a"}}, Env: []string{"=v"}}.Check() }, []string{"NAME=value"}},
-		{"baseline env NUL", func() error { return Baseline{Build: [][]string{{"a"}}, Env: []string{"A=b\x00"}}.Check() }, []string{"NAME=value"}},
+		{"baseline empty command", func() error { return Baseline{Build: []PlanCommand{{}}}.Check() }, []string{"has no program"}},
+		{"baseline empty first", func() error { return Baseline{Build: []PlanCommand{{Argv: []string{"", "x"}}}}.Check() }, []string{"has no program"}},
+		{"baseline NUL", func() error { return Baseline{Build: []PlanCommand{{Argv: []string{"a\x00"}}}}.Check() }, []string{"NUL"}},
+		{"baseline dir leaves", func() error { return Baseline{Build: []PlanCommand{{Argv: []string{"a"}, Dir: "../x"}}}.Check() }, []string{"dir"}},
+		{"baseline dir abs", func() error { return Baseline{Build: []PlanCommand{{Argv: []string{"a"}, Dir: "/x"}}}.Check() }, []string{"dir"}},
+		{"baseline env name", func() error {
+			return Baseline{Build: []PlanCommand{{Argv: []string{"a"}, Env: map[string]string{"A=B": "x"}}}}.Check()
+		}, []string{"environment entry"}},
+		{"baseline out", func() error { return Baseline{Build: []PlanCommand{{Argv: []string{"a", PlanOut}}}}.Check() }, []string{PlanOut}},
 		{"derive sound", func() error {
 			return DeriveRequest{Workdir: "svc", Limits: MakeLimits{CPUs: 1}, Network: &PlaceNetwork{Mode: "none"}, Baseline: good}.Check()
 		}, nil},

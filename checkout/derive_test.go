@@ -828,3 +828,45 @@ func TestADeriveThatFailsToWriteItsManifestGivesBackTheStateLockBeforeItCleansUp
 		}
 	}
 }
+
+// TestARunManifestLeftByAnotherMakerCountsUntilASweepFreesIt: the cap counts run
+// directories from their manifests, whichever process made them.
+func TestARunManifestLeftByAnotherMakerCountsUntilASweepFreesIt(t *testing.T) {
+	ctx := context.Background()
+	f := newDeriveFixture(t)
+	f.m.o.MaxPlaces = 2
+	state := filepath.Dir(f.srcDir)
+	dead := filepath.Join(state, "ab0123456789"[:12])
+	mkdir(t, dead)
+	if err := WriteManifest(dead, Manifest{ID: filepath.Base(dead), Run: true, DerivedFrom: f.srcID, ImageID: "sha256:" + strings.Repeat("a", 64)}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := f.m.Derive(ctx, f.srcID, agentworkspace.DeriveRequest{})
+	if !errors.Is(err, agentworkspace.ErrTooManyPlaces) || !strings.Contains(err.Error(), "Sweep") {
+		t.Fatalf("err = %v, want ErrTooManyPlaces that suggests a Sweep", err)
+	}
+	if _, err := f.m.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dead); err == nil {
+		t.Fatal("the sweep left the run directory")
+	}
+	if _, err := f.m.Derive(ctx, f.srcID, agentworkspace.DeriveRequest{}); err != nil {
+		t.Errorf("the slot was not freed: %v", err)
+	}
+}
+
+// TestAMakeThatCrashedEarlyCountsBecauseItsContainerNameIsRecordedFirst.
+func TestAMakeThatCrashedEarlyCountsBecauseItsContainerNameIsRecordedFirst(t *testing.T) {
+	f := newDeriveFixture(t)
+	f.m.o.MaxPlaces = 2
+	state := filepath.Dir(f.srcDir)
+	crashed := filepath.Join(state, "00aa11bb22cc")
+	mkdir(t, crashed)
+	if err := WriteManifest(crashed, Manifest{ID: "00aa11bb22cc", ContainerName: placePrefix + "00aa11bb22cc"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.Derive(context.Background(), f.srcID, agentworkspace.DeriveRequest{}); !errors.Is(err, agentworkspace.ErrTooManyPlaces) {
+		t.Fatalf("err = %v, want the crashed Make to hold its slot", err)
+	}
+}

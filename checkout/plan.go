@@ -111,9 +111,6 @@ func (m *DockerMaker) validatePlan(plan agentworkspace.Plan, src Manifest) (plan
 			}
 		}
 	}
-	if plan.Baseline != nil && strings.Contains(strings.Join(slices.Concat(plan.Baseline.Env, []string{plan.Baseline.Dir}), "\n"), agentworkspace.PlanOut) {
-		return pp, fmt.Errorf("checkout: plan baseline: %s is for the plan's commands and environment only", agentworkspace.PlanOut)
-	}
 	for _, f := range []struct {
 		field string
 		in    []string
@@ -367,12 +364,6 @@ func (m *DockerMaker) prepareRun(ctx context.Context, from string, plan agentwor
 	}); err != nil {
 		return nil, errors.Join(err, stateLock.Unlock())
 	}
-	m.mu.Lock()
-	if m.liveRuns == nil {
-		m.liveRuns = map[string]bool{}
-	}
-	m.liveRuns[rp.id] = true
-	m.mu.Unlock()
 	if err = stateLock.Unlock(); err != nil {
 		return nil, err
 	}
@@ -506,9 +497,6 @@ func (rp *runPlace) discard(ctx context.Context, m *DockerMaker) error {
 	} else if rp.lock != nil {
 		errs = append(errs, rp.lock.Unlock())
 	}
-	m.mu.Lock()
-	delete(m.liveRuns, rp.id)
-	m.mu.Unlock()
 	rp.lock, rp.dir = nil, ""
 	if rp.serial != nil {
 		rp.serial()

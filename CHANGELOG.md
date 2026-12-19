@@ -34,6 +34,18 @@ versions may break the API.
   landing it, with the person's repository untouched (`ReturnedRepo.Held`), and
   `DockerMaker` is a `Bringer`: `Bring` writes the held work into a running place's clone
   as `refs/remotes/derived/<from>/<name>`. Ending the source drops work not brought.
+- Changed (root API, before release): every path of a plan is relative to the location: a command's `Dir`,
+  `Restore` and `Remove`. `Baseline.Build` is a list of `PlanCommand`, and the baseline's own `Dir` and `Env`
+  are gone; its key is computed from the commands with their environments sorted. `CommandResult` has `Ran`,
+  a step lists one result for each of its commands, and `Exit` means something only for a command that ran
+  and neither timed out nor overflowed. A build command that ends the step's container leaves the rest with
+  `Ran` unset and a note; a docker failure with the container running is an error. The build step is
+  documented as one trust unit.
+- Changed: a place that is being ended refuses new runs (marked before its runs are cancelled), and the mark
+  is cleared on every exit; the cap counts every run directory from its manifest, so a crashed place or run
+  holds its slot until a `Sweep`, which the error says; `DockerOptions.MaxKeptRuns` (default 8) bounds the
+  kept run output of a place; `baselineFor` touches a baseline under the baselines' lock and `Sweep` never
+  removes one taken in the last minute.
 - Changed (root API, before release): `Plan.Build` and `Plan.Run` are lists of `PlanCommand` (`Argv`, `Dir`
   relative to the work directory, `Env` by name), and the plan-level `Dir` and `Env` are gone. A step's result
   lists one `CommandResult` for each command it started (`Exit`, `Output`, `Bytes`, `Overflow`, `TimedOut`), each

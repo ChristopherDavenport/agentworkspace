@@ -51,7 +51,7 @@ func newBaselineFixture(t *testing.T, prep func(ws string)) *deriveFixture {
 	return df
 }
 
-var twoCommands = &agentworkspace.Baseline{Build: [][]string{{"go", "build", "./..."}, {"go", "test", "-run", "X", "./..."}}}
+var twoCommands = &agentworkspace.Baseline{Build: []agentworkspace.PlanCommand{cmd("go", "build", "./..."), cmd("go", "test", "-run", "X", "./...")}}
 
 func baselineDirs(t *testing.T, f *deriveFixture) []string {
 	t.Helper()
@@ -78,9 +78,7 @@ func TestBaselineKeyChangesWithEachInput(t *testing.T) {
 		Runtime:    "runc",
 		User:       "1000:1000",
 		Ecosystems: []string{"go"},
-		Build:      [][]string{{"go", "build"}},
-		Dir:        "svc",
-		Env:        []string{"A=b"},
+		Build:      canonicalCommands([]agentworkspace.PlanCommand{{Argv: []string{"go", "build"}, Dir: "svc", Env: map[string]string{"A": "b", "B": "c"}}}),
 	}
 	key := baselineKey(base)
 	if again := baselineKey(base); again != key || len(key) != 64 {
@@ -93,9 +91,15 @@ func TestBaselineKeyChangesWithEachInput(t *testing.T) {
 		"runtime":    func(i *baselineKeyInput) { i.Runtime = "runsc" },
 		"user":       func(i *baselineKeyInput) { i.User = "1001:1001" },
 		"ecosystems": func(i *baselineKeyInput) { i.Ecosystems = []string{"go", "node"} },
-		"build":      func(i *baselineKeyInput) { i.Build = [][]string{{"go", "test"}} },
-		"dir":        func(i *baselineKeyInput) { i.Dir = "" },
-		"env":        func(i *baselineKeyInput) { i.Env = []string{"A=c"} },
+		"build": func(i *baselineKeyInput) {
+			i.Build = canonicalCommands([]agentworkspace.PlanCommand{cmd("go", "test")})
+		},
+		"dir": func(i *baselineKeyInput) {
+			i.Build = canonicalCommands([]agentworkspace.PlanCommand{{Argv: []string{"go", "build"}, Dir: "", Env: map[string]string{"A": "b", "B": "c"}}})
+		},
+		"env": func(i *baselineKeyInput) {
+			i.Build = canonicalCommands([]agentworkspace.PlanCommand{{Argv: []string{"go", "build"}, Dir: "svc", Env: map[string]string{"A": "x", "B": "c"}}})
+		},
 	}
 	for name, change := range changes {
 		in := base
@@ -209,7 +213,7 @@ func TestANonZeroBaselineCommandKeepsTheBaselineAndSaysSo(t *testing.T) {
 		_, out, err := prev(ctx, m)
 		return []int{0, 3}, out, err
 	}
-	b := &agentworkspace.Baseline{Build: [][]string{{"a"}, {"b"}, {"c"}}}
+	b := &agentworkspace.Baseline{Build: []agentworkspace.PlanCommand{cmd("a"), cmd("b"), cmd("c")}}
 	made, err := f.m.Derive(ctx, f.srcID, agentworkspace.DeriveRequest{Baseline: b})
 	if err != nil {
 		t.Fatal(err)
@@ -343,9 +347,14 @@ func TestSweepRemovesBaselinesNothingNeeds(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, named)); err != nil {
 		t.Errorf("a baseline a live place names was removed: %v", err)
 	}
-	// Once the place is gone, the baseline is not needed.
+	// Once the place is gone, the baseline is not needed, once it has not been taken
+	// for longer than the grace a baseline always has.
 	if _, err := f.m.Abandon(ctx, made.ID); err != nil {
 		t.Fatal(err)
+	}
+	longAgo := time.Now().Add(-time.Hour)
+	for _, p := range []string{"done", "used"} {
+		os.Chtimes(filepath.Join(root, named, p), longAgo, longAgo)
 	}
 	if _, err := f.m.Sweep(ctx); err != nil {
 		t.Fatal(err)
@@ -488,5 +497,34 @@ func TestABaselineANamedRunOrUsedRecentlyIsKept(t *testing.T) {
 	}
 	if _, err := os.Stat(rp.baselineDir); err != nil {
 		t.Errorf("a baseline a run names was removed: %v", err)
+	}
+}
+
+func TestSweepNeverRemovesABaselineTakenInTheLastMinute(t *testing.T) {
+	f := newBaselineFixture(t, nil)
+	root := filepath.Join(filepath.Dir(f.srcDir), baselinesDir)
+	fresh := filepath.Join(root, strings.Repeat("4", 64))
+	mkdir(t, fresh)
+	writeFile(t, filepath.Join(fresh, "done"), "done\n")
+	writeFile(t, filepath.Join(fresh, "used"), "now\n")
+	old := time.Now().Add(-2 * time.Hour)
+	os.Chtimes(filepath.Join(fresh, "done"), old, old)
+	stale := filepath.Join(root, strings.Repeat("5", 64))
+	mkdir(t, stale)
+	writeFile(t, filepath.Join(stale, "done"), "done\n")
+	writeFile(t, filepath.Join(stale, "used"), "two minutes ago\n")
+	twoMin := time.Now().Add(-2 * time.Minute)
+	for _, p := range []string{"done", "used"} {
+		os.Chtimes(filepath.Join(stale, p), twoMin, twoMin)
+	}
+	f.m.o.BaselineMaxAge = -1 // no wait at all
+	if _, err := f.m.Sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Errorf("a baseline taken just now was swept: %v", err)
+	}
+	if _, err := os.Stat(stale); err == nil {
+		t.Error("a baseline last taken two minutes ago, with no wait, was kept")
 	}
 }

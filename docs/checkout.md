@@ -567,7 +567,8 @@ bounds how many places a maker holds. The design is `docs/derive.md`.
 - A `Derive` with a `Baseline` builds it first when `StateDir/baselines/<key>/` has no `done`
   (never while holding a place's turn or the state lock, and one build at a time in a maker). The
   key is the SHA-256 of each repository's path and pin tree, the image id, runtime, user,
-  ecosystems and the baseline's commands, directory and environment. The pin's tree is checked
+  ecosystems and the baseline's commands (argument list, directory and environment, the environment
+  sorted by name). The pin's tree is checked
   out apart from the pin repository with none of the person's configuration (`read-tree -u`
   through a temporary index), and the commands run in one container with no network over it, the
   per-place caches as `caches/<ecosystem>-<name>` in the baseline directory, the shared caches as a
@@ -589,16 +590,23 @@ bounds how many places a maker holds. The design is `docs/derive.md`.
   `{out}` writable and the per-place caches over the baseline; each run command is a container
   of its own over a private overlay of the built tree (no metacopy), `{out}` read-only and
   empty per-place caches. Commands go one after another; a non-zero build exit does not stop
-  the run step. A plan's commands are argument lists with their own directory and environment.
+  the run step. A plan's commands are argument lists with their own directory (relative to the location, as the
+  restore and remove patterns are) and environment.
   Each command's output is a file of its own (`build-<n>.out`, `run-<n>.out`, bounded together
   by the step's bound), and the regular files of `{out}` are kept in the
   place's `runs/<n>/`, and everything else the run made is removed at its end, also on failure.
   `DockerOptions.PlanTimeout` and `MaxPlanOutput` bound a run. Two runs on one place go one at
   a time.
-- `MaxPlaces` (default `DefaultMaxPlaces`, 8) counts the place directories whose lock is
-  held: made places, derived places and a `Make` or `Derive` in progress. `Make` and
-  `Derive` past it return `ErrTooManyPlaces`. The count is taken under the state
-  directory's lock.
+- `MaxPlaces` (default `DefaultMaxPlaces`, 8) counts, from the manifests and under the state
+  directory's lock, the places that are not ended and record a container, and every run
+  directory, whichever process made them. A persistent place whose process exited counts, and so
+  does a `Make` or a `Derive` that crashed early (the container's name is recorded before the
+  container exists), until a `Sweep` removes it. A returned derived place that holds work has no
+  container and does not count. `Make`, `Derive` and `Run` past it return `ErrTooManyPlaces`,
+  which suggests a `Sweep`.
+- A place keeps the output of its last `DockerOptions.MaxKeptRuns` runs (default 8); a run that
+  keeps its output removes the older directories. Ending a place cancels its runs first, and a
+  run that starts on a place being ended is refused.
 
 ## Persistent places
 

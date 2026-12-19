@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -61,21 +62,40 @@ type baselineResult struct {
 }
 
 // baselineKeyInput is what a baseline's key is made of. Its fields are in the
-// order they are encoded, so the key is the same on every run.
+// order they are encoded, and each command's environment is a list of NAME=value
+// sorted by name, so the key is the same on every run.
 type baselineKeyInput struct {
-	Repos      []baselineKeyRepo `json:"repos"`
-	Image      string            `json:"image"`
-	Runtime    string            `json:"runtime"`
-	User       string            `json:"user"`
-	Ecosystems []string          `json:"ecosystems"`
-	Build      [][]string        `json:"build"`
-	Dir        string            `json:"dir"`
-	Env        []string          `json:"env"`
+	Repos      []baselineKeyRepo    `json:"repos"`
+	Image      string               `json:"image"`
+	Runtime    string               `json:"runtime"`
+	User       string               `json:"user"`
+	Ecosystems []string             `json:"ecosystems"`
+	Build      []baselineKeyCommand `json:"build"`
 }
 
 type baselineKeyRepo struct {
 	Path string `json:"path"`
 	Tree string `json:"tree"`
+}
+
+// baselineKeyCommand is a baseline command in canonical form.
+type baselineKeyCommand struct {
+	Argv []string `json:"argv"`
+	Dir  string   `json:"dir"`
+	Env  []string `json:"env"`
+}
+
+// canonicalCommands is the baseline's commands in the form the key encodes.
+func canonicalCommands(cmds []agentworkspace.PlanCommand) []baselineKeyCommand {
+	out := make([]baselineKeyCommand, len(cmds))
+	for i, c := range cmds {
+		env := []string{}
+		for _, name := range slices.Sorted(maps.Keys(c.Env)) {
+			env = append(env, name+"="+c.Env[name])
+		}
+		out[i] = baselineKeyCommand{Argv: slices.Clone(c.Argv), Dir: c.Dir, Env: env}
+	}
+	return out
 }
 
 // baselineKey is the hex SHA-256 of the canonical encoding of in.
@@ -88,28 +108,35 @@ func baselineKey(in baselineKeyInput) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// shellQuote is s as one word of a POSIX shell.
+// shellWord is s as one word of a POSIX shell.
 func shellWord(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// baselineScript runs each command of b in order, writes the exit status of each
-// to the status directory and stops at the first non-zero one.
-func baselineScript(b *agentworkspace.Baseline) string { return commandScript(b.Build) }
-
-// commandScript runs each command in order, writes the exit status of each to the
-// status directory and stops at the first non-zero one. Each word is quoted, so the
-// commands are argument lists and no shell syntax in them is read.
-func commandScript(cmds [][]string) string {
+// commandScript runs each command in order, in a subshell of its own, with its
+// directory and its environment (through env, so no name or value is read as shell),
+// writes the exit status of each to the status directory, and stops at the first
+// non-zero one. Each word is quoted, so the commands are argument lists and no shell
+// syntax in them is read. A directory that is not there is status 126.
+func commandScript(cmds []agentworkspace.PlanCommand) string {
 	var sb strings.Builder
 	sb.WriteString(placePath)
 	for _, c := range cmds {
-		words := make([]string, len(c))
-		for i, w := range c {
-			words[i] = shellWord(w)
+		sb.WriteString("(")
+		if c.Dir != "" {
+			sb.WriteString("cd " + shellWord(c.Dir) + " || exit 126; ")
 		}
-		sb.WriteString(strings.Join(words, " "))
-		sb.WriteString("\nrc=$?\necho $rc >> " + baselineStatusTarget + "/exit\n[ $rc -eq 0 ] || exit 0\n")
+		sb.WriteString("exec")
+		if len(c.Env) > 0 {
+			sb.WriteString(" env")
+			for _, name := range slices.Sorted(maps.Keys(c.Env)) {
+				sb.WriteString(" " + shellWord(name+"="+c.Env[name]))
+			}
+		}
+		for _, w := range c.Argv {
+			sb.WriteString(" " + shellWord(w))
+		}
+		sb.WriteString(")\nrc=$?\necho $rc >> " + baselineStatusTarget + "/exit\n[ $rc -eq 0 ] || exit 0\n")
 	}
 	return sb.String()
 }
@@ -123,13 +150,10 @@ func (m *DockerMaker) baselineFor(ctx context.Context, src Manifest, srcDir, sta
 	in := baselineKeyInput{
 		Image: src.ImageID, Runtime: string(src.Runtime), User: src.User,
 		Ecosystems: slices.Sorted(slices.Values(src.Ecosystems)),
-		Build:      b.Build, Dir: b.Dir, Env: b.Env,
+		Build:      canonicalCommands(b.Build),
 	}
 	if in.Ecosystems == nil {
 		in.Ecosystems = []string{}
-	}
-	if in.Env == nil {
-		in.Env = []string{}
 	}
 	for _, rc := range src.Repos {
 		if rc.PinFrom {
@@ -145,19 +169,17 @@ func (m *DockerMaker) baselineFor(ctx context.Context, src Manifest, srcDir, sta
 	key := baselineKey(in)
 	root := filepath.Join(stateDir, baselinesDir)
 	dir := filepath.Join(root, key)
-	if res, ok := readBaseline(dir); ok {
-		touchBaseline(dir)
-		return key, dir, res, nil
-	}
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return "", "", baselineResult{}, err
 	}
+	// The baselines' lock is held from the read of done to the touch of used, so a
+	// Sweep, which takes the same lock, cannot remove a baseline between a derive
+	// finding it and the place's manifest naming it; one build at a time as well.
 	lock, err := lockStateWait(ctx, root)
 	if err != nil {
 		return "", "", baselineResult{}, err
 	}
 	defer lock.Unlock()
-	// A caller that waited for the lock finds the baseline the one before it made.
 	if res, ok := readBaseline(dir); ok {
 		touchBaseline(dir)
 		return key, dir, res, nil
@@ -278,8 +300,8 @@ func (m *DockerMaker) buildBaseline(ctx context.Context, src Manifest, srcDir, s
 		Runtime:     crt,
 		RuntimeName: crtName,
 		User:        src.User,
-		WorkDir:     filepath.Join(src.Location, b.Dir),
-		Env:         placeEnv(slices.Concat(m.o.Env, vars, b.Env)),
+		WorkDir:     src.Location,
+		Env:         placeEnv(slices.Concat(m.o.Env, vars)),
 		Mounts:      mounts,
 		Tmpfs:       append(containerTmpfs(placeTmpfs()), cm.tmpfs...),
 		Network:     container.Network{Mode: container.NetworkNone},
@@ -298,7 +320,7 @@ func (m *DockerMaker) buildBaseline(ctx context.Context, src Manifest, srcDir, s
 	defer cancel()
 	sink := &bundleSink{w: out, max: m.o.MaxPlanOutput, cancel: cancel}
 	locked := &lockedWriter{w: sink}
-	_, rerr := container.RunStream(bctx, cfg, []string{"/bin/sh", "-c", baselineScript(b), "sh"}, nil, locked, locked,
+	_, rerr := container.RunStream(bctx, cfg, []string{"/bin/sh", "-c", commandScript(b.Build), "sh"}, nil, locked, locked,
 		container.WithDocker(m.o.Docker), container.WithLockDir(lockDir))
 	out.Close()
 	res.Overflow = sink.over
@@ -435,6 +457,9 @@ func baselineNote(res baselineResult) string {
 	return "the baseline build did not finish cleanly: " + strings.Join(bad, ", ") + "; what was built is kept"
 }
 
+// baselineGrace is how long after it was last taken a baseline is never swept.
+const baselineGrace = time.Minute
+
 // sweepBaselines removes the baselines nothing needs: one with no done file whose
 // lock nobody holds (a build that was interrupted), and one with done that no
 // manifest, of a place or a run, names and that was last taken longer ago than
@@ -495,7 +520,9 @@ func (m *DockerMaker) sweepBaselines(stateDir string) error {
 			if u, uerr := os.Stat(filepath.Join(dir, "used")); uerr == nil && u.ModTime().After(last) {
 				last = u.ModTime()
 			}
-			remove = time.Since(last) >= age
+			// Whatever the age option, one taken in the last minute is on its way to
+			// a manifest that will name it.
+			remove = time.Since(last) >= max(age, baselineGrace)
 		}
 		errs = append(errs, lock.Unlock())
 		if remove {

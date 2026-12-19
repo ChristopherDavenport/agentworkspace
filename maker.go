@@ -585,14 +585,11 @@ type DeriveRequest struct {
 }
 
 // Baseline names the cache a derived place's per-place caches lie over: the
-// commands that fill them, run by the maker at the pin.
+// commands that fill them, run by the maker at the pin. Each command is a
+// PlanCommand, with its Dir relative to the location, and none may hold PlanOut.
 type Baseline struct {
 	// Build are the commands that fill the caches, run in order at the pin.
-	Build [][]string `json:"build"`
-	// Dir is the directory they run in, relative to the location.
-	Dir string `json:"dir,omitempty"`
-	// Env is the environment they run with, each entry as NAME=value.
-	Env []string `json:"env,omitempty"`
+	Build []PlanCommand `json:"build"`
 }
 
 // PlanCommand is one command of a plan: an argument list, never a shell line, with
@@ -602,21 +599,26 @@ type PlanCommand struct {
 	// Argv is the program and its arguments. It is not empty, and its first element
 	// is not.
 	Argv []string `json:"argv"`
-	// Dir is the directory the command runs in, relative to the place's work
-	// directory. "" is the work directory itself.
+	// Dir is the directory the command runs in, relative to the location: every path
+	// of a plan is, as Restore and Remove are. "" is the location itself.
 	Dir string `json:"dir,omitempty"`
 	// Env is the environment the command has beyond the place's, by name.
 	Env map[string]string `json:"env,omitempty"`
 }
 
 // Plan is what a PlanRunner runs over a snapshot of a place: a build step, a
-// run step and the layout of the tree they run over.
+// run step and the layout of the tree they run over. Every path in it is relative
+// to the location, the place's root as the person named it: a command's Dir, and
+// the Restore and Remove patterns.
 type Plan struct {
 	// Baseline names the cache the per-place caches of the build step lie over.
 	// Nil means they start empty.
 	Baseline *Baseline `json:"baseline,omitempty"`
 	// Build is step one, run in order in one container, and stopped at the first
-	// command that exits non-zero: no project code is meant to run in it.
+	// command that exits non-zero: no project code is meant to run in it. The step is
+	// one trust unit: a command that leaves a process running can change the tree and
+	// the caches that later build commands see, though not their output files or
+	// their exit statuses, and the process ends with the step, before the run step.
 	Build []PlanCommand `json:"build,omitempty"`
 	// Run is step two, where project code runs, each command in a container of
 	// its own. It holds at least one command.
@@ -656,6 +658,8 @@ type RunResult struct {
 	Notes []string `json:"notes,omitempty"`
 	// Dir is the host path of the directory that keeps the run's output: one output
 	// file for each command and, in out/, the regular files the plan left in {out}.
+	// It lives until the place has had as many later runs as the maker keeps
+	// (DockerOptions.MaxKeptRuns in checkout), or until the place ends.
 	Dir string `json:"dir,omitempty"`
 }
 
@@ -663,9 +667,8 @@ type RunResult struct {
 type StepResult struct {
 	// Ran is whether the step ran.
 	Ran bool `json:"ran,omitempty"`
-	// Commands are the commands the step started, in order, one result each. A
-	// build step stops at its first non-zero exit, so it may list fewer than the
-	// plan has. A run step lists every command it reached.
+	// Commands holds one result for each command of the step, in order. A command the
+	// step did not start has Ran unset.
 	Commands []CommandResult `json:"commands,omitempty"`
 }
 
@@ -673,12 +676,17 @@ type StepResult struct {
 // file of its own, so what a command prints cannot change another's result. The
 // output bound is the step's: every command's bytes count against it.
 type CommandResult struct {
+	// Ran is whether the command started. It is false for a command an earlier stop
+	// of the step kept from starting (a build step stops at its first non-zero exit,
+	// a timeout or the output bound ends a step), and for one after the step's
+	// container ended, as when a command killed its first process; a note says so.
+	Ran bool `json:"ran,omitempty"`
 	// Exit is the exit status docker reports for the command (a run command's
-	// container, or a build command's exec in the step's container). It means
-	// nothing when TimedOut or Overflow is set: the command was ended.
+	// container, or a build command's exec in the step's container). It is meaningful
+	// only when Ran is set and neither TimedOut nor Overflow is.
 	Exit int `json:"exit"`
 	// Output is the host path of the command's output file, with standard output
-	// and standard error in order.
+	// and standard error in order. It is empty for a command that did not run.
 	Output string `json:"output,omitempty"`
 	// Bytes is the size of the output kept.
 	Bytes int64 `json:"bytes,omitempty"`
@@ -713,18 +721,19 @@ type BroughtRef struct {
 }
 
 // Check reports every way b breaks the baseline rules, joined. It returns nil
-// for a sound baseline. It must hold at least one command; every command must
-// be non-empty, start with a non-empty element and hold no NUL. Dir must be
-// empty or a local, clean path in the location. Each Env entry must be
-// NAME=value with a non-empty NAME that holds no "=" and no NUL.
+// for a sound baseline. It must hold at least one command, and each command is
+// held to the rules of a plan's (PlanCommand), with no PlanOut anywhere in it.
 func (b Baseline) Check() error {
 	var errs []error
 	if len(b.Build) == 0 {
 		errs = append(errs, errors.New("agentworkspace: a baseline has no command"))
 	}
-	errs = append(errs, checkCommands("baseline", b.Build)...)
-	errs = append(errs, checkPlanDir("baseline", b.Dir)...)
-	errs = append(errs, checkPlanEnv("baseline", b.Env)...)
+	for i, c := range b.Build {
+		errs = append(errs, c.check(fmt.Sprintf("baseline command %d", i))...)
+		if strings.Contains(strings.Join(c.Argv, "\n")+c.Dir, PlanOut) {
+			errs = append(errs, fmt.Errorf("agentworkspace: baseline command %d holds %s, which only a plan's commands may", i, PlanOut))
+		}
+	}
 	return errors.Join(errs...)
 }
 
@@ -817,41 +826,12 @@ func (c PlanCommand) check(what string) []error {
 	return errs
 }
 
-// checkCommands reports the faults of a list of commands, named by what.
-func checkCommands(what string, cmds [][]string) []error {
-	var errs []error
-	for i, c := range cmds {
-		if len(c) == 0 || c[0] == "" {
-			errs = append(errs, fmt.Errorf("agentworkspace: %s command %d is empty", what, i))
-		}
-		for _, a := range c {
-			if strings.ContainsRune(a, 0) {
-				errs = append(errs, fmt.Errorf("agentworkspace: %s command %d holds a NUL", what, i))
-				break
-			}
-		}
-	}
-	return errs
-}
-
 // checkPlanDir reports a directory that is not local and clean.
 func checkPlanDir(what, dir string) []error {
 	if dir != "" && (!filepath.IsLocal(dir) || filepath.Clean(dir) != dir) {
 		return []error{fmt.Errorf("agentworkspace: %s dir %q is not a local, clean path in the location", what, dir)}
 	}
 	return nil
-}
-
-// checkPlanEnv reports every environment entry that is not NAME=value.
-func checkPlanEnv(what string, env []string) []error {
-	var errs []error
-	for _, e := range env {
-		name, _, ok := strings.Cut(e, "=")
-		if !ok || name == "" || strings.ContainsRune(e, 0) {
-			errs = append(errs, fmt.Errorf("agentworkspace: %s environment entry %q is not NAME=value", what, e))
-		}
-	}
-	return errs
 }
 
 // checkPattern reports a restore or remove pattern that could name a path

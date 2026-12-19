@@ -50,15 +50,14 @@ type DeriveRequest struct {
 
 // Baseline names the cache a derived place's per-place caches lie over.
 type Baseline struct {
-    Build [][]string `json:"build"`         // commands that fill the caches, run at the pin
-    Dir   string     `json:"dir,omitempty"` // relative to the location
-    Env   []string   `json:"env,omitempty"` // NAME=value
+    Build []PlanCommand `json:"build"` // commands that fill the caches, run at the pin; no {out}
 }
 
-// PlanCommand is an argument list, never a shell line.
+// PlanCommand is an argument list, never a shell line. Every path of a plan (a
+// command's Dir, Restore, Remove) is relative to the location, the place's root.
 type PlanCommand struct {
     Argv []string          `json:"argv"`
-    Dir  string            `json:"dir,omitempty"` // relative to the place's work directory
+    Dir  string            `json:"dir,omitempty"` // relative to the location; "" is the location
     Env  map[string]string `json:"env,omitempty"` // values may hold {out}
 }
 
@@ -86,11 +85,12 @@ type RunResult struct {
 
 type StepResult struct {
     Ran      bool            `json:"ran,omitempty"`
-    Commands []CommandResult `json:"commands,omitempty"` // one for each command the step started, in order
+    Commands []CommandResult `json:"commands,omitempty"` // one for each command of the step, in order; Ran says which started
 }
 
 type CommandResult struct {
-    Exit     int    `json:"exit"`               // docker's; meaningless when TimedOut or Overflow
+    Ran      bool   `json:"ran,omitempty"`      // the command started; false after an earlier stop or the build container's end
+    Exit     int    `json:"exit"`               // docker's; meaningful only when Ran and neither TimedOut nor Overflow
     Output   string `json:"output,omitempty"`   // host path of this command's own output file, stdout and stderr in order
     Bytes    int64  `json:"bytes,omitempty"`
     Overflow bool   `json:"overflow,omitempty"` // the step's output bound was passed here; the command and the step were ended
@@ -286,7 +286,8 @@ the caller names, run by the maker at the pin, in a place nothing else
 writes.
 
 - **Key.** The hash of: each repository's pin tree, the image digest,
-  the runtime, the ecosystems, and the baseline's commands, directory
+  the runtime, the ecosystems, and the baseline's commands (argument
+  list, directory, and environment sorted by name)
   and environment. It is held at `StateDir/baselines/<key>/`, with one
   directory for each per-place cache and a `done` file.
 - **Built once.** The first `Derive` or `Run` that names a baseline with
@@ -406,6 +407,18 @@ As built (`checkout/plan.go`, `checkout/planrun.go`):
   container can write them too. The host reads that file through an `os.Root`,
   without following a link or blocking, takes a regular file of at most 4 KiB of
   integers, and records anything else as unknown.)
+- The build step is one trust unit. Its commands are execs in one container, so a
+  command that leaves a background process can change the tree and the caches
+  that later build commands see (it cannot change their output files, which the
+  host writes, or their exit statuses, which are docker's), and every process dies
+  with the container when the step ends, before the run step. A command that
+  kills the container's first process ends the step: the commands after it have
+  `Ran` unset and a note says the build container ended, which the maker tells
+  from a docker failure by inspecting the container.
+- The output of a run is kept in the place's `runs/<n>/`, which grows for the life
+  of the place unless bounded: `DockerOptions.MaxKeptRuns` (default 8) keeps the
+  newest runs of a place and removes the older directories, through an `os.Root`,
+  when a run finishes keeping its output.
 - Not built: a bound on the disk an overlay's upper layer or `{out}` may use.
   Docker's local overlay volumes take none, and the note states none. What
   `MaxPlanOutput` bounds is the output kept, not what a command writes while it
@@ -453,15 +466,19 @@ in the `into` clone.
 
 `DockerOptions.MaxPlaces` bounds the places a maker holds at once:
 made, derived, and one for each `Run` in progress. Zero is the default
-of 8. `Make`, `Derive` and `Run` past it return `ErrTooManyPlaces`. The
-count is taken under the state directory's lock (`lockStateWait`),
-which every process of the maker shares, from the manifests, and takes
-no lock on another place's directory: a place counts when it is not ended
-and records a container (so a persistent place whose process has exited
-counts), and a run counts while this maker holds its directory. A returned
-derived place that holds work has no container and does not count. A
-baseline build is not counted and is taken before the count, so runs
-waiting on one baseline cannot hold every slot it needs.
+of 8. `Make`, `Derive` and `Run` past it return `ErrTooManyPlaces`, whose
+message suggests a `Sweep`. The count is taken under the state
+directory's lock (`lockStateWait`), which every process of the maker
+shares, from the manifests, and takes no lock on another place's
+directory: a place counts when it is not ended and records a container (so
+a persistent place whose process has exited counts, and so does a `Make`
+or a `Derive` that crashed early, since the container's name is recorded
+before the container exists), and so does each run directory, whichever
+process made it. A crashed place or run therefore holds its slot until a
+`Sweep` removes it. A returned derived place that holds work has no
+container and does not count. A baseline build is not counted and is taken
+before the count, so runs waiting on one baseline cannot hold every slot it
+needs.
 
 ## After a crash
 

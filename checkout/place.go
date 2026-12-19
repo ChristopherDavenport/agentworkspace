@@ -620,7 +620,9 @@ func (m *DockerMaker) unmakeRecorded(ctx context.Context, id, dir string, mf Man
 // and otherwise stays with its manifest, marked Abandoned and Ended. Every
 // repository is reported with the error "abandoned", since nothing landed.
 func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Returned, error) {
-	// The runs on the place end first (the lock order is in runTurnKey).
+	// The runs on the place end first (the lock order is in runTurnKey). The place is
+	// marked first, so a run that starts now is refused and not waited for.
+	defer m.markEnding(id)()
 	m.cancelRuns(id)
 	runTurn, err := m.takeTurn(ctx, runTurnKey(id))
 	if err != nil {

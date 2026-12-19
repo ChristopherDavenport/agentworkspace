@@ -33,7 +33,9 @@ const (
 //     character and no /) at any depth, such as **/testdata/**. The directory
 //     itself, as a file, is not matched, and mytestdata is not testdata.
 //
-// A glob character (* ? [ ] { }) anywhere else is refused, as are a path that is
+// In a glob, a character class negates with ^ ([^a-z]), as path.Match has it; [! is
+// refused, and so is a brace in any form ({go,py} is not supported: give two
+// patterns). A glob character (* ? [ ]) anywhere else is refused, as are a path that is
 // empty, absolute, holds a NUL, a backslash, an empty segment or a "." or ".." segment,
 // one with a .git element, and the placeholder PlanOut. A .git path is never matched,
 // whatever the pattern.
@@ -70,7 +72,10 @@ func ParseRestore(p string) (RestorePattern, error) {
 			return fail("names a .git element")
 		}
 	}
-	const glob = "*?[]{}"
+	if strings.ContainsAny(p, "{}") {
+		return fail("holds a brace: braces are not supported, give two patterns")
+	}
+	const glob = "*?[]"
 	last := segs[len(segs)-1]
 	rp := RestorePattern{text: p}
 	switch {
@@ -83,7 +88,10 @@ func ParseRestore(p string) (RestorePattern, error) {
 		rp.kind, rp.body = patternAnyDir, dir
 	case segs[0] == "**" && len(segs) == 2:
 		// **/name or **/glob
-		if strings.ContainsAny(last, "]{}") && !strings.ContainsAny(last, "[") {
+		if strings.Contains(last, "[!") {
+			return fail("holds [!: negation in a character class is [^...], as path.Match has it")
+		}
+		if strings.ContainsAny(last, "]") && !strings.ContainsAny(last, "[") {
 			return fail("holds a glob character the grammar does not take")
 		}
 		if strings.ContainsAny(last, "*?[") {
@@ -92,7 +100,7 @@ func ParseRestore(p string) (RestorePattern, error) {
 			}
 			rp.kind, rp.body = patternGlob, last
 		} else {
-			if strings.ContainsAny(last, "{}]") {
+			if strings.ContainsAny(last, "]") {
 				return fail("holds a glob character the grammar does not take")
 			}
 			rp.kind, rp.body = patternName, last

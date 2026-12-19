@@ -125,7 +125,9 @@ five forms, every path relative to the location and slash-separated:
 | `dir/**` | every file under the directory `dir` |
 | `**/dir/**` | every file under a directory called `dir` (a name) at any depth: `**/testdata/**`; not `p/testdata` as a file, not `p/mytestdata/f` |
 
-A glob character anywhere else, `..`, an absolute path, an empty or `.` segment,
+In a glob a character class negates with `^` (`[^a]`, as `path.Match` has it), not `!`
+(`[!a]` is refused), and a brace is refused in every form (`**/*.{go,py}` would match
+nothing under `path.Match`: give two patterns). A glob character anywhere else, `..`, an absolute path, an empty or `.` segment,
 a NUL or a backslash, a `.git` element and `{out}` are refused, and a `.git`
 path never matches. A malformed glob is a parse error wrapping `path.ErrBadPattern`.
 `Plan.Check` and `DeriveRequest.Check` report every fault joined, as

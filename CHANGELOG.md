@@ -10,7 +10,9 @@ versions may break the API.
 - Added: the pattern grammar of `Plan.Restore` and `Plan.Remove` has one owner, the root's `RestorePattern`
   (`ParseRestore`, `Matches`, `Anchor`), which `Plan.Check` and `checkout` use, with two new forms: `**/<glob>`
   (`**/*_test.go`, `**/conftest.py`: a glob in the final segment, at any depth) and `**/<dir>/**`
-  (`**/testdata/**`). `Plan.Check` now refuses a glob character anywhere else, as `checkout` already did.
+  (`**/testdata/**`). `Plan.Check` now refuses a glob character anywhere else, as `checkout` already did. A brace is refused in
+  every form and `[!` in a glob (negate with `[^...]`, as `path.Match` has it). `checkout.DefaultMaxKeptRuns`
+  is the default behind `KeptRuns()`.
 - Changed: `RunResult.Changed` lists the paths that differ from the pin and were not restored, so a new file that
   matches a `Restore` pattern but is not in the pin is kept and listed.
 - Added: `PinReader` (`PinHas`, at most `MaxPinPaths` paths): whether each path is a file in the pin of a running

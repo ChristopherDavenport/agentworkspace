@@ -163,8 +163,8 @@ func TestPinHasReadsTheHostSidePin(t *testing.T) {
 
 func TestKeptRunsIsTheMakersBoundWithItsDefault(t *testing.T) {
 	f := newDeriveFixture(t)
-	if got := f.m.KeptRuns(); got != defaultMaxKeptRuns {
-		t.Errorf("KeptRuns = %d, want %d", got, defaultMaxKeptRuns)
+	if got := f.m.KeptRuns(); got != DefaultMaxKeptRuns {
+		t.Errorf("KeptRuns = %d, want %d", got, DefaultMaxKeptRuns)
 	}
 	f.m.o.MaxKeptRuns = 3
 	if got := f.m.KeptRuns(); got != 3 {

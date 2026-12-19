@@ -293,23 +293,52 @@ command that is not in it (rule 4).
   checks the data again (names, limits against its caps, a cycle in
   `depends_on`), so a caller that builds `[]Service` by hand gets the
   same bounds.
-- **Images are not pulled.** A service's image must be on the host, as
-  the place's image must be; a missing one fails `make` naming it. The
-  image is recorded by its content id. Pulling is the harness's, before
-  `make`, under the program's settings: project text cannot cause a
-  pull by naming an image.
+- **Images are chosen from a list, and not pulled.** The program's
+  configuration lists the images a service may use; the compose file
+  picks from it, and an image not listed fails `make` naming it and the
+  setting. Otherwise naming any image on the host, with a command of
+  the file's choosing, would read that image out to the place. A listed
+  image must be on the host, as the place's image must: pulling is the
+  harness's, before `make`. The image is recorded by its content id,
+  and every later start (a restart, a peer's instances, a run's) uses
+  that id, never the tag.
+- **The file is the person's, not the agent's.** A compose file inside
+  the location is read at the pin, never from a place's working tree,
+  so nothing the model wrote decides a service. A file outside the
+  location is read as it is.
 - **Two networks.** The services and the place share an internal
-  network of the environment's own. An `allow` place's egress proxy
-  stays on a network of the place's alone, so no service reaches it,
-  and the place's proxy variables exempt the service names. Services
-  never have a route out.
+  network of the environment's own, made as the `allow` network's is:
+  internal, gateway isolated, IPv6 off by name, not the default
+  bridge. An `allow` place's egress proxy stays on a network of the
+  place's alone, so no service reaches it, and the place's proxy
+  variables exempt the service names. Services never have a route out.
+  A `none` place with services is on that internal network (docker
+  cannot add a network to a container that has none), and its
+  statement says "internal network, no route out", not "none".
 - **A service is held as a place is,** with what an image needs to
   start as a service: the place's runtime, the maker's labels and
-  names, limits under the maker's caps, no new privileges, no host
-  mounts, no published ports, a fixed small set of capabilities (the
-  ones an entrypoint needs to drop from root to its own user), a
-  writable root. Volumes are the maker's: memory-backed, size-capped,
-  labelled, removed with the environment.
+  names, limits under the maker's caps and a cap on all services
+  together, no new privileges, no host mounts, no published ports, and
+  four capabilities (`CHOWN`, `FOWNER`, `SETGID`, `SETUID`: what an
+  entrypoint needs to hand a data directory to its own user and become
+  it). Under runc a service's root is the host's uid 0 with those four
+  and nothing mounted from the host; under runsc and Kata it is not.
+- **Nothing a service writes is unbounded.** The root is read-only. A
+  memory-backed, size-capped mount is put at every path the image
+  declares as a volume, at `/run` and `/tmp`, at each `tmpfs` of the
+  file (the size is the maker's), and at each named volume; all are
+  labelled and removed with the environment. They count against the
+  service's memory limit, and a service killed for memory is shown as
+  `ended (out of memory)`. Its output is kept to a bounded size. If a
+  stock image cannot start so, a real test decides what is relaxed,
+  and this line is changed to say it.
+- **Health checks are bounded.** A check runs in the service's own
+  container as the service, by the docker daemon, so its interval,
+  timeout, start period and retries have floors and caps. A service
+  with no health check is ready when it is running. An unhealthy
+  service's last check output is in `services`, clipped and cleaned.
+- **Restart and reset touch one service.** Its dependents are not
+  restarted, and the result says so.
 - **Nothing restarts behind the model's back.** The restart policy is
   the maker's: none. A service that ends is ended until a call starts
   it, and the count of starts is in `services`.

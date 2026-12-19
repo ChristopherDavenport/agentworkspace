@@ -109,6 +109,10 @@ type MakeRequest struct {
 	// by its location. Until it is returned or abandoned, a place over the same
 	// location is refused, persistent or not.
 	Persistent bool `json:"persistent,omitempty"`
+	// Services are the containers that run beside the place for as long as it does,
+	// by name on the environment's network. A Maker that cannot run them refuses a
+	// request that names any. They are checked by ValidateServices and its caps.
+	Services []Service `json:"services,omitempty"`
 }
 
 // MakeLimits are the resource limits a request asks a place for. A zero

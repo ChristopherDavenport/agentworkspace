@@ -752,7 +752,7 @@ func TestDockerFetchRunsAfterFetch(t *testing.T) {
 // TestDockerDerive makes a place over one repository on real docker, leaves a
 // committed change, an uncommitted change and an untracked file in it, derives a
 // place from it, and runs git inside the derived container: git status is clean,
-// git log -1 names the snapshot commit on derived/<id>, and the files are there.
+// git log -1 names the snapshot commit on derived, and the files are there.
 // The source is still running. The image is AGENTWORKSPACE_CHECKOUT_IMAGE and the
 // runtime AGENTWORKSPACE_CHECKOUT_RUNTIME (runsc when unset); the test is skipped
 // when the image is unset.
@@ -821,7 +821,7 @@ func TestDockerDerive(t *testing.T) {
 	if out := run("git", "-C", evalRepo, "log", "-1", "--format=%s"); !strings.Contains(out, "agentworkspace: snapshot") {
 		t.Errorf("git log -1 in the derived place = %q, want the snapshot commit", out)
 	}
-	if out := run("git", "-C", evalRepo, "symbolic-ref", "HEAD"); strings.TrimSpace(out) != "refs/heads/derived/"+derived.ID {
+	if out := run("git", "-C", evalRepo, "symbolic-ref", "HEAD"); strings.TrimSpace(out) != "refs/heads/derived" {
 		t.Errorf("HEAD in the derived place = %q", out)
 	}
 	if out := run("cat", filepath.Join(evalRepo, "u.txt")); out != "untracked\n" {
@@ -1209,5 +1209,53 @@ func TestDockerDropEndsAChild(t *testing.T) {
 	kids, err := m.Derived(ctx, parent)
 	if err != nil || len(kids) != 1 || kids[0].State != agentworkspace.StateGone || kids[0].Reason != "dropped" {
 		t.Errorf("Derived = %+v, %v", kids, err)
+	}
+}
+
+// TestDockerBringAsNeverShowsTheChildsID brings a child's work into the parent under a
+// name of the caller's while a watcher samples the parent's refs/remotes/derived: no
+// sample holds the child's id.
+func TestDockerBringAsNeverShowsTheChildsID(t *testing.T) {
+	m, parent, child, repo, _ := peerPlace(t)
+	ctx := context.Background()
+	peerExec(t, m, child, "cd "+repo+" && echo work > w.txt && git add w.txt && git -c user.name=t -c user.email=t@example.com commit -q -m peer")
+	if _, err := m.Return(ctx, child); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	seen := make(chan string, 1)
+	go func() {
+		defer close(seen)
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			if argv, err := m.ExecArgv(ctx, parent, ExecRequest{Argv: []string{"git", "-C", repo, "for-each-ref", "refs/remotes/derived"}}); err == nil {
+				out, _ := exec.Command(argv[0], argv[1:]...).CombinedOutput()
+				if strings.Contains(string(out), child) {
+					seen <- string(out)
+					return
+				}
+			}
+		}
+	}()
+	got, err := m.BringAs(ctx, parent, child, "peer-1")
+	close(done)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s, ok := <-seen; ok && s != "" {
+		t.Errorf("a sample of the parent's refs held the child's id:\n%s", s)
+	}
+	if len(got.Repos) != 1 || got.Repos[0].Refs[0].Name != "refs/remotes/derived/peer-1/derived" {
+		t.Errorf("brought = %+v", got)
+	}
+	if out := peerExec(t, m, parent, "git -C "+repo+" for-each-ref refs/remotes/derived"); strings.Contains(out, child) || !strings.Contains(out, "peer-1/derived") {
+		t.Errorf("refs after the bring:\n%s", out)
+	}
+	if again, err := m.BringAs(ctx, parent, child, "peer-1"); err != nil || len(again.Missing) != 0 {
+		t.Errorf("repeated bring = %+v, %v", again, err)
 	}
 }

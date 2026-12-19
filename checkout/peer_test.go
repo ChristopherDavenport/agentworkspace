@@ -155,7 +155,7 @@ func TestTheParentsEndEndsEachChildAndTellsTheirHolders(t *testing.T) {
 					t.Errorf("%s names no held heads", c.ID)
 				}
 			}
-			if !strings.Contains(strings.Join(out.Notes, "\n"), held) {
+			if text := strings.Join(out.Notes, "\n"); strings.Contains(text, held) || !strings.Contains(text, "not brought, and is dropped") {
 				t.Errorf("the notes do not name the held work dropped: %q", out.Notes)
 			}
 			for id := range want {

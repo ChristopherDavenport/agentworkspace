@@ -173,6 +173,13 @@ type Manifest struct {
 	// Stopped is whether Rest, or a sweep that found the place unheld, stopped its
 	// container.
 	Stopped bool `json:"stopped,omitempty"`
+	// BroughtRefs are the refs a Bring wrote for the held work, per repository, with the
+	// oids the host listed, once it was brought; BroughtInto and BroughtAs are the place
+	// and the name. The returned repositories are freed then, and a repeated Bring answers
+	// from this record.
+	BroughtRefs []agentworkspace.BroughtRepo `json:"brought_refs,omitempty"`
+	BroughtInto string                       `json:"brought_into,omitempty"`
+	BroughtAs   string                       `json:"brought_as,omitempty"`
 	// Brought is whether the work a derived place holds was brought into a running
 	// place (Bring), which a later Bring of the same place leaves as it is.
 	Brought bool `json:"brought,omitempty"`

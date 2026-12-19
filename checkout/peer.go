@@ -223,6 +223,9 @@ func childState(mf Manifest) (agentworkspace.DerivedState, time.Time) {
 
 // heldOf is the heads a derived place holds, per repository, as the host listed them.
 func heldOf(mf Manifest) []agentworkspace.BroughtRepo {
+	if mf.Brought && len(mf.BroughtRefs) > 0 {
+		return slices.Clone(mf.BroughtRefs) // freed once brought: the record is what there is
+	}
 	var out []agentworkspace.BroughtRepo
 	for _, mr := range mf.Repos {
 		if len(mr.Returned) == 0 {
@@ -262,7 +265,7 @@ func (m *DockerMaker) endChild(ctx context.Context, did, parent, kind string) (a
 	child := agentworkspace.DerivedChild{ID: did, State: st, Since: since, Held: heldOf(mf)}
 	var notes []string
 	if st == agentworkspace.StateHeld || st == agentworkspace.StateBrought {
-		notes = heldDropNotes(did, mf)
+		notes = heldDropNotes(mf)
 	}
 
 	// Take the place down: the container goes, then what it made, then the directory.
@@ -308,7 +311,7 @@ func (m *DockerMaker) endChildren(ctx context.Context, mf Manifest, kind string)
 	for _, did := range mf.Derived {
 		child, held, err := m.endChild(ctx, did, mf.ID, kind)
 		if err != nil {
-			notes = append(notes, fmt.Sprintf("checkout: the derived place %s was not abandoned: %v", did, err))
+			notes = append(notes, scrubText(fmt.Sprintf("checkout: a derived place was not abandoned: %v", err), did))
 			continue
 		}
 		if child.State == agentworkspace.StateGone {
@@ -318,7 +321,7 @@ func (m *DockerMaker) endChildren(ctx context.Context, mf Manifest, kind string)
 		out = append(out, child)
 		notes = append(notes, held...)
 		if child.State == agentworkspace.StateWorking || child.State == agentworkspace.StateResting {
-			notes = append(notes, fmt.Sprintf("checkout: the derived place %s had not been returned, so it was abandoned with its source", did))
+			notes = append(notes, "checkout: a derived place had not been returned, so it was abandoned with its source")
 		}
 	}
 	return notes, out
@@ -454,8 +457,14 @@ func (m *DockerMaker) Reopen(ctx context.Context, id string) (agentworkspace.Mad
 	return *mf.Recorded, nil
 }
 
-// Drop ends the derived place id in any state but gone. See PeerPlaces.Drop.
+// Drop ends the derived place id in any state but gone. See PeerPlaces.Drop. Its
+// errors do not name the id.
 func (m *DockerMaker) Drop(ctx context.Context, id string) (agentworkspace.Dropped, error) {
+	d, err := m.drop(ctx, id)
+	return d, scrubErr(err, id)
+}
+
+func (m *DockerMaker) drop(ctx context.Context, id string) (agentworkspace.Dropped, error) {
 	if !placeIDPattern.MatchString(id) {
 		return agentworkspace.Dropped{}, fmt.Errorf("checkout: place id %q is not twelve lowercase hex digits", id)
 	}
@@ -539,7 +548,11 @@ func (m *DockerMaker) Derived(ctx context.Context, parent string) ([]agentworksp
 			st, since := childState(mf)
 			c := agentworkspace.DerivedChild{ID: did, State: st, Since: since, Held: heldOf(mf)}
 			if st == agentworkspace.StateGone {
+				// How it ended, as the maker recorded it, before any guess.
 				c.Reason = "abandoned"
+				if t, ok := m.readTombstone(did); ok {
+					c.Reason, c.Since = t.Reason, t.At
+				}
 			}
 			out = append(out, c)
 		}

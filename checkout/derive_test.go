@@ -198,7 +198,7 @@ func (d *localDocker) Run(ctx context.Context, args []string, stdin io.Reader, s
 		if script == KillScript {
 			return 0, nil
 		}
-		if !isPackScript(script) && script != SnapshotScript && script != NamedSnapshotScript && script != TreeScript && script != SnapshotBundleScript && script != snapshotDropScript && script != BringScript {
+		if !isPackScript(script) && script != SnapshotScript && script != NamedSnapshotScript && script != TreeScript && script != SnapshotBundleScript && script != snapshotDropScript && script != BringScript && script != BringCheckScript {
 			break
 		}
 		mf, err := ReadManifest(filepath.Join(d.state, d.placeOf(args[i-1])))
@@ -385,7 +385,7 @@ func TestDeriveMakesAPlaceFromTheSourcesWork(t *testing.T) {
 		if head := gitRun(t, f.g, da.Clone, "rev-parse", "HEAD"); head != da.Snapshot {
 			t.Errorf("derived HEAD = %s, want the snapshot %s", head, da.Snapshot)
 		}
-		if br := gitRun(t, f.g, da.Clone, "symbolic-ref", "HEAD"); br != "refs/heads/derived/"+made.ID {
+		if br := gitRun(t, f.g, da.Clone, "symbolic-ref", "HEAD"); br != "refs/heads/derived" {
 			t.Errorf("derived branch = %s", br)
 		}
 		if st := gitRun(t, f.g, da.Clone, "status", "--porcelain"); st != "" {
@@ -612,8 +612,8 @@ func TestAbandoningTheSourceAbandonsItsDerivedPlaces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if notes := strings.Join(out.Notes, "\n"); !strings.Contains(notes, made.ID) || !strings.Contains(notes, "abandoned") {
-		t.Errorf("notes do not name the derived place %s:\n%s", made.ID, notes)
+	if notes := strings.Join(out.Notes, "\n"); strings.Contains(notes, made.ID) || !strings.Contains(notes, "abandoned") {
+		t.Errorf("notes do not say a derived place was abandoned, or name %s:\n%s", made.ID, notes)
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(f.srcDir), made.ID)); err == nil {
 		t.Error("the derived place's directory is still there")

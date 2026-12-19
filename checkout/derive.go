@@ -17,6 +17,10 @@ import (
 	"github.com/ChristopherDavenport/agentworkspace/container"
 )
 
+// derivedBranch is the branch a derived clone starts on. It carries no place id: the
+// heads a parent sees, and the refs it brings, are named from it.
+const derivedBranch = "derived"
+
 // quarantineDir is the directory under a derived place's state directory that
 // holds its kept quarantines: one bare repository for each clone, which holds
 // the snapshot's objects as the host checked them.
@@ -507,7 +511,7 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 		for _, rc := range rcs {
 			if relTo(src.Location, rc.Path) == repos[i].Path {
 				repos[i].Head = rc.Snapshot
-				repos[i].Branch = "derived/" + id
+				repos[i].Branch = derivedBranch
 			}
 		}
 	}
@@ -683,7 +687,7 @@ func fsckFetch(refspec, repo string) []string {
 }
 
 // deriveClone makes the derived clone in cloneDir and returns the commit it
-// starts at, on the branch derived/<id>. The tree is one an agent wrote, so every
+// starts at, on the branch derived. The tree is one an agent wrote, so every
 // host git call that reads or writes its index or work tree has none of the
 // person's configuration (Git.NoPersonConfig). The snapshot's objects are copied
 // into the clone from the kept quarantine, so the clone borrows the person's
@@ -691,7 +695,7 @@ func fsckFetch(refspec, repo string) []string {
 // tree, from the pin, on the start head.
 func deriveClone(ctx context.Context, g *Git, id, cloneDir, quar, quarRef string, rc ManifestRepo, snap snapshot, slots *ObjectSlots) (commit string, err error) {
 	plain := g.NoPersonConfig()
-	branch := "refs/heads/derived/" + id
+	branch := "refs/heads/" + derivedBranch
 	if err := os.MkdirAll(filepath.Dir(cloneDir), 0o700); err != nil {
 		return "", err
 	}

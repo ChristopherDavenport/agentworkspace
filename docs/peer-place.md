@@ -74,3 +74,21 @@ change that.
 
 - `Abandon` of a resting place needs `Reopen` first, or use `Drop`; a `Sweep` abandons it.
 - A resting place's tmpfs content is lost; its work tree and overlays are not.
+
+## Names that reach the parent (part 3)
+
+The parent must not learn a child's id from what checkout names. The derived clone's branch
+is `derived` (`derivedBranch`), not `derived/<id>`, so held heads are `refs/returned/heads/derived`.
+`BringAs(ctx, into, from, as)` (`BringerAs`, root) writes `refs/remotes/derived/<as>/<branch>` directly,
+`as` being `[a-z0-9][a-z0-9-]{0,31}`; `Bring` is `BringAs` with the id as the name. The notes of a
+parent's `Return` or `Abandon`, the errors of `Bring`, `BringAs` and `Drop`, and the held-work notes
+name no id (`DerivedChild.ID` is the one place the id is, for the harness that maps it). Docker's own
+error text can still hold a container name; checkout removes the id from the text it returns.
+
+Once the work is brought the heads are recorded in the manifest (`brought_refs`, `brought_into`,
+`brought_as`) and `returned/` is removed, which bounds the disk a parent holds. A repeated `BringAs`
+with the same `into` and `as` answers from the record without fetching, and asks the place whether
+each ref is still there at its oid: `Brought.Missing` names those that are not, and they are not
+written again. Another `into` or `as` is refused. `Derived` reports a brought child's heads from the
+record, and a gone child's reason from its tombstone before any guess. `Derived` and `Drop` read
+state from disk alone, so a fresh process finds a resting child.

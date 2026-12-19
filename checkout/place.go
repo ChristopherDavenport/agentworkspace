@@ -344,7 +344,7 @@ func (m *DockerMaker) sweepPlace(ctx context.Context, id string) (sweepOutcome, 
 		// A returned derived place holds its work for Bring into running places, and
 		// its source is gone: nothing can bring it, so it goes, and the heads dropped
 		// are named.
-		notes := heldDropNotes(id, mf)
+		notes := heldDropNotes(mf)
 		if err := removeTree(dir); err != nil {
 			return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: remove the returned place: %w", id, err)), true
 		}

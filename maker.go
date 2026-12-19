@@ -582,6 +582,20 @@ type PinReader interface {
 	PinHas(ctx context.Context, from string, paths []string) ([]bool, error)
 }
 
+// BringerAs is an optional interface of a Maker: Bring with the name the refs are
+// written under chosen by the caller, so no name the maker holds for the derived place
+// reaches the place it is brought into. Bringer.Bring is BringAs with the place's own id.
+type BringerAs interface {
+	// BringAs brings the work the returned derived place from holds into the running
+	// place into, as refs/remotes/derived/<as>/<branch>, and only there. as is
+	// [a-z0-9][a-z0-9-]{0,31}. The result names the refs written, with the oids the
+	// host listed. The held work is freed once it is brought: a repeated BringAs with
+	// the same into and as returns the recorded refs after checking they are still in
+	// the place (Brought.Missing names those that are not), writes nothing, and one
+	// with another into or as is refused.
+	BringAs(ctx context.Context, into, from, as string) (Brought, error)
+}
+
 // PlanRunner is an optional interface of a Maker: it derives a place, runs a
 // plan in it in two steps and unmakes it.
 type PlanRunner interface {
@@ -774,6 +788,10 @@ type CommandResult struct {
 type Brought struct {
 	// Repos are the repositories that received refs.
 	Repos []BroughtRepo `json:"repos,omitempty"`
+	// Missing names the refs a repeated bring found gone from the place, or at another
+	// oid, as "<repository>: <ref>": the work was brought before, the maker kept the
+	// record and freed what it held, and it does not write them again.
+	Missing []string `json:"missing,omitempty"`
 }
 
 // BroughtRepo is one repository's part of a Bring.

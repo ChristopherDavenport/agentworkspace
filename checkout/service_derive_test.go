@@ -516,3 +516,89 @@ func TestSweepFindsACrashedRunsServices(t *testing.T) {
 		t.Error("the place's own services were swept")
 	}
 }
+
+// A sweep that takes everything older than a nanosecond, run while a run's step executes,
+// leaves the run's services: the run holds their lock. Once the run is over no lock file
+// is left.
+func TestASweepWhileARunExecutesLeavesItsServices(t *testing.T) {
+	ctx := context.Background()
+	f, e := newSvcDeriveFixture(t, 0)
+	lockDir, err := resolvedDir(f.m.o.LockDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var swept, sweepCalls int
+	var sweepErr error
+	var during []string
+	e.onCall = func(args []string) {
+		// The run's step is the container that joins the run's network without being a service.
+		j := strings.Join(args, " ")
+		if sweepCalls > 0 || len(args) == 0 || (args[0] != "run" && args[0] != "create") ||
+			!strings.Contains(j, "-r-svc") || strings.Contains(j, "-svc-") {
+			return
+		}
+		sweepCalls++
+		cleared, serr := container.SweepServices(ctx, container.WithDocker(e), container.WithLockDir(lockDir),
+			container.WithServiceOrphanAge(time.Nanosecond))
+		swept, sweepErr = len(cleared), serr
+		during = e.names()
+	}
+	plan := svcPlan2
+	plan.Services = []string{"db"}
+	if _, err := f.m.Run(ctx, f.srcID, plan); err != nil {
+		t.Fatal(err)
+	}
+	if sweepCalls == 0 {
+		t.Fatal("the hook never saw the run's step start")
+	}
+	if sweepErr != nil || swept != 0 {
+		t.Errorf("a sweep during the run cleared %d, err %v", swept, sweepErr)
+	}
+	if !slices.ContainsFunc(during, func(n string) bool { return strings.HasSuffix(n, "-r-svc-db") }) {
+		t.Errorf("the run's service was gone during the run: %v", during)
+	}
+	left, _ := filepath.Glob(filepath.Join(lockDir, "*-r.lock"))
+	if len(left) != 0 {
+		t.Errorf("lock files left after the run: %v", left)
+	}
+}
+
+// A run whose process died holds no lock: its services are swept once old.
+func TestACrashedRunsServicesAreSweptAfterTheOrphanAge(t *testing.T) {
+	ctx := context.Background()
+	f, e := newSvcDeriveFixture(t, 0)
+	name := placePrefix + "0123456789ab-r"
+	rp := &runPlace{id: "0123456789ab", src: mustManifest(t, f.srcDir)}
+	rec, err := f.m.runServices(rp.src, []string{"db"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rp.svc = rec
+	lockDir, err := resolvedDir(f.m.o.LockDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, err := container.LockServices(name, container.WithLockDir(lockDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := container.LockServices(name, container.WithLockDir(lockDir)); !errors.Is(err, container.ErrLocked) {
+		t.Errorf("a second lock: %v", err)
+	}
+	if _, err := f.m.startRunServices(ctx, rp); err != nil {
+		t.Fatal(err)
+	}
+	cleared, err := container.SweepServices(ctx, container.WithDocker(e), container.WithLockDir(lockDir), container.WithServiceOrphanAge(time.Nanosecond))
+	if err != nil || len(cleared) != 0 || !e.has(name+"-svc-db") {
+		t.Fatalf("held: cleared %v, err %v: %s", cleared, err, e.left())
+	}
+	release()
+	release()
+	if _, err := os.Stat(filepath.Join(lockDir, name+".lock")); err == nil {
+		t.Error("the lock file is left after release")
+	}
+	cleared, err = container.SweepServices(ctx, container.WithDocker(e), container.WithLockDir(lockDir), container.WithServiceOrphanAge(time.Nanosecond))
+	if err != nil || !slices.Contains(cleared, name) || e.has(name+"-svc-db") {
+		t.Errorf("released: cleared %v, err %v: %s", cleared, err, e.left())
+	}
+}

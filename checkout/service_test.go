@@ -36,6 +36,9 @@ type svcEngine struct {
 	neverReady string            // a service whose healthcheck never passes, by the end of its container name
 	nextID     int
 	ownerSeen  string
+	// onCall, when set, is called with the arguments of every docker call before it is
+	// answered, with no lock held.
+	onCall func(args []string)
 }
 
 type svcContainer struct {
@@ -113,6 +116,9 @@ func (e *svcEngine) Run(ctx context.Context, args []string, stdin io.Reader, std
 
 func (e *svcEngine) RunEnv(ctx context.Context, env, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 	joined := strings.Join(args, " ")
+	if e.onCall != nil {
+		e.onCall(args)
+	}
 	e.mu.Lock()
 	e.calls = append(e.calls, joined)
 	exit, handled := e.handle(args, joined, stdout, stderr)

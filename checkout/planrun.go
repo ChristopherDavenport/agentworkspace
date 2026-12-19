@@ -396,6 +396,17 @@ func (rp *runPlace) execute(ctx context.Context, m *DockerMaker, plan agentworks
 	}
 	var svcName string
 	if rp.svc != nil {
+		// A run has no place container to hold a lock, and may outlast the sweep's
+		// orphan age: it holds the lock of its services' name until they are gone.
+		lockDir, lerr := resolvedDir(m.o.LockDir)
+		if lerr != nil {
+			return lerr
+		}
+		unlockSvc, lerr := container.LockServices(runServicesName(rp), container.WithLockDir(lockDir))
+		if lerr != nil {
+			return fmt.Errorf("checkout: the run's services: %w", lerr)
+		}
+		defer unlockSvc() // runs after the close below: defers run last in, first out
 		env, err := m.startRunServices(tctx, rp)
 		if err != nil {
 			return err

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -31,7 +32,42 @@ const servicePlaceLabel = serviceLabel + ".place"
 // ServiceOrphanAge is how old, by docker's created time, the services, network and volumes
 // of a place with no lock file must be for SweepServices to remove them: a make that has
 // started its services holds no lock until its place exists, and is not over in minutes.
+//
+// The window in a make, derive or reopen between StartServices and the place container's
+// own lock (taken inside New) is covered by MaxServiceReadyWithin being under this age. A
+// plan run's services are covered by a lock the run holds (LockServices) for as long as
+// they live, since a run may last longer than this age.
 const ServiceOrphanAge = 15 * time.Minute
+
+// LockServices takes the lock a sweep honours for the services started under name, which
+// the caller holds for as long as they live: a run's services have no place container to
+// hold one. It fails with ErrLocked when another holder has it. The options name the lock
+// directory as SweepServices does. release drops the lock and removes the lock file; it is
+// safe to call more than once.
+func LockServices(name string, opts ...Option) (release func(), err error) {
+	if err := nameError(name); err != nil {
+		return nil, err
+	}
+	o := newOptions(opts)
+	dir, _, err := o.scope()
+	if err != nil {
+		return nil, err
+	}
+	path := lockPath(dir, name)
+	f, err := tryLock(path, true)
+	if err != nil {
+		return nil, err
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			// Remove the file while the lock is held, so a sweep never sees a file
+			// nobody holds.
+			_ = os.Remove(path)
+			_ = unlock(f)
+		})
+	}, nil
+}
 
 // MaxServiceReadyWithin is the most ServiceEnvConfig.ReadyWithin may be: a make's wait is
 // always well under ServiceOrphanAge, so the sweep never takes the services of a make that

@@ -491,3 +491,36 @@ func TestReturnRemovesTheServices(t *testing.T) {
 		t.Errorf("Services after Return: %v", err)
 	}
 }
+
+func TestAnotherMakerReportsTheSameStarts(t *testing.T) {
+	f := newSvcFixture(t, nil)
+	ctx := context.Background()
+	made, err := f.m.Make(ctx, svcRequest(f.ws))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.RestartService(ctx, made.ID, "cache"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.ResetService(ctx, made.ID, "db"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.ResetService(ctx, made.ID, "db"); err != nil {
+		t.Fatal(err)
+	}
+	m2, err := NewDocker(f.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := m2.Services(ctx, made.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st[0].Name != "db" || st[0].Starts != 3 || st[1].Name != "cache" || st[1].Starts != 2 {
+		t.Errorf("starts = %d (db) %d (cache), want 3 and 2", st[0].Starts, st[1].Starts)
+	}
+	// A restart through the second maker counts on from there.
+	if r, err := m2.RestartService(ctx, made.ID, "db"); err != nil || r.Starts != 4 {
+		t.Errorf("restart = %+v, %v", r, err)
+	}
+}

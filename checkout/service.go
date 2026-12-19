@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"slices"
 	"time"
 
@@ -47,6 +48,9 @@ type ManifestServices struct {
 	ImageIDs     map[string]string        `json:"image_ids"`
 	ImageVolumes map[string][]string      `json:"image_volumes,omitempty"`
 	Labels       map[string]string        `json:"labels,omitempty"`
+	// Starts counts the times each service was started: written at make, restart and
+	// reset, so a second maker reports the same counts.
+	Starts map[string]int `json:"starts,omitempty"`
 }
 
 // The docker maker serves its places' services.
@@ -156,6 +160,7 @@ func (m *DockerMaker) serviceEnvConfig(name, id string, rec ManifestServices, rt
 		Runtime: crt, RuntimeName: crtName,
 		Default:     container.Limits{CPUs: caps.Default.CPUs, MemoryBytes: caps.Default.MemoryBytes, PIDs: int64(caps.Default.PIDs)},
 		VolumeBytes: m.o.Services.VolumeBytes, ReadyWithin: m.o.Services.ReadyWithin, Labels: labels,
+		Starts: maps.Clone(rec.Starts),
 	}
 }
 
@@ -175,6 +180,13 @@ func (m *DockerMaker) startServices(ctx context.Context, st *makeState, p *servi
 		return nil, fmt.Errorf("checkout: the services: %w", err)
 	}
 	st.services = env
+	if err := UpdateManifest(st.dir, func(mf *Manifest) {
+		if mf.Services != nil {
+			mf.Services.Starts = env.Starts()
+		}
+	}); err != nil {
+		return nil, err
+	}
 	m.mu.Lock()
 	if m.svc == nil {
 		m.svc = map[string]*container.ServiceEnv{}
@@ -298,7 +310,8 @@ func (m *DockerMaker) RestartService(ctx context.Context, id, name string) (agen
 	if err != nil {
 		return agentworkspace.ServiceStatus{}, err
 	}
-	return env.Restart(ctx, name)
+	status, err := env.Restart(ctx, name)
+	return status, errors.Join(err, m.recordStarts(id, env))
 }
 
 // ResetService removes a service's container and its own volumes and starts it again.
@@ -307,5 +320,24 @@ func (m *DockerMaker) ResetService(ctx context.Context, id, name string) (agentw
 	if err != nil {
 		return agentworkspace.ServiceStatus{}, err
 	}
-	return env.Reset(ctx, name)
+	status, err := env.Reset(ctx, name)
+	return status, errors.Join(err, m.recordStarts(id, env))
+}
+
+// recordStarts writes the starts counted so far into the place's manifest. A place that
+// has ended has none to write.
+func (m *DockerMaker) recordStarts(id string, env *container.ServiceEnv) error {
+	dir, err := m.placeDir(id)
+	if err != nil {
+		return err
+	}
+	err = UpdateManifest(dir, func(mf *Manifest) {
+		if mf.Services != nil {
+			mf.Services.Starts = env.Starts()
+		}
+	})
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }

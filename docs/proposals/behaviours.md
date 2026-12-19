@@ -258,6 +258,77 @@ when the model asks.* One machine for each (ecosystem, directory) pair.
   run ends with diagnostics the model never read, and rounds between a
   diagnostic appearing and the model's first `diagnostics` call.
 
+## Machine 4: a service
+
+The behaviour: *a place may have working dependencies beside it (a
+database, a queue) that it reaches by name, that reach nothing but each
+other and the place, and that live and die with it.* One machine for
+each service of a place. The services come from a compose file the
+harness reads at `make`; the model cannot name a service, an image or a
+command that is not in it (rule 4).
+
+| State | Transition | By | Next | The result says |
+| --- | --- | --- | --- | --- |
+| none | `make`, and every service becomes ready within the bound | harness | ready | the place statement lists each service: name, address, state |
+| none | `make`, and a service fails to start or to become ready | harness | none | `make` fails: the service, its state, what it printed, clipped; nothing is left behind |
+| ready | its health check fails | place | unhealthy | the next `services` says so |
+| ready, unhealthy | its process ends | place | ended | the next `services` says so, with the exit status |
+| unhealthy | its health check passes | place | ready | - |
+| any | `services` | model | same | each service: state, address, exposed ports, how many times it was started, since when |
+| any | `service_logs` | model | same | what it printed, clipped, with a cursor for more |
+| ready, unhealthy, ended, failed | `service_restart` | model | starting | it waits for ready within the bound and returns the state reached |
+| ready, unhealthy, ended, failed | `service_reset` | model | starting | the same; its volumes were made anew |
+| starting | ready within the bound | place | ready | the waiting call's result |
+| starting | the bound passes or the process ends | place | failed | what it printed, clipped |
+| starting | `service_restart` or `service_reset` | model | starting | refused: already starting |
+| any | the place ends (`return`, `abandon`, `sweep`, the parent's end) | harness | none | - |
+
+- **The compose file is plain data by the time the maker sees it.** A
+  reader (a nested module, since YAML is a dependency) turns the file
+  into `[]Service`, a struct that can only say what is honoured: image,
+  command, entrypoint, environment with values, user, working
+  directory, health check, `depends_on`, `tmpfs`, named volumes, limits,
+  exposed ports. A key that is not honoured or overridden is refused by
+  the reader, every refusal joined, naming service and key. The maker
+  checks the data again (names, limits against its caps, a cycle in
+  `depends_on`), so a caller that builds `[]Service` by hand gets the
+  same bounds.
+- **Images are not pulled.** A service's image must be on the host, as
+  the place's image must be; a missing one fails `make` naming it. The
+  image is recorded by its content id. Pulling is the harness's, before
+  `make`, under the program's settings: project text cannot cause a
+  pull by naming an image.
+- **Two networks.** The services and the place share an internal
+  network of the environment's own. An `allow` place's egress proxy
+  stays on a network of the place's alone, so no service reaches it,
+  and the place's proxy variables exempt the service names. Services
+  never have a route out.
+- **A service is held as a place is,** with what an image needs to
+  start as a service: the place's runtime, the maker's labels and
+  names, limits under the maker's caps, no new privileges, no host
+  mounts, no published ports, a fixed small set of capabilities (the
+  ones an entrypoint needs to drop from root to its own user), a
+  writable root. Volumes are the maker's: memory-backed, size-capped,
+  labelled, removed with the environment.
+- **Nothing restarts behind the model's back.** The restart policy is
+  the maker's: none. A service that ends is ended until a call starts
+  it, and the count of starts is in `services`.
+- **Nothing is pushed.** A service that ends is learned by asking, or
+  by the failure of what used it. An event under the place's producer
+  is the return point, as for machine 3.
+- **A check may name services** (`services: [db]`, default none). A
+  definitive run then gets instances of its own, fresh, on a network of
+  the run's own, removed with the run; the result lists them and says
+  if one ended during the run. The place's own services are never the
+  run's. An in-place check uses whatever the place has and says so.
+- **A peer's place has its own instances** of its parent's services,
+  fresh: a shared database would be a channel between two places that
+  may not read each other. They count against the maker's cap on
+  services, and a `derive` past it is refused with the reason.
+- **Elsewhere.** A local directory and a remote workspace start
+  nothing: the person's own services, if any, are theirs. The tools
+  are not served there, and the place statement has no `services`.
+
 ## What the test of the rule found
 
 Applying the four rules to what stage 2 built and stage 1 planned:
@@ -295,6 +366,7 @@ Applying the four rules to what stage 2 built and stage 1 planned:
 | `bring`, `derived` | 2 | yes | |
 | `language_server` (status, start, stop) | 3 | yes | |
 | `definition`, `references`, `hover`, `symbols`, `rename`, `diagnostics` | 3 | yes | |
+| `services`, `service_logs`, `service_restart`, `service_reset` | 4 | yes | |
 
 "Harness only" is a set the client does not put in the model's tool
 list, as `make` and `return` are today.

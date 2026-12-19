@@ -155,6 +155,10 @@ func (e *engine) RunEnv(ctx context.Context, env, args []string, stdin io.Reader
 		if i := slices.Index(args, "-f"); i >= 0 {
 			format = args[i+1]
 		}
+		if format == "{{.Created}}" {
+			fmt.Fprintln(stdout, "2020-01-01T00:00:00Z")
+			break
+		}
 		if strings.Contains(format, "json .State") {
 			c.inspects++
 			if c.hasCheck && c.health == "starting" && !e.unhealthy[c.name] && c.inspects > e.healthy[c.name] {
@@ -199,8 +203,16 @@ func (e *engine) RunEnv(ctx context.Context, env, args []string, stdin io.Reader
 		}
 		io.WriteString(stdout, c.logs)
 	case "network":
+		if args[1] == "inspect" && slices.Contains(args, "{{.Created}}") {
+			fmt.Fprintln(stdout, "2020-01-01T00:00:00Z")
+			break
+		}
 		return e.network(args, stdout, stderr)
 	case "volume":
+		if args[1] == "inspect" {
+			fmt.Fprintln(stdout, "2020-01-01T00:00:00Z")
+			break
+		}
 		return e.volume(args, stdout, stderr)
 	default:
 		return fail("engine: unknown command " + strings.Join(args, " "))
@@ -652,11 +664,18 @@ func TestRemoveSweepAndCloseTakeTheServices(t *testing.T) {
 	t.Run("an orphan with no lock file", func(t *testing.T) {
 		e, opts, _ := seed(t)
 		delete(e.containers, "aw-place")
-		if _, err := SweepServices(context.Background(), opts...); err != nil {
+		if _, err := SweepServices(context.Background(), append(opts, WithServiceOrphanAge(1<<62))...); err != nil {
 			t.Fatal(err)
 		}
 		if e.empty() {
 			t.Error("swept the services of a place that has no lock file, which a make under way has")
+		}
+		// Older than the age rule, they go.
+		if _, err := SweepServices(context.Background(), append(opts, WithServiceOrphanAge(time.Hour))...); err != nil {
+			t.Fatal(err)
+		}
+		if !e.empty() {
+			t.Errorf("left: %s", e.left())
 		}
 	})
 }
@@ -684,5 +703,25 @@ func TestAPlaceWithServicesEndsThemWithItself(t *testing.T) {
 	}
 	if got := f.callsWith("network ls"); len(got) == 0 {
 		t.Error("Close did not look for the network")
+	}
+}
+
+func TestStartServicesRefusesNamesOverTheLimit(t *testing.T) {
+	e := newEngine()
+	cfg := svcConfig()
+	cfg.Place = "aw-" + strings.Repeat("p", 60)
+	_, err := StartServices(context.Background(), cfg, svcOpts(t, e)...)
+	if err == nil || !strings.Contains(err.Error(), "over 63") {
+		t.Fatalf("err = %v", err)
+	}
+	if len(e.calls) != 0 {
+		t.Errorf("docker was called: %q", e.calls)
+	}
+	cfg.Place = "aw-place"
+	cfg.Services[1].Name = "db-" + strings.Repeat("x", 50)
+	cfg.Services[0].DependsOn[0].Name = cfg.Services[1].Name
+	_, err = StartServices(context.Background(), cfg, svcOpts(t, e)...)
+	if err == nil || !strings.Contains(err.Error(), cfg.Services[1].Name) {
+		t.Fatalf("err = %v", err)
 	}
 }

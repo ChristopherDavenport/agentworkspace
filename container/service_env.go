@@ -28,6 +28,15 @@ const servicePlaceLabel = serviceLabel + ".place"
 
 // serviceNetworkLabel is the label of a place container that has services, so that
 // Remove, Sweep and Attach know to end them with it.
+// ServiceOrphanAge is how old, by docker's created time, the services, network and volumes
+// of a place with no lock file must be for SweepServices to remove them: a make that has
+// started its services holds no lock until its place exists, and is not over in minutes.
+const ServiceOrphanAge = 15 * time.Minute
+
+// maxServiceObjectName bounds the name of a service's container, of the network and of a
+// volume, so each is a valid DNS label for the names a place resolves.
+const maxServiceObjectName = 63
+
 const serviceNetworkLabel = serviceLabel + ".network"
 
 // Bounds of the service lifecycle, vars so a test can shorten them.
@@ -162,6 +171,19 @@ func (c ServiceEnvConfig) check() error {
 	}
 	if _, err := workspace.ServiceOrder(c.Services); err != nil {
 		return err
+	}
+	if n := ServiceNetworkName(c.Place); len(n) > maxServiceObjectName {
+		return fmt.Errorf("container: the network name %q is %d bytes, over %d: use a shorter place name", n, len(n), maxServiceObjectName)
+	}
+	for _, s := range c.Services {
+		if n := ServiceContainerName(c.Place, s.Name); len(n) > maxServiceObjectName {
+			return fmt.Errorf("container: service %s: its container name %q is %d bytes, over %d: use a shorter place or service name", s.Name, n, len(n), maxServiceObjectName)
+		}
+		for _, v := range s.Volumes {
+			if n := ServiceVolumeName(c.Place, v.Name); len(n) > maxServiceObjectName {
+				return fmt.Errorf("container: service %s: its volume name %q is %d bytes, over %d: use a shorter place or volume name", s.Name, n, len(n), maxServiceObjectName)
+			}
+		}
 	}
 	return nil
 }
@@ -955,7 +977,7 @@ func sweepServices(ctx context.Context, labels map[string]string, opts []Option)
 		// A place with no lock file is not swept: its make may be under way, and the lock
 		// is taken only when its container is made. Its leftovers go when a make by the
 		// same name starts (clearLeftovers).
-		if f == nil {
+		if f == nil && !partsOlderThanOrphanAge(ctx, o, place, owner) {
 			continue
 		}
 		cur, ferr := findNamed(ctx, o.docker, place)
@@ -975,4 +997,56 @@ func sweepServices(ctx context.Context, labels map[string]string, opts []Option)
 		}
 	}
 	return cleared, errors.Join(errs...)
+}
+
+// partsOlderThanOrphanAge reports whether every part of the place's services that docker lists is older than
+// the orphan age, by its created time: the rule for a place with no lock file. A part whose
+// time cannot be read counts as new.
+func partsOlderThanOrphanAge(ctx context.Context, o options, place, owner string) bool {
+	cs, vols, err := serviceParts(ctx, o.docker, place, owner)
+	if err != nil {
+		return false
+	}
+	created := func(args ...string) (time.Time, bool) {
+		out, err := dockerOutput(ctx, o.docker, args, nil)
+		if err != nil {
+			return time.Time{}, noSuchContainer(err) || missingNetwork(err) || missingVolume(err)
+		}
+		t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(out)))
+		return t, err == nil
+	}
+	var ts []time.Time
+	for _, c := range cs {
+		t, ok := created("inspect", "--type", "container", "--format", "{{.Created}}", c.id)
+		if !ok {
+			return false
+		}
+		if !t.IsZero() {
+			ts = append(ts, t)
+		}
+	}
+	if _, _, found, err := findNetwork(ctx, o.docker, ServiceNetworkName(place)); err == nil && found {
+		t, ok := created("network", "inspect", "--format", "{{.Created}}", ServiceNetworkName(place))
+		if !ok {
+			return false
+		}
+		if !t.IsZero() {
+			ts = append(ts, t)
+		}
+	}
+	for _, v := range vols {
+		t, ok := created("volume", "inspect", "--format", "{{.CreatedAt}}", ServiceVolumeName(place, v))
+		if !ok {
+			return false
+		}
+		if !t.IsZero() {
+			ts = append(ts, t)
+		}
+	}
+	for _, t := range ts {
+		if time.Since(t) < o.orphanAge {
+			return false
+		}
+	}
+	return len(ts) > 0
 }

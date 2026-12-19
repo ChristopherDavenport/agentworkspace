@@ -114,6 +114,15 @@ type options struct {
 	docker  Docker
 	lockDir string
 	start   bool
+	// orphanAge is how old service parts of a place with no lock file must be to be swept.
+	orphanAge time.Duration
+}
+
+// WithServiceOrphanAge sets how old the parts of a place's services must be, by docker's
+// created time, for SweepServices to remove them when their place has no lock file
+// (ServiceOrphanAge by default). A test shortens it.
+func WithServiceOrphanAge(d time.Duration) Option {
+	return func(o *options) { o.orphanAge = d }
 }
 
 // WithStart makes Attach start a container that is stopped, as Stop leaves one,
@@ -135,7 +144,7 @@ func WithLockDir(dir string) Option {
 }
 
 func newOptions(opts []Option) options {
-	o := options{docker: CLI{}}
+	o := options{docker: CLI{}, orphanAge: ServiceOrphanAge}
 	for _, f := range opts {
 		f(&o)
 	}

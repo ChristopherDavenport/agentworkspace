@@ -99,7 +99,8 @@ release-guard:
 
 # Every tag a release writes: the root and one per nested module, all at
 # the same version, all from the one commit below.
-RELEASE_TAGS = $(VERSION) $(patsubst %,%/$(VERSION),$(SUBMODULES))
+NESTED_TAGS = $(patsubst %,%/$(VERSION),$(SUBMODULES))
+RELEASE_TAGS = $(VERSION) $(NESTED_TAGS)
 
 # Cut a release:
 #
@@ -116,8 +117,16 @@ RELEASE_TAGS = $(VERSION) $(patsubst %,%/$(VERSION),$(SUBMODULES))
 # moment everything is still local: if it refuses, undo with git reset
 # --hard HEAD~1 and git tag -d the tags written. The root is guarded and
 # tagged first, then each nested module, because a nested module's guard
-# proves the root tag of that version names this commit. --atomic lands
-# the branch and every tag in one transaction.
+# proves the root tag of that version names this commit.
+#
+# GitHub creates no events for a push of more than three tags, so the tags
+# go in two pushes, each atomic and each at most three tags: the branch and
+# the nested modules' tags, then the root tag. The release workflow acts on
+# every tag pushed, root and nested alike, so each push publishes the
+# releases of its own tags. A nested tag is therefore public before the
+# root tag it requires: if the second push fails, push the root tag again
+# at once (git push origin $(VERSION)) before anyone resolves the nested
+# modules. Pushing the root first would avoid that window.
 release: release-commit
 	@scripts/release-guard.sh "$(VERSION)"
 	@notes="$$(scripts/release-notes.sh $(VERSION))" || exit 1; \
@@ -127,7 +136,8 @@ release: release-commit
 	   scripts/release-guard.sh "$$m/$(VERSION)" || exit 1; \
 	   git tag -a $$m/$(VERSION) -m "$$notes" || exit 1; \
 	 done
-	git push origin --atomic HEAD $(RELEASE_TAGS)
+	git push origin --atomic HEAD $(NESTED_TAGS)
+	git push origin $(VERSION)
 
 # Bump every first-party requirement to VERSION, date the changelog,
 # check everything, commit. Nothing here is pushed, so a failure costs a
@@ -142,15 +152,11 @@ release: release-commit
 # untracked behind for the clean-tree gate to trip over next time.
 #
 # GitHub creates no events for a push of more than three tags, so the
-# release workflow would silently never run. The root, mcpworkspace and
-# tunnel were three; compose is a third nested module, which makes four tags
-# and means choosing between the atomic push and creating the releases with
-# gh (the cut-release workflow already does the latter). Until that is
-# decided the guard below refuses, so a release is cut from the workflow
-# with the guard raised, or the push is split.
+# release workflow would silently never run: release pushes the root tag and
+# the nested tags apart, and each push may name at most three.
 release-commit:
 	@test -n "$(VERSION)" || { echo "usage: make release VERSION=vX.Y.Z"; exit 1; }
-	@test $(words $(RELEASE_TAGS)) -le 3 || { echo "$(words $(RELEASE_TAGS)) tags would be pushed at once, and GitHub creates no events for a push of more than three"; exit 1; }
+	@test $(words $(NESTED_TAGS)) -le 3 || { echo "$(words $(NESTED_TAGS)) nested tags would be pushed at once, and GitHub creates no events for a push of more than three: push them in groups"; exit 1; }
 	@test "$(origin SUBMODULES)" = file || { echo "do not override SUBMODULES here: the override would reach the bump, tidy and check, so a module would be tagged having checked a subset."; exit 1; }
 	@grep -q '^## Unreleased$$' CHANGELOG.md || { echo "CHANGELOG.md has no Unreleased section"; exit 1; }
 	@test -z "$$(git status --porcelain)" || { echo "working tree is not clean"; exit 1; }

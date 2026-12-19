@@ -12,7 +12,8 @@ versions may break the API.
   `ValidateServices` with `ServiceCaps` (counts, per-service and total limits, the program's list of images, which fails
   closed) and `DefaultServiceCaps`, and `ServiceOrder`. A new nested module `compose` (on `go.yaml.in/yaml/v3`) reads a
   docker compose file into services by a closed list of honoured, overridden and refused keys (`Read`, `ReadFile`).
-  Nothing runs a service yet. A fourth release tag means `make release` refuses until the tag push is decided.
+  Nothing runs a service yet. A release now has four tags, so `make release` pushes the branch with the three nested
+  modules' tags, then the root tag, since GitHub creates no events for a push of more than three tags.
 
 ## v0.0.23 - 2026-12-19
 

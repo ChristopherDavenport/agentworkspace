@@ -359,6 +359,90 @@ command that is not in it (rule 4).
   nothing: the person's own services, if any, are theirs. The tools
   are not served there, and the place statement has no `services`.
 
+## Where a machine's rules come from: `workspace.md`
+
+Rule 4 says what fixes a machine's rules is not a model transition. So
+far the rules came from two places: what an ecosystem ships (a Go
+module has `go-test`) and what the person configured for the harness.
+A project has rules of its own (its lint, its generator's verify step,
+the database its tests need), and without a place to say them every
+harness needs outside knowledge of every project. `workspace.md` is
+that place: to a workspace what a compose file is to its services. It
+adds no machine and no tool. It is a third source for machines 1, 3
+and 4.
+
+```markdown
+---
+checks:
+  lint:
+    description: static analysis
+    run: ["golangci-lint", "run", "./..."]
+    timeout: 5m
+  integration:
+    build: ["go", "test", "-c", "-o", "{out}/it.test", "./integration"]
+    run: ["{out}/it.test"]
+    reader: exit
+    restore: ["integration/**/*_test.go", "integration/testdata/**"]
+    services: [db]
+    env: {DATABASE_URL: "postgres://postgres:example@db:5432/app"}
+services:
+  file: compose.yaml
+---
+Run `lint` before `integration`; the integration tests need the `db`
+service and take a minute.
+```
+
+- **Who wins, by name.** The person's configuration, then the
+  project's `workspace.md`, then what an ecosystem ships. A project's
+  `go-test` replaces the shipped one; the person's replaces both. The
+  result of `check_status` says where each check came from.
+- **A closed list, as the compose reader's.** The front matter may
+  say: `checks` (for each: `description`, `build` and `run` as argument
+  lists or lists of them, `dir`, `env`, `timeout`, `reader` by name,
+  `restore` and `remove` patterns, `services`), `services.file` (the
+  compose file's path), and `language_servers` (a command for an
+  ecosystem; read and checked now, in force in a second step). Every
+  other key is refused, naming file, key and line, never quoting a
+  value. Nothing in the list runs on the host or reaches outside: no
+  image, no cache, no fetch, no host, no secret, no limit. A project
+  may change how its checks run and may not change what the maker
+  does. The reader is a nested module (YAML is a dependency); what it
+  returns is plain data.
+- **Which file is read.** The committed one, at the place's pin, never
+  the working tree's: an agent cannot rewrite the rules it runs under,
+  and every `workspace.md` is restored from the pin in a definitive
+  run. A file with uncommitted changes is noted as such in the place
+  statement. This holds in a place over the person's own directory
+  too, whose git directory the maker builds.
+- **Several files.** A `workspace.md` lower in the tree speaks for its
+  own directory: its checks run there (`dir` is relative to the file
+  and cannot leave its directory), and their names carry the
+  directory's slug (`lint-web`), as an ecosystem's checks below the
+  root do. Only the root file may name `services.file`. There is a
+  bound on how many files are read and how large each is; past it the
+  statement says which were not read.
+- **Services stay bounded by the person.** `services.file` chooses the
+  compose file; the images a service may use are still the person's
+  list, and with no list a project's services are refused with the
+  setting's name. The person's own `file` wins.
+- **The body is context,** shown in the place statement under a line
+  that says it is the project's text, cleaned and clipped. It is read
+  by the model as an instruction file is, and decides nothing.
+- **Outside a made place a project's commands need consent.** In a
+  box, a command from `workspace.md` runs inside the isolation the
+  person chose. In a local directory the same line is a command on
+  the person's machine from a file that arrived with a clone. There a
+  project's check carries a claim that names the file's content hash,
+  so the first run asks, a grant covers that content alone, and a
+  changed file asks again. Served by workspace-mcp with no one to
+  ask, a setting gives the consent beforehand and is off by default.
+  Locally the file is read once, when the session's place is stated;
+  services are not started there.
+- **Not in the first step:** language server commands in force; paths
+  to carry into a definitive run; a project's own test list for
+  `missing` (a project check passes on its exit status and its
+  reader's failures).
+
 ## What the test of the rule found
 
 Applying the four rules to what stage 2 built and stage 1 planned:

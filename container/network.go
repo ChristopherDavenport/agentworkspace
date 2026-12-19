@@ -173,7 +173,7 @@ func (c Config) ProxyArgs(rulesDir string) ([]string, error) {
 // runc and runsc. It needs Docker 28 or newer, which the lifecycle checks.
 func (c Config) NetworkCreateArgs(owner string) []string {
 	return []string{
-		"network", "create", "--internal",
+		"network", "create", "--internal", "--ipv6=false",
 		"-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated",
 		"--label", label + "=1",
 		"--label", OwnerLabel + "=" + owner,
@@ -209,8 +209,8 @@ func (c Config) checkVia(proxyAddr netip.AddrPort) error {
 // proxyEnv is the variables an allow container is given, each set to the
 // proxy at addr: the proxy variables in both cases, the local addresses
 // bypass it, and Node.js reads them. Their names are proxyEnvName's.
-func proxyEnv(addr netip.AddrPort) []string {
-	const noProxy = "localhost,127.0.0.1"
+func proxyEnv(addr netip.AddrPort, services ...string) []string {
+	noProxy := strings.Join(append([]string{"localhost", "127.0.0.1"}, services...), ",")
 	proxy := "http://" + addr.String()
 	return []string{
 		"HTTP_PROXY=" + proxy,

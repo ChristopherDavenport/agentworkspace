@@ -248,6 +248,12 @@ func (h *hostDocker) RunEnv(ctx context.Context, env, args []string, stdin io.Re
 			return 0, nil
 		}
 		return fail("hostDocker: unknown command " + strings.Join(args, " "))
+	case "volume":
+		// Sweep looks for the volumes of a place's services: there are none.
+		if len(args) > 1 && args[1] == "ls" {
+			return 0, nil
+		}
+		return fail("hostDocker: unknown command " + strings.Join(args, " "))
 	default:
 		return fail("hostDocker: unknown command " + strings.Join(args, " "))
 	}

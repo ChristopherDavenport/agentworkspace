@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"net/netip"
 	"os"
 	"slices"
@@ -305,30 +304,15 @@ func (c Config) specArgs(via netip.AddrPort) (args, env []string, err error) {
 	flags, env = c.envFlags(c.Env)
 	args = append(args, flags...)
 	if c.Network.Mode == NetworkAllow {
-		for _, e := range proxyEnv(via) {
+		for _, e := range proxyEnv(via, c.ServiceNames...) {
 			args = append(args, "-e", e)
 		}
 	}
-	if c.Runtime == RuntimeKata {
-		// Kata sizes the virtual machine by these annotations, which it
-		// reads when the machine starts: the vCPUs are the limit's CPUs
-		// rounded up, at least one, and the memory is the limit in MiB, at
-		// least one. --cpus and --memory are not passed: with them Kata
-		// resizes the machine by hotplug, which fails under nested
-		// virtualization such as WSL2 and drops the vCPUs back to one.
-		vcpus := max(1, int(math.Ceil(c.Limits.CPUs)))
-		mib := max(1, c.Limits.MemoryBytes>>20)
-		args = append(args,
-			"--annotation", "io.katacontainers.config.hypervisor.default_vcpus="+strconv.Itoa(vcpus),
-			"--annotation", "io.katacontainers.config.hypervisor.default_memory="+strconv.FormatInt(mib, 10),
-		)
-	} else {
-		memory := strconv.FormatInt(c.Limits.MemoryBytes, 10)
-		args = append(args,
-			"--memory", memory, "--memory-swap", memory,
-			"--cpus", strconv.FormatFloat(c.Limits.CPUs, 'f', -1, 64),
-		)
-	}
+	// Kata sizes the virtual machine by annotations it reads when the machine
+	// starts, the vCPUs the limit's CPUs rounded up and the memory the limit in
+	// MiB; with --cpus and --memory it resizes by hotplug, which fails under
+	// nested virtualization such as WSL2 (limitArgs).
+	args = append(args, limitArgs(c.Runtime, c.Limits)...)
 	args = append(args,
 		"--pids-limit", strconv.FormatInt(c.Limits.PIDs, 10),
 		"--network", c.networkArg(),
@@ -355,6 +339,9 @@ func (c Config) specArgs(via netip.AddrPort) (args, env []string, err error) {
 // networkArg is the value of docker's --network: none, or for an allow
 // network the container's own internal network (NetworkName).
 func (c Config) networkArg() string {
+	if c.Network.Mode == NetworkNone && c.ServiceNetwork {
+		return ServiceNetworkName(c.Name)
+	}
 	if c.Network.Mode == NetworkAllow {
 		return c.NetworkName()
 	}

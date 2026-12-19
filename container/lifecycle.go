@@ -258,6 +258,7 @@ func (c Config) clone() Config {
 	c.Mounts = slices.Clone(c.Mounts)
 	c.Tmpfs = slices.Clone(c.Tmpfs)
 	c.Network.Hosts = slices.Clone(c.Network.Hosts)
+	c.ServiceNames = slices.Clone(c.ServiceNames)
 	c.Labels = maps.Clone(c.Labels)
 	return c
 }
@@ -273,6 +274,7 @@ type Container struct {
 	host     string  // the remote docker endpoint's host name, or ""
 	egress   *egress // a network allow's sidecar, or nil
 	lockFile string  // the path of the container's lock file
+	owner    string  // the owner id, for the services the place has
 
 	mu     sync.Mutex
 	lock   *os.File // nil once released
@@ -532,7 +534,7 @@ func newContainer(ctx context.Context, cfg Config, opts []Option, allowFetch boo
 		}
 		return nil, fmt.Errorf("container: lock %q: %w", cfg.Name, err)
 	}
-	c := &Container{cfg: cfg.clone(), docker: o.docker, lock: f, host: dockerHostName(endpoint), lockFile: lf}
+	c := &Container{cfg: cfg.clone(), docker: o.docker, lock: f, host: dockerHostName(endpoint), lockFile: lf, owner: owner}
 	// The name is checked under its lock and before any sidecar is made, so a
 	// refused name makes no egress call.
 	if err := checkName(ctx, o.docker, cfg.Name, owner); err != nil {
@@ -595,6 +597,9 @@ func (c *Container) start(ctx context.Context, owner string) (gone bool, err err
 	// Only the names: Attach reads them back, so that container's Exec names a
 	// secret as New's does. Set when empty too, over the image's own label.
 	labels[SecretEnvLabel] = secretEnvLabel(c.cfg.SecretEnv)
+	if c.cfg.ServiceNetwork {
+		labels[serviceNetworkLabel] = "1"
+	}
 	run := c.cfg
 	run.Labels = labels
 	var via netip.AddrPort
@@ -614,6 +619,13 @@ func (c *Container) start(ctx context.Context, owner string) (gone bool, err err
 	c.id = strings.TrimSpace(string(out))
 	if err := waitRunning(ctx, c.docker, name); err != nil {
 		return removeNamed(c.docker, name) == nil, err
+	}
+	if c.cfg.ServiceNetwork && c.cfg.Network.Mode == NetworkAllow {
+		// An allow place stays on its own network, whose gateway the proxy is on,
+		// and is also on the services' network, which has no route out.
+		if _, err := dockerOutput(ctx, c.docker, []string{"network", "connect", ServiceNetworkName(name), c.id}, nil); err != nil {
+			return removeNamed(c.docker, name) == nil, fmt.Errorf("container: joining %q to its services' network: %w", name, err)
+		}
 	}
 	// The image the container runs, by its content id: a tag can move on
 	// after the container was made from it.
@@ -795,6 +807,11 @@ func (c *Container) closeWith(ctx context.Context, forget bool) error {
 	}
 	if err := c.egress.stop(); err != nil {
 		return err
+	}
+	if c.cfg.ServiceNetwork {
+		if err := removeServicesOf(ctx, c.docker, c.cfg.Name, c.owner); err != nil {
+			return err
+		}
 	}
 	c.closed = true
 	if !forget {
@@ -1126,6 +1143,13 @@ func Remove(ctx context.Context, name string, opts ...Option) error {
 	if err := stopEgressOf(ctx, o.docker, name, owner, dir); err != nil {
 		return err
 	}
+	if have != nil {
+		if info, err := inspect(ctx, o.docker, have.id); err == nil && info.Labels[serviceNetworkLabel] == "1" {
+			if err := removeServicesOf(ctx, o.docker, name, owner); err != nil {
+				return err
+			}
+		}
+	}
 	// A one-shot's lock file goes with its container and egress, under the
 	// lock, as Sweep removes it; a named box's stays.
 	if oneShotName(name) {
@@ -1196,6 +1220,8 @@ func Sweep(ctx context.Context, labels map[string]string, recover func(ctx conte
 	}
 	if ctx.Err() == nil {
 		errs = append(errs, sweepEgress(ctx, o.docker, dir, owner, labels, removed)...)
+		_, serr := sweepServices(ctx, labels, opts)
+		errs = append(errs, serr)
 	}
 	return removed, errors.Join(errs...)
 }
@@ -1226,6 +1252,11 @@ func sweepOne(ctx context.Context, d Docker, dir, owner string, f *os.File, in I
 	}
 	if serr := stopEgressOf(ctx, d, in.Name, owner, dir); serr != nil {
 		return true, serr
+	}
+	if in.Labels[serviceNetworkLabel] == "1" {
+		if serr := removeServicesOf(ctx, d, in.Name, owner); serr != nil {
+			return true, serr
+		}
 	}
 	if oneShot {
 		if rerr := os.Remove(lockPath(dir, in.Name)); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {

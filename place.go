@@ -29,7 +29,9 @@ type Place struct {
 	Limits     *Limits     `json:"limits,omitempty"`
 	Ecosystems []Ecosystem `json:"ecosystems,omitempty"`
 	Toolchains []Toolchain `json:"toolchains,omitempty"`
-	Notes      []Note      `json:"notes,omitempty"`
+	// Services are the services that run beside the place, reached by name.
+	Services []PlaceService `json:"services,omitempty"`
+	Notes    []Note         `json:"notes,omitempty"`
 }
 
 // Source says who knows a member of the place statement (RFC 0001 §13,

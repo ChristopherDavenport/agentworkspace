@@ -295,7 +295,7 @@ func TestNetworkNames(t *testing.T) {
 // reach another's proxy.
 func TestNetworkCreateArgs(t *testing.T) {
 	argvEqual(t, allowed().NetworkCreateArgs("owner-1"), []string{
-		"network", "create", "--internal",
+		"network", "create", "--internal", "--ipv6=false",
 		"-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated",
 		"--label", label + "=1",
 		"--label", OwnerLabel + "=owner-1",

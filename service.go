@@ -538,3 +538,15 @@ func ServiceOrder(svcs []Service) ([][]string, error) {
 	}
 	return levels, nil
 }
+
+// ServicePathError is why p cannot be a directory of a service (a working directory, a
+// tmpfs or a volume target, or a path an image declares as a volume), or nil: it must be
+// absolute and clean, not "/", with no ".." and no ":" or ",", and not /proc, /sys, /dev
+// or a docker socket or under them. A Maker applies it to the paths an image declares as
+// volumes, which no file named.
+func ServicePathError(p string) error {
+	if why := badMountPath(p); why != "" {
+		return fmt.Errorf("agentworkspace: path %q %s", p, why)
+	}
+	return nil
+}

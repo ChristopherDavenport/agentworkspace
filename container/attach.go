@@ -136,7 +136,9 @@ func Attach(ctx context.Context, id string, opts ...Option) (*Container, error) 
 		}
 		cfg.SecretEnv = names
 	}
+	cfg.ServiceNetwork = in.Config.Labels[serviceNetworkLabel] == "1"
 	c := &Container{
+		owner:    owner,
 		cfg:      cfg,
 		docker:   o.docker,
 		id:       in.Id,

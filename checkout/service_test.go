@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ChristopherDavenport/agentworkspace"
+	"github.com/ChristopherDavenport/agentworkspace/container"
 )
 
 // svcEngine is the fake docker of the services tests: the fake the other tests use for
@@ -22,6 +23,8 @@ import (
 // the network, volumes) and for the service images. Every call is recorded in order.
 type svcEngine struct {
 	inner *fakeDocker
+	// over, when set, answers what the services' fake does not, in place of inner.
+	over container.Docker
 
 	mu         sync.Mutex
 	calls      []string
@@ -115,6 +118,9 @@ func (e *svcEngine) RunEnv(ctx context.Context, env, args []string, stdin io.Rea
 	if handled {
 		return exit, nil
 	}
+	if e.over != nil {
+		return e.over.Run(ctx, args, stdin, stdout, stderr)
+	}
 	return e.inner.Run(ctx, args, stdin, stdout, stderr)
 }
 
@@ -163,7 +169,7 @@ func (e *svcEngine) handle(args []string, joined string, stdout, stderr io.Write
 			return no("network " + net + " not found")
 		}
 		e.nextID++
-		e.containers[name] = &svcContainer{id: fmt.Sprintf("%064d", e.nextID), name: name, labels: svcLabels(args), hasCheck: slices.Contains(args, "--health-cmd")}
+		e.containers[name] = &svcContainer{id: fmt.Sprintf("%064d", 7000+e.nextID), name: name, labels: svcLabels(args), hasCheck: slices.Contains(args, "--health-cmd")}
 		fmt.Fprintln(stdout, e.containers[name].id)
 		return 0, true
 	case args[0] == "network" && args[1] != "connect" && strings.Contains(joined, "-svc"):

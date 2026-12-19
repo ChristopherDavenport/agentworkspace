@@ -83,6 +83,10 @@ type ServiceEnvConfig struct {
 	// Starts are the starts counted so far, by service, for an environment taken over from
 	// another process.
 	Starts map[string]int
+	// ReuseNetwork says the environment's network may exist already, made by this owner
+	// (RestServices left it), and is kept and used rather than removed and made again: a
+	// place whose container is stopped still points at it.
+	ReuseNetwork bool
 }
 
 // ServiceEnv is a running environment: the network, the volumes and the services of one
@@ -294,6 +298,9 @@ func (e *ServiceEnv) clearLeftovers(ctx context.Context) error {
 		}
 	}
 	_ = netID
+	if e.cfg.ReuseNetwork {
+		return removeServiceVolumes(ctx, e.d, e.cfg.Place, e.owner, slices.Sorted(maps.Keys(e.cfg.volumeUsers())))
+	}
 	return e.removeNetworkAndVolumes(ctx)
 }
 
@@ -316,8 +323,17 @@ func findVolume(ctx context.Context, d Docker, name string) (owner string, found
 func (e *ServiceEnv) start(ctx context.Context) error {
 	cfg := e.cfg
 	netName := ServiceNetworkName(cfg.Place)
-	if _, err := dockerOutput(ctx, e.d, ServiceNetworkCreateArgs(cfg.Place, e.owner, cfg.labels()), nil); err != nil {
-		return fmt.Errorf("container: making the network %s: %w", netName, err)
+	have := false
+	if cfg.ReuseNetwork {
+		var nowner string
+		if _, nowner, have, _ = findNetwork(ctx, e.d, netName); have && nowner != e.owner {
+			return fmt.Errorf("container: the network %q is not this owner's", netName)
+		}
+	}
+	if !have {
+		if _, err := dockerOutput(ctx, e.d, ServiceNetworkCreateArgs(cfg.Place, e.owner, cfg.labels()), nil); err != nil {
+			return fmt.Errorf("container: making the network %s: %w", netName, err)
+		}
 	}
 	out, err := dockerOutput(ctx, e.d, []string{"network", "inspect", "--format", `{{index .Options "com.docker.network.bridge.gateway_mode_ipv4"}}`, netName}, nil)
 	if err != nil {
@@ -816,6 +832,11 @@ func (e *ServiceEnv) removeNetworkAndVolumes(ctx context.Context) error {
 }
 
 func removeServiceParts(ctx context.Context, d Docker, place, owner string, volumes []string) error {
+	return errors.Join(removeServiceNetwork(ctx, d, place, owner), removeServiceVolumes(ctx, d, place, owner, volumes))
+}
+
+// removeServiceNetwork removes the place's service network when it is this owner's.
+func removeServiceNetwork(ctx context.Context, d Docker, place, owner string) error {
 	var errs []error
 	netName := ServiceNetworkName(place)
 	if id, nowner, found, err := findNetwork(ctx, d, netName); err != nil {
@@ -827,6 +848,12 @@ func removeServiceParts(ctx context.Context, d Docker, place, owner string, volu
 			errs = append(errs, fmt.Errorf("container: removing the network %s: %w", netName, err))
 		}
 	}
+	return errors.Join(errs...)
+}
+
+// removeServiceVolumes removes the named volumes of the place that are this owner's.
+func removeServiceVolumes(ctx context.Context, d Docker, place, owner string, volumes []string) error {
+	var errs []error
 	for _, v := range volumes {
 		vn := ServiceVolumeName(place, v)
 		vowner, found, err := findVolume(ctx, d, vn)
@@ -1065,6 +1092,37 @@ func RemoveServices(ctx context.Context, place string, opts ...Option) error {
 		return err
 	}
 	return removeServicesOf(ctx, o.docker, place, owner)
+}
+
+// RestServices removes the services' containers and volumes of the place named place that
+// this owner made, found by label, and keeps the network: a place whose container is only
+// stopped still points at it, and ServiceEnvConfig.ReuseNetwork starts the services again
+// on it. A part that is not there counts as removed.
+func RestServices(ctx context.Context, place string, opts ...Option) error {
+	if err := nameError(place); err != nil {
+		return err
+	}
+	o := newOptions(opts)
+	_, owner, err := o.scope()
+	if err != nil {
+		return err
+	}
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), serviceRemoveWait)
+	defer cancel()
+	cs, vols, err := serviceParts(rctx, o.docker, place, owner)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, c := range cs {
+		if _, err := dockerOutput(rctx, o.docker, []string{"rm", "-f", "-v", c.id}, nil); err != nil && !noSuchContainer(err) {
+			errs = append(errs, fmt.Errorf("container: removing a service of %s: %w", place, err))
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return removeServiceVolumes(rctx, o.docker, place, owner, vols)
 }
 
 // Names are the names of the environment's services, in the order given.

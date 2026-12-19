@@ -669,6 +669,12 @@ type DeriveRequest struct {
 	// Baseline names the cache the derived place's per-place caches lie over.
 	// Nil means those caches start empty.
 	Baseline *Baseline `json:"baseline,omitempty"`
+	// WithoutServices gives a place derived from one that has services none. By default it
+	// gets fresh instances of the same services (the same data and the same recorded image
+	// ids, never the tag again), on a network of its own, started before its container and
+	// ended with it. They count against the maker's cap on services, and a derive past it
+	// is refused.
+	WithoutServices bool `json:"without_services,omitempty"`
 }
 
 // Baseline names the cache a derived place's per-place caches lie over: the

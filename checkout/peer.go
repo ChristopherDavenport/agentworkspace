@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -366,6 +367,11 @@ func (m *DockerMaker) Rest(ctx context.Context, id string) error {
 		}
 		lp.ended = true
 	}
+	// Its services end with the session: their data does not survive a rest. The network
+	// stays, which the stopped container still points at.
+	if err := m.restServicesOf(ctx, id, mf); err != nil {
+		return fmt.Errorf("checkout: end the services of %s: %w", id, err)
+	}
 	if err := UpdateManifest(dir, func(d *Manifest) { d.RestingSince, d.Stopped = time.Now().UTC(), true }); err != nil {
 		return err
 	}
@@ -433,6 +439,26 @@ func (m *DockerMaker) Reopen(ctx context.Context, id string) (agentworkspace.Mad
 	if err := container.CheckLocalEndpoint(ctx, m.o.Docker); err != nil {
 		return fail(fmt.Errorf("checkout: %w", err))
 	}
+	// Fresh instances of its services first, on the network it kept: the container joins
+	// it as it starts. The starts continue from the count recorded.
+	var placeServices []agentworkspace.PlaceService
+	var svcPlan *servicePlan
+	sst := &makeState{id: id, name: mf.ContainerName, dir: dir}
+	if mf.Services != nil {
+		rec := *mf.Services
+		rec.Starts = maps.Clone(rec.Starts)
+		if svcPlan, err = m.reserveServices(rec, "the place"); err != nil {
+			return fail(err)
+		}
+		if placeServices, err = m.startServicesOn(ctx, sst, svcPlan, mf.Runtime, true); err != nil {
+			m.releaseServices(svcPlan)
+			return fail(err)
+		}
+		inner := fail
+		fail = func(err error) (agentworkspace.Made, error) {
+			return inner(errors.Join(err, m.closeServices(context.WithoutCancel(ctx), sst)))
+		}
+	}
 	c, err := container.Attach(ctx, mf.ContainerID, container.WithDocker(m.o.Docker), container.WithLockDir(lockDir), container.WithStart())
 	if err != nil {
 		return fail(fmt.Errorf("checkout: start the container of %s: %w", id, err))
@@ -450,11 +476,20 @@ func (m *DockerMaker) Reopen(ctx context.Context, id string) (agentworkspace.Mad
 	if pid == 0 {
 		return fail(errors.Join(fmt.Errorf("checkout: find the keep-alive process of %s", id), c.Stop(ctx)))
 	}
-	if err := UpdateManifest(dir, func(d *Manifest) { d.RestingSince, d.Stopped, d.SleepPID = time.Time{}, false, pid }); err != nil {
+	statement := *mf.Recorded
+	if mf.Services != nil {
+		statement.Place.Services = placeServices
+	}
+	if err := UpdateManifest(dir, func(d *Manifest) {
+		d.RestingSince, d.Stopped, d.SleepPID = time.Time{}, false, pid
+		if d.Recorded != nil && mf.Services != nil {
+			d.Recorded.Place.Services = placeServices
+		}
+	}); err != nil {
 		return fail(errors.Join(err, c.Stop(ctx)))
 	}
 	m.keep(id, &livePlace{c: c, lock: lock})
-	return *mf.Recorded, nil
+	return statement, nil
 }
 
 // Drop ends the derived place id in any state but gone. See PeerPlaces.Drop. Its

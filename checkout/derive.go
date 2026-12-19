@@ -324,6 +324,17 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 	if err != nil {
 		return agentworkspace.Made{}, err
 	}
+	// The source's services, as fresh instances for the new place: reserved against the
+	// cap before anything is made, so a refusal leaves nothing.
+	svcPlan, err := m.freshServices(src, req.Labels, req.WithoutServices)
+	if err != nil {
+		return agentworkspace.Made{}, err
+	}
+	defer func() {
+		if err != nil {
+			m.releaseServices(svcPlan)
+		}
+	}()
 	if err := container.CheckLocalEndpoint(ctx, m.o.Docker); err != nil {
 		return agentworkspace.Made{}, fmt.Errorf("checkout: %w", err)
 	}
@@ -399,6 +410,7 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 		DerivedFrom:   from,
 		BaselineKey:   blKey,
 		Unclonable:    slices.Clone(src.Unclonable),
+		Services:      svcPlan.manifest(),
 	}); err != nil {
 		return agentworkspace.Made{}, err
 	}
@@ -493,10 +505,16 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 		return agentworkspace.Made{}, err
 	}
 
+	// The services start first: the place's container joins their network.
+	placeServices, err := m.startServices(ctx, st, svcPlan, src.Runtime)
+	if err != nil {
+		return agentworkspace.Made{}, err
+	}
 	c, desc, err := m.startPlace(ctx, st, startSpec{
 		image: src.ImageID, imageID: src.ImageID, runtime: src.Runtime, limits: plan.limits, labels: req.Labels,
 		location: src.Location, workdir: plan.workdir, env: slices.Concat(m.o.Env, cacheVars),
 		mounts: mounts, tmpfs: append(containerTmpfs(tmpfs), cm.tmpfs...), netw: plan.netw,
+		services: svcPlan.names(),
 	})
 	if err != nil {
 		return agentworkspace.Made{}, err
@@ -533,6 +551,7 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 	if note := baselineNote(blRes); note != "" {
 		statement.Notes = append(statement.Notes, note)
 	}
+	statement.Place.Services = placeServices
 	if err = UpdateManifest(dir, func(mf *Manifest) { mf.Made, mf.Recorded = true, &statement }); err != nil {
 		return agentworkspace.Made{}, err
 	}

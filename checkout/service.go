@@ -105,14 +105,37 @@ func (m *DockerMaker) prepareServices(ctx context.Context, req agentworkspace.Ma
 			rec.ImageVolumes[s.Name] = vols
 		}
 	}
-	max := m.o.Services.MaxHeld
+	return m.reserveServices(rec, "the request")
+}
+
+// reserveServices counts the services of rec against MaxHeld, or refuses with the reason;
+// what is the subject of the message ("the request", "the derived place").
+func (m *DockerMaker) reserveServices(rec ManifestServices, what string) (*servicePlan, error) {
+	n := len(rec.Services)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.svcHeld+len(req.Services) > max {
-		return nil, fmt.Errorf("checkout: the request is refused: this maker holds %d services and is allowed %d, and the request names %d", m.svcHeld, max, len(req.Services))
+	if max := m.o.Services.MaxHeld; m.svcHeld+n > max {
+		return nil, fmt.Errorf("checkout: the request is refused: this maker holds %d services and is allowed %d, and %s names %d", m.svcHeld, max, what, n)
 	}
-	m.svcHeld += len(req.Services)
-	return &servicePlan{rec: rec, n: len(req.Services)}, nil
+	m.svcHeld += n
+	return &servicePlan{rec: rec, n: n}, nil
+}
+
+// freshServices is the plan for a place that gets its own instances of the services
+// recorded in src: the same services, image ids and image volumes, with no starts counted
+// and the labels the derived place's request gives. It reserves them against MaxHeld. It
+// is nil when src has none or the request wants none.
+func (m *DockerMaker) freshServices(src Manifest, labels map[string]string, without bool) (*servicePlan, error) {
+	if src.Services == nil || without {
+		return nil, nil
+	}
+	rec := ManifestServices{
+		Services:     slices.Clone(src.Services.Services),
+		ImageIDs:     maps.Clone(src.Services.ImageIDs),
+		ImageVolumes: maps.Clone(src.Services.ImageVolumes),
+		Labels:       maps.Clone(labels),
+	}
+	return m.reserveServices(rec, "the derived place")
 }
 
 // releaseServices gives back a plan's reservation, for a Make that failed.
@@ -168,6 +191,13 @@ func (m *DockerMaker) serviceEnvConfig(name, id string, rec ManifestServices, rt
 // st (so a failed Make ends it) and the registry, and returns the services' status for the
 // statement. It runs before the place's container is made.
 func (m *DockerMaker) startServices(ctx context.Context, st *makeState, p *servicePlan, rt agentworkspace.Runtime) ([]agentworkspace.PlaceService, error) {
+	return m.startServicesOn(ctx, st, p, rt, false)
+}
+
+// startServicesOn is startServices; reuse says the place's network exists from before
+// (a place that rested), and is kept. Once the services are registered the registry holds
+// what the plan reserved, and the plan's release gives back nothing more.
+func (m *DockerMaker) startServicesOn(ctx context.Context, st *makeState, p *servicePlan, rt agentworkspace.Runtime, reuse bool) ([]agentworkspace.PlaceService, error) {
 	if p == nil {
 		return nil, nil
 	}
@@ -175,7 +205,9 @@ func (m *DockerMaker) startServices(ctx context.Context, st *makeState, p *servi
 	if err != nil {
 		return nil, err
 	}
-	env, err := container.StartServices(ctx, m.serviceEnvConfig(st.name, st.id, p.rec, rt), container.WithDocker(m.o.Docker), container.WithLockDir(lockDir))
+	cfg := m.serviceEnvConfig(st.name, st.id, p.rec, rt)
+	cfg.ReuseNetwork = reuse
+	env, err := container.StartServices(ctx, cfg, container.WithDocker(m.o.Docker), container.WithLockDir(lockDir))
 	if err != nil {
 		return nil, fmt.Errorf("checkout: the services: %w", err)
 	}
@@ -192,6 +224,7 @@ func (m *DockerMaker) startServices(ctx context.Context, st *makeState, p *servi
 		m.svc = map[string]*container.ServiceEnv{}
 	}
 	m.svc[st.id] = env
+	p.n = 0 // the registry holds the reservation now
 	m.mu.Unlock()
 	status, err := env.Status(ctx)
 	if err != nil {
@@ -262,7 +295,7 @@ func (m *DockerMaker) serviceEnv(id string) (*container.ServiceEnv, error) {
 		return nil, err
 	}
 	mf, err := ReadManifest(dir)
-	if err != nil || mf.Services == nil || mf.Ended || mf.Abandoned {
+	if err != nil || mf.Services == nil || mf.Ended || mf.Abandoned || !mf.RestingSince.IsZero() {
 		return nil, agentworkspace.ErrNoService
 	}
 	lockDir, err := resolvedDir(m.o.LockDir)
@@ -340,4 +373,22 @@ func (m *DockerMaker) recordStarts(id string, env *container.ServiceEnv) error {
 		return nil
 	}
 	return err
+}
+
+// restServicesOf ends the services of a derived place that rests: their containers and
+// volumes go, the network stays for the place's stopped container, and what they held of
+// MaxHeld is given back. What a service wrote does not survive a rest.
+func (m *DockerMaker) restServicesOf(ctx context.Context, id string, mf Manifest) error {
+	if mf.Services == nil {
+		return nil
+	}
+	lockDir, err := resolvedDir(m.o.LockDir)
+	if err != nil {
+		return err
+	}
+	if err := container.RestServices(ctx, mf.ContainerName, container.WithDocker(m.o.Docker), container.WithLockDir(lockDir)); err != nil {
+		return err
+	}
+	m.dropServices(id)
+	return nil
 }

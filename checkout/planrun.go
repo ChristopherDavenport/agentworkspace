@@ -394,6 +394,37 @@ func (rp *runPlace) execute(ctx context.Context, m *DockerMaker, plan agentworks
 		res.Run.Commands = padCommands(nil, len(plan.Run))
 		return rp.keepOut(ctx, m, res, maxOut)
 	}
+	var svcName string
+	if rp.svc != nil {
+		// A run has no place container to hold a lock, and may outlast the sweep's
+		// orphan age: it holds the lock of its services' name until they are gone.
+		lockDir, lerr := resolvedDir(m.o.LockDir)
+		if lerr != nil {
+			return lerr
+		}
+		unlockSvc, lerr := container.LockServices(runServicesName(rp), container.WithLockDir(lockDir))
+		if lerr != nil {
+			return fmt.Errorf("checkout: the run's services: %w", lerr)
+		}
+		defer unlockSvc() // runs after the close below: defers run last in, first out
+		env, err := m.startRunServices(tctx, rp)
+		if err != nil {
+			return err
+		}
+		svcName = runServicesName(rp)
+		// Whatever ends the run step, the services' state is read once, then they go.
+		defer func() {
+			cctx := context.WithoutCancel(ctx)
+			if st, serr := env.Status(cctx); serr == nil {
+				res.Services = st
+			} else {
+				res.Notes = append(res.Notes, fmt.Sprintf("the run's services' state could not be read: %v", serr))
+			}
+			if cerr := env.Close(cctx); cerr != nil {
+				res.Notes = append(res.Notes, fmt.Sprintf("the run's services were not all removed: %v", cerr))
+			}
+		}()
+	}
 	res.Run.Ran = true
 	defer func() { res.Run.Commands = padCommands(res.Run.Commands, len(plan.Run)) }()
 	budget := &outBudget{max: maxOut}
@@ -407,6 +438,7 @@ func (rp *runPlace) execute(ctx context.Context, m *DockerMaker, plan agentworks
 		}
 		cfg.WorkDir = filepath.Join(rp.src.Location, cmd.Dir)
 		cfg.Env = append(cfg.Env, commandEnv(cmd)...)
+		cfg.ServicesOf = svcName
 		f, err := rp.openOutput("run", i)
 		if err != nil {
 			return errors.Join(err, rp.endStep(context.WithoutCancel(ctx), m, k))

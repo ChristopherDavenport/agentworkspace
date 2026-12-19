@@ -109,6 +109,10 @@ type MakeRequest struct {
 	// by its location. Until it is returned or abandoned, a place over the same
 	// location is refused, persistent or not.
 	Persistent bool `json:"persistent,omitempty"`
+	// Services are the containers that run beside the place for as long as it does,
+	// by name on the environment's network. A Maker that cannot run them refuses a
+	// request that names any. They are checked by ValidateServices and its caps.
+	Services []Service `json:"services,omitempty"`
 }
 
 // MakeLimits are the resource limits a request asks a place for. A zero
@@ -665,6 +669,12 @@ type DeriveRequest struct {
 	// Baseline names the cache the derived place's per-place caches lie over.
 	// Nil means those caches start empty.
 	Baseline *Baseline `json:"baseline,omitempty"`
+	// WithoutServices gives a place derived from one that has services none. By default it
+	// gets fresh instances of the same services (the same data and the same recorded image
+	// ids, never the tag again), on a network of its own, started before its container and
+	// ended with it. They count against the maker's cap on services, and a derive past it
+	// is refused.
+	WithoutServices bool `json:"without_services,omitempty"`
 }
 
 // Baseline names the cache a derived place's per-place caches lie over: the
@@ -715,6 +725,13 @@ type Plan struct {
 	// MaxOutputBytes bounds each step's output, the commands' together. Zero is the
 	// maker's.
 	MaxOutputBytes int64 `json:"max_output_bytes,omitempty"`
+	// Services are the names of services of the place the run is made from that the run
+	// step uses, with the services they depend on. The run gets fresh instances of its
+	// own, on a network of its own, started after the build step (which has none) and
+	// before the run commands, and removed when the run ends, however it ends. The
+	// place's own services are never the run's. A place with no services refuses a
+	// non-empty list, and a name that is not one of the place's is refused.
+	Services []string `json:"services,omitempty"`
 }
 
 // RunResult is what a PlanRunner reports: how each step ended and what the
@@ -749,6 +766,10 @@ type RunResult struct {
 	// It lives until the place has had as many later runs as the maker keeps
 	// (DockerOptions.MaxKeptRuns in checkout), or until the place ends.
 	Dir string `json:"dir,omitempty"`
+	// Services is each of the run's services as the run step left it, read before they
+	// were removed: one that ended or was killed during the run shows it. Empty when the
+	// plan names none.
+	Services []ServiceStatus `json:"services,omitempty"`
 }
 
 // StepResult is how one step of a plan ended.
@@ -881,6 +902,15 @@ func (p Plan) Check() error {
 	}
 	if p.MaxOutputBytes < 0 {
 		errs = append(errs, fmt.Errorf("agentworkspace: plan max_output_bytes %d is negative", p.MaxOutputBytes))
+	}
+	seen := map[string]bool{}
+	for _, n := range p.Services {
+		if !serviceNamePattern.MatchString(n) {
+			errs = append(errs, fmt.Errorf("agentworkspace: plan service name %q is not a service name", n))
+		} else if seen[n] {
+			errs = append(errs, fmt.Errorf("agentworkspace: plan names service %q twice", n))
+		}
+		seen[n] = true
 	}
 	restore := map[string]bool{}
 	for _, pat := range p.Restore {

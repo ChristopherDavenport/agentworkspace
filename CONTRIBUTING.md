@@ -22,8 +22,10 @@ make check        # gofmt, tidy, vet, deps, staticcheck, govulncheck, race tests
 
 The root module imports the standard library alone, and so does
 `mcpworkspace/wire`; `make deps` and a test fail if anything else creeps
-in. `mcpworkspace` and `tunnel` are nested modules, released at the
-root's version from the same commit (`make release` tags all three);
+in. `mcpworkspace`, `tunnel` and `compose` are nested modules, released at the
+root's version from the same commit (`make release` tags all four and
+pushes them in two pushes of at most three, since GitHub creates no events
+for more: the nested tags with the branch, then the root's);
 `make extracted` builds each the way a consumer gets it, against the
 published root, and needs the network.
 

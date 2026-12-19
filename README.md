@@ -8,7 +8,8 @@ alone, its package `remote` included, which serves a whole workspace
 over HTTP; `mcpworkspace`, a module of its own beside it, carries a
 workspace's processes and files over an MCP connection, and `tunnel`,
 another, serves a workspace behind NAT through a connection its host
-dials out.
+dials out, and `compose`, a third, reads a docker compose file into the
+services a maker runs beside a place.
 
 ```go
 ws, err := agentworkspace.NewLocal(dir, env) // env: this process's, credentials removed

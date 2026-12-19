@@ -154,6 +154,20 @@ type Config struct {
 	Tmpfs []Tmpfs
 	// Network is the container's network.
 	Network Network
+	// ServiceNetwork says the place has services (StartServices) on the network
+	// ServiceNetworkName(Name): with NetworkNone the place's network is that one, with
+	// NetworkAllow the place is also connected to it once it runs. The services must
+	// be started first. The names of the services are ServiceNames.
+	ServiceNetwork bool
+	// ServicesOf names a place, other than this container, whose services' network
+	// (ServiceNetworkName) the container joins with NetworkNone, as the steps of a plan
+	// run join the network of the run's own services. The services are started first by
+	// whoever owns them and end with them: the container ends nothing of theirs. Not
+	// with ServiceNetwork or NetworkAllow.
+	ServicesOf string
+	// ServiceNames are the services' names, which the place reaches by name: an allow
+	// network's proxy bypass list takes them. Only with ServiceNetwork.
+	ServiceNames []string
 	// Proxy is the egress sidecar an allow network goes through. It is
 	// required with NetworkAllow and refused with NetworkNone.
 	Proxy *ProxySidecar
@@ -168,6 +182,9 @@ var (
 	// token is a word docker takes as one argument: not empty, not
 	// starting with a dash, and with no white space.
 	token = regexp.MustCompile(`^[^-\s]\S*$`)
+	// serviceHostName is the name of a service, as a host name label.
+	serviceHostName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
+
 	// userPattern is uid:gid, in decimal; the uid is the first group.
 	userPattern = regexp.MustCompile(`^(\d+):(\d+)$`)
 	// envName is an environment variable name.
@@ -204,6 +221,20 @@ func (c Config) Validate() error {
 	}
 
 	errs = append(errs, nameError(c.Name))
+	if c.ServicesOf != "" {
+		errs = append(errs, nameError(c.ServicesOf))
+		if c.ServiceNetwork || c.Network.Mode != NetworkNone {
+			bad("ServicesOf is for a container with network none and no services of its own")
+		}
+	}
+	if !c.ServiceNetwork && len(c.ServiceNames) > 0 {
+		bad("ServiceNames need ServiceNetwork")
+	}
+	for _, n := range c.ServiceNames {
+		if !serviceHostName.MatchString(n) {
+			bad("service name %q is not a host name label", n)
+		}
+	}
 
 	switch c.Runtime {
 	case RuntimeRunsc, RuntimeKata, RuntimeRunc:
@@ -586,6 +617,15 @@ func (c Config) Place() workspace.Place {
 	if c.Network.Mode == NetworkAllow {
 		network = workspace.Network{Source: workspace.SourceMade, Mode: workspace.NetworkAllow, Hosts: slices.Clone(c.Network.Hosts)}
 		notes = []workspace.Note{{Source: workspace.SourceMade, Text: "only public addresses are reachable, through the egress proxy, on ports 80 and 443 unless a host names its port"}}
+	}
+	if c.ServiceNetwork {
+		const text = "services run beside the place on an internal network with no route out, and are reached by their names"
+		if c.Network.Mode == NetworkAllow {
+			notes = append(notes, workspace.Note{Source: workspace.SourceMade, Text: text + "; the egress proxy is not used for them"})
+		} else {
+			network.Mode = workspace.NetworkInternal
+			notes = append(notes, workspace.Note{Source: workspace.SourceMade, Text: text})
+		}
 	}
 	files := workspace.Files{Source: workspace.SourceMade}
 	for _, m := range c.Mounts {

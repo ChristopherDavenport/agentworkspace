@@ -59,6 +59,11 @@ resting child is stopped and removed with what it made, its unreturned work incl
 
 `Swept.Why` says why a sweep kept or ended a derived place.
 
+## Services
+
+A derived place has its own instances of its parent's services (`docs/services.md`). `Rest` removes them, with their
+data, and `Reopen` starts them fresh; `Drop`, the parent's end, return and sweep remove them with the place.
+
 ## Tombstones
 
 When a derived place ends, `StateDir/tombstones/<id>.json` records its parent, how it ended

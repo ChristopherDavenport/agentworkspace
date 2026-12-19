@@ -5,6 +5,52 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added: `ServiceError` (`Kind`, `Service`, `Image`, `State`, `Output`, `Err`) with the kinds `ServiceImageNotListed`,
+  `ServiceImageMissing`, `ServiceNotReady`, `ServiceTooMany` and `ServiceUnknown`, and `ServiceErrors`, so a consumer tells a
+  service failure apart without matching text. `ValidateServices`, `Make`, `Derive`, `Reopen`, `Run` and `RestartService`
+  return them; the text of each error is unchanged.
+
+- Changed: a service restart starts the service empty: `ServiceEnv.Restart` and `RestartService` remove the service's
+  container and the volumes only it mounts and make them again from the recorded image id, since docker drops a memory-backed
+  volume's contents when its last container stops. `ServiceEnv.Reset` and `ServiceRunner.ResetService` are removed (they
+  were never released). `container.MaxServiceReadyWithin` (5 minutes) bounds `ReadyWithin`; a place name holding `-svc-` or
+  `-vol-`, or ending in `-svc`, a service network that is not internal with IPv6 off, and a volume target or name a spec
+  cannot make safely are refused; a service container or volume is found by its owner and place labels as well as its
+  name; bidirectional controls in a service's output are replaced; a vanished container reads as failed with the health
+  note `container is gone`. Added `ServiceNameError`.
+
+- Added: services, part A3. A place derived from one with services gets fresh instances of its own by default, on a
+  network of its own, from the recorded image ids and started before its container (`DeriveRequest.WithoutServices`
+  turns it off); they count against `MaxHeld`, and a derive past it is refused with nothing left. A rest removes them (their
+  data does not survive; the network stays for the stopped container) and a reopen starts them fresh, the starts
+  continuing. A plan run may name services (`Plan.Services`, with what they depend on): fresh instances on a network of
+  the run's own, started after the build step, joined by every run step (`container.Config.ServicesOf`), read into
+  `RunResult.Services` and removed however the run ends. The place's own services are never a run's. Also fixed: a make
+  that failed after its services started gave their share of `MaxHeld` back twice. A run holds a lock on its services
+  (`container.LockServices`) from before they start until they are gone, so the orphan sweep cannot take a live run's
+  services, however long it lasts; a run's services are fresh for each run and shared by its commands; `MaxHeld` counts
+  within one maker process. Errors from the compose reader and `ValidateServices` never quote a value of the file
+  (environment values, commands, healthchecks, users, paths, durations, sizes, ports); they name services, keys and lines.
+
+- Added: services, part A2. `checkout.DockerMaker` runs a request's `Services` beside the place (clone and rw mode) and
+  implements the new optional root interface `ServiceRunner` (`Services`, `ServiceLogs`, `RestartService`, with `ServiceStatus`, `ServiceLog`, `ErrNoService`, `ErrServiceStarting`). `DockerOptions.Services`
+  (`ServiceOptions`: caps and the image list, `ReadyWithin`, `VolumeBytes`, `MaxHeld`). The `container` package makes the
+  environment (`StartServices`, `AttachServices`, `SweepServices`, `RemoveServices`, `ServiceSpec`): an internal `<name>-svc`
+  network, size-capped volumes, each service by its image's content id, with a state read, logs and restart;
+  `Config.ServiceNetwork` and `ServiceNames` put a place on it. The place statement lists `Place.Services` and a place with
+  services and network none reports the new network mode `internal`, which a consumer that checks the mode must accept.
+  `<name>-net` is now made with `--ipv6=false`. Not yet: services for derived places and plan runs, and pulling.
+
+- Added: services, part A1 (`docs/services.md`). The root has the plain data a maker is given to run services beside a
+  place: `Service`, `ServiceHealthcheck`, `ServiceDependency`, `ServiceVolume`, `MakeRequest.Services`,
+  `ValidateServices` with `ServiceCaps` (counts, per-service and total limits, the program's list of images, which fails
+  closed) and `DefaultServiceCaps`, and `ServiceOrder`. A new nested module `compose` (on `go.yaml.in/yaml/v3`) reads a
+  docker compose file into services by a closed list of honoured, overridden and refused keys (`Read`, `ReadFile`).
+  Nothing runs a service yet. A release now has four tags, so `make release` pushes the branch with the three nested
+  modules' tags, then the root tag, since GitHub creates no events for a push of more than three tags.
+
 ## v0.0.23 - 2026-12-19
 
 - Added: a peer's place (`docs/peer-place.md`). `PeerPlaces` in the root, implemented by `DockerMaker`: `Rest` (stop a

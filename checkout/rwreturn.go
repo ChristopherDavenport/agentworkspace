@@ -128,6 +128,9 @@ func (m *DockerMaker) rwEndContainer(ctx context.Context, lp *livePlace, mf Mani
 	if err := container.Remove(cctx, mf.ContainerName, container.WithDocker(m.o.Docker), container.WithLockDir(lockDir)); err != nil {
 		return fmt.Errorf("remove the stopped container: %w", err)
 	}
+	if err := m.removeServicesOf(cctx, mf.ID, mf); err != nil {
+		return fmt.Errorf("remove the services: %w", err)
+	}
 	lp.ended = true
 	return nil
 }
@@ -1007,6 +1010,7 @@ func (m *DockerMaker) rwAbandonRefused(id, dir string, lp *livePlace, mf Manifes
 	}
 	m.mu.Lock()
 	delete(m.live, id)
+	m.dropServicesLocked(id)
 	m.mu.Unlock()
 	if err := lp.lock.Unlock(); err != nil {
 		return out, fmt.Errorf("checkout: abandon %s: %w", id, err)
@@ -1050,6 +1054,7 @@ func (m *DockerMaker) rwAbandonUnpacked(ctx context.Context, id, dir string, lp 
 	}
 	m.mu.Lock()
 	delete(m.live, id)
+	m.dropServicesLocked(id)
 	m.mu.Unlock()
 	if err := lp.lock.Unlock(); err != nil {
 		return out, fmt.Errorf("checkout: abandon %s: %w", id, err)
@@ -1173,6 +1178,7 @@ func (m *DockerMaker) rwAbandonPlace(ctx context.Context, id, dir string, lp *li
 	}
 	m.mu.Lock()
 	delete(m.live, id)
+	m.dropServicesLocked(id)
 	m.mu.Unlock()
 	if err := lp.lock.Unlock(); err != nil {
 		return out, fmt.Errorf("checkout: abandon %s: %w", id, err)

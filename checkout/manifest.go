@@ -94,6 +94,9 @@ type Manifest struct {
 	// mode, and the hosts an allow network reaches. A place made before this was
 	// recorded has none, which is network none.
 	Network *agentworkspace.PlaceNetwork `json:"network,omitempty"`
+	// Services are the place's services as Make recorded them: the request's, each image's
+	// content id and declared volumes. A place made without services has none.
+	Services *ManifestServices `json:"services,omitempty"`
 	// Caches are the ecosystem caches of the place's ecosystems, as Make resolved
 	// them, in the order the request names the ecosystems. They are recorded
 	// before the container is made and are never in Mounts: a cache is mounted

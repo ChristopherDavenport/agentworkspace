@@ -217,6 +217,10 @@ type DockerOptions struct {
 	// their hosts through, as container.Config.Proxy takes it. Default: none, so
 	// the default runner refuses a fetch that names a host.
 	FetchProxy *container.ProxySidecar
+	// Services are what the maker allows of a request's services: the caps, the images
+	// (none unless listed), the bounds. Default: no image allowed, so a request that
+	// names services is refused.
+	Services ServiceOptions
 	// ResolveCache resolves an ecosystem cache's host directory, as
 	// ecosystem.ResolveCacheDir does. Make calls it for each cache of the
 	// ecosystems a request names. Default: ecosystem.ResolveCacheDir; a test gives
@@ -244,6 +248,10 @@ type DockerMaker struct {
 	runs   map[string]map[int]context.CancelFunc
 	runSeq int
 	ending map[string]int
+	// svc holds the services of each place that has some, by place id, and svcHeld how many
+	// services this maker holds, which MaxHeld bounds. Both are guarded by mu.
+	svc     map[string]*container.ServiceEnv
+	svcHeld int
 }
 
 // markEnding marks the place id as being ended, so no run starts on it until the
@@ -426,6 +434,16 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 	if opts.MaxPlaces == 0 {
 		opts.MaxPlaces = DefaultMaxPlaces
 	}
+	if opts.Services.MaxHeld < 0 || opts.Services.ReadyWithin < 0 || opts.Services.VolumeBytes < 0 {
+		return nil, errors.New("checkout: the services' bounds may not be negative")
+	}
+	if opts.Services.ReadyWithin > container.MaxServiceReadyWithin {
+		return nil, fmt.Errorf("checkout: the services' ReadyWithin %s is over %s", opts.Services.ReadyWithin, container.MaxServiceReadyWithin)
+	}
+	if opts.Services.MaxHeld == 0 {
+		opts.Services.MaxHeld = DefaultMaxHeldServices
+	}
+	opts.Services.Caps.Images = slices.Clone(opts.Services.Caps.Images)
 	if opts.IngestTimeout < 0 {
 		return nil, fmt.Errorf("checkout: ingest timeout %v is negative", opts.IngestTimeout)
 	}
@@ -682,8 +700,17 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	if err != nil {
 		return agentworkspace.Made{}, fmt.Errorf("checkout: the image %s: %w", req.Image, err)
 	}
+	svcPlan, err := m.prepareServices(ctx, req)
+	if err != nil {
+		return agentworkspace.Made{}, err
+	}
+	defer func() {
+		if err != nil {
+			m.releaseServices(svcPlan)
+		}
+	}()
 	if req.Mode == agentworkspace.ModeRW {
-		return m.makeRW(ctx, req, location, stateDir, lockDir, imageID, hosts, netw, stateLock)
+		return m.makeRW(ctx, req, location, stateDir, lockDir, imageID, hosts, netw, stateLock, svcPlan)
 	}
 
 	// Step 3: the place's id and directory, its lock, and the manifest, written
@@ -740,6 +767,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		Ecosystems:    slices.Clone(req.Ecosystems),
 		FetchHosts:    hosts,
 		Network:       placeNetworkRecord(netw),
+		Services:      svcPlan.manifest(),
 	}); err != nil {
 		return agentworkspace.Made{}, err
 	}
@@ -1101,11 +1129,18 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		}
 	}
 
+	// The services start first: the place's container joins their network.
+	placeServices, err := m.startServices(ctx, st, svcPlan, req.Runtime)
+	if err != nil {
+		return agentworkspace.Made{}, err
+	}
+
 	// Steps 7 to 9: the container, its checks and the pid of its sleep.
 	c, desc, err := m.startPlace(ctx, st, startSpec{
 		image: req.Image, imageID: imageID, runtime: req.Runtime, limits: req.Limits, labels: req.Labels,
 		location: location, workdir: req.Workdir, env: slices.Concat(m.o.Env, cacheVars),
 		mounts: mounts, tmpfs: append(containerTmpfs(tmpfs), cm.tmpfs...), netw: netw,
+		services: svcPlan.names(),
 	})
 	if err != nil {
 		return agentworkspace.Made{}, err
@@ -1132,6 +1167,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		Notes:      notes,
 		Persistent: req.Persistent,
 	}
+	statement.Place.Services = placeServices
 	if err = UpdateManifest(dir, func(mf *Manifest) { mf.Made, mf.Recorded = true, &statement }); err != nil {
 		return agentworkspace.Made{}, err
 	}
@@ -1153,6 +1189,7 @@ type startSpec struct {
 	mounts   []container.Mount
 	tmpfs    []container.Tmpfs
 	netw     container.Network
+	services []string // the names of the place's services, whose network it joins
 }
 
 // startPlace makes and starts the container of the place st describes, checks
@@ -1174,17 +1211,18 @@ func (m *DockerMaker) startPlace(ctx context.Context, st *makeState, s startSpec
 	}
 	crt, crtName := containerRuntime(s.runtime)
 	c, err := container.New(ctx, container.Config{
-		Image:       s.image,
-		Runtime:     crt,
-		RuntimeName: crtName,
-		Name:        st.name,
-		User:        m.o.User,
-		WorkDir:     filepath.Join(s.location, s.workdir),
-		Env:         placeEnv(s.env),
-		Mounts:      mounts,
-		Tmpfs:       s.tmpfs,
-		Network:     s.netw,
-		Proxy:       m.placeProxy(s.netw),
+		Image:          s.image,
+		Runtime:        crt,
+		RuntimeName:    crtName,
+		Name:           st.name,
+		User:           m.o.User,
+		WorkDir:        filepath.Join(s.location, s.workdir),
+		Env:            placeEnv(s.env),
+		Mounts:         mounts,
+		Tmpfs:          s.tmpfs,
+		Network:        s.netw,
+		Proxy:          m.placeProxy(s.netw),
+		ServiceNetwork: len(s.services) > 0, ServiceNames: s.services,
 		Limits: container.Limits{
 			CPUs:        s.limits.CPUs,
 			MemoryBytes: s.limits.MemoryBytes,
@@ -1373,6 +1411,8 @@ type makeState struct {
 	// caches are the place's caches as Make recorded them, removed by unmake.
 	caches []ManifestCache
 	cloned []string // the path of each repository cloned, whose pins are unpinned
+	// services is the place's services once they are started, ended by unmake.
+	services *container.ServiceEnv
 }
 
 // unmake removes what a failed Make made: the container, the overlay volumes
@@ -1386,6 +1426,9 @@ func (m *DockerMaker) unmake(ctx context.Context, st *makeState) error {
 		if err := st.container.Close(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("checkout: end the container: %w", err))
 		}
+	}
+	if err := m.closeServices(ctx, st); err != nil {
+		errs = append(errs, fmt.Errorf("checkout: end the services: %w", err))
 	}
 	// The caches go with the container, before the overlays (removeCaches).
 	if err := removeCaches(ctx, m.o.Docker, st.dir, &Manifest{ContainerName: st.name, ImageID: st.image, Caches: st.caches}); err != nil {

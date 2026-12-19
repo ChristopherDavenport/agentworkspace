@@ -552,6 +552,9 @@ func (m *DockerMaker) rerunGone(ctx context.Context, id, dir string, lp *livePla
 		}
 		return sweepDone(lp.lock, sweepFailed, fmt.Errorf("checkout: sweep %s: remove the stopped container, so a later sweep can try again: %w", id, err))
 	}
+	if err := m.removeServicesOf(ctx, id, mf); err != nil {
+		return sweepDone(lp.lock, sweepFailed, fmt.Errorf("checkout: sweep %s: remove the services, so a later sweep can try again: %w", id, err))
+	}
 	return m.sweepFinish(ctx, id, dir, lp, mf)
 }
 
@@ -603,6 +606,9 @@ func (m *DockerMaker) unmakeRecorded(ctx context.Context, id, dir string, mf Man
 		return err
 	}
 	if err := container.Remove(ctx, mf.ContainerName, container.WithDocker(m.o.Docker), container.WithLockDir(lockDir)); err != nil {
+		return err
+	}
+	if err := m.removeServicesOf(ctx, id, mf); err != nil {
 		return err
 	}
 	st := &makeState{id: id, name: mf.ContainerName, image: mf.ImageID, dir: dir, overlays: filepath.Join(dir, overlaysDir), caches: mf.Caches}
@@ -791,6 +797,7 @@ func (m *DockerMaker) abandonSource(ctx context.Context, id, dir string, lp *liv
 	}
 	m.mu.Lock()
 	delete(m.live, id)
+	m.dropServicesLocked(id)
 	m.mu.Unlock()
 	if err := lp.lock.Unlock(); err != nil {
 		return out, fmt.Errorf("checkout: abandon %s: %w", id, err)

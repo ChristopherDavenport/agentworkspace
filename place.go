@@ -29,7 +29,9 @@ type Place struct {
 	Limits     *Limits     `json:"limits,omitempty"`
 	Ecosystems []Ecosystem `json:"ecosystems,omitempty"`
 	Toolchains []Toolchain `json:"toolchains,omitempty"`
-	Notes      []Note      `json:"notes,omitempty"`
+	// Services are the services that run beside the place, reached by name.
+	Services []PlaceService `json:"services,omitempty"`
+	Notes    []Note         `json:"notes,omitempty"`
 }
 
 // Source says who knows a member of the place statement (RFC 0001 §13,
@@ -67,6 +69,9 @@ const (
 	NetworkNone NetworkMode = "none"
 	// NetworkAllow is the network to the hosts a Network names.
 	NetworkAllow NetworkMode = "allow"
+	// NetworkInternal is an internal network with the place's services on it and no
+	// route out: a place that has services and no network of its own.
+	NetworkInternal NetworkMode = "internal"
 	// NetworkHost is the user's own network.
 	NetworkHost NetworkMode = "host"
 )
@@ -222,7 +227,7 @@ func (p Place) Validate() error {
 	if n := p.Network; n != nil {
 		source("network", n.Source, SourceMade)
 		switch n.Mode {
-		case NetworkNone, NetworkHost:
+		case NetworkNone, NetworkHost, NetworkInternal:
 			if len(n.Hosts) > 0 {
 				bad("network: mode %q names hosts, which only mode allow may", n.Mode)
 			}
@@ -231,7 +236,7 @@ func (p Place) Validate() error {
 				bad("network: mode allow names no hosts")
 			}
 		default:
-			bad("network: mode %q is not none, allow or host", n.Mode)
+			bad("network: mode %q is not none, internal, allow or host", n.Mode)
 		}
 		for _, h := range n.Hosts {
 			if h == "" {

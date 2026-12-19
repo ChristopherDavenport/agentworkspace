@@ -194,10 +194,25 @@ The parent's view, by handle `h`:
 - **Resting is bounded.** A resting child's container is stopped after
   a bound and started again when opened; `sweep` leaves a resting
   child whose parent lives.
-- **Not ready to build.** `checkout` today abandons a derived place it
-  finds at `sweep`, records no reason a child can be told, and has no
-  stopped-and-reopened derived place. Machine 2 is built after
-  machines 1 and 3, when those are sized.
+- **A second session may come from another process.** A harness whose
+  sub-agent is its own process, or which speaks MCP and nothing else,
+  cannot open a second session on the parent's stdio. Asked to, the
+  server also listens on a socket only its user can open, and a session
+  that arrives there can do one thing: `make` with a redeem secret. It
+  cannot make a place of its own, sweep, or name a location; a wrong
+  secret is refused, counted, and after a few ends the session. `derive`
+  tells the harness where the socket is. For a client that only starts
+  a command, `workspace-mcp peer` is that command: standard input and
+  output joined to the socket, the secret read from its environment and
+  never from its arguments. The child is still held by the one server
+  process, so everything above holds as it is.
+- **A harness may let the model end a peer.** `drop` stays the
+  harness's, since it destroys work no call can read first. A harness
+  that offers the model a way to end a peer (dax's `peer_close`) puts
+  the call under its policy: ending a peer whose place is held or
+  brought, or was never opened, is plain; ending one that is working
+  or resting, whose work the parent has not been given, asks first, and
+  the result says what was dropped.
 
 ## Machine 3: a language server
 

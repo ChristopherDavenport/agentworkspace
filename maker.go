@@ -556,6 +556,23 @@ type TreeNamer interface {
 	Tree(ctx context.Context, from string) ([]RepoTree, error)
 }
 
+// MaxPinPaths is the most paths one PinHas call takes.
+const MaxPinPaths = 1000
+
+// PinReader is an optional interface of a Maker: it reads what the pin of a running
+// place holds, from the host, with no container.
+type PinReader interface {
+	// PinHas reports, for each of paths (relative to the location, slash-separated,
+	// clean, with no ".." or .git element), whether a file exists at that path in the
+	// pin of the running place from: the person's tree as it was when the place was
+	// made. A regular file or a link is a file; a directory, a repository (a gitlink)
+	// and an absent path are not. A path inside a nested repository is read from that
+	// repository's own pin. At most MaxPinPaths paths a call; a path that is not valid
+	// is an error. A place with no pin of the person's (resumed from a branch an agent
+	// wrote, or made before pins) is ErrNoPin.
+	PinHas(ctx context.Context, from string, paths []string) ([]bool, error)
+}
+
 // PlanRunner is an optional interface of a Maker: it derives a place, runs a
 // plan in it in two steps and unmakes it.
 type PlanRunner interface {
@@ -687,8 +704,9 @@ type RunResult struct {
 	Restored []string `json:"restored,omitempty"`
 	// Removed are the paths removed that were present.
 	Removed []string `json:"removed,omitempty"`
-	// Changed are the paths that differ from the pin and matched no Restore
-	// pattern.
+	// Changed are the paths that differ from the pin and were not restored: a file
+	// that matches a Restore pattern but that the pin does not hold is kept as the
+	// place has it, and is listed here.
 	Changed []string `json:"changed,omitempty"`
 	// Unsplit is set when the plan gave no Build, so nothing was split.
 	Unsplit bool `json:"unsplit,omitempty"`
@@ -810,9 +828,9 @@ func (r DeriveRequest) Check() error {
 // an Env whose names are non-empty with no "=" and no NUL, and whose values hold
 // no NUL. A Baseline, when given, must check. The timeout and the output bound
 // must not be negative. Each Restore and Remove pattern must be non-empty and
-// relative, with no NUL, no backslash, no empty segment and no "." or ".." segment,
-// so that it cannot name a path outside the location; a pattern in both lists is a
-// fault. Check does not match patterns: that is done where the tree is.
+// of the grammar of RestorePattern (ParseRestore), which cannot name a path outside the
+// location; a pattern in both lists is a fault. Check does not match patterns: that is
+// done where the tree is, with RestorePattern.Matches.
 func (p Plan) Check() error {
 	var errs []error
 	if len(p.Run) == 0 {
@@ -836,13 +854,13 @@ func (p Plan) Check() error {
 	restore := map[string]bool{}
 	for _, pat := range p.Restore {
 		restore[pat] = true
-		if err := checkPattern("restore", pat); err != nil {
-			errs = append(errs, err)
+		if _, err := ParseRestore(pat); err != nil {
+			errs = append(errs, fmt.Errorf("agentworkspace: plan restore pattern: %w", err))
 		}
 	}
 	for _, pat := range p.Remove {
-		if err := checkPattern("remove", pat); err != nil {
-			errs = append(errs, err)
+		if _, err := ParseRestore(pat); err != nil {
+			errs = append(errs, fmt.Errorf("agentworkspace: plan remove pattern: %w", err))
 		}
 		if restore[pat] {
 			errs = append(errs, fmt.Errorf("agentworkspace: plan pattern %q is both restored and removed", pat))
@@ -876,24 +894,6 @@ func (c PlanCommand) check(what string) []error {
 func checkPlanDir(what, dir string) []error {
 	if dir != "" && (!filepath.IsLocal(dir) || filepath.Clean(dir) != dir) {
 		return []error{fmt.Errorf("agentworkspace: %s dir %q is not a local, clean path in the location", what, dir)}
-	}
-	return nil
-}
-
-// checkPattern reports a restore or remove pattern that could name a path
-// outside the location, or none at all.
-func checkPattern(what, pat string) error {
-	bad := pat == "" || strings.HasPrefix(pat, "/") || strings.ContainsRune(pat, 0) || strings.Contains(pat, "\\")
-	if !bad {
-		for _, seg := range strings.Split(pat, "/") {
-			if seg == "" || seg == "." || seg == ".." {
-				bad = true
-				break
-			}
-		}
-	}
-	if bad {
-		return fmt.Errorf("agentworkspace: plan %s pattern %q is not a relative path pattern inside the location", what, pat)
 	}
 	return nil
 }

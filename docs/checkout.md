@@ -621,6 +621,15 @@ is that time bound), and a place made before the rules were recorded is
 `ErrNoTreeName`, as is one with a repository whose exclude text is over 64 KiB. Naming writes loose objects into the place's object store, which nothing
 collects. The design is `docs/derive.md`, "The tree's name".
 
+## Restore patterns and the pin
+
+A plan's `Restore` and `Remove` use the root's `RestorePattern` grammar (`docs/derive.md`),
+including `**/<glob>` (`**/*_test.go`) and `**/<dir>/**` (`**/testdata/**`). `Run` lists the
+pin's tree (restore) or the snapshot's (remove) and filters by `Matches`. `Changed` lists
+what differs from the pin and was not restored, so a new file that matches a restore pattern
+is kept and listed. `PinHas` answers from the host whether paths are files in the pin, and
+`KeptRuns()` says how many runs' output a place keeps.
+
 ## Persistent places
 
 A place made with `MakeRequest.Persistent` lives across sessions, where the

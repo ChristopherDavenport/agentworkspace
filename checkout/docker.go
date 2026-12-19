@@ -49,9 +49,9 @@ const offeringPath = "/usr/local/bin/workspace-offer"
 // DockerOptions.MaxPlaces is zero.
 const DefaultMaxPlaces = 8
 
-// defaultMaxKeptRuns is how many runs' output a place keeps when
-// DockerOptions.MaxKeptRuns is zero.
-const defaultMaxKeptRuns = 8
+// DefaultMaxKeptRuns is how many runs' output a place keeps when
+// DockerOptions.MaxKeptRuns is zero; KeptRuns reports the maker's value.
+const DefaultMaxKeptRuns = 8
 
 // defaultPlanTimeout is how long a Run may take when DockerOptions.PlanTimeout is
 // zero.
@@ -374,7 +374,7 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 		return nil, fmt.Errorf("checkout: max kept runs %d is negative", opts.MaxKeptRuns)
 	}
 	if opts.MaxKeptRuns == 0 {
-		opts.MaxKeptRuns = defaultMaxKeptRuns
+		opts.MaxKeptRuns = DefaultMaxKeptRuns
 	}
 	if opts.PlanTimeout < 0 {
 		return nil, fmt.Errorf("checkout: plan timeout %v is negative", opts.PlanTimeout)

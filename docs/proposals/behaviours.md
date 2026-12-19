@@ -45,6 +45,8 @@ Already built; written down because the others hang from it.
 | running | `return` | harness | returned | what landed, per repository; and for each check, whether the returned tree was passed (machine 1) |
 | running | `abandon` | harness | ended | what was discarded |
 | running | the session ends | place | returned, or left for `sweep` | read by `status` in a later session |
+| running, derived | the session ends | place | resting (machine 2) | read by the parent's `derived` |
+| running, derived | the parent drops it | place | ended | the child's next call of any tool is refused, saying the parent dropped it |
 | running, derived | the parent's place ends | place | ended | the child's next call of any tool is refused, saying the parent ended |
 | returned, ended, left | `sweep` | harness | ended | what it finished or removed |
 | any | `status`, `discards` | either | same | the state, read |
@@ -119,6 +121,14 @@ second member is computed when read.
   "unknown, the tree is too large to compare" and never "still `s`".
 - **Two `check` calls at once** on one place run in turn; each result
   names its own `s`.
+- **A refused run has no number,** with tasks or without: the refusal
+  is the task's result or the call's.
+- **`s` is git's view,** after the place's clean filters and
+  attributes, as what `return` carries is. The recorded ignore rules
+  are the exclude file the maker wrote at `make`; a tracked
+  `.gitignore` is the tree's own and an edit to it changes `s`.
+  `check`, `check_status` and the tree `return` reports are named by
+  one script, so they cannot disagree.
 
 ## Machine 2: a peer's place
 
@@ -172,6 +182,22 @@ The parent's view, by handle `h`:
   model is the one that merges.
 - **The child is never wider.** The limits and network are the
   parent's or narrower; `derive` refuses otherwise.
+- **One server process holds the parent and its children.** A maker's
+  place has one holder, a process. So a secret is redeemed at the
+  server that made it, each session owns its place inside that server,
+  and `drop` and the parent's end reach a working child because the
+  same process holds both. A child in another process is not offered.
+- **The secret is kept as a hash,** mapped to the place, and opens it
+  only from offered or resting. It is forgotten at `drop`, expiry, the
+  child's `return` or `abandon` and the parent's end, so a leaked
+  secret opens nothing that was returned.
+- **Resting is bounded.** A resting child's container is stopped after
+  a bound and started again when opened; `sweep` leaves a resting
+  child whose parent lives.
+- **Not ready to build.** `checkout` today abandons a derived place it
+  finds at `sweep`, records no reason a child can be told, and has no
+  stopped-and-reopened derived place. Machine 2 is built after
+  machines 1 and 3, when those are sized.
 
 ## Machine 3: a language server
 
@@ -188,7 +214,8 @@ when the model asks.* One machine for each (ecosystem, directory) pair.
 | ready | the process ends | place | failed | the next query says the server ended, with what it printed |
 | failed | a query | model | failed | failed, and that `language_server` start tries again |
 | failed | `language_server` start | model | starting | - |
-| ready | `language_server` stop | model | off | - |
+| starting, ready, failed | `language_server` stop | model | off | queries waiting on it answer "stopped" |
+| starting | a second query | model | starting | it waits on the same bound as the first |
 | any | `language_server` status | either | same | each pair: its state, its command, how many times it has been started |
 | any | the place ends | place | off | - |
 
@@ -209,7 +236,10 @@ when the model asks.* One machine for each (ecosystem, directory) pair.
 - **Files reach the server when a query needs them.** Before a query is
   answered, the client tells the server of the files that changed since
   it last looked (the place's own listing of changed files, by content
-  hash), so the answer is about the tree as it is.
+  hash), so the answer is about the tree as it is. This is part of the
+  read: it changes the server's view and no state of this machine. It
+  is bounded as `check_status` is, and past the bound the answer says
+  the server may be behind.
 - **`diagnostics` says how sure it is.** For a file or the place it
   returns the current lists, bounded, errors first. It waits, within a
   bound, for the server's answer for the versions it just sent; a file

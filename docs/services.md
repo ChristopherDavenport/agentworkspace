@@ -175,5 +175,13 @@ through `ServiceRunner`, and the place's own services are never used by a run. A
 name, which the sweep of orphaned services finds by its rule (no lock file, older than `container.ServiceOrphanAge`), and
 the run's cleanup by its label removes the containers and volumes.
 
+The services are fresh for each run and shared by the commands of that run: one command can leave state in a service
+(a row in a database) that a later command of the same run sees; the next run starts again from empty. `MaxHeld` counts
+within one maker process: another process with its own maker over the same docker has its own count. While a run is
+under way it holds the lock `container.LockServices` takes at the lock path of its services' name, from before they
+start until after they are removed, and removes the lock file then. A sweep skips a name whose lock is held, so a run
+longer than `ServiceOrphanAge` keeps its services; only a run that died (its lock released with its process) leaves
+services the sweep removes once they are old.
+
 **Not built yet:** pulling an image, services for a persistent place, and a health or log event (the tools read state).
 

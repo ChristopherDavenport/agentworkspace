@@ -298,7 +298,10 @@ turn (`takeTurn`) only for the snapshot, so a `Fetch` or a second
 
 A derived place gets fresh instances of its source's services, on a network of its own, unless
 `DeriveRequest.WithoutServices` is set; a plan run may name services (`Plan.Services`) and gets instances of its own for
-the run step. Neither shares anything with the source's services. See `docs/services.md`.
+the run step. Neither shares anything with the source's services. A run's services are fresh for each run and shared by
+the commands of that run, so one command can leave state in a service that a later command of the same run sees.
+`MaxHeld` counts within one maker process. A run holds a lock (`container.LockServices`) on its services' name until they
+are removed, so the sweep of orphans never takes a live run's services. See `docs/services.md`.
 
 ## The baseline cache
 

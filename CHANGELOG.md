@@ -28,7 +28,11 @@ versions may break the API.
   continuing. A plan run may name services (`Plan.Services`, with what they depend on): fresh instances on a network of
   the run's own, started after the build step, joined by every run step (`container.Config.ServicesOf`), read into
   `RunResult.Services` and removed however the run ends. The place's own services are never a run's. Also fixed: a make
-  that failed after its services started gave their share of `MaxHeld` back twice.
+  that failed after its services started gave their share of `MaxHeld` back twice. A run holds a lock on its services
+  (`container.LockServices`) from before they start until they are gone, so the orphan sweep cannot take a live run's
+  services, however long it lasts; a run's services are fresh for each run and shared by its commands; `MaxHeld` counts
+  within one maker process. Errors from the compose reader and `ValidateServices` never quote a value of the file
+  (environment values, commands, healthchecks, users, paths, durations, sizes, ports); they name services, keys and lines.
 
 - Added: services, part A2. `checkout.DockerMaker` runs a request's `Services` beside the place (clone and rw mode) and
   implements the new optional root interface `ServiceRunner` (`Services`, `ServiceLogs`, `RestartService`, with `ServiceStatus`, `ServiceLog`, `ErrNoService`, `ErrServiceStarting`). `DockerOptions.Services`

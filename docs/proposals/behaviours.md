@@ -392,10 +392,13 @@ Run `lint` before `integration`; the integration tests need the `db`
 service and take a minute.
 ```
 
-- **Who wins, by name.** The person's configuration, then the
-  project's `workspace.md`, then what an ecosystem ships. A project's
-  `go-test` replaces the shipped one; the person's replaces both. The
-  result of `check_status` says where each check came from.
+- **Who wins, by name.** The person's configuration replaces anything
+  of the same name. A project adds checks and may not take a name an
+  ecosystem ships: a project's `go-test` is refused with a note that
+  says to name it differently, since a weaker check under a shipped
+  name would be read as the shipped one, with its protections. Only
+  the person replaces a shipped check. `check_status` says where each
+  check came from.
 - **A closed list, as the compose reader's.** The front matter may
   say: `checks` (for each: `description`, `build` and `run` as argument
   lists or lists of them, `dir`, `env`, `timeout`, `reader` by name,
@@ -406,42 +409,65 @@ service and take a minute.
   value. Nothing in the list runs on the host or reaches outside: no
   image, no cache, no fetch, no host, no secret, no limit. A project
   may change how its checks run and may not change what the maker
-  does. The reader is a nested module (YAML is a dependency); what it
+  does. An `env` name the docker client or the C library reads is
+  refused, and a `timeout` over the maker's cap refuses that check
+  alone. The reader is a nested module (YAML is a dependency); what it
   returns is plain data.
-- **Which file is read.** The committed one, at the place's pin, never
-  the working tree's: an agent cannot rewrite the rules it runs under,
-  and every `workspace.md` is restored from the pin in a definitive
-  run. A file with uncommitted changes is noted as such in the place
-  statement. This holds in a place over the person's own directory
-  too, whose git directory the maker builds.
-- **Several files.** A `workspace.md` lower in the tree speaks for its
-  own directory: its checks run there (`dir` is relative to the file
-  and cannot leave its directory), and their names carry the
-  directory's slug (`lint-web`), as an ecosystem's checks below the
-  root do. Only the root file may name `services.file`. There is a
-  bound on how many files are read and how large each is; past it the
-  statement says which were not read.
+- **Which file is read: the person's, as they left it.** In a place
+  cloned from the person's directory, that is the file in their
+  directory when the place is made, uncommitted edits included: it is
+  what the place's pin holds, the agent cannot write it, and a
+  definitive run restores every `workspace.md` from the pin. The
+  compose file `services.file` names is read the same way.
+- **Where an earlier session could have written the file, it is not
+  in force.** A place over the person's own directory (rw mode) ends
+  by moving the person's HEAD to the session's commits, so there a
+  `workspace.md` in the directory may be an agent's. So may the file
+  of a place resumed from a branch an agent wrote. In both, the checks
+  and services of the file are not in force and the statement says
+  why; consent by content, as in a local directory, is the later step
+  that brings them back.
+- **A check that restores nothing is not definitive.** A project may
+  write a check with no `restore`: it runs in a fresh place and
+  protects nothing, so its result says `definitive: false` and why.
+- **Several files.** A `workspace.md` lower in the tree adds checks
+  for its own directory and overrides nothing above: its checks run
+  there (`dir` is relative to the file and cannot leave its
+  directory), and their names carry the directory's slug (`lint-web`)
+  by the rule an ecosystem's checks below the root use, with a suffix
+  when two would collide. Only the root file may name
+  `services.file`. The files are found by the walk that finds
+  ecosystems, with its skips and bounds on count, depth and size;
+  past a bound the statement says which were not read.
 - **Services stay bounded by the person.** `services.file` chooses the
   compose file; the images a service may use are still the person's
   list, and with no list a project's services are refused with the
   setting's name. The person's own `file` wins.
 - **The body is context,** shown in the place statement under a line
-  that says it is the project's text, cleaned and clipped. It is read
-  by the model as an instruction file is, and decides nothing.
+  that says it is the project's text and not the person's or the
+  harness's, cleaned, clipped to a few kilobytes, each line prefixed
+  so it cannot pass for a line of the statement. It is read as an
+  instruction file is, needs no consent, and decides nothing.
 - **Outside a made place a project's commands need consent.** In a
   box, a command from `workspace.md` runs inside the isolation the
   person chose. In a local directory the same line is a command on
   the person's machine from a file that arrived with a clone. There a
-  project's check carries a claim that names the file's content hash,
-  so the first run asks, a grant covers that content alone, and a
-  changed file asks again. Served by workspace-mcp with no one to
-  ask, a setting gives the consent beforehand and is off by default.
-  Locally the file is read once, when the session's place is stated;
-  services are not started there.
-- **Not in the first step:** language server commands in force; paths
-  to carry into a definitive run; a project's own test list for
-  `missing` (a project check passes on its exit status and its
-  reader's failures).
+  project's check carries a claim that names its file's content hash,
+  so the first run asks, showing the file, the command, its directory
+  and its environment; a grant covers that content alone, and a
+  changed file asks again, whoever changed it. Consent covers the
+  line, not the scripts it calls, as running a project's tests does.
+  Served by workspace-mcp with no one to ask, a setting gives the
+  consent beforehand and is off by default. Services are not started
+  there.
+- **What the first step does not do,** and says: no baseline for a
+  project's check, so its build is cold in each run; ignored
+  directories are not carried, so a check that needs `node_modules`
+  or a virtual environment fails in a definitive run (dependencies
+  that live in the maker's caches, Go's and cargo's, work); a command
+  the image lacks is reported as that; language server commands are
+  not in force; a project check passes on its exit status and its
+  reader's failures, with no list of expected tests.
 
 ## What the test of the rule found
 

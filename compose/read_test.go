@@ -163,9 +163,9 @@ func TestReadRefusals(t *testing.T) {
 		{"volumes_from", svc("    volumes_from: [a]\n"), []string{"service db: volumes_from:"}},
 		{"pull_policy", svc("    pull_policy: always\n"), []string{"service db: pull_policy: the maker never pulls"}},
 		{"image missing", "services:\n  db:\n    command: a\n", []string{"service db: image"}},
-		{"command with a pipe", svc("    command: a | b\n"), []string{"service db: command:", `"|"`, "list form"}},
+		{"command with a pipe", svc("    command: a | b\n"), []string{"service db: command:", "shell metacharacter", "list form"}},
 		{"command with a dollar", svc("    command: echo $$HOME\n"), nil},
-		{"command with a glob", svc("    command: ls *.go\n"), []string{`"*"`}},
+		{"command with a glob", svc("    command: ls *.go\n"), []string{"shell metacharacter"}},
 		{"command unterminated", svc("    command: \"a 'b\"\n"), []string{"not closed"}},
 		{"empty command list", svc("    command: []\n"), []string{"empty list"}},
 		{"environment name alone", svc("    environment: [A]\n"), []string{"service db: environment:", "host's value"}},
@@ -173,7 +173,7 @@ func TestReadRefusals(t *testing.T) {
 		{"environment twice", svc("    environment: [A=1, A=2]\n"), []string{"A is set twice"}},
 		{"healthcheck without test", svc("    healthcheck:\n      interval: 5s\n"), []string{"service db: healthcheck: test is required"}},
 		{"healthcheck start_interval", svc("    healthcheck:\n      test: [CMD, x]\n      start_interval: 1s\n"), []string{"healthcheck.start_interval: not read"}},
-		{"healthcheck bad duration", svc("    healthcheck:\n      test: [CMD, x]\n      interval: soon\n"), []string{"healthcheck.interval", `"soon"`}},
+		{"healthcheck bad duration", svc("    healthcheck:\n      test: [CMD, x]\n      interval: soon\n"), []string{"healthcheck.interval", "is not a duration"}},
 		{"healthcheck bad test", svc("    healthcheck:\n      test: [WHATEVER, x]\n"), []string{"healthcheck.test"}},
 		{"depends_on restart", svc("    depends_on:\n      a:\n        restart: true\n"), []string{"a: restart is not read"}},
 		{"depends_on required", svc("    depends_on:\n      a:\n        required: false\n"), []string{"a: required is not read"}},
@@ -184,15 +184,15 @@ func TestReadRefusals(t *testing.T) {
 		{"home bind", svc("    volumes: ['~/d:/c']\n"), []string{"path on the host"}},
 		{"anonymous", svc("    volumes: ['/data']\n"), []string{"anonymous volume"}},
 		{"undeclared volume", svc("    volumes: ['v:/c']\n"), []string{`"v" is not declared`}},
-		{"volume option", "volumes:\n  v:\nservices:\n  db:\n    image: x\n    volumes: ['v:/c:z']\n", []string{`option "z"`}},
-		{"long bind", svc("    volumes:\n      - type: bind\n        source: /h\n        target: /c\n"), []string{`type "bind" is not read`}},
-		{"long tmpfs type", svc("    volumes:\n      - type: tmpfs\n        target: /c\n"), []string{`type "tmpfs" is not read`}},
+		{"volume option", "volumes:\n  v:\nservices:\n  db:\n    image: x\n    volumes: ['v:/c:z']\n", []string{"option is not read"}},
+		{"long bind", svc("    volumes:\n      - type: bind\n        source: /h\n        target: /c\n"), []string{"the type is not read"}},
+		{"long tmpfs type", svc("    volumes:\n      - type: tmpfs\n        target: /c\n"), []string{"the type is not read"}},
 		{"long sub-options", "volumes:\n  v:\nservices:\n  db:\n    image: x\n    volumes:\n      - type: volume\n        source: v\n        target: /c\n        volume: {nocopy: true}\n", []string{"volume options are not read"}},
 		{"long with no source", svc("    volumes:\n      - type: volume\n        target: /c\n"), []string{"no source"}},
 		{"docker socket", "volumes:\n  v:\nservices:\n  db:\n    image: x\n    volumes: ['v:/var/run/docker.sock']\n", []string{"docker.sock"}},
 		{"expose range", svc("    expose: ['8000-8010']\n"), []string{"ranges and protocols"}},
 		{"expose udp", svc("    expose: ['53/udp']\n"), []string{"ranges and protocols"}},
-		{"mem unit", svc("    mem_limit: 5x\n"), []string{`unit "x"`}},
+		{"mem unit", svc("    mem_limit: 5x\n"), []string{"the unit is not"}},
 		{"mem and deploy", svc("    mem_limit: 1g\n    deploy:\n      resources:\n        limits:\n          memory: 1g\n"), []string{"the memory limit is given twice"}},
 		{"cpus twice", svc("    cpus: 1\n    deploy:\n      resources:\n        limits:\n          cpus: 1\n"), []string{"the cpu limit is given twice"}},
 		{"pids twice", svc("    pids_limit: 1\n    deploy:\n      resources:\n        limits:\n          pids: 1\n"), []string{"the pids limit is given twice"}},
@@ -240,11 +240,11 @@ func TestReadRefusesYAMLHazards(t *testing.T) {
 		{"bare variable", "services:\n  a:\n    image: x\n    environment:\n      A: $HOME\n", "interpolation"},
 		{"dollar then escape", "services:\n  a:\n    image: x\n    environment:\n      A: $$$\n", "interpolation"},
 		{"in a key", "services:\n  a:\n    image: x\n    environment:\n      $A: 1\n", "interpolation"},
-		{"custom tag", "services:\n  a:\n    image: !reset x\n", "tag !reset"},
+		{"custom tag", "services:\n  a:\n    image: !reset x\n", "a tag is not read"},
 		{"depth", deep, "deeper than 32"},
 		{"empty", "", "empty"},
 		{"comments only", "# nothing\n", "empty"},
-		{"not yaml", "services: [a\n", "yaml"},
+		{"not yaml", "services: [a\n", "not valid YAML"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -440,4 +440,55 @@ func FuzzRead(f *testing.F) {
 			t.Fatal("services beside an error")
 		}
 	})
+}
+
+// An error never quotes a value from the file: the file may sit where the model cannot
+// read it, and the error text reaches the model.
+func TestErrorsNeverQuoteAValue(t *testing.T) {
+	svc := func(body string) string { return "services:\n  db:\n    image: x\n" + body }
+	tests := []struct{ name, file string }{
+		{"env with dollar", svc("    environment:\n      A: S3CRET$X\n")},
+		{"env list with dollar", svc("    environment: ['A=S3CRET$X']\n")},
+		{"env entry without =", svc("    environment: [S3CRET]\n")},
+		{"command metachar", svc("    command: S3CRET | b\n")},
+		{"command glob", svc("    command: S3CRET*\n")},
+		{"entrypoint open quote", svc("    entrypoint: 'S3CRET\n")},
+		{"entrypoint open dquote", svc("    entrypoint: \"S3CRET\n")},
+		{"command trailing backslash", svc("    command: S3CRET\\\n")},
+		{"healthcheck test shape", svc("    healthcheck:\n      test: [S3CRET, x]\n")},
+		{"healthcheck duration", svc("    healthcheck:\n      test: [CMD, x]\n      interval: S3CRET\n")},
+		{"healthcheck retries", svc("    healthcheck:\n      test: [CMD, x]\n      retries: S3CRET\n")},
+		{"mem size", svc("    mem_limit: S3CRET\n")},
+		{"mem unit", svc("    mem_limit: 5S3CRET\n")},
+		{"cpus", svc("    cpus: S3CRET\n")},
+		{"user", svc("    user: 'S3CRET bad'\n")},
+		{"working_dir relative", svc("    working_dir: S3CRET/x\n")},
+		{"tmpfs options", svc("    tmpfs: /S3CRET:size=1m\n")},
+		{"tmpfs bad path", svc("    tmpfs: S3CRET\n")},
+		{"volume short bind", svc("    volumes: ['/S3CRET:/c']\n")},
+		{"volume short anonymous", svc("    volumes: ['/S3CRET']\n")},
+		{"volume short too many", svc("    volumes: ['a:b:c:S3CRET']\n")},
+		{"volume short option", "volumes:\n  v:\n" + svc("    volumes: ['v:/c:S3CRET']\n")},
+		{"volume bad target", "volumes:\n  v:\n" + svc("    volumes: ['v:S3CRET']\n")},
+		{"volume long type", svc("    volumes:\n      - type: S3CRET\n        target: /c\n")},
+		{"port", svc("    expose: ['S3CRET']\n")},
+		{"depends condition", svc("    depends_on:\n      other:\n        condition: S3CRET\n")},
+		{"tag", svc("    command: !S3CRET x\n")},
+		{"anchor", "services:\n  db:\n    image: &S3CRET x\n"},
+		{"alias", "x: &S3CRET a\nservices:\n  db:\n    image: *S3CRET\n"},
+		{"not yaml", "services: [S3CRET\n"},
+		{"second document not yaml", "services:\n  db:\n    image: x\n---\nS3CRET: [\n"},
+		{"dollar in value", svc("    image: S3CRET$x\n")},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := Read([]byte(tc.file))
+			if err == nil {
+				t.Fatal("not refused")
+			}
+			if strings.Contains(err.Error(), "S3CRET") {
+				t.Errorf("the error quotes a value: %v", err)
+			}
+		})
+	}
 }

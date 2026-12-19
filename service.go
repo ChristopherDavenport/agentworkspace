@@ -244,21 +244,21 @@ func ValidateServices(svcs []Service, caps ServiceCaps) error {
 			bad(label, "environment", "%d bytes, at most %d", envBytes, caps.MaxEnvBytes)
 		}
 		if s.User != "" && !serviceUserPattern.MatchString(s.User) {
-			bad(label, "user", "%q is not a name or id with an optional group", s.User)
+			bad(label, "user", "is not a name or id with an optional group")
 		}
 		if s.WorkingDir != "" {
 			if why := badServicePath(s.WorkingDir); why != "" {
-				bad(label, "working_dir", "%q %s", s.WorkingDir, why)
+				bad(label, "working_dir", "a path that %s", why)
 			}
 		}
 		targets := map[string]bool{}
 		for _, t := range s.Tmpfs {
 			if why := badMountPath(t); why != "" {
-				bad(label, "tmpfs", "%q %s", t, why)
+				bad(label, "tmpfs", "a path that %s", why)
 				continue
 			}
 			if targets[t] {
-				bad(label, "tmpfs", "%q is used twice in the service", t)
+				bad(label, "tmpfs", "a path is used twice in the service")
 			}
 			targets[t] = true
 		}
@@ -269,11 +269,11 @@ func ValidateServices(svcs []Service, caps ServiceCaps) error {
 				volumes[v.Name] = true
 			}
 			if why := badMountPath(v.Target); why != "" {
-				bad(label, "volumes", "target %q %s", v.Target, why)
+				bad(label, "volumes", "the target of volume %s is a path that %s", v.Name, why)
 				continue
 			}
 			if targets[v.Target] {
-				bad(label, "volumes", "target %q is used twice in the service", v.Target)
+				bad(label, "volumes", "a target is used twice in the service (volume %s)", v.Name)
 			}
 			targets[v.Target] = true
 		}
@@ -386,7 +386,7 @@ func ValidateServices(svcs []Service, caps ServiceCaps) error {
 					bad(label, "depends_on", "%q must be healthy, and it has no healthcheck", d.Name)
 				}
 			default:
-				bad(label, "depends_on", "condition %q of %q is not %s or %s", d.Condition, d.Name, ServiceStarted, ServiceHealthy)
+				bad(label, "depends_on", "the condition of %q is not %s or %s", d.Name, ServiceStarted, ServiceHealthy)
 			}
 		}
 	}
@@ -555,7 +555,7 @@ func ServiceNameError(n string) error {
 // volumes, which no file named.
 func ServicePathError(p string) error {
 	if why := badMountPath(p); why != "" {
-		return fmt.Errorf("agentworkspace: path %q %s", p, why)
+		return fmt.Errorf("agentworkspace: a path that %s", why)
 	}
 	return nil
 }

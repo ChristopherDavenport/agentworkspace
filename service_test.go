@@ -248,3 +248,41 @@ func TestImagesMatchExactlyOrByTagWildcard(t *testing.T) {
 		}
 	}
 }
+
+// ValidateServices never puts a value of a service into an error: only names, keys and numbers.
+func TestValidateServicesErrorsNeverQuoteAValue(t *testing.T) {
+	base := func(mod func(s *Service)) []Service {
+		s := Service{Name: "db", Image: "x"}
+		mod(&s)
+		return []Service{s}
+	}
+	tests := []struct {
+		name string
+		svcs []Service
+	}{
+		{"user", base(func(s *Service) { s.User = "S3CRET bad" })},
+		{"working dir", base(func(s *Service) { s.WorkingDir = "S3CRET" })},
+		{"working dir unclean", base(func(s *Service) { s.WorkingDir = "/S3CRET/../x" })},
+		{"tmpfs", base(func(s *Service) { s.Tmpfs = []string{"S3CRET"} })},
+		{"tmpfs twice", base(func(s *Service) { s.Tmpfs = []string{"/S3CRET", "/S3CRET"} })},
+		{"volume target", base(func(s *Service) { s.Volumes = []ServiceVolume{{Name: "v", Target: "S3CRET"}} })},
+		{"volume target twice", base(func(s *Service) {
+			s.Volumes = []ServiceVolume{{Name: "v", Target: "/S3CRET"}, {Name: "w", Target: "/S3CRET"}}
+		})},
+		{"depends condition", []Service{{Name: "db", Image: "x"}, {Name: "web", Image: "x", DependsOn: []ServiceDependency{{Name: "db", Condition: "S3CRET"}}}}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateServices(tc.svcs, ServiceCaps{AnyImage: true})
+			if err == nil {
+				t.Fatal("not refused")
+			}
+			if strings.Contains(err.Error(), "S3CRET") {
+				t.Errorf("the error quotes a value: %v", err)
+			}
+		})
+	}
+	if err := ServicePathError("S3CRET"); err == nil || strings.Contains(err.Error(), "S3CRET") {
+		t.Errorf("ServicePathError = %v", err)
+	}
+}

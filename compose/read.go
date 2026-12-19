@@ -75,14 +75,14 @@ func parse(data []byte) (*yaml.Node, error) {
 		if errors.Is(err, io.EOF) {
 			return nil, errors.New("compose: the file is empty")
 		}
-		return nil, fmt.Errorf("compose: %w", err)
+		return nil, fmt.Errorf("compose: the file is not valid YAML%s", yamlLine(err))
 	}
 	var more yaml.Node
 	switch err := dec.Decode(&more); {
 	case err == nil:
 		return nil, fmt.Errorf("compose: more than one document (the second begins at line %d)", more.Line)
 	case !errors.Is(err, io.EOF):
-		return nil, fmt.Errorf("compose: more than one document, and the second is not valid: %w", err)
+		return nil, fmt.Errorf("compose: more than one document, and the second is not valid YAML%s", yamlLine(err))
 	}
 	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 {
 		return nil, errors.New("compose: the file holds no document")
@@ -109,19 +109,19 @@ func hazards(root *yaml.Node) []error {
 			errs = append(errs, fmt.Errorf("compose: "+format+" (line %d)", append(args, n.Line)...))
 		}
 		if n.Kind == yaml.AliasNode {
-			at("an alias (*%s) is not read", n.Value)
+			at("an alias is not read")
 			return
 		}
 		if n.Anchor != "" {
-			at("an anchor (&%s) is not read", n.Anchor)
+			at("an anchor is not read")
 		}
 		if n.Style&yaml.TaggedStyle != 0 && !strings.HasPrefix(n.Tag, "!!") {
-			at("the tag %s is not read", n.Tag)
+			at("a tag is not read")
 		}
 		switch n.Kind {
 		case yaml.ScalarNode:
 			if badDollar(n.Value) {
-				at("interpolation is not read: %q holds a $ that is not $$", n.Value)
+				at("interpolation is not read: a value holds a $ that is not $$")
 			}
 		case yaml.SequenceNode:
 			for _, c := range n.Content {
@@ -475,7 +475,7 @@ func splitWords(s string) ([]string, error) {
 		}
 	}
 	meta := func(c byte) error {
-		return fmt.Errorf("the string form holds %q outside quotes, which a shell would act on: write the list form, or quote it", string(c))
+		return errors.New("the string form holds a shell metacharacter outside quotes, which a shell would act on: write the list form, or quote it")
 	}
 	for i := 0; i < len(s); {
 		c := s[i]
@@ -573,7 +573,7 @@ func (c *svc) environment(key string, n *yaml.Node) {
 			}
 			name, value, ok := strings.Cut(text(e), "=")
 			if !ok {
-				c.fail(key, "%q has no =: a name alone would pass the host's value, so it is refused", name)
+				c.fail(key, "an entry has no =: a name alone would pass the host's value, so it is refused")
 				continue
 			}
 			set(name, value)
@@ -595,7 +595,7 @@ func (c *svc) duration(key string, n *yaml.Node) (float64, bool) {
 	}
 	d, err := time.ParseDuration(n.Value)
 	if err != nil || d < 0 {
-		c.fail(key, "%q is not a duration such as 5s, 1m30s or 500ms", n.Value)
+		c.fail(key, "is not a duration such as 5s, 1m30s or 500ms")
 		return 0, false
 	}
 	return d.Seconds(), true
@@ -608,7 +608,7 @@ func (c *svc) integer(key string, n *yaml.Node) (int, bool) {
 	}
 	v, err := strconv.Atoi(n.Value)
 	if err != nil || v < 0 {
-		c.fail(key, "%q is not a whole number of at least 0", n.Value)
+		c.fail(key, "is not a whole number of at least 0")
 		return 0, false
 	}
 	return v, true
@@ -734,7 +734,7 @@ func (c *svc) dependsOn(key string, n *yaml.Node) {
 						case "service_completed_successfully":
 							c.fail(key, "%s: condition service_completed_successfully is not read: a service that exits is not a service", p.key)
 						default:
-							c.fail(key, "%s: condition %q is not service_started or service_healthy", p.key, o.v.Value)
+							c.fail(key, "%s: the condition is not service_started or service_healthy", p.key)
 						}
 					case o.key == "restart" || o.key == "required":
 						c.fail(key, "%s: %s is not read", p.key, o.key)
@@ -772,7 +772,7 @@ func (c *svc) tmpfs(key string, n *yaml.Node) {
 		}
 		p := text(e)
 		if strings.Contains(p, ":") {
-			c.fail(key, "%q has options after the path: a tmpfs is a path, and its size is the environment's", p)
+			c.fail(key, "an entry has options after the path: a tmpfs is a path, and its size is the environment's")
 			continue
 		}
 		c.s.Tmpfs = append(c.s.Tmpfs, p)
@@ -806,9 +806,9 @@ func (c *svc) volumeSource(key, source string) bool {
 	case source == "":
 		c.fail(key, "a volume with no source is an anonymous volume: name it under volumes")
 	case strings.HasPrefix(source, "/") || strings.HasPrefix(source, ".") || strings.HasPrefix(source, "~"):
-		c.fail(key, "%q is a path on the host: a bind mount is not read; name a volume under volumes", source)
+		c.fail(key, "a source is a path on the host: a bind mount is not read; name a volume under volumes")
 	case !c.r.volumes[source]:
-		c.fail(key, "%q is not declared under the top-level volumes", source)
+		c.fail(key, "volume %q is not declared under the top-level volumes", source)
 	default:
 		return true
 	}
@@ -819,11 +819,11 @@ func (c *svc) shortVolume(key, s string) {
 	parts := strings.Split(s, ":")
 	switch len(parts) {
 	case 1:
-		c.fail(key, "%q is an anonymous volume: name one as name:/target", s)
+		c.fail(key, "an entry is an anonymous volume: name one as name:/target")
 		return
 	case 2, 3:
 	default:
-		c.fail(key, "%q is not name:/target[:ro|rw]", s)
+		c.fail(key, "an entry is not name:/target[:ro|rw]")
 		return
 	}
 	v := agentworkspace.ServiceVolume{Name: parts[0], Target: parts[1]}
@@ -833,7 +833,7 @@ func (c *svc) shortVolume(key, s string) {
 			v.ReadOnly = true
 		case "rw":
 		default:
-			c.fail(key, "%q: the option %q is not read: only ro and rw are", s, parts[2])
+			c.fail(key, "an entry's option is not read: only ro and rw are")
 			return
 		}
 	}
@@ -876,7 +876,7 @@ func (c *svc) longVolume(key string, n *yaml.Node) {
 		c.fail(key, "type is required, and it is volume")
 		ok = false
 	case typ != "volume":
-		c.fail(key, "type %q is not read: only volume is (not bind, npipe, cluster or image)", typ)
+		c.fail(key, "the type is not read: only volume is (not bind, npipe, cluster or image)")
 		ok = false
 	}
 	if target == "" {
@@ -906,7 +906,7 @@ func (c *svc) expose(key string, n *yaml.Node) {
 	for _, e := range items {
 		p, err := strconv.Atoi(e.Value)
 		if e.Kind != yaml.ScalarNode || err != nil {
-			c.fail(key, "%q is not a port number: ranges and protocols (/udp) are not read", e.Value)
+			c.fail(key, "an entry is not a port number: ranges and protocols (/udp) are not read")
 			continue
 		}
 		c.s.Expose = append(c.s.Expose, p)
@@ -937,11 +937,11 @@ var sizePattern = regexp.MustCompile(`^([0-9]+)([a-zA-Z]*)$`)
 func parseBytes(s string) (int64, error) {
 	m := sizePattern.FindStringSubmatch(strings.TrimSpace(s))
 	if m == nil {
-		return 0, fmt.Errorf("%q is not a size such as 512m or 1g", s)
+		return 0, errors.New("is not a size such as 512m or 1g")
 	}
 	n, err := strconv.ParseInt(m[1], 10, 64)
 	if err != nil {
-		return 0, fmt.Errorf("%q is too large", s)
+		return 0, errors.New("is too large")
 	}
 	mult := int64(1)
 	switch strings.ToLower(m[2]) {
@@ -953,10 +953,10 @@ func parseBytes(s string) (int64, error) {
 	case "g", "gb":
 		mult = 1 << 30
 	default:
-		return 0, fmt.Errorf("%q: the unit %q is not b, k, m, g, kb, mb or gb", s, m[2])
+		return 0, errors.New("the unit is not b, k, m, g, kb, mb or gb")
 	}
 	if n > math.MaxInt64/mult {
-		return 0, fmt.Errorf("%q is too large", s)
+		return 0, errors.New("is too large")
 	}
 	return n * mult, nil
 }
@@ -973,7 +973,7 @@ func (c *svc) cpus(key, from string, n *yaml.Node) {
 	c.cpuFrom = from
 	v, err := strconv.ParseFloat(n.Value, 64)
 	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
-		c.fail(key, "%q is not a number of at least 0", n.Value)
+		c.fail(key, "is not a number of at least 0")
 		return
 	}
 	c.s.Limits.CPUs = v
@@ -1049,4 +1049,15 @@ func classes() (honouredKeys, overriddenKeys, refusedKeys []string) {
 	slices.Sort(overriddenKeys)
 	slices.Sort(refusedKeys)
 	return
+}
+
+var yamlLinePattern = regexp.MustCompile(`line ([0-9]+)`)
+
+// yamlLine is " (line N)" for the first line a YAML library's error names, and "" when it
+// names none: the library's text may quote the file, which an error here never does.
+func yamlLine(err error) string {
+	if m := yamlLinePattern.FindStringSubmatch(err.Error()); m != nil {
+		return " (line " + m[1] + ")"
+	}
+	return ""
 }

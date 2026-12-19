@@ -155,8 +155,8 @@ func (e *engine) RunEnv(ctx context.Context, env, args []string, stdin io.Reader
 		if i := slices.Index(args, "-f"); i >= 0 {
 			format = args[i+1]
 		}
-		if format == "{{.Created}}" {
-			fmt.Fprintln(stdout, "2020-01-01T00:00:00Z")
+		if format == "{{json .Created}}" {
+			fmt.Fprintln(stdout, `"2020-01-01T00:00:00Z"`)
 			break
 		}
 		if strings.Contains(format, "json .State") {
@@ -203,8 +203,8 @@ func (e *engine) RunEnv(ctx context.Context, env, args []string, stdin io.Reader
 		}
 		io.WriteString(stdout, c.logs)
 	case "network":
-		if args[1] == "inspect" && slices.Contains(args, "{{.Created}}") {
-			fmt.Fprintln(stdout, "2020-01-01T00:00:00Z")
+		if args[1] == "inspect" && slices.Contains(args, "{{json .Created}}") {
+			fmt.Fprintln(stdout, `"2020-01-01T00:00:00Z"`)
 			break
 		}
 		return e.network(args, stdout, stderr)

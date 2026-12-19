@@ -1012,12 +1012,12 @@ func partsOlderThanOrphanAge(ctx context.Context, o options, place, owner string
 		if err != nil {
 			return time.Time{}, noSuchContainer(err) || missingNetwork(err) || missingVolume(err)
 		}
-		t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(out)))
+		t, err := time.Parse(time.RFC3339Nano, strings.Trim(strings.TrimSpace(string(out)), `"`))
 		return t, err == nil
 	}
 	var ts []time.Time
 	for _, c := range cs {
-		t, ok := created("inspect", "--type", "container", "--format", "{{.Created}}", c.id)
+		t, ok := created("inspect", "--type", "container", "--format", "{{json .Created}}", c.id)
 		if !ok {
 			return false
 		}
@@ -1026,7 +1026,7 @@ func partsOlderThanOrphanAge(ctx context.Context, o options, place, owner string
 		}
 	}
 	if _, _, found, err := findNetwork(ctx, o.docker, ServiceNetworkName(place)); err == nil && found {
-		t, ok := created("network", "inspect", "--format", "{{.Created}}", ServiceNetworkName(place))
+		t, ok := created("network", "inspect", "--format", "{{json .Created}}", ServiceNetworkName(place))
 		if !ok {
 			return false
 		}
@@ -1035,7 +1035,7 @@ func partsOlderThanOrphanAge(ctx context.Context, o options, place, owner string
 		}
 	}
 	for _, v := range vols {
-		t, ok := created("volume", "inspect", "--format", "{{.CreatedAt}}", ServiceVolumeName(place, v))
+		t, ok := created("volume", "inspect", "--format", "{{json .CreatedAt}}", ServiceVolumeName(place, v))
 		if !ok {
 			return false
 		}

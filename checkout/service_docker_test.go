@@ -116,7 +116,7 @@ func webService() agentworkspace.Service {
 		Command: []string{"sh", "-c", "mkdir -p /tmp/www && echo hello-from-service > /tmp/www/index.html && exec httpd -f -p 8080 -h /tmp/www"},
 		Healthcheck: &agentworkspace.ServiceHealthcheck{
 			Test:            []string{"/bin/sh", "-c", "wget -q -O- http://127.0.0.1:8080/"},
-			IntervalSeconds: 1, TimeoutSeconds: 2, Retries: 30,
+			IntervalSeconds: 1, TimeoutSeconds: 2, Retries: 20,
 		},
 	}
 }
@@ -320,21 +320,21 @@ func makeRequestFor(p *realPlace, svcs []agentworkspace.Service) agentworkspace.
 
 func TestDockerServiceWritesAreBounded(t *testing.T) {
 	p := svcPlace(t, 90*time.Second, 8<<20, nil)
-	makeWithServices(t, p, []agentworkspace.Service{sleeper("box", agentworkspace.ServiceVolume{Name: "vol", Target: "/vol"})}, nil)
+	makeWithServices(t, p, []agentworkspace.Service{sleeper("bb", agentworkspace.ServiceVolume{Name: "vol", Target: "/vol"})}, nil)
 
-	if out, code := p.inService(t, "box", "touch /x"); code == 0 {
+	if out, code := p.inService(t, "bb", "touch /x"); code == 0 {
 		t.Errorf("touch /x succeeded in a read-only root: %q", out)
 	}
 	for _, c := range []struct{ where, script string }{
 		{"the 8 MiB volume", "dd if=/dev/zero of=/vol/big bs=1M count=16 2>&1"},
 		{"/tmp, 64 MiB", "dd if=/dev/zero of=/tmp/big bs=1M count=80 2>&1"},
 	} {
-		out, code := p.inService(t, "box", c.script)
+		out, code := p.inService(t, "bb", c.script)
 		if code == 0 || !strings.Contains(out, "No space left") {
 			t.Errorf("a write past %s: exit %d, output %q", c.where, code, out)
 		}
 	}
-	if out, code := p.inService(t, "box", "dd if=/dev/zero of=/vol/ok bs=1M count=4 2>&1"); code != 0 {
+	if out, code := p.inService(t, "bb", "rm -f /vol/big && dd if=/dev/zero of=/vol/ok bs=1M count=4 2>&1"); code != 0 {
 		t.Errorf("a write inside the volume failed: %q", out)
 	}
 }

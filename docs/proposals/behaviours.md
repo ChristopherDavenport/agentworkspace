@@ -152,10 +152,10 @@ The parent's view, by handle `h`:
 | --- | --- | --- | --- | --- |
 | none | `derive` | harness (parent session) | offered(h) | `h`, the redeem secret, the tree `s` it was taken from |
 | none | `derive` from a derived place | harness | none | refused: a derived place derives nothing |
-| offered | a call marked with the secret, or `make` with it in a new session | harness | working | to the child: its statement (`status`) |
+| offered | a connection opened with the secret, or `make` with it in a new session | harness | working | to the child: its statement |
 | offered | not opened within the bound (minutes) | place | gone | `derived` says expired |
-| working | no marked call within the bound, or the child's session ends, unreturned | place | resting | - |
-| resting | a call marked with the secret, or `make` with it in a new session | harness | working | to the child: the call's result, in the place as it was left |
+| working | the child's session ends, unreturned | place | resting | - |
+| resting | a connection opened with the secret, or `make` with it in a new session | harness | working | to the child: its statement, as it left the place |
 | working | the child's `return` | harness (child) | held | to the child: the heads held, per repository |
 | working | the child's `abandon` | harness (child) | gone | - |
 | held | `bring` h | model or harness (parent) | brought | the refs written, `refs/remotes/derived/<h>/…`, with the host's oids |
@@ -194,33 +194,36 @@ The parent's view, by handle `h`:
 - **Resting is bounded.** A resting child's container is stopped after
   a bound and started again when opened; `sweep` leaves a resting
   child whose parent lives.
-- **One connection may carry every place.** A peer does not need a
-  session of its own. A call may carry, in its request metadata
-  (`_meta`), the redeem secret of a derived place: the call then acts
-  on that place, and a call with none acts on the session's own. The
-  harness writes the metadata when it sends a peer's call; a model
-  writes arguments and never metadata, so the parent's model has no
-  way to address the child's place and the secret is in no transcript.
-  The first call so marked opens an offered place; a place left idle
-  past a bound rests, and the next marked call opens it again. This
-  is the form `make` with a secret in a new session had, without the
-  session: that form stays for a harness that prefers a connection
-  for each agent.
-- **What a marked call may be.** The place's own tools (files,
-  commands, processes), `status`, `return`, `abandon`, `discards`,
-  the fetch, check, language and service tools: each as the child's.
-  `make`, `derive`, `drop`, `sweep`, `bring` and `derived` are refused
-  when marked: they are the parent's, or the server's. An unknown or
-  spent secret is refused with one fixed sentence and counted.
-- **Isolation is where the marking is.** With metadata, the server
-  keeps the parent's model out of the child's place by construction,
-  and the harness must send each agent's calls with that agent's mark,
-  as it must send them on the right connection today. A harness that
-  cannot write metadata may ask for the weaker form: an optional
-  `place` argument, the public handle, on the place's tools. Then the
-  parent's model can name the child's place too, so that form is
-  focus and not isolation, the place statement says so, and it is off
-  unless the server's configuration turns it on.
+- **The server makes places generally: many connections, a place
+  each.** One server process may be reached by any number of
+  connections at once, each a session with a place of its own: made
+  from the location, or opened with a redeem secret. Over standard
+  input and output that is one connection, which is the case built
+  first; asked to listen, the same server takes more over HTTP on this
+  machine, each presenting the server's token. A peer's place is then
+  nothing special: its agent's connection opens it. The parent cannot
+  read it because no call of the parent's session names it, as before.
+- **A secret given with the connection, not in a call.** A connection
+  may present a redeem secret as it is opened (a header). Its session
+  is then the child's from its first request, and `make` is refused in
+  it. A harness that only passes tools to models can so give a
+  sub-agent its place without the secret ever being an argument a
+  model writes or a transcript holds. `make` with a secret stays for a
+  harness that calls the lifecycle itself.
+- **The floor: a `place` argument, which is focus and not isolation.**
+  Some harnesses give a sub-agent no connection of its own. For those,
+  and only when the server's configuration turns it on, the place's
+  file and command tools take an optional `place`: a peer's public
+  handle. A call naming it acts in that peer's place. The parent's
+  model can name it too, so nothing is kept from the parent; the
+  statement says so, and a child's processes and resources are not
+  reached this way.
+- **Not built: a mark in a call's metadata.** One connection could
+  carry every place with isolation if the harness marked each call out
+  of the model's sight. It was designed and set aside: it needs the
+  mark carried through the tool contract, the claims, tasks, processes
+  and resources, and the hosts that could write it can open a second
+  connection as easily.
 - **A harness may let the model end a peer.** `drop` stays the
   harness's, since it destroys work no call can read first. A harness
   that offers the model a way to end a peer (dax's `peer_close`) puts

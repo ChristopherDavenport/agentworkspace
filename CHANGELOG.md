@@ -5,6 +5,82 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Security: `checkout`'s `Make` with a `From` branch checked the branch's tip out
+  on the host with the person's git configuration, so a filter driver of theirs,
+  such as git-lfs's, could run over files an earlier agent chose. The checkout
+  and the index and tree calls after it now run with none of the person's
+  configuration (`Git.NoPersonConfig`), and so does the recomputing of the start
+  tree of a resumed repository that holds nested clones, which also ran their
+  clean and process drivers. A resumed place therefore gets a file
+  that a filter keeps, such as one kept by lfs, as its stored pointer. The
+  person's own tree, with no resume, is checked out as before.
+- Added: the root package gains the optional maker interfaces `Deriver`,
+  `PlanRunner` and `Bringer`, with their request and result types
+  (`DeriveRequest`, `Baseline`, `Plan`, `RunResult`, `StepResult`, `Brought`),
+  their `Check` methods, `PlanOut` and the errors `ErrNotDerivable`, `ErrNoPin`,
+  `ErrTooManyPlaces` and `ErrWider`. `checkout`'s `DockerMaker` implements them. The design is
+  `docs/derive.md`.
+- Added: `checkout`'s `DockerMaker` is a `Deriver`: `Derive` makes a clone-mode place
+  from a snapshot of a running one, with the source's image, runtime, user and
+  ecosystems and its limits and network or narrower ones, and the source keeps
+  running. A request with a `Baseline`, a source in rw mode or itself derived and
+  a source with nested repositories are refused. `Abandon` and `Return` of a source
+  first abandon the places derived from it, and a derived place's own `Return` is
+  refused for now. A source whose location holds several sibling repositories derives;
+  `Sweep` removes the temporary directory of a `Derive` that died. See `docs/derive.md`.
+- Added: `Return` of a derived place holds its work in `returned/<clone>.git` instead of
+  landing it, with the person's repository untouched (`ReturnedRepo.Held`), and
+  `DockerMaker` is a `Bringer`: `Bring` writes the held work into a running place's clone
+  as `refs/remotes/derived/<from>/<name>`. Ending the source drops work not brought.
+- Changed (root API, before release): every path of a plan is relative to the location: a command's `Dir`,
+  `Restore` and `Remove`. `Baseline.Build` is a list of `PlanCommand`, and the baseline's own `Dir` and `Env`
+  are gone; its key is computed from the commands with their environments sorted. `CommandResult` has `Ran`,
+  a step lists one result for each of its commands, and `Exit` means something only for a command that ran
+  and neither timed out nor overflowed. A build command that ends the step's container leaves the rest with
+  `Ran` unset and a note; a docker failure with the container running is an error. The build step is
+  documented as one trust unit.
+- Changed: a place that is being ended refuses new runs (marked before its runs are cancelled), and the mark
+  is cleared on every exit; the cap counts every run directory from its manifest, so a crashed place or run
+  holds its slot until a `Sweep`, which the error says; `DockerOptions.MaxKeptRuns` (default 8) bounds the
+  kept run output of a place; `baselineFor` touches a baseline under the baselines' lock and `Sweep` never
+  removes one taken in the last minute.
+- Changed (root API, before release): `Plan.Build` and `Plan.Run` are lists of `PlanCommand` (`Argv`, `Dir`
+  relative to the work directory, `Env` by name), and the plan-level `Dir` and `Env` are gone. A step's result
+  lists one `CommandResult` for each command it started (`Exit`, `Output`, `Bytes`, `Overflow`, `TimedOut`), each
+  command with an output file of its own and no marker lines; the output bound is still the step's, counting
+  every command. The build step's commands run by exec in its one container, so their statuses are docker's.
+- Changed: the host reads a baseline build's status file through an `os.Root`, without following a link or
+  blocking on a FIFO, takes a regular file of at most 4 KiB, and reports anything else as unknown
+  since a container writes that directory. `Bring` no longer takes the
+  turn of the returned place, only the one it brings into, so it cannot wait on the end of its source.
+- Changed: ending a place (`Return`, `Abandon`) first cancels the runs on it and waits for them, and a run
+  never makes the place's directory again; the cap counts from the manifests, not by probing locks; a
+  baseline's age is the time since it was last taken, a baseline a run names is kept, and `Sweep` takes the
+  baselines' lock; `Sweep` removes a returned derived place whose source is gone and names the held heads it
+  dropped; the in-place fetch of `Bring` has a timeout; a failed `Derive` gives back the state lock before it
+  cleans up.
+- Added: `DockerMaker` is a `PlanRunner`: `Run` derives a tree from a running place, lays out
+  the paths a plan removes and restores from the pin, runs its build step in one container and
+  each run command in a container of its own over a private overlay of the built tree, all with
+  no network, and keeps the steps' output and the regular files of `{out}` in the place's
+  `runs/<n>/` (`RunResult.Dir`). New option: `DockerOptions.PlanTimeout`. `Sweep` removes a
+  run's directory nobody holds, and ending the place removes its runs.
+- Added: `Derive` takes a `Baseline`: per-place caches filled by commands the caller names, run
+  at the pin in a container with no network and kept under `StateDir/baselines/<key>`, which a
+  derived place's per-place caches lie over as overlays and which is never written again. New
+  options: `DockerOptions.MaxPlanOutput` and `BaselineMaxAge`. See `docs/derive.md`.
+- Added: `DockerOptions.MaxPlaces` (default `DefaultMaxPlaces`, 8) bounds the places a
+  maker's state directory holds at once; `Make` and `Derive` past it return
+  `ErrTooManyPlaces`.
+- Added: `checkout`'s `Make` keeps a pin of each clone's start tree: a bare
+  repository `pin/<clone>.git` in the place's state directory, with the start
+  tree as `refs/pin/start`, written by the host before the place starts. The
+  manifest gains `pin` and `pin_from` for each repository. A place made before
+  has neither, and loads as before. Nothing reads the pin yet; it is the base
+  of `Derive` (`docs/derive.md`).
+
 ## v0.0.19 - 2026-12-16
 
 - Fixed: `checkout`'s `DockerMaker.Sweep` could mistake a place that another

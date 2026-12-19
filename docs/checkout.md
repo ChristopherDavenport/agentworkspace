@@ -174,6 +174,12 @@ request stays serialisable and a caller cannot widen them.
   (`prepare.go:39-43`), and
   pinned in the person's repository (`refs/workspace-pin/<id>/...`) until its
   return lands.
+- The place's state directory also holds `pin/<clone>.git` for each clone: a
+  bare repository, written by the host before the place starts and never
+  after, that keeps the clone's start tree as `refs/pin/start`, so the
+  person's start content is somewhere the place cannot write. The manifest
+  marks it `pin`, and `pin_from` when the clone was resumed with `From`.
+  `docs/derive.md` says what reads it.
 - When the Location is not itself one repository, the place gets an overlay of
   the Location (#283 `prepare.go:215-224`) with the clones mounted over it.
   `Discards` lists that overlay's upper directory only, without following
@@ -311,6 +317,24 @@ identity and `safe.directory` come from there), and sets:
 `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS=/bin/false`, `GIT_PAGER=cat`, `LC_ALL=C`,
 `GIT_OPTIONAL_LOCKS=0`, and `-c core.fsmonitor=false -c core.hooksPath=/dev/null
 -c core.sshCommand= -c protocol.ext.allow=never`.
+
+A host git call over a tree an agent wrote runs with none of the person's
+configuration (`Git.NoPersonConfig`: no global or system file, no attributes
+file of theirs), because git applies the clean and smudge filters and a
+long-running filter process on checkout, add, status, diff and update-index,
+and a driver the person's configuration defines would run on the host over the
+agent's files. The checkout of a resume branch's tip, and the index and tree
+calls that follow it in `Clone`, are such calls, so a resumed place gets a file
+a filter keeps, such as one kept by lfs, as it is stored. So is the recomputing of
+the start tree of a resumed repository that holds nested clones (`add -A`
+reads the tree's content). The person's own tree, which is not an agent's, is
+still read and checked out with their configuration. In rw mode no host git
+call reads or writes the agent's work tree content: `Make` reads the person's
+tree before the place exists, and the return's host git calls only move refs,
+reset the index to HEAD without reading files (`reset --no-refresh`) and compare
+the index with HEAD (`diff --cached`), so no filter driver runs; the agent's
+files are read by git inside the place, which has none of the person's
+configuration. A test pins it (`TestRWMakeAndReturnRunNoFilterDriverOverTheAgentsWrites`).
 
 ## Return
 
@@ -502,6 +526,87 @@ returns the `docker exec` argv, which the harness starts itself.
 - **Ownership.** The argv names the host's docker, so a program keeps it in
   process and never offers it over a wire. The caller owns the process it
   starts: `Return` and `Abandon` end it with the container.
+
+## Derived places
+
+`Derive` makes a place from a snapshot of a running one, and `DockerOptions.MaxPlaces`
+bounds how many places a maker holds. The design is `docs/derive.md`.
+
+- `DockerMaker` is a `Deriver`. The source must be a running clone-mode place with a
+  pin for each repository; a source in rw mode, one that is itself derived, one being
+  returned or ended, one made before pins were kept, and one with nested repositories
+  are `ErrNotDerivable`. Limits and network are the source's or narrower
+  (`ErrWider` otherwise). A request with a `Baseline` is refused for now.
+- The snapshot of each repository is taken in the source's container (`snapshotRepo`),
+  checked on the host into a kept quarantine (`takeBundle`) under
+  `quarantine/<clone>.git`, and the clone is made from it with none of the person's
+  git configuration over its tree. The derived place has its own pin, fetched from the
+  source's. Ignored files and files outside the repositories are not carried.
+- Manifest members: a place's `derived_from` and `derived` (ids of the places derived
+  from it and not yet ended), and for a repository `pin`, `pin_from` and `snapshot`.
+- `Return` of a derived place packs it as any place's, and then holds the work: each
+  bundle is taken, with its objects checked, into `returned/<clone>.git`, which leans on
+  the person's objects alone, and the heads are recorded in the manifest (`returned`) as the
+  host listed them. Nothing is written to the person's repository. `ReturnedRepo.Held` says
+  so, and `Branch` is empty. The place's container, volumes, clones and kept quarantine are
+  removed; its directory, with `returned/`, `pin/` and the manifest, stays while work is held.
+  `Abandon` of a returned derived place drops the work.
+- `Bring(into, from)` brings the work a returned derived place holds into a running
+  clone-mode place that holds the same repositories: the host bundles the held heads against
+  the start head of `into`'s clone, writes the bundle into the clone's `.git/workspace-in/`
+  through an `os.Root` (created exclusively and without blocking, so a link or a FIFO is
+  refused), and the in-place git fetches it into `refs/remotes/derived/<from>/<name>`. `Brought`
+  lists the refs with the oids the host read from the bundle.
+- `Return` and `Abandon` of a source first abandon each derived place that was not
+  returned, and drop the held work of those that were, saying so in `Returned.Notes`.
+  `Sweep` abandons a derived place.
+- A `Derive` keeps its snapshot bundles in `derive-tmp-*` under the state directory, locked
+  for its life; `Sweep` removes one that no process holds. A `Derive` that fails after its
+  container started removes the container, the volumes and the place, and leaves the
+  source's `derived` list as it was.
+- A `Derive` with a `Baseline` builds it first when `StateDir/baselines/<key>/` has no `done`
+  (never while holding a place's turn or the state lock, and one build at a time in a maker). The
+  key is the SHA-256 of each repository's path and pin tree, the image id, runtime, user,
+  ecosystems and the baseline's commands (argument list, directory and environment, the environment
+  sorted by name). The pin's tree is checked
+  out apart from the pin repository with none of the person's configuration (`read-tree -u`
+  through a temporary index), and the commands run in one container with no network over it, the
+  per-place caches as `caches/<ecosystem>-<name>` in the baseline directory, the shared caches as a
+  place has them over a fresh overlay that goes with the build, and a status directory the
+  script writes each command's exit status to. A command that exits non-zero ends the rest but
+  not the baseline; `result.json` records the statuses and `Derive` notes them. The output is
+  `build.out`, bounded by `DockerOptions.MaxPlanOutput` (default 64 MiB). A source with a
+  repository resumed with `From` has no baseline (`ErrNoPin`). The derived place's per-place
+  caches are overlay volumes over the baseline's directories, made without metacopy, so the
+  baseline is never written; its manifest records `baseline_key`. `Sweep` removes a baseline
+  with no `done` that nobody holds, and a finished one that no place's manifest names once it
+  is older than `DockerOptions.BaselineMaxAge` (default 24 hours; negative is no wait). A
+  baseline does not count against `MaxPlaces`.
+- `Run(from, plan)` runs a plan over a snapshot of a running place. The tree is derived into a
+  run directory of its own (locked, counted against `MaxPlaces`), the paths the plan removes
+  and restores are laid out through an `os.Root` on each clone (restored from the pin, a
+  symlinked parent replaced by a directory), and `Changed` is what differs from the pin outside
+  `Restore`, by git on the host. The build step is one container with no network, the tree and
+  `{out}` writable and the per-place caches over the baseline; each run command is a container
+  of its own over a private overlay of the built tree (no metacopy), `{out}` read-only and
+  empty per-place caches. Commands go one after another; a non-zero build exit does not stop
+  the run step. A plan's commands are argument lists with their own directory (relative to the location, as the
+  restore and remove patterns are) and environment.
+  Each command's output is a file of its own (`build-<n>.out`, `run-<n>.out`, bounded together
+  by the step's bound), and the regular files of `{out}` are kept in the
+  place's `runs/<n>/`, and everything else the run made is removed at its end, also on failure.
+  `DockerOptions.PlanTimeout` and `MaxPlanOutput` bound a run. Two runs on one place go one at
+  a time.
+- `MaxPlaces` (default `DefaultMaxPlaces`, 8) counts, from the manifests and under the state
+  directory's lock, the places that are not ended and record a container, and every run
+  directory, whichever process made them. A persistent place whose process exited counts, and so
+  does a `Make` or a `Derive` that crashed early (the container's name is recorded before the
+  container exists), until a `Sweep` removes it. A returned derived place that holds work has no
+  container and does not count. `Make`, `Derive` and `Run` past it return `ErrTooManyPlaces`,
+  which suggests a `Sweep`.
+- A place keeps the output of its last `DockerOptions.MaxKeptRuns` runs (default 8); a run that
+  keeps its output removes the older directories. Ending a place cancels its runs first, and a
+  run that starts on a place being ended is refused.
 
 ## Persistent places
 

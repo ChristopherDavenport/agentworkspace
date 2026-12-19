@@ -416,6 +416,10 @@ func (m *DockerMaker) packRepo(ctx context.Context, ex placeExec, dir string, mf
 	}
 	mr := mf.Repos[i]
 	starts := startOIDs(mr.StartRefs, mr.StartHead)
+	if mr.Snapshot != "" && !slices.Contains(starts, mr.Snapshot) {
+		// A derived place's work starts at its snapshot, which is not its own.
+		starts = append(starts, mr.Snapshot)
+	}
 	current, err := m.listRefs(ctx, ex, mr.Path)
 	if err != nil {
 		var big *refsTooLarge
@@ -682,25 +686,37 @@ func (m *DockerMaker) bundle(ctx context.Context, ex placeExec, dir, name string
 		return "", fmt.Errorf("checkout: bundles directory: %w", err)
 	}
 	final := filepath.Join(bdir, name+".bundle")
+	argv := append([]string{"/bin/sh", "-c", BundleScript, "sh"}, BundleArgs(mr.Path)...)
+	if err := m.streamBundle(ctx, ex, mr.Path, argv, bytes.NewReader(BundleInput(moved, starts)), final); err != nil {
+		return "", err
+	}
+	return final, nil
+}
+
+// streamBundle runs argv in the place and streams its standard output, a
+// bundle, to a temporary file beside final, which is renamed to final when the
+// script has exited 0 and the file is synced. A bundle larger than MaxBundle
+// cancels the exec and returns errTooLarge. Any other failure removes the
+// temporary file. repo names the repository in messages.
+func (m *DockerMaker) streamBundle(ctx context.Context, ex placeExec, repo string, argv []string, stdin io.Reader, final string) error {
 	tmp := final + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
-		return "", fmt.Errorf("checkout: bundle %s: %w", mr.Path, err)
+		return fmt.Errorf("checkout: bundle %s: %w", repo, err)
 	}
 	bctx, cancel := context.WithTimeout(ctx, bundleTimeout)
 	defer cancel()
 	sink := &bundleSink{w: f, max: m.o.MaxBundle, cancel: cancel}
 	var stderr boundedBuf
 	stderr.max = maxBundleStderr
-	argv := append([]string{"/bin/sh", "-c", BundleScript, "sh"}, BundleArgs(mr.Path)...)
-	exit, err := ex.ExecStream(bctx, argv, nil, "", bytes.NewReader(BundleInput(moved, starts)), sink, &stderr)
-	if terr := timedOut(ctx, bctx, "the bundle of "+mr.Path, bundleTimeout); terr != nil {
+	exit, err := ex.ExecStream(bctx, argv, nil, "", stdin, sink, &stderr)
+	if terr := timedOut(ctx, bctx, "the bundle of "+repo, bundleTimeout); terr != nil {
 		f.Close()
 		os.Remove(tmp)
-		return "", terr
+		return terr
 	}
 	if err == nil && exit != 0 {
-		err = fmt.Errorf("checkout: bundle %s: the script exited %d: %s", mr.Path, exit, lastLine(string(stderr.buf)))
+		err = fmt.Errorf("checkout: bundle %s: the script exited %d: %s", repo, exit, lastLine(string(stderr.buf)))
 	}
 	if err == nil {
 		err = f.Sync()
@@ -708,20 +724,20 @@ func (m *DockerMaker) bundle(ctx context.Context, ex placeExec, dir, name string
 	cerr := f.Close()
 	if sink.over {
 		os.Remove(tmp)
-		return "", errTooLarge
+		return errTooLarge
 	}
 	if err == nil {
 		err = cerr
 	}
 	if err != nil {
 		os.Remove(tmp)
-		return "", fmt.Errorf("checkout: bundle %s: %w", mr.Path, err)
+		return fmt.Errorf("checkout: bundle %s: %w", repo, err)
 	}
 	if err := os.Rename(tmp, final); err != nil {
 		os.Remove(tmp)
-		return "", fmt.Errorf("checkout: bundle %s: %w", mr.Path, err)
+		return fmt.Errorf("checkout: bundle %s: %w", repo, err)
 	}
-	return final, nil
+	return nil
 }
 
 // bundleSink writes a bundle's bytes to w. Past max bytes it cancels the exec
@@ -781,6 +797,15 @@ func failRepo(dir string, mf *Manifest, i int, err error, retryable bool) error 
 // refused for good keeps its bundle and its pins, and its clone too when its
 // commit or its pack failed. The place takes no Fetch once a Return has begun.
 func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Returned, error) {
+	// The runs on the place end first (the lock order is in runTurnKey). The place is
+	// marked first, so a run that starts now is refused and not waited for.
+	defer m.markEnding(id)()
+	m.cancelRuns(id)
+	runTurn, err := m.takeTurn(ctx, runTurnKey(id))
+	if err != nil {
+		return agentworkspace.Returned{}, err
+	}
+	defer runTurn()
 	release, err := m.takeTurn(ctx, id)
 	if err != nil {
 		return agentworkspace.Returned{}, err
@@ -806,6 +831,15 @@ func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Ret
 // no repository is left to retry, the place ends and lp's lock is released; when
 // the return must be tried again, or fails, the place stays held.
 func (m *DockerMaker) returnPlace(ctx context.Context, id string, lp *livePlace, mf Manifest) (agentworkspace.Returned, error) {
+	notes := m.abandonDerived(ctx, mf)
+	out, err := m.returnSource(ctx, id, lp, mf)
+	out.Notes = append(notes, out.Notes...)
+	return out, err
+}
+
+// returnSource is returnPlace for a place that is not derived, after the places
+// derived from it have been abandoned.
+func (m *DockerMaker) returnSource(ctx context.Context, id string, lp *livePlace, mf Manifest) (agentworkspace.Returned, error) {
 	dir, err := m.placeDir(id)
 	if err != nil {
 		return agentworkspace.Returned{}, err
@@ -1015,6 +1049,10 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 		// for a repository that is not clean. A return that must be tried again
 		// removes nothing; otherwise cleanup removes every clone keepsClone does
 		// not name.
+		if len(mr.Returned) > 0 {
+			rr.Held = true
+			rr.Head = heldHead(mr)
+		}
 		if !isClean(mr) {
 			if pending || keepsClone(mr) {
 				rr.Clone = mr.Clone
@@ -1069,6 +1107,18 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 		errs = append(errs, err)
 	}
 	kept := false
+	if mf.DerivedFrom != "" {
+		// The kept quarantine's work is in returned/ now. The directory stays while
+		// work is held, with the pin and the manifest, until the source ends or the
+		// place is abandoned.
+		errs = append(errs, removeTree(filepath.Join(dir, quarantineDir)))
+		for _, mr := range mf.Repos {
+			if len(mr.Returned) > 0 {
+				kept = true
+				out.Notes = append(out.Notes, heldNotes(mr)...)
+			}
+		}
+	}
 	for _, mr := range mf.Repos {
 		if isClean(mr) {
 			if err := Unpin(cctx, m.o.Git, mr.Path, id); err != nil {
@@ -1086,7 +1136,7 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 		}
 		errs = append(errs, removeTree(mr.Clone))
 	}
-	errs = append(errs, removeTree(filepath.Join(dir, scratchDir)))
+	errs = append(errs, removeTree(filepath.Join(dir, scratchDir)), removeTree(filepath.Join(dir, runsDir)))
 	// The bundles directory goes only when every bundle in it was landed.
 	os.Remove(filepath.Join(dir, bundlesDir))
 	// The place ends only when its cleanup had no error. With one, the manifest
@@ -1137,6 +1187,9 @@ func (m *DockerMaker) endOverlays(ctx context.Context, id string, mf *Manifest, 
 // landing's error and whether another return may get past it. A request Land
 // refuses outright is an error.
 func (m *DockerMaker) land(ctx context.Context, dir, id string, mf *Manifest, i int) (Landed, error) {
+	if mf.DerivedFrom != "" {
+		return m.holdReturned(ctx, dir, mf, i)
+	}
 	mr := mf.Repos[i]
 	scratch := filepath.Join(dir, scratchDir, repoName(mr, i))
 	if err := os.MkdirAll(scratch, 0o700); err != nil {

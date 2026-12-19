@@ -747,3 +747,228 @@ func TestDockerFetchRunsAfterFetch(t *testing.T) {
 		t.Errorf("Fetch = %+v, want the fetch to run and its after-fetch step to pass", res)
 	}
 }
+
+// TestDockerDerive makes a place over one repository on real docker, leaves a
+// committed change, an uncommitted change and an untracked file in it, derives a
+// place from it, and runs git inside the derived container: git status is clean,
+// git log -1 names the snapshot commit on derived/<id>, and the files are there.
+// The source is still running. The image is AGENTWORKSPACE_CHECKOUT_IMAGE and the
+// runtime AGENTWORKSPACE_CHECKOUT_RUNTIME (runsc when unset); the test is skipped
+// when the image is unset.
+func TestDockerDerive(t *testing.T) {
+	image := os.Getenv("AGENTWORKSPACE_CHECKOUT_IMAGE")
+	if image == "" {
+		t.Skip("AGENTWORKSPACE_CHECKOUT_IMAGE is unset: name an image with sh and git to run it")
+	}
+	runtime := agentworkspace.Runtime(os.Getenv("AGENTWORKSPACE_CHECKOUT_RUNTIME"))
+	if runtime == "" {
+		runtime = agentworkspace.RuntimeRunsc
+	}
+	ctx := context.Background()
+	g := testGit(t)
+	root := t.TempDir()
+	repo := filepath.Join(root, "app")
+	newRepo(t, g, repo)
+	state := filepath.Join(root, "state")
+	m, err := NewDocker(DockerOptions{StateDir: state, LockDir: filepath.Join(root, "lock"), Git: g})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var containers []*container.Container
+	madeContainer = func(c *container.Container) { containers = append(containers, c) }
+	t.Cleanup(func() { madeContainer = func(*container.Container) {} })
+
+	src, err := m.Make(ctx, agentworkspace.MakeRequest{Location: repo, Image: image, Runtime: runtime})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cctx := context.WithoutCancel(ctx)
+		if _, err := m.Abandon(cctx, src.ID); err != nil {
+			t.Errorf("abandon the source: %v", err)
+		}
+	})
+	evalRepo, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcC := containers[0]
+	script := `cd ` + evalRepo + ` && git -c user.name=t -c user.email=t@example.com commit --allow-empty -q -m committed && echo changed > README && echo untracked > u.txt`
+	if _, e, code, err := srcC.Exec(ctx, []string{"sh", "-c", script}, nil, "", nil); err != nil || code != 0 {
+		t.Fatalf("work in the source: exit %d, %v, stderr %q", code, err, e)
+	}
+
+	derived, err := m.Derive(ctx, src.ID, agentworkspace.DeriveRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(containers) != 2 {
+		t.Fatalf("containers made = %d, want the source and the derived place", len(containers))
+	}
+	dC := containers[1]
+	run := func(argv ...string) string {
+		t.Helper()
+		o, e, code, err := dC.Exec(ctx, argv, nil, "", nil)
+		if err != nil || code != 0 {
+			t.Fatalf("exec %q in the derived place: exit %d, %v, stderr %q", argv, code, err, e)
+		}
+		return string(o)
+	}
+	if out := run("git", "-C", evalRepo, "status", "--porcelain"); out != "" {
+		t.Errorf("git status in the derived place = %q, want clean", out)
+	}
+	if out := run("git", "-C", evalRepo, "log", "-1", "--format=%s"); !strings.Contains(out, "agentworkspace: snapshot") {
+		t.Errorf("git log -1 in the derived place = %q, want the snapshot commit", out)
+	}
+	if out := run("git", "-C", evalRepo, "symbolic-ref", "HEAD"); strings.TrimSpace(out) != "refs/heads/derived/"+derived.ID {
+		t.Errorf("HEAD in the derived place = %q", out)
+	}
+	if out := run("cat", filepath.Join(evalRepo, "u.txt")); out != "untracked\n" {
+		t.Errorf("u.txt in the derived place = %q", out)
+	}
+	if _, err := m.Abandon(ctx, derived.ID); err != nil {
+		t.Errorf("abandon the derived place: %v", err)
+	}
+}
+
+// TestDockerDeriveWithABaseline makes a place with the go ecosystem and derives
+// from it with a baseline whose build writes a file into the build cache. The
+// derived place sees that file in its cache, writes another, and the baseline's
+// directory on the host still holds only the first. The image is
+// AGENTWORKSPACE_CHECKOUT_IMAGE (it needs go, sh and git) and the runtime
+// AGENTWORKSPACE_CHECKOUT_RUNTIME; the test is skipped when the image is unset.
+func TestDockerDeriveWithABaseline(t *testing.T) {
+	mod, build := hostCacheDir(t), hostCacheDir(t)
+	p := goCachePlace(t, mod, build)
+	var derivedC *container.Container
+	p.make(agentworkspace.MakeRequest{Ecosystems: []string{"go"}})
+	madeContainer = func(c *container.Container) { derivedC = c }
+	b := &agentworkspace.Baseline{Build: []agentworkspace.PlanCommand{{Argv: []string{"sh", "-c", `echo first > "$GOCACHE/first"`}}}}
+	made, err := p.m.Derive(p.ctx, p.id, agentworkspace.DeriveRequest{Baseline: b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.m.Abandon(context.WithoutCancel(p.ctx), made.ID) })
+	if derivedC == nil {
+		t.Fatal("Derive did not hand over the derived container")
+	}
+	run := func(script string) string {
+		t.Helper()
+		o, e, code, err := derivedC.Exec(p.ctx, []string{"sh", "-c", script}, nil, "", nil)
+		if err != nil || code != 0 {
+			t.Fatalf("exec %q: exit %d, %v, stderr %q", script, code, err, e)
+		}
+		return string(o)
+	}
+	if out := run(`cat "$GOCACHE/first"`); out != "first\n" {
+		t.Errorf("the baseline's file in the derived place's cache = %q", out)
+	}
+	run(`echo second > "$GOCACHE/second"`)
+	state, err := resolvedDir(p.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mf := mustManifest(t, filepath.Join(state, made.ID))
+	files, err := os.ReadDir(filepath.Join(state, baselinesDir, mf.BaselineKey, cachesDir, "go-build"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, f := range files {
+		names = append(names, f.Name())
+	}
+	if len(names) != 1 || names[0] != "first" {
+		t.Errorf("the baseline's cache directory holds %v, want only first", names)
+	}
+}
+
+// moduleRunPlace is a real place over a small Go module whose pinned test fails, with the
+// agent's edit that makes it pass already made in the place's clone.
+func moduleRunPlace(t *testing.T) *realPlace {
+	t.Helper()
+	p := newRealPlace(t, nil)
+	commit(t, p.g, p.repo, "go.mod", "module example.test/run\n\ngo 1.22\n")
+	commit(t, p.g, p.repo, "a_test.go", "package run\n\nimport \"testing\"\n\nfunc TestPinned(t *testing.T) { t.Fatal(\"the pinned test\") }\n")
+	p.make(agentworkspace.MakeRequest{})
+	_, _, code, err := p.c.Exec(p.ctx, []string{"sh", "-c", `printf 'package run\n\nimport "testing"\n\nfunc TestPinned(t *testing.T) {}\n' > a_test.go`}, nil, p.evalRepo, nil)
+	if err != nil || code != 0 {
+		t.Fatalf("the agent's edit: exit %d, %v", code, err)
+	}
+	return p
+}
+
+// TestDockerRunRestoresThePinnedTest runs go test over a place whose agent edited
+// the test to pass. The plan restores the test from the pin, so the run reports the
+// pinned test's result, a failure, and not the agent's.
+func TestDockerRunRestoresThePinnedTest(t *testing.T) {
+	p := moduleRunPlace(t)
+	plan := agentworkspace.Plan{
+		Run: []agentworkspace.PlanCommand{{
+			Argv: []string{"go", "test", "./..."},
+			Env:  map[string]string{"GOCACHE": "/tmp/gocache", "GOFLAGS": "-mod=mod"},
+		}},
+		Restore: []string{"a_test.go"},
+	}
+	res, err := p.m.Run(p.ctx, p.id, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Run.Commands) != 1 || res.Run.Commands[0].Exit == 0 {
+		t.Fatalf("run = %+v, want the pinned test's failure", res.Run.Commands)
+	}
+	out, err := os.ReadFile(res.Run.Commands[0].Output)
+	if err != nil || !strings.Contains(string(out), "the pinned test") {
+		t.Errorf("run output = %q, %v; want the pinned test's message", out, err)
+	}
+	if len(res.Restored) != 1 || res.Restored[0] != "a_test.go" {
+		t.Errorf("Restored = %v", res.Restored)
+	}
+	// The place itself still holds the agent's edit.
+	o, _, code, err := p.c.Exec(p.ctx, []string{"sh", "-c", "cat a_test.go"}, nil, p.evalRepo, nil)
+	if err != nil || code != 0 || strings.Contains(string(o), "t.Fatal") {
+		t.Errorf("the place's own test = %q, %v", o, err)
+	}
+}
+
+// TestDockerRunHoldsOutReadOnlyInTheRunStep: the build step writes {out}, and a run
+// command that tries to write it fails.
+func TestDockerRunHoldsOutReadOnlyInTheRunStep(t *testing.T) {
+	p := moduleRunPlace(t)
+	plan := agentworkspace.Plan{
+		Build: []agentworkspace.PlanCommand{{Argv: []string{"sh", "-c", "echo built > {out}/b"}}},
+		Run: []agentworkspace.PlanCommand{
+			{Argv: []string{"sh", "-c", "cat {out}/b"}},
+			{Argv: []string{"sh", "-c", "echo again > {out}/c"}},
+		},
+	}
+	res, err := p.m.Run(p.ctx, p.id, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Build.Commands) != 1 || res.Build.Commands[0].Exit != 0 {
+		t.Errorf("build = %+v", res.Build.Commands)
+	}
+	if len(res.Run.Commands) != 2 || res.Run.Commands[0].Exit != 0 || res.Run.Commands[1].Exit == 0 {
+		t.Errorf("run = %+v, want the read to pass and the write to fail", res.Run.Commands)
+	}
+	if got, err := os.ReadFile(filepath.Join(res.Dir, "out", "b")); err != nil || string(got) != "built\n" {
+		t.Errorf("kept out/b = %q, %v", got, err)
+	}
+}
+
+// TestDockerRunCommandsDoNotSeeEachOthersWrites: a run command writes into the tree,
+// and the next run command does not find the file.
+func TestDockerRunCommandsDoNotSeeEachOthersWrites(t *testing.T) {
+	p := moduleRunPlace(t)
+	plan := agentworkspace.Plan{Run: []agentworkspace.PlanCommand{
+		{Argv: []string{"sh", "-c", "echo leak > " + p.evalRepo + "/leak"}},
+		{Argv: []string{"sh", "-c", "test ! -e " + p.evalRepo + "/leak"}},
+	}}
+	res, err := p.m.Run(p.ctx, p.id, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Run.Commands) != 2 || res.Run.Commands[0].Exit != 0 || res.Run.Commands[1].Exit != 0 {
+		t.Errorf("run = %+v, want both 0: the second command found the first's file", res.Run.Commands)
+	}
+}

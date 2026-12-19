@@ -147,6 +147,23 @@ type Manifest struct {
 	// persistent place whose container runs alone, and DockerMaker.Persistent finds
 	// it by its location.
 	Persistent bool `json:"persistent,omitempty"`
+	// DerivedFrom is the id of the place this one was derived from (Derive), or
+	// "" for a place Make made. A derived place is clone mode and never
+	// persistent.
+	DerivedFrom string `json:"derived_from,omitempty"`
+	// Derived are the ids of the places derived from this one that were made
+	// and not yet ended, in the order they were made. An id whose state
+	// directory is gone is stale and skipped.
+	Derived []string `json:"derived,omitempty"`
+	// Run is whether the directory is a Run's: its clones, overlays and quarantine
+	// for as long as the run lasts, which Sweep removes once nobody holds its lock.
+	Run bool `json:"run,omitempty"`
+	// Runs counts the runs made from the place, which number the directories under
+	// runs/ that keep their output.
+	Runs int `json:"runs,omitempty"`
+	// BaselineKey is the key of the baseline cache the place's per-place caches
+	// lie over (baseline.go), or "" for a place with none.
+	BaselineKey string `json:"baseline_key,omitempty"`
 	// Recorded is the Made Make returned for the place, written when Make finished.
 	// DockerMaker.Persistent returns it as it is, so a found place has the place
 	// statement, descriptor, repositories and notes it was made with. It is nil for
@@ -283,6 +300,24 @@ type ManifestRepo struct {
 	From string `json:"from,omitempty"`
 	// ReadOnly is whether the repository is bound read-only, not cloned.
 	ReadOnly bool `json:"read_only,omitempty"`
+	// Pin is whether the place's state directory holds a pin repository for the
+	// clone (pin/<clone>.git), which keeps the clone's start tree where the place
+	// cannot write it. A place made before pins were kept has none, and so is not
+	// one to derive from.
+	Pin bool `json:"pin,omitempty"`
+	// Snapshot is the commit a derived place's clone began at: the snapshot of
+	// the source place's work, or, when that had none, a commit of the start
+	// tree on the start head. It is "" for a clone Make made.
+	Snapshot string `json:"snapshot,omitempty"`
+	// Returned are the heads a derived place's return holds for this repository,
+	// as the host listed them in returned/<clone>.git: each ref's name there and
+	// its oid. It is empty for a place that is not derived, and for a derived one
+	// with no work.
+	Returned []HeldHead `json:"returned,omitempty"`
+	// PinFrom is whether the pin's start tree is the tip of a branch an earlier
+	// place wrote (the clone was made with From), not the person's own working
+	// tree. Such a pin is not to restore files from.
+	PinFrom bool `json:"pin_from,omitempty"`
 	// Gitlinks are the nested clones inside this one, by path, each at the
 	// commit it started at: the gitlinks TreeOfWith took for StartTree. It is
 	// empty when no nested clone is mounted in this one.
@@ -328,6 +363,13 @@ type ManifestRepo struct {
 	// LandedReview is the review items the landing raised, which a later return
 	// reports again with the rest.
 	LandedReview []agentworkspace.ReviewItem `json:"landed_review,omitempty"`
+}
+
+// HeldHead is one head of a derived place's returned work: the ref it is held
+// under in the place's returned repository, and the commit it names.
+type HeldHead struct {
+	Ref string `json:"ref"`
+	OID string `json:"oid"`
 }
 
 // WriteManifest writes m to dir/manifest.json. It writes the format version

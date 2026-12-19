@@ -37,7 +37,7 @@ grows from a container to an environment:
 | box | the one container | unchanged |
 | network | `none` or `allow` with hosts | the same, plus an internal network the box shares with its services |
 | services | none | containers beside the box, from a compose file |
-| ecosystems | names | unchanged; the implementations move to `agentlanguages` |
+| ecosystems | names | unchanged; the implementations move to `agentecosystem` |
 | protected set | none | paths the place refuses to write |
 | origin | a location, or `From` to resume a branch | also a snapshot of another place (`Derive`) |
 
@@ -222,7 +222,7 @@ A protected set is a parameter of the place, not a kind of place:
 | source | changes and adds tests, cannot change source | write tests for given code |
 | none | changes anything | today |
 
-- **What is in a set** is per ecosystem and lives in `agentlanguages`:
+- **What is in a set** is per ecosystem and lives in `agentecosystem`:
   globs for test files, for the test runner's own files (`conftest.py`,
   `pytest.ini`, a jest config file, test fixtures), and for source. A
   set is those globs resolved against a pinned commit, plus any paths
@@ -289,7 +289,7 @@ A protected set is a parameter of the place, not a kind of place:
   is told to load nothing it was not given (no plugins found by being
   installed, no configuration found by walking up from the source).
 - **A table of bends.** These are each ecosystem's to get right and
-  easy to get wrong, so `agentlanguages`' conformance table gains the
+  easy to get wrong, so `agentecosystem`' conformance table gains the
   known ways of bending a run (an entry point added beside the tests,
   options in a manifest, a must-stay-absent file, a plugin, a planted
   cache entry, a linked directory), and every ecosystem defeats each or
@@ -312,7 +312,7 @@ A protected set is a parameter of the place, not a kind of place:
   behind. Passing tests are counted, not listed.
 - **Where a reader runs.** The maker runs the command and hands back its
   exit status and its whole output, as a file under a size limit, not
-  clipped. The reader is `agentlanguages` code that the serving program
+  clipped. The reader is `agentecosystem` code that the serving program
   (workspace-mcp) runs on that file, outside the place: it parses
   untrusted bytes and runs nothing. So the maker knows no reader and
   `checkout` imports nothing new.
@@ -331,7 +331,7 @@ A protected set is a parameter of the place, not a kind of place:
 
 - **Where it runs.** Inside the place, started through `Starter`: a
   language server runs project code (build scripts, procedural macros).
-  The client, in `agentlanguages`, speaks to it over the process's pipes.
+  The client, in `agentecosystem`, speaks to it over the process's pipes.
 - **Starting one is running a command.** A server is started by the
   program's policy as any command in the place is, whoever ships its
   configuration: a shipped server builds and runs the project's code as
@@ -490,7 +490,7 @@ command's `Dir` is taken inside it) and runs `workspacetest.Run`.
   works, what the parent knows of it is what the peer says: it talks to
   it as a peer. The files reach the parent as the returned branch.
 
-## A repository for languages: `agentlanguages`
+## A repository for ecosystems: `agentecosystem`
 
 The language work is about 4,200 non-test lines here now (`ecosystem`,
 `ecosystemtest`, `fetch`). Parts 2 and 3 would roughly double it and
@@ -501,7 +501,7 @@ library alone.
   language, and the `Ecosystem` contract (`ecosystem/ecosystem.go`), as
   what a place needs to know about a language. `checkout` and
   `container` keep importing only these.
-- **Moves to `agentlanguages`:** `FromConfig`, `Detect`, `Shipped` and
+- **Moves to `agentecosystem`:** `FromConfig`, `Detect`, `Shipped` and
   `ecosystems.json`, the conformance table, and everything new: test
   globs, commands and result readers, protected-set globs, the language
   server client and each language's server configuration.
@@ -512,7 +512,7 @@ library alone.
   at a directory, so detection and the place statement's `ecosystems`
   member carry (ecosystem, directory) pairs: `Recognise`, `Detect` and
   the root's member change for that, in stage 3. Checks and language
-  servers add no interface here. `agentlanguages` resolves the ecosystems and the
+  servers add no interface here. `agentecosystem` resolves the ecosystems and the
   project files into plain data, and that is what crosses: a check
   reaches the maker as a plan (command, directory, environment,
   protected paths, reader name, services), which serialises as every
@@ -539,7 +539,7 @@ per place or that the shipped ones are the whole list.
   write's diagnostics come from the servers of the pairs its file
   belongs to. The place statement lists the pairs.
 - **Three sources of an ecosystem:** the shipped config in
-  `agentlanguages`; the program's own (config or a Go implementation it
+  `agentecosystem`; the program's own (config or a Go implementation it
   registers), which may set any part; and the project's, in a file in
   the repository, which may set a closed list of parts: checks (command,
   directory, environment, globs, reader name, services, paths to
@@ -591,7 +591,7 @@ per place or that the shipped ones are the whole list.
 ## Everything is offered over MCP
 
 Nothing here is dax's alone. Each part is a library in `agentworkspace`
-or `agentlanguages` and is served by workspace-mcp (`serve` for a
+or `agentecosystem` and is served by workspace-mcp (`serve` for a
 directory, `box` for a made place, and the one-call command line for a
 host with a shell and no MCP), and dax takes it from there as it takes
 the box today. A harness that knows less still gets the part, in a
@@ -673,17 +673,46 @@ settles:
 
 - A build cache must be writable and must not be shared: an overlay,
   or a copy where an overlay cannot be made. Which cache lies under it
-  is not a question of speed: the source place's own, as measured here,
-  is one the place can poison, so the design puts the maker's baseline
-  there, and the numbers are to be taken again. An overlay's lower
-  layer must not change under it, which a baseline that only the maker
-  writes, between runs, satisfies.
+  is not a question of speed: the source place's own, as measured
+  above, is one the place can poison, so the design puts the maker's
+  baseline there.
 - On Kata the start alone is about 9 seconds, so there a definitive run
   costs that much however warm the cache is. To be said in the place
   statement's terms, not hidden.
 
-Not shown: any ecosystem but Go, a large repository, or a run with
-services.
+**The same on the design as reviewed** (host quarantine with alternates
+on the person's objects alone, a baseline cache built at the pin, a
+fresh overlay for each run, build and run as two steps; the working
+place holds one committed change, one uncommitted and one new test
+file):
+
+| Step | Seconds |
+| --- | --- |
+| snapshot | 0.03 |
+| bundle against the pin, unbundle into the quarantine | 0.06 (950 bytes) |
+| object check of the new objects alone, at the fetch | 0.06 |
+| object check of everything reachable: connectivity / full | 0.16 / 0.47 here; 0.95 / 4.1 on a repository of 6.7k objects |
+| clone from the quarantine | 0.06 |
+| baseline: build every test binary at the pin, cold | 20.4 (130 MB), once for a pin |
+| build step over a fresh overlay of the baseline | 3.0 (10 packages compiled, 18 MB written) |
+| run step, each binary with an empty cache | 1.0 |
+| one run, end to end | about 4.8 |
+| the pair (without, then with, the agent's test file) | about 9.2 |
+
+- A run costs about 5 seconds and a check, being two runs, about 9,
+  after a baseline of about 20 once for each pin. In place it is about
+  2.
+- The object check must be of the new objects, made as they are
+  fetched: a walk of everything reachable grows with the person's
+  repository.
+- One command builds every package's test binary and, when a package
+  does not compile, still writes the others and exits non-zero, so a
+  baseline at a pin whose tests do not all compile is what builds.
+  Binaries are named by a package's last element, so two packages of
+  one name need a directory each.
+
+Not shown: any ecosystem but Go, a large repository's build, tests
+that call the compiler themselves, or a run with services.
 
 ## Stages
 
@@ -692,12 +721,12 @@ A stage is done when workspace-mcp serves it to a plain MCP client, not
 when dax has it. Language servers and the derive line are independent
 and may run side by side.
 
-1. `agentlanguages` created, holding the language server client, the
+1. `agentecosystem` created, holding the language server client, the
    diagnostics event and the reading of `workspace.md` (its closed
    list, and consent by content). New code only; nothing moves yet.
    workspace-mcp serves the query tools and, for a client with no
    events, diagnostics attached to its own tools' results, so it comes
-   to depend on `agentlanguages` here. Local directories first, with
+   to depend on `agentecosystem` here. Local directories first, with
    the event delivered when the model would stop; a publish after the
    final answer is missed until the next input, which is accepted.
 2. `Derive` in the maker contract and `checkout`: snapshot, host
@@ -705,7 +734,7 @@ and may run side by side.
    by a plan the caller gives, so no language is needed here), the cap,
    and the operation that brings a branch into a running place. Its
    first work is the measurement taken again on this design.
-3. The implementations move to `agentlanguages`; ecosystems become
+3. The implementations move to `agentecosystem`; ecosystems become
    pairs; protected sets, the pin, reading the protected tests, the
    plans each ecosystem gives, readers, the table of bends and the
    `test` operation; workspace-mcp and dax change their imports

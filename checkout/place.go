@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ChristopherDavenport/agentworkspace"
@@ -205,6 +206,9 @@ func (m *DockerMaker) Sweep(ctx context.Context) ([]agentworkspace.Swept, error)
 	}
 	var out []agentworkspace.Swept
 	var errs []error
+	if err := sweepDeriveTmp(stateDir); err != nil {
+		errs = append(errs, fmt.Errorf("checkout: sweep: remove the temporary directories of derives: %w", err))
+	}
 	for _, e := range entries {
 		id := e.Name()
 		if !e.IsDir() || !placeIDPattern.MatchString(id) {
@@ -228,7 +232,22 @@ func (m *DockerMaker) Sweep(ctx context.Context) ([]agentworkspace.Swept, error)
 		}
 		out = append(out, s)
 	}
+	// After the places are finished, so a baseline a place named is judged by the
+	// manifests that remain.
+	if err := m.sweepBaselines(stateDir); err != nil {
+		errs = append(errs, fmt.Errorf("checkout: sweep: remove baselines: %w", err))
+	}
 	return out, errors.Join(errs...)
+}
+
+// placeExists is whether the state directory of the place id is there.
+func (m *DockerMaker) placeExists(id string) bool {
+	dir, err := m.placeDir(id)
+	if err != nil {
+		return true
+	}
+	_, serr := os.Stat(dir)
+	return serr == nil
 }
 
 // holds is whether this maker holds the place id.
@@ -259,6 +278,17 @@ var sweepHook = func(id string) {}
 // that the maker does not hold it. It takes the place's state directory's lock
 // without waiting, and holds it while it reads the manifest and decides.
 func (m *DockerMaker) sweepPlace(ctx context.Context, id string) (sweepOutcome, bool) {
+	// A place this maker holds is not swept. One it does not hold has no run of this
+	// maker's, and its run turn is taken first all the same (the lock order is in
+	// runTurnKey).
+	if m.holds(id) {
+		return sweepOutcome{}, false
+	}
+	runTurn, err := m.takeTurn(ctx, runTurnKey(id))
+	if err != nil {
+		return sweepOutcome{action: sweepFailed, err: fmt.Errorf("checkout: sweep %s: %w", id, err)}, true
+	}
+	defer runTurn()
 	release, err := m.takeTurn(ctx, id)
 	if err != nil {
 		return sweepOutcome{action: sweepFailed, err: fmt.Errorf("checkout: sweep %s: %w", id, err)}, true
@@ -294,6 +324,12 @@ func (m *DockerMaker) sweepPlace(ctx context.Context, id string) (sweepOutcome, 
 		return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: the manifest cannot be read, so nothing is touched: %w", id, err)), true
 	}
 	switch {
+	case mf.Run:
+		// A run's directory that nobody holds: what it made goes with it.
+		if err := m.endRun(ctx, id, dir, mf.ImageID); err != nil {
+			return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: remove the run, so a later sweep can try again: %w", id, err)), true
+		}
+		return sweepDone(lock, sweepUnmade, nil), true
 	case !mf.Made:
 		if err := m.unmakeRecorded(ctx, id, dir, mf); err != nil {
 			if errors.Is(err, container.ErrLocked) {
@@ -302,6 +338,17 @@ func (m *DockerMaker) sweepPlace(ctx context.Context, id string) (sweepOutcome, 
 			return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: unmake it, so a later sweep can try again: %w", id, err)), true
 		}
 		return sweepDone(lock, sweepUnmade, nil), true
+	case mf.DerivedFrom != "" && mf.Ended && !mf.Abandoned && !m.placeExists(mf.DerivedFrom):
+		// A returned derived place holds its work for Bring into running places, and
+		// its source is gone: nothing can bring it, so it goes, and the heads dropped
+		// are named.
+		notes := heldDropNotes(id, mf)
+		if err := removeTree(dir); err != nil {
+			return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: remove the returned place: %w", id, err)), true
+		}
+		o := sweepDone(lock, sweepAbandoned, nil)
+		o.returned = &agentworkspace.Returned{Notes: notes}
+		return o, true
 	case mf.Ended || mf.Abandoned:
 		return sweepDone(lock, sweepKept, nil), true
 	}
@@ -507,7 +554,9 @@ func (m *DockerMaker) sweepFinish(ctx context.Context, id, dir string, lp *liveP
 	action := sweepReturned
 	var out agentworkspace.Returned
 	var err error
-	if mf.Abandoning {
+	if mf.Abandoning || mf.DerivedFrom != "" {
+		// A sweep abandons a derived place it finds with its container: nobody is
+		// left to bring its work in.
 		action = sweepAbandoned
 		out, err = m.abandonPlace(ctx, id, dir, lp, mf)
 	} else {
@@ -571,11 +620,30 @@ func (m *DockerMaker) unmakeRecorded(ctx context.Context, id, dir string, mf Man
 // and otherwise stays with its manifest, marked Abandoned and Ended. Every
 // repository is reported with the error "abandoned", since nothing landed.
 func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Returned, error) {
+	// The runs on the place end first (the lock order is in runTurnKey). The place is
+	// marked first, so a run that starts now is refused and not waited for.
+	defer m.markEnding(id)()
+	m.cancelRuns(id)
+	runTurn, err := m.takeTurn(ctx, runTurnKey(id))
+	if err != nil {
+		return agentworkspace.Returned{}, err
+	}
+	defer runTurn()
 	release, err := m.takeTurn(ctx, id)
 	if err != nil {
 		return agentworkspace.Returned{}, err
 	}
+	release = sync.OnceFunc(release)
 	defer release()
+	// A derived place that was returned holds its work for Bring: abandoning it
+	// drops that work.
+	if dropped, source, handled, rerr := m.removeReturnedDerived(ctx, id, ""); handled || rerr != nil {
+		release()
+		if rerr == nil {
+			m.unlistDerived(ctx, source, id)
+		}
+		return agentworkspace.Returned{Notes: dropped}, rerr
+	}
 	lp, mf, err := m.placeHeld(ctx, id, true)
 	if err != nil {
 		return agentworkspace.Returned{}, err
@@ -587,7 +655,14 @@ func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Re
 	if err != nil {
 		return agentworkspace.Returned{}, err
 	}
-	return m.abandonPlace(ctx, id, dir, lp, mf)
+	out, err := m.abandonPlace(ctx, id, dir, lp, mf)
+	if err == nil && mf.DerivedFrom != "" {
+		// The source's turn is taken after this place's is given back, so two
+		// calls on the two places never wait for each other.
+		release()
+		m.unlistDerived(ctx, mf.DerivedFrom, id)
+	}
+	return out, err
 }
 
 // abandonPlace is Abandon's work on the made place id, which the caller holds with
@@ -595,6 +670,15 @@ func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Re
 // in the middle leaves a place that a sweep abandons, never returns. Its pack runs as
 // a return's does (stopAndPack), with the same fallback to fresh containers.
 func (m *DockerMaker) abandonPlace(ctx context.Context, id, dir string, lp *livePlace, mf Manifest) (agentworkspace.Returned, error) {
+	notes := m.abandonDerived(ctx, mf)
+	out, err := m.abandonSource(ctx, id, dir, lp, mf)
+	out.Notes = append(notes, out.Notes...)
+	return out, err
+}
+
+// abandonSource is abandonPlace after the places derived from the place have
+// been abandoned.
+func (m *DockerMaker) abandonSource(ctx context.Context, id, dir string, lp *livePlace, mf Manifest) (agentworkspace.Returned, error) {
 	if mf.Mode == rwModeName {
 		return m.rwAbandonPlace(ctx, id, dir, lp, mf)
 	}
@@ -680,7 +764,7 @@ func (m *DockerMaker) abandonPlace(ctx context.Context, id, dir string, lp *live
 			errs = append(errs, removeTree(mr.Clone))
 		}
 	}
-	errs = append(errs, removeTree(filepath.Join(dir, scratchDir)))
+	errs = append(errs, removeTree(filepath.Join(dir, scratchDir)), removeTree(filepath.Join(dir, runsDir)))
 	// The bundles directory goes only when every bundle in it was removed.
 	os.Remove(filepath.Join(dir, bundlesDir))
 	// As Return does, the place ends only when its cleanup had no error.

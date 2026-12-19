@@ -249,52 +249,11 @@ type CommitRepo struct {
 	Gitlinks  map[string]string
 }
 
-// CommitScript commits what the agent left uncommitted in each repository's
-// worktrees, and gives each detached worktree HEAD a ref. Its first argument is
-// the mode, clone or rw, and any other mode is refused with exit 2. For each
-// repository it lists the worktrees, the main one first, skipping a linked
-// worktree that is missing or marked prunable. Each worktree's stale locks are
-// cleared first. Its tree, as a commit would record it, is compared through a
-// temporary index under the git directory, with the gitlinks set for the main
-// worktree, so no flag such as assume-unchanged hides an edit from the
-// comparison. It is clean when it equals HEAD's tree, or when HEAD is still the
-// start head and it equals the start tree (the main worktree's StartTree; a
-// linked worktree has no start head, and its start tree is its HEAD tree).
-//
-// In clone mode, a differing tree is staged, a gitlink that is new in the index
-// is unstaged (a nested repository the agent made), and the rest is committed
-// with the repository's identity or agentworkspace's. So a commit the agent made
-// and then undone in the files is committed as the undo. In rw mode a worktree
-// inside the location (the script's second argument, the person's mounted path)
-// is the person's own: nothing is committed there and the real index is not
-// touched, so a differing tree prints left <dir> and nothing else happens to it.
-// A worktree outside the location, which the agent made in the place's own files
-// and which goes with the place, is committed as clone mode commits it.
-//
-// An untracked nested repository with no commit yet is left out of every add,
-// since git refuses to add it. A detached HEAD is pinned at the lowest
-// refs/workspace-detached/<n> from 0 that is free or already names its commit,
-// so a pin that names another commit is never overwritten. The script prints a
-// line per worktree: committed <dir>, clean <dir> or left <dir>. A failed
-// repository prints failed <dir>: <reason> and the script goes on to the next;
-// it exits 4 when any repository failed. Its arguments are CommitArgs. Hooks
-// never run.
-const CommitScript = hostGit + `nl='
-'
-failed_at() { printf 'failed %s: %s\n' "$1" "$2"; }
-
-# is_detached DIR: 0 when HEAD is detached, 1 when it names a branch, 2 when git fails.
-is_detached() {
-	i_rc=0
-	g -C "$1" symbolic-ref -q HEAD >/dev/null || i_rc=$?
-	case $i_rc in
-	0) return 1 ;;
-	1) return 0 ;;
-	*) return 2 ;;
-	esac
-}
-
-# unborn_nested DIR: prints each untracked nested repository of DIR that has no
+// treeFuncs are the shell functions that write a work tree's tree as a commit
+// would record it: unborn_nested, add_all and tree_of, which need the nl
+// variable (a newline) and the g function of hostGit. CommitScript and
+// SnapshotScript share them, so a nested clone is recorded the same way in both.
+const treeFuncs = `# unborn_nested DIR: prints each untracked nested repository of DIR that has no
 # commit yet. git add -A refuses such a repository, so add_all leaves it out.
 unborn_nested() {
 	n_list=$(g -C "$1" ls-files --others --exclude-standard) || return 1
@@ -360,7 +319,54 @@ tree_of() {
 	unset GIT_INDEX_FILE
 	[ "$t_ok" -eq 1 ]
 }
+`
 
+// CommitScript commits what the agent left uncommitted in each repository's
+// worktrees, and gives each detached worktree HEAD a ref. Its first argument is
+// the mode, clone or rw, and any other mode is refused with exit 2. For each
+// repository it lists the worktrees, the main one first, skipping a linked
+// worktree that is missing or marked prunable. Each worktree's stale locks are
+// cleared first. Its tree, as a commit would record it, is compared through a
+// temporary index under the git directory, with the gitlinks set for the main
+// worktree, so no flag such as assume-unchanged hides an edit from the
+// comparison. It is clean when it equals HEAD's tree, or when HEAD is still the
+// start head and it equals the start tree (the main worktree's StartTree; a
+// linked worktree has no start head, and its start tree is its HEAD tree).
+//
+// In clone mode, a differing tree is staged, a gitlink that is new in the index
+// is unstaged (a nested repository the agent made), and the rest is committed
+// with the repository's identity or agentworkspace's. So a commit the agent made
+// and then undone in the files is committed as the undo. In rw mode a worktree
+// inside the location (the script's second argument, the person's mounted path)
+// is the person's own: nothing is committed there and the real index is not
+// touched, so a differing tree prints left <dir> and nothing else happens to it.
+// A worktree outside the location, which the agent made in the place's own files
+// and which goes with the place, is committed as clone mode commits it.
+//
+// An untracked nested repository with no commit yet is left out of every add,
+// since git refuses to add it. A detached HEAD is pinned at the lowest
+// refs/workspace-detached/<n> from 0 that is free or already names its commit,
+// so a pin that names another commit is never overwritten. The script prints a
+// line per worktree: committed <dir>, clean <dir> or left <dir>. A failed
+// repository prints failed <dir>: <reason> and the script goes on to the next;
+// it exits 4 when any repository failed. Its arguments are CommitArgs. Hooks
+// never run.
+const CommitScript = hostGit + `nl='
+'
+failed_at() { printf 'failed %s: %s\n' "$1" "$2"; }
+
+# is_detached DIR: 0 when HEAD is detached, 1 when it names a branch, 2 when git fails.
+is_detached() {
+	i_rc=0
+	g -C "$1" symbolic-ref -q HEAD >/dev/null || i_rc=$?
+	case $i_rc in
+	0) return 1 ;;
+	1) return 0 ;;
+	*) return 2 ;;
+	esac
+}
+
+` + treeFuncs + `
 # unstage_new_nested WT: removes from WT's index each gitlink whose path is not
 # a gitlink in HEAD.
 unstage_new_nested() {

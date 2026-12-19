@@ -107,6 +107,13 @@ func (s *sweepDocker) answer(args []string, stdout, stderr io.Writer) (int, bool
 			state = "running"
 		}
 		out = fmt.Sprintf("%t %s\n", b.running, state)
+	case len(args) >= 2 && (args[0] == "stop" || args[0] == "start"):
+		b := s.boxes[args[len(args)-1]]
+		if b == nil {
+			errOut, exit = "Error: No such container: "+args[len(args)-1]+"\n", 1
+			break
+		}
+		b.running = args[0] == "start"
 	case len(args) > 3 && args[0] == "rm" && args[1] == "-f" && args[2] == "-v":
 		if _, ok := s.boxes[args[3]]; !ok {
 			errOut, exit = "Error: No such container: "+args[3]+"\n", 1

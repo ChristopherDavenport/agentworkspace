@@ -144,7 +144,7 @@ func TestBringPutsTheWorkInARunningPlace(t *testing.T) {
 		t.Fatalf("brought = %+v", brought)
 	}
 	ref := brought.Repos[0].Refs[0]
-	if want := "refs/remotes/derived/" + id + "/derived/" + id; ref.Name != want || ref.OID != head {
+	if want := "refs/remotes/derived/" + id + "/derived"; ref.Name != want || ref.OID != head {
 		t.Errorf("brought ref = %+v, want %s at %s", ref, want, head)
 	}
 	if oid := gitRun(t, f.g, a.Clone, "rev-parse", ref.Name); oid != ref.OID {
@@ -305,8 +305,8 @@ func TestEndingTheSourceDropsWhatWasHeldAndNotBrought(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if notes := strings.Join(out.Notes, "\n"); !strings.Contains(notes, id) || !strings.Contains(notes, "not brought") {
-		t.Errorf("notes do not name the dropped work of %s:\n%s", id, notes)
+	if notes := strings.Join(out.Notes, "\n"); strings.Contains(notes, id) || !strings.Contains(notes, "not brought") {
+		t.Errorf("notes do not say the work was dropped, or name the id %s:\n%s", id, notes)
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(f.srcDir), id)); err == nil {
 		t.Error("the held work's directory is still there")
@@ -332,7 +332,7 @@ func TestAReturnWhoseBundleIsRefusedHoldsNothing(t *testing.T) {
 		inner := gitInput(t, f.g, da.Clone, "100644 blob "+blob+"\tconfig\n", "mktree")
 		outer := gitInput(t, f.g, da.Clone, "040000 tree "+inner+"\t.git\n", "mktree")
 		hostile := gitInput(t, f.g, da.Clone, "", "commit-tree", outer, "-p", "HEAD", "-m", "hostile")
-		gitRun(t, f.g, da.Clone, "update-ref", "refs/heads/derived/"+made.ID, hostile)
+		gitRun(t, f.g, da.Clone, "update-ref", "refs/heads/derived", hostile)
 	})
 	out, err := f.m.Return(ctx, made.ID)
 	if err != nil {

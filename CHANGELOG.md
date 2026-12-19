@@ -5,6 +5,25 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added: a peer's place (`docs/peer-place.md`). `PeerPlaces` in the root, implemented by `DockerMaker`: `Rest` (stop a
+  derived place's container, keep the place), `Reopen` (start it again; `ErrNotResting` otherwise), `Drop` and `Derived`
+  (each child with its state: working, resting, held, brought, gone). A derived place whose session ended without a return
+  rests, counted against the cap, and `Sweep` keeps it while its parent lives and it is younger than
+  `DockerOptions.RestingMaxAge` (24 h), instead of abandoning it; `Swept.Why` says why. A parent's `Return` or `Abandon` ends
+  each child, reports them in `Returned.Derived`, and records a bounded tombstone, so the child's next call returns
+  `*ParentEndedError` (`ErrParentEnded`). Deriving from a derived place is `ErrNotDerivable` wrapping `ErrDerivedDerives`.
+  `container.Container.Stop` and `container.WithStart`. New options `RestingMaxAge`, `MaxTombstones`, `TombstoneMaxAge`.
+- Added: `BringerAs.BringAs(ctx, into, from, as)` writes `refs/remotes/derived/<as>/...` directly, so no id the maker holds
+  for a derived place reaches the parent's repository. The held repositories stay after a bring, and a repeated bring checks
+  the refs and writes again those the parent lost or moved (`Brought.Rewritten`; `Brought.Missing` for what it cannot
+  restore). The disk is bounded: a parent keeps the held repositories of its newest `DockerOptions.MaxBroughtKept` (4) brought
+  children, and `DerivedChild.Refetchable` says whether a brought child's work can still be fetched again.
+- Changed: a derived clone's branch is `derived`, not `derived/<id>`; the notes and errors returned to a parent name no child
+  id; `Derived` gives a gone child's reason from its tombstone; `Sweep` finishes a derived place whose return began by
+  returning it, not by abandoning it.
+
 ## v0.0.22 - 2026-12-18
 
 - Added: the pattern grammar of `Plan.Restore` and `Plan.Remove` has one owner, the root's `RestorePattern`

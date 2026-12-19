@@ -375,6 +375,10 @@ type Returned struct {
 	Review []ReviewItem `json:"review,omitempty"`
 	// Notes are short notes on the return.
 	Notes []string `json:"notes,omitempty"`
+	// Derived lists the derived places of the returned place and the state each was
+	// in when it ended with its parent, which a harness maps to the handles it gave.
+	// A held place's work is dropped with the parent. Empty for a place with none.
+	Derived []DerivedChild `json:"derived,omitempty"`
 }
 
 // ReturnedRepo is one repository's part of a return.
@@ -486,6 +490,11 @@ type Swept struct {
 	// repositories, discards, review items and notes. On a failed return it is
 	// the partial result. It is nil for an action that ran neither.
 	Returned *Returned `json:"returned,omitempty"`
+	// Why says why the action was taken, when the sweep judged it: a derived place
+	// that rests is kept "resting, the parent place lives" until it is older than the
+	// maker's bound, and one it ends is "its parent place is gone" or "the resting
+	// bound passed". Empty when there is nothing to say.
+	Why string `json:"why,omitempty"`
 }
 
 // Maker makes places over locations on the computer and carries their work
@@ -571,6 +580,21 @@ type PinReader interface {
 	// is an error. A place with no pin of the person's (resumed from a branch an agent
 	// wrote, or made before pins) is ErrNoPin.
 	PinHas(ctx context.Context, from string, paths []string) ([]bool, error)
+}
+
+// BringerAs is an optional interface of a Maker: Bring with the name the refs are
+// written under chosen by the caller, so no name the maker holds for the derived place
+// reaches the place it is brought into. Bringer.Bring is BringAs with the place's own id.
+type BringerAs interface {
+	// BringAs brings the work the returned derived place from holds into the running
+	// place into, as refs/remotes/derived/<as>/<branch>, and only there. as is
+	// [a-z0-9][a-z0-9-]{0,31}. The result names the refs written, with the oids the
+	// host listed. The held work is kept after a bring, up to the maker's bound on
+	// brought places a parent has: a repeated BringAs with the same into and as checks
+	// the refs are still in the place and writes again those that are missing or
+	// changed (Brought.Rewritten); what the maker freed to bound its disk is named in
+	// Brought.Missing instead. One with another into or as is refused.
+	BringAs(ctx context.Context, into, from, as string) (Brought, error)
 }
 
 // PlanRunner is an optional interface of a Maker: it derives a place, runs a
@@ -765,6 +789,13 @@ type CommandResult struct {
 type Brought struct {
 	// Repos are the repositories that received refs.
 	Repos []BroughtRepo `json:"repos,omitempty"`
+	// Missing names the refs a repeated bring found gone from the place, or at another
+	// oid, as "<repository>: <ref>", that it could not write again: the maker freed
+	// what held the work (see Rewritten).
+	Missing []string `json:"missing,omitempty"`
+	// Rewritten names the refs a repeated bring found missing or changed and wrote
+	// again from the work the maker still holds, as "<repository>: <ref>".
+	Rewritten []string `json:"rewritten,omitempty"`
 }
 
 // BroughtRepo is one repository's part of a Bring.

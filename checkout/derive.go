@@ -17,6 +17,10 @@ import (
 	"github.com/ChristopherDavenport/agentworkspace/container"
 )
 
+// derivedBranch is the branch a derived clone starts on. It carries no place id: the
+// heads a parent sees, and the refs it brings, are named from it.
+const derivedBranch = "derived"
+
 // quarantineDir is the directory under a derived place's state directory that
 // holds its kept quarantines: one bare repository for each clone, which holds
 // the snapshot's objects as the host checked them.
@@ -143,7 +147,7 @@ func derivable(lp *livePlace, mf Manifest) error {
 	case mf.Mode == rwModeName:
 		return notDerivable("the place is in rw mode")
 	case mf.DerivedFrom != "":
-		return notDerivable("the place is itself derived")
+		return fmt.Errorf("%w: the place is itself derived: %w", agentworkspace.ErrNotDerivable, agentworkspace.ErrDerivedDerives)
 	case mf.Returning || mf.Rerun || mf.Abandoning || mf.Abandoned || mf.Ended:
 		return notDerivable("the place is being returned or has ended")
 	case lp.c == nil || lp.ended:
@@ -507,7 +511,7 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 		for _, rc := range rcs {
 			if relTo(src.Location, rc.Path) == repos[i].Path {
 				repos[i].Head = rc.Snapshot
-				repos[i].Branch = "derived/" + id
+				repos[i].Branch = derivedBranch
 			}
 		}
 	}
@@ -683,7 +687,7 @@ func fsckFetch(refspec, repo string) []string {
 }
 
 // deriveClone makes the derived clone in cloneDir and returns the commit it
-// starts at, on the branch derived/<id>. The tree is one an agent wrote, so every
+// starts at, on the branch derived. The tree is one an agent wrote, so every
 // host git call that reads or writes its index or work tree has none of the
 // person's configuration (Git.NoPersonConfig). The snapshot's objects are copied
 // into the clone from the kept quarantine, so the clone borrows the person's
@@ -691,7 +695,7 @@ func fsckFetch(refspec, repo string) []string {
 // tree, from the pin, on the start head.
 func deriveClone(ctx context.Context, g *Git, id, cloneDir, quar, quarRef string, rc ManifestRepo, snap snapshot, slots *ObjectSlots) (commit string, err error) {
 	plain := g.NoPersonConfig()
-	branch := "refs/heads/derived/" + id
+	branch := "refs/heads/" + derivedBranch
 	if err := os.MkdirAll(filepath.Dir(cloneDir), 0o700); err != nil {
 		return "", err
 	}
@@ -748,49 +752,6 @@ func deriveClone(ctx context.Context, g *Git, id, cloneDir, quar, quarRef string
 		return "", err
 	}
 	return commit, nil
-}
-
-// abandonDerived abandons each place in mf.Derived that still exists, before the
-// source place ends, and returns a note for each. The caller holds the source's
-// turn. A derived place that cannot be abandoned is named in a note and left for
-// its own Abandon or a Sweep.
-func (m *DockerMaker) abandonDerived(ctx context.Context, mf Manifest) []string {
-	var notes []string
-	for _, did := range mf.Derived {
-		dir, err := m.placeDir(did)
-		if err != nil {
-			continue
-		}
-		if _, serr := os.Stat(dir); serr != nil {
-			continue
-		}
-		release, err := m.takeTurn(ctx, did)
-		if err != nil {
-			notes = append(notes, fmt.Sprintf("checkout: the derived place %s was not abandoned: %v", did, err))
-			continue
-		}
-		if dropped, _, handled, rerr := m.removeReturnedDerived(ctx, did, mf.ID); handled || rerr != nil {
-			release()
-			notes = append(notes, dropped...)
-			if rerr != nil {
-				notes = append(notes, fmt.Sprintf("checkout: the returned derived place %s was not removed: %v", did, rerr))
-			}
-			continue
-		}
-		lp, dmf, err := m.placeHeld(ctx, did, true)
-		if err == nil && dmf.Made {
-			_, err = m.abandonPlace(ctx, did, dir, lp, dmf)
-		} else if err == nil {
-			err = errors.New("its Make did not finish, so Sweep unmakes it")
-		}
-		release()
-		if err != nil {
-			notes = append(notes, fmt.Sprintf("checkout: the derived place %s was not abandoned: %v", did, err))
-			continue
-		}
-		notes = append(notes, fmt.Sprintf("checkout: the derived place %s had not been returned, so it was abandoned with its source", did))
-	}
-	return notes
 }
 
 // unlistDerived removes id from the Derived list of the place from, under its

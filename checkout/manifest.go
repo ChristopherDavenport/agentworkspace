@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/ChristopherDavenport/agentworkspace"
 )
@@ -164,6 +165,29 @@ type Manifest struct {
 	// BaselineKey is the key of the baseline cache the place's per-place caches
 	// lie over (baseline.go), or "" for a place with none.
 	BaselineKey string `json:"baseline_key,omitempty"`
+	// RestingSince is when a derived place began to rest: its session ended
+	// unreturned, and the place is kept, with its container stopped, until it is
+	// reopened or the maker's resting bound passes. Zero for a place that is not
+	// resting.
+	RestingSince time.Time `json:"resting_since,omitzero"`
+	// Stopped is whether Rest, or a sweep that found the place unheld, stopped its
+	// container.
+	Stopped bool `json:"stopped,omitempty"`
+	// BroughtRefs are the refs a Bring wrote for the held work, per repository, with the
+	// oids the host listed, once it was brought; BroughtInto and BroughtAs are the place
+	// and the name. The returned repositories are freed then, and a repeated Bring answers
+	// from this record.
+	BroughtRefs []agentworkspace.BroughtRepo `json:"brought_refs,omitempty"`
+	BroughtInto string                       `json:"brought_into,omitempty"`
+	BroughtAs   string                       `json:"brought_as,omitempty"`
+	// BroughtAt is when the work was brought, which orders the places whose held
+	// repositories are kept (DockerOptions.MaxBroughtKept); Freed is whether this one's
+	// were removed, so a repeat bring cannot write back a ref it lost.
+	BroughtAt time.Time `json:"brought_at,omitzero"`
+	Freed     bool      `json:"freed,omitempty"`
+	// Brought is whether the work a derived place holds was brought into a running
+	// place (Bring), which a later Bring of the same place leaves as it is.
+	Brought bool `json:"brought,omitempty"`
 	// Recorded is the Made Make returned for the place, written when Make finished.
 	// DockerMaker.Persistent returns it as it is, so a found place has the place
 	// statement, descriptor, repositories and notes it was made with. It is nil for

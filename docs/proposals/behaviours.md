@@ -152,10 +152,10 @@ The parent's view, by handle `h`:
 | --- | --- | --- | --- | --- |
 | none | `derive` | harness (parent session) | offered(h) | `h`, the redeem secret, the tree `s` it was taken from |
 | none | `derive` from a derived place | harness | none | refused: a derived place derives nothing |
-| offered | `make` with the secret, in a new session | harness | working | to the child: its statement |
+| offered | a call marked with the secret, or `make` with it in a new session | harness | working | to the child: its statement (`status`) |
 | offered | not opened within the bound (minutes) | place | gone | `derived` says expired |
-| working | the child's session ends, unreturned | place | resting | - |
-| resting | `make` with the secret, in a new session | harness | working | to the child: its statement, as it left the place |
+| working | no marked call within the bound, or the child's session ends, unreturned | place | resting | - |
+| resting | a call marked with the secret, or `make` with it in a new session | harness | working | to the child: the call's result, in the place as it was left |
 | working | the child's `return` | harness (child) | held | to the child: the heads held, per repository |
 | working | the child's `abandon` | harness (child) | gone | - |
 | held | `bring` h | model or harness (parent) | brought | the refs written, `refs/remotes/derived/<h>/…`, with the host's oids |
@@ -194,18 +194,33 @@ The parent's view, by handle `h`:
 - **Resting is bounded.** A resting child's container is stopped after
   a bound and started again when opened; `sweep` leaves a resting
   child whose parent lives.
-- **A second session may come from another process.** A harness whose
-  sub-agent is its own process, or which speaks MCP and nothing else,
-  cannot open a second session on the parent's stdio. Asked to, the
-  server also listens on a socket only its user can open, and a session
-  that arrives there can do one thing: `make` with a redeem secret. It
-  cannot make a place of its own, sweep, or name a location; a wrong
-  secret is refused, counted, and after a few ends the session. `derive`
-  tells the harness where the socket is. For a client that only starts
-  a command, `workspace-mcp peer` is that command: standard input and
-  output joined to the socket, the secret read from its environment and
-  never from its arguments. The child is still held by the one server
-  process, so everything above holds as it is.
+- **One connection may carry every place.** A peer does not need a
+  session of its own. A call may carry, in its request metadata
+  (`_meta`), the redeem secret of a derived place: the call then acts
+  on that place, and a call with none acts on the session's own. The
+  harness writes the metadata when it sends a peer's call; a model
+  writes arguments and never metadata, so the parent's model has no
+  way to address the child's place and the secret is in no transcript.
+  The first call so marked opens an offered place; a place left idle
+  past a bound rests, and the next marked call opens it again. This
+  is the form `make` with a secret in a new session had, without the
+  session: that form stays for a harness that prefers a connection
+  for each agent.
+- **What a marked call may be.** The place's own tools (files,
+  commands, processes), `status`, `return`, `abandon`, `discards`,
+  the fetch, check, language and service tools: each as the child's.
+  `make`, `derive`, `drop`, `sweep`, `bring` and `derived` are refused
+  when marked: they are the parent's, or the server's. An unknown or
+  spent secret is refused with one fixed sentence and counted.
+- **Isolation is where the marking is.** With metadata, the server
+  keeps the parent's model out of the child's place by construction,
+  and the harness must send each agent's calls with that agent's mark,
+  as it must send them on the right connection today. A harness that
+  cannot write metadata may ask for the weaker form: an optional
+  `place` argument, the public handle, on the place's tools. Then the
+  parent's model can name the child's place too, so that form is
+  focus and not isolation, the place statement says so, and it is off
+  unless the server's configuration turns it on.
 - **A harness may let the model end a peer.** `drop` stays the
   harness's, since it destroys work no call can read first. A harness
   that offers the model a way to end a peer (dax's `peer_close`) puts

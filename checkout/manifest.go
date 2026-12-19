@@ -300,6 +300,12 @@ type ManifestRepo struct {
 	From string `json:"from,omitempty"`
 	// ReadOnly is whether the repository is bound read-only, not cloned.
 	ReadOnly bool `json:"read_only,omitempty"`
+	// Excludes is the exact text of the clone's .git/info/exclude as the maker left it
+	// when it made the clone: the repository's and the person's excludes, and the mount
+	// points and copied files of the place. It is the ignore rules the tree's name is
+	// made with (NamedSnapshotScript), recorded host side because the place can edit its
+	// own file. Nil for a place made before they were recorded, whose tree has no name.
+	Excludes *string `json:"excludes,omitempty"`
 	// Pin is whether the place's state directory holds a pin repository for the
 	// clone (pin/<clone>.git), which keeps the clone's start tree where the place
 	// cannot write it. A place made before pins were kept has none, and so is not

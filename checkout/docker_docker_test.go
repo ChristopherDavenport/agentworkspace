@@ -972,3 +972,101 @@ func TestDockerRunCommandsDoNotSeeEachOthersWrites(t *testing.T) {
 		t.Errorf("run = %+v, want both 0: the second command found the first's file", res.Run.Commands)
 	}
 }
+
+// treeOfPlace is the name of the real place's tree, for its one repository.
+func (p *realPlace) treeOfPlace() string {
+	p.t.Helper()
+	trees, err := p.m.Tree(p.ctx, p.id)
+	if err != nil || len(trees) != 1 {
+		p.t.Fatalf("Tree = %+v, %v; want one repository", trees, err)
+	}
+	return trees[0].Tree
+}
+
+// TestDockerTreeAgreesWithARunAndAReturn writes a new file in a place and commits
+// nothing: the tree Tree names is the tree a Run is of. Then the work is committed in
+// the place and returned, and the tree of the head the return carried is the same.
+func TestDockerTreeAgreesWithARunAndAReturn(t *testing.T) {
+	p := newRealPlace(t, nil)
+	commit(t, p.g, p.repo, "go.mod", "module example.test/tree\n\ngo 1.22\n")
+	p.make(agentworkspace.MakeRequest{})
+	p.run("sh", "-c", `cd "`+p.evalRepo+`" && echo 'package tree' > new.go`)
+
+	named := p.treeOfPlace()
+	res, err := p.m.Run(p.ctx, p.id, agentworkspace.Plan{Run: []agentworkspace.PlanCommand{{Argv: []string{"true"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Trees) != 1 || res.Trees[0].Tree != named {
+		t.Fatalf("the run's trees = %+v, want %s", res.Trees, named)
+	}
+	// Committing the work changes no file, so the name stays.
+	p.run("sh", "-c", `cd "`+p.evalRepo+`" && git -c user.name=t -c user.email=t@example.com add -A && git -c user.name=t -c user.email=t@example.com commit -q -m agent`)
+	if got := p.treeOfPlace(); got != named {
+		t.Errorf("after the commit Tree = %s, want %s", got, named)
+	}
+	ret, err := p.m.Return(p.ctx, p.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ret.Repos) != 1 || ret.Repos[0].Tree != named {
+		t.Errorf("the return's tree = %+v, want %s", ret.Repos, named)
+	}
+}
+
+// TestDockerTreeSeesAFileThePlaceHides appends a pattern to the place's own
+// .git/info/exclude and creates a file it matches. The place's git does not see the
+// file, but the tree's name and a run's tree hold it.
+func TestDockerTreeSeesAFileThePlaceHides(t *testing.T) {
+	p := newRealPlace(t, nil)
+	p.make(agentworkspace.MakeRequest{})
+	before := p.treeOfPlace()
+	p.run("sh", "-c", `cd "`+p.evalRepo+`" && echo 'hidden.txt' >> .git/info/exclude && echo secret > hidden.txt`)
+	o, _, code, err := p.c.Exec(p.ctx, []string{"git", "status", "--porcelain"}, nil, p.evalRepo, nil)
+	if err != nil || code != 0 || strings.Contains(string(o), "hidden.txt") {
+		t.Fatalf("the place's own git shows hidden.txt (%q, exit %d, %v): the setup did not hide it", o, code, err)
+	}
+	if after := p.treeOfPlace(); after == before {
+		t.Error("Tree did not change when a file the place hides was created")
+	}
+	plan := agentworkspace.Plan{Run: []agentworkspace.PlanCommand{{Argv: []string{"test", "-f", "hidden.txt"}}}}
+	res, err := p.m.Run(p.ctx, p.id, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Run.Commands) != 1 || !res.Run.Commands[0].Ran || res.Run.Commands[0].Exit != 0 {
+		t.Errorf("run = %+v, want test -f hidden.txt to pass: the file should be in the run's tree", res.Run.Commands)
+	}
+	// The return commits by the recorded rules, so the file the place hides comes back
+	// and the returned tree is the name.
+	named := p.treeOfPlace()
+	ret, err := p.m.Return(p.ctx, p.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ret.Repos) != 1 || ret.Repos[0].Tree != named {
+		t.Errorf("the return's tree = %+v, want the name %s", ret.Repos, named)
+	}
+	if out := gitRun(t, p.g, p.repo, "ls-tree", "-r", "--name-only", ret.Repos[0].Tree); !strings.Contains(out, "hidden.txt") {
+		t.Errorf("the returned tree lacks hidden.txt:\n%s", out)
+	}
+}
+
+// TestDockerTreeOfAnUnchangedPlaceIsItsStart: right after Make the place's tree is the
+// start tree the manifest records.
+func TestDockerTreeOfAnUnchangedPlaceIsItsStart(t *testing.T) {
+	p := newRealPlace(t, nil)
+	writeFile(t, filepath.Join(p.repo, "dirty.txt"), "uncommitted at the start\n")
+	p.make(agentworkspace.MakeRequest{})
+	state, err := resolvedDir(p.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mf := mustManifest(t, filepath.Join(state, p.id))
+	if len(mf.Repos) != 1 || mf.Repos[0].StartTree == "" {
+		t.Fatalf("manifest repos = %+v", mf.Repos)
+	}
+	if got := p.treeOfPlace(); got != mf.Repos[0].StartTree {
+		t.Errorf("Tree = %s, the manifest's start tree = %s", got, mf.Repos[0].StartTree)
+	}
+}

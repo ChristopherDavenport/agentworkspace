@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -167,7 +168,7 @@ func TestPackRunsItsStepsInOrder(t *testing.T) {
 	// The commit gets each repository's start tree, and the beyond count gets
 	// the start head as its prerequisite.
 	commit := calls[callAt(calls, 0, isCommit)]
-	if !strings.Contains(commit, " "+a.Path+" "+a.StartTree+" "+a.StartHead+" 0 ") || !strings.Contains(commit, " "+b.Path+" "+b.StartTree+" "+b.StartHead+" 0") {
+	if !strings.Contains(commit, " "+a.Path+" "+a.StartTree+" "+a.StartHead+" ") || !strings.Contains(commit, " "+b.Path+" "+b.StartTree+" "+b.StartHead+" ") {
 		t.Errorf("commit args do not carry each repository's start tree: %s", commit)
 	}
 	beyond := calls[callAt(calls, 0, isBeyond)]
@@ -628,7 +629,7 @@ func TestAnEarlierLandingIsReportedAgain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second return: %v", err)
 	}
-	if got, want := second.Repos[0], first.Repos[0]; got != want {
+	if got, want := second.Repos[0], first.Repos[0]; !reflect.DeepEqual(got, want) {
 		t.Errorf("second return reports a as %+v, want what the first return reported: %+v", got, want)
 	}
 	if !slices.Equal(second.Review, first.Review) {

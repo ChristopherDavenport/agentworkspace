@@ -5,6 +5,24 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added: one name for a place's tree that the place cannot bend. `Make` and `Derive` record the text of each
+  clone's `.git/info/exclude` in the manifest (`excludes`), and a new script names the tree from the tracked
+  `.gitignore` files and those recorded rules, never the place's own exclude file. The root gains `TreeNamer`
+  (`Tree(ctx, from)`, with `RepoTree`, `ErrTreeTooLarge` and `DockerOptions.TreeTimeout`), `RunResult.Trees` and
+  `ReturnedRepo.Tree`; `Run` and `Derive` snapshots use the same script. A place made before has no name
+  (`Tree` is `ErrNoTreeName`), and `Run` on it works with no `Trees` and a note. The script's scratch files
+  carry a suffix chosen for each call, and the place's `.git/config` cannot change the name. See `docs/derive.md`.
+- Added: a repository whose exclude text is over 64 KiB records no rules (the recorded text reaches the place
+  as one argument): `Made.Notes` says it has no tree name, and it behaves as a place made before (`Tree` is
+  `ErrNoTreeName` naming it). `ReturnedRepo.Unnamed` lists the refs a return carried other than the head `Tree`
+  is of, such as a branch committed in a linked worktree.
+- Changed: a clone-mode `Return` of a place with recorded rules commits leftover work by the same rules, not
+  the place's own `.git/info/exclude`, so returned content changes for such places: a file the agent hid
+  through that file now comes back, and an agent that deletes the maker's lines from it no longer carries
+  mount points or copied files back. rw mode and places made before keep the old behaviour.
+
 ## v0.0.20 - 2026-12-18
 
 - Security: `checkout`'s `Make` with a `From` branch checked the branch's tip out

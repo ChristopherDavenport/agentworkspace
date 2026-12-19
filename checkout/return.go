@@ -196,7 +196,19 @@ func (m *DockerMaker) commit(ctx context.Context, ex placeExec, dir string, mf *
 		if mr.ReadOnly || mr.Committed != "" {
 			continue
 		}
-		repos = append(repos, CommitRepo{Dir: mr.Path, StartTree: mr.StartTree, StartHead: mr.StartHead, Gitlinks: mr.Gitlinks})
+		cr := CommitRepo{Dir: mr.Path, StartTree: mr.StartTree, StartHead: mr.StartHead, Gitlinks: mr.Gitlinks}
+		// A clone-mode repository with recorded rules is committed by the tree's name
+		// (nameFuncs), under the rules the maker recorded, not the place's own: what a
+		// return carries is the tree Tree names. An rw repository, and a place made
+		// before rules were recorded, keep the place's own.
+		if mf.Mode != rwModeName && mr.Excludes != nil {
+			var serr error
+			if cr.Suffix, serr = treeSuffix(); serr != nil {
+				return serr
+			}
+			cr.Rules = *mr.Excludes
+		}
+		repos = append(repos, cr)
 		idx = append(idx, i)
 	}
 	if len(repos) == 0 {
@@ -1052,6 +1064,21 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 		if len(mr.Returned) > 0 {
 			rr.Held = true
 			rr.Head = heldHead(mr)
+			rr.Tree = m.hostTree(ctx, filepath.Join(dir, returnedDir, filepath.Base(mr.Clone)+".git"), rr.Head)
+			for _, h := range mr.Returned {
+				if h.OID != rr.Head {
+					rr.Unnamed = append(rr.Unnamed, h.Ref)
+				}
+			}
+		} else if mf.DerivedFrom == "" && mf.Mode != rwModeName && mr.LandedHead != "" {
+			for _, lr := range mr.LandedRefs {
+				if lr.Branch != mr.LandedBranch {
+					rr.Unnamed = append(rr.Unnamed, "refs/heads/"+lr.Branch)
+				}
+			}
+			// The tree of the commit the return landed, as the host lists it in the
+			// person's repository.
+			rr.Tree = m.hostTree(ctx, mr.Path, mr.LandedHead)
 		}
 		if !isClean(mr) {
 			if pending || keepsClone(mr) {
@@ -1154,6 +1181,23 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 		return out, fmt.Errorf("checkout: return %s: %w", id, err)
 	}
 	return out, nil
+}
+
+// hostTree is the tree oid of the commit head in the repository repo, read by host git,
+// or "" when head is not an object name or the repository does not have it.
+func (m *DockerMaker) hostTree(ctx context.Context, repo, head string) string {
+	if !validOID(head, "") {
+		return ""
+	}
+	out, err := m.o.Git.Run(ctx, repo, "rev-parse", "--verify", "--quiet", head+"^{tree}")
+	if err != nil {
+		return ""
+	}
+	tree := strings.TrimSpace(string(out))
+	if !validOID(tree, head) {
+		return ""
+	}
+	return tree
 }
 
 // forget drops the place id from the places the maker holds, once it has ended.

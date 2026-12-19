@@ -44,7 +44,8 @@ type dockerInspect struct {
 }
 
 // Attach takes back the running container id, which a process that made it
-// left, so its recovery can end it. New makes a container and Close ends it;
+// left, so its recovery can end it. With WithStart it also takes back a stopped
+// container (see Container.Stop), starting it first. New makes a container and Close ends it;
 // Attach gives a *Container for one that already runs, with the same Exec,
 // ExecStream and Close. It takes the container's lock first, the lock New holds
 // for the container's name, and returns ErrLocked when another open file holds
@@ -111,6 +112,14 @@ func Attach(ctx context.Context, id string, opts ...Option) (*Container, error) 
 	}
 	if err := checkAttachOwner(in, owner); err != nil {
 		return fail(err)
+	}
+	if !in.State.Running && o.start {
+		if _, err := dockerOutput(ctx, o.docker, []string{"start", in.Id}, nil); err != nil {
+			return fail(fmt.Errorf("container: start %q: %w", name, err))
+		}
+		if in, err = inspectAttach(ctx, o.docker, id); err != nil {
+			return fail(attachErr(id, err))
+		}
 	}
 	if !in.State.Running {
 		return fail(fmt.Errorf("%w: %q is stopped; Remove ends it", ErrNotRunning, name))

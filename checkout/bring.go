@@ -11,8 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -87,7 +89,7 @@ func (m *DockerMaker) holdReturned(ctx context.Context, dir string, mf *Manifest
 // derived place's own branch when it has one, else the first head.
 func heldHead(mr ManifestRepo) string {
 	for _, h := range mr.Returned {
-		if strings.HasPrefix(h.Ref, heldPrefix+"heads/derived/") {
+		if strings.HasPrefix(h.Ref, heldPrefix+"heads/"+derivedBranch) {
 			return h.OID
 		}
 	}
@@ -127,7 +129,7 @@ func (m *DockerMaker) removeReturnedDerived(ctx context.Context, id, source stri
 	if err != nil || mf.DerivedFrom == "" || !mf.Ended || mf.Abandoned || (source != "" && mf.DerivedFrom != source) {
 		return nil, "", false, nil
 	}
-	notes = heldDropNotes(id, mf)
+	notes = heldDropNotes(mf)
 	if err := removeTree(dir); err != nil {
 		return notes, mf.DerivedFrom, true, err
 	}
@@ -136,11 +138,11 @@ func (m *DockerMaker) removeReturnedDerived(ctx context.Context, id, source stri
 
 // heldDropNotes names each head a returned derived place holds, for a note that its
 // work is dropped without having been brought.
-func heldDropNotes(id string, mf Manifest) []string {
+func heldDropNotes(mf Manifest) []string {
 	var notes []string
 	for _, mr := range mf.Repos {
 		for _, h := range mr.Returned {
-			notes = append(notes, fmt.Sprintf("checkout: the derived place %s held %s at %s in %s, which was not brought, and is dropped", id, strings.TrimPrefix(h.Ref, heldPrefix), h.OID, mr.Path))
+			notes = append(notes, fmt.Sprintf("checkout: a derived place held %s at %s in %s, which was not brought, and is dropped", strings.TrimPrefix(h.Ref, heldPrefix), h.OID, mr.Path))
 		}
 	}
 	return notes
@@ -171,21 +173,90 @@ type bringRepo struct {
 	refs    []agentworkspace.BroughtRef
 }
 
-// Bring brings the work the returned derived place from holds into the running
-// place into, as remote-tracking refs refs/remotes/derived/<from>/<branch> in each
-// repository. Merging is the agent's. into must be a running clone-mode place
-// that holds every repository from holds work for. The refs and oids it reports
-// are the bundle's heads as the host listed them, not what the place says. Host
-// git runs only in the returned repositories, which only the host writes.
+// bringAsPattern is the form of a name the refs of a Bring are written under.
+var bringAsPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+
+// scrubbed is an error whose text names a derived place's id by none: what is returned
+// to the parent must not teach it the child's id. It unwraps to the error it was made
+// from, so errors.Is and errors.As see through it.
+type scrubbed struct {
+	msg string
+	err error
+}
+
+func (e *scrubbed) Error() string { return e.msg }
+func (e *scrubbed) Unwrap() error { return e.err }
+
+// scrubErr is err with each of ids replaced by "the derived place" in its text.
+func scrubErr(err error, ids ...string) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	for _, id := range ids {
+		msg = strings.ReplaceAll(msg, id, "<derived place>")
+	}
+	if msg == err.Error() {
+		return err
+	}
+	return &scrubbed{msg: msg, err: err}
+}
+
+// scrubText is the same for a note.
+func scrubText(s string, ids ...string) string {
+	for _, id := range ids {
+		s = strings.ReplaceAll(s, id, "<derived place>")
+	}
+	return s
+}
+
+// BringCheckScript prints, for each ref after its first argument (a repository's
+// directory), "<ref> <oid>" with the commit the ref names in that repository, or
+// "<ref> -" when it names none. It is the check of a repeated Bring.
+const BringCheckScript = hostGit + `dir=$1
+shift
+for ref do
+	oid=$(g -C "$dir" rev-parse --verify -q "$ref^{commit}") || oid=-
+	printf '%s %s\n' "$ref" "$oid"
+done
+`
+
+// The docker maker is a BringerAs.
+var _ agentworkspace.BringerAs = (*DockerMaker)(nil)
+
+// Bring is BringAs with the place's own id as the name.
 func (m *DockerMaker) Bring(ctx context.Context, into, from string) (agentworkspace.Brought, error) {
+	return m.BringAs(ctx, into, from, from)
+}
+
+// BringAs brings the work the returned derived place from holds into the running
+// place into, as remote-tracking refs refs/remotes/derived/<as>/<branch> in each
+// repository, and nowhere else. Merging is the agent's. into must be a running
+// clone-mode place that holds every repository from holds work for. The refs and oids
+// it reports are the bundle's heads as the host listed them, not what the place says.
+// Host git runs only in the returned repositories, which only the host writes.
+//
+// Once every repository is brought, the heads are recorded in the manifest and the
+// returned repositories are removed. A repeated call with the same into and as reads
+// the record, asks the place whether each ref is still there at its oid (Brought.Missing
+// names those that are not) and writes nothing. Errors do not name from.
+func (m *DockerMaker) BringAs(ctx context.Context, into, from, as string) (agentworkspace.Brought, error) {
+	out, err := m.bringAs(ctx, into, from, as)
+	return out, scrubErr(err, from)
+}
+
+func (m *DockerMaker) bringAs(ctx context.Context, into, from, as string) (agentworkspace.Brought, error) {
 	if !placeIDPattern.MatchString(into) || !placeIDPattern.MatchString(from) {
 		return agentworkspace.Brought{}, errors.New("checkout: a place id is not twelve lowercase hex digits")
+	}
+	if !bringAsPattern.MatchString(as) {
+		return agentworkspace.Brought{}, fmt.Errorf("checkout: the name %q is not [a-z0-9][a-z0-9-]{0,31}", as)
 	}
 	if into == from {
 		return agentworkspace.Brought{}, errors.New("checkout: a place is not brought into itself")
 	}
 	// Lock order. Ending a source (returnPlace, abandonPlace) holds the source's
-	// turn and then takes the turn of each place derived from it (abandonDerived), so
+	// turn and then takes the turn of each place derived from it (endChildren), so
 	// the order is the source's turn first, its derived places after. Bring takes the
 	// turn of into alone, which is never a returned derived place. The place from,
 	// which is returned, is guarded by its directory's lock (below) against
@@ -203,7 +274,7 @@ func (m *DockerMaker) Bring(ctx context.Context, into, from string) (agentworksp
 	}
 	lock, err := LockDir(fromDir)
 	if errors.Is(err, os.ErrNotExist) {
-		return agentworkspace.Brought{}, fmt.Errorf("checkout: place %s does not exist", from)
+		return agentworkspace.Brought{}, m.goneError(from, fmt.Errorf("checkout: place %s does not exist: %w", from, err))
 	}
 	if errors.Is(err, ErrLocked) {
 		return agentworkspace.Brought{}, fmt.Errorf("checkout: place %s is not a returned derived place: it is held, so it is running", from)
@@ -243,6 +314,9 @@ func (m *DockerMaker) Bring(ctx context.Context, into, from string) (agentworksp
 	case lp.c == nil || lp.ended:
 		return agentworkspace.Brought{}, fmt.Errorf("checkout: place %s is not running", into)
 	}
+	if fmf.Brought && len(fmf.BroughtRefs) > 0 {
+		return m.repeatBring(ctx, lp, imf, fmf, fromDir, into, as)
+	}
 	intoDir, err := m.placeDir(into)
 	if err != nil {
 		return agentworkspace.Brought{}, err
@@ -262,9 +336,9 @@ func (m *DockerMaker) Bring(ctx context.Context, into, from string) (agentworksp
 			}
 		}
 		if target == nil {
-			return agentworkspace.Brought{}, fmt.Errorf("checkout: place %s holds no repository %s, which place %s has work for", into, h.Path, from)
+			return agentworkspace.Brought{}, fmt.Errorf("checkout: place %s holds no repository %s, which the derived place has work for", into, h.Path)
 		}
-		br, err := m.bundleHeld(ctx, fromDir, tmp, from, h, *target)
+		br, err := m.bundleHeld(ctx, fromDir, tmp, as, h, *target)
 		if err != nil {
 			return agentworkspace.Brought{}, err
 		}
@@ -278,13 +352,183 @@ func (m *DockerMaker) Bring(ctx context.Context, into, from string) (agentworksp
 		}
 		out.Repos = append(out.Repos, agentworkspace.BroughtRepo{Path: relTo(imf.Location, br.path), Refs: br.refs})
 	}
+	// The held work is brought: the record is kept, and the held repositories stay
+	// so a repeat bring can write back a ref the parent lost. The record comes first,
+	// so a failure after it leaves a record and the data, never a record that claims
+	// data it freed. The disk is bounded by freeing the oldest brought places beyond
+	// MaxBroughtKept.
+	if err := UpdateManifest(fromDir, func(d *Manifest) {
+		d.Brought, d.BroughtRefs, d.BroughtInto, d.BroughtAs, d.BroughtAt = true, out.Repos, into, as, time.Now().UTC()
+	}); err != nil {
+		return out, err
+	}
+	m.freeOldBrought(fmf.DerivedFrom, from)
 	return out, nil
+}
+
+// freeOldBrought frees the held repositories of the brought children of the place
+// parent beyond the newest MaxBroughtKept (current, which was just brought, counts and
+// is kept first). A freed place keeps its record of heads. Each is marked freed in its
+// manifest before its files go, so a record never claims data that is gone. A place
+// that is held by another call is skipped, to be freed by a later bring.
+func (m *DockerMaker) freeOldBrought(parent, current string) {
+	pdir, err := m.placeDir(parent)
+	if err != nil {
+		return
+	}
+	pmf, err := ReadManifest(pdir)
+	if err != nil {
+		return
+	}
+	type kept struct {
+		id string
+		at time.Time
+	}
+	var all []kept
+	for _, did := range pmf.Derived {
+		ddir, err := m.placeDir(did)
+		if err != nil {
+			continue
+		}
+		mf, err := ReadManifest(ddir)
+		if err != nil || !mf.Brought || mf.Freed {
+			continue
+		}
+		all = append(all, kept{did, mf.BroughtAt})
+	}
+	slices.SortFunc(all, func(a, b kept) int { return b.at.Compare(a.at) }) // newest first
+	for i, k := range all {
+		if i < m.o.MaxBroughtKept || k.id == current {
+			continue
+		}
+		ddir, _ := m.placeDir(k.id)
+		lock, err := LockDir(ddir)
+		if err != nil {
+			continue
+		}
+		if err := UpdateManifest(ddir, func(d *Manifest) { d.Freed = true }); err == nil {
+			removeTree(filepath.Join(ddir, returnedDir))
+		}
+		lock.Unlock()
+	}
+}
+
+// repeatBring answers a bring of work that was brought before. It asks the place whether
+// each recorded ref is there at its oid. A repository with refs that are missing or
+// changed has all its heads fetched again from the held repository, when that is still
+// held, and the refs written again are named in Rewritten; when the held repository was
+// freed they are named in Missing. fromDir's lock is held by the caller.
+func (m *DockerMaker) repeatBring(ctx context.Context, lp *livePlace, imf, fmf Manifest, fromDir, into, as string) (agentworkspace.Brought, error) {
+	out, bad, err := m.checkBrought(ctx, lp, imf, fmf, into, as)
+	if err != nil || len(bad) == 0 {
+		return out, err
+	}
+	refetch := !fmf.Freed
+	if refetch {
+		if _, serr := os.Stat(filepath.Join(fromDir, returnedDir)); serr != nil {
+			refetch = false
+		}
+	}
+	if !refetch {
+		for _, p := range slices.Sorted(maps.Keys(bad)) {
+			for _, r := range bad[p] {
+				out.Missing = append(out.Missing, p+": "+r)
+			}
+		}
+		return out, nil
+	}
+	intoDir, err := m.placeDir(into)
+	if err != nil {
+		return out, err
+	}
+	tmp, err := os.MkdirTemp(intoDir, "bring-")
+	if err != nil {
+		return out, err
+	}
+	defer os.RemoveAll(tmp)
+	for _, p := range slices.Sorted(maps.Keys(bad)) {
+		var h, target *ManifestRepo
+		for k := range fmf.Repos {
+			if relTo(fmf.Location, fmf.Repos[k].Path) == p && len(fmf.Repos[k].Returned) > 0 {
+				h = &fmf.Repos[k]
+			}
+		}
+		for k := range imf.Repos {
+			if relTo(imf.Location, imf.Repos[k].Path) == p && imf.Repos[k].Clone != "" {
+				target = &imf.Repos[k]
+			}
+		}
+		if h == nil || target == nil {
+			for _, r := range bad[p] {
+				out.Missing = append(out.Missing, p+": "+r)
+			}
+			continue
+		}
+		br, err := m.bundleHeld(ctx, fromDir, tmp, as, *h, *target)
+		if err != nil {
+			return out, err
+		}
+		if err := bringIn(ctx, lp, br); err != nil {
+			return out, err
+		}
+		for _, r := range bad[p] {
+			out.Rewritten = append(out.Rewritten, p+": "+r)
+		}
+	}
+	return out, nil
+}
+
+// checkBrought answers a repeated bring from the record: it asks the place, in each
+// repository, whether the recorded refs are there at the recorded oids, and names those
+// that are not. It writes nothing.
+func (m *DockerMaker) checkBrought(ctx context.Context, ex placeExec, imf, fmf Manifest, into, as string) (out agentworkspace.Brought, bad map[string][]string, err error) {
+	if fmf.BroughtInto != into || fmf.BroughtAs != as {
+		return agentworkspace.Brought{}, nil, fmt.Errorf("checkout: the work was brought into place %s as %q: it is not brought again elsewhere or under another name", fmf.BroughtInto, fmf.BroughtAs)
+	}
+	out = agentworkspace.Brought{Repos: slices.Clone(fmf.BroughtRefs)}
+	bad = map[string][]string{}
+	for _, br := range fmf.BroughtRefs {
+		var target *ManifestRepo
+		for k := range imf.Repos {
+			if relTo(imf.Location, imf.Repos[k].Path) == br.Path && imf.Repos[k].Clone != "" {
+				target = &imf.Repos[k]
+			}
+		}
+		if target == nil {
+			for _, r := range br.Refs {
+				bad[br.Path] = append(bad[br.Path], r.Name)
+			}
+			continue
+		}
+		argv := []string{"/bin/sh", "-c", BringCheckScript, "sh", target.Path}
+		for _, r := range br.Refs {
+			argv = append(argv, r.Name)
+		}
+		cctx, cancel := context.WithTimeout(ctx, bringTimeout)
+		stdout, _, exit, err := ex.Exec(cctx, argv, nil, "", nil)
+		cancel()
+		if err != nil || exit != 0 {
+			return agentworkspace.Brought{}, nil, fmt.Errorf("checkout: check the brought refs in %s: exit %d, %v", br.Path, exit, err)
+		}
+		have := map[string]string{}
+		for _, line := range strings.Split(strings.TrimSpace(string(stdout)), "\n") {
+			if ref, oid, ok := strings.Cut(line, " "); ok {
+				have[ref] = oid
+			}
+		}
+		for _, r := range br.Refs {
+			if have[r.Name] != r.OID {
+				bad[br.Path] = append(bad[br.Path], r.Name)
+			}
+		}
+	}
+	return out, bad, nil
 }
 
 // bundleHeld makes the bundle of the heads the derived place from holds for h,
 // against the start head of the into place's clone, and lists its heads on the
 // host. Host git runs in the returned repository alone.
-func (m *DockerMaker) bundleHeld(ctx context.Context, fromDir, tmp, from string, h, target ManifestRepo) (bringRepo, error) {
+func (m *DockerMaker) bundleHeld(ctx context.Context, fromDir, tmp, as string, h, target ManifestRepo) (bringRepo, error) {
 	repo := filepath.Join(fromDir, returnedDir, filepath.Base(h.Clone)+".git")
 	file := filepath.Join(tmp, filepath.Base(h.Clone)+".bundle")
 	refs := make([]string, len(h.Returned))
@@ -309,7 +553,7 @@ func (m *DockerMaker) bundleHeld(ctx context.Context, fromDir, tmp, from string,
 		if !ok || !oidPattern.MatchString(oid) || !strings.HasPrefix(ref, heldPrefix) {
 			return bringRepo{}, fmt.Errorf("checkout: the bundle lists %q, not a held head", line)
 		}
-		dest := "refs/remotes/derived/" + from + "/" + bringName(strings.TrimPrefix(ref, heldPrefix))
+		dest := "refs/remotes/derived/" + as + "/" + bringName(strings.TrimPrefix(ref, heldPrefix))
 		br.refspec = append(br.refspec, "+"+ref+":"+dest)
 		br.refs = append(br.refs, agentworkspace.BroughtRef{Name: dest, OID: oid})
 	}

@@ -70,7 +70,7 @@ func (m *DockerMaker) ExecArgv(ctx context.Context, id string, req ExecRequest) 
 	}
 	mf, err := ReadManifest(dir)
 	if err != nil {
-		return nil, err
+		return nil, m.goneError(id, err)
 	}
 	switch {
 	case mf.Ended || mf.Abandoning || mf.Abandoned:

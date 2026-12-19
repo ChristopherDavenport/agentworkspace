@@ -171,6 +171,17 @@ type DockerOptions struct {
 	// PlanTimeout is the longest a Run's two steps may take together, and what a
 	// plan that names no timeout takes. Default: 30 minutes.
 	PlanTimeout time.Duration
+	// RestingMaxAge is how long a derived place that rests is kept while its parent
+	// lives. Default: 24 hours.
+	RestingMaxAge time.Duration
+	// MaxTombstones is how many records of ended derived places the maker keeps, and
+	// TombstoneMaxAge how long. Defaults: 256 and 7 days.
+	MaxTombstones   int
+	TombstoneMaxAge time.Duration
+	// MaxBroughtKept is how many brought derived places of one parent keep their held
+	// repositories, so a repeat bring can write back a ref the parent lost; the oldest
+	// brought beyond it are freed, and their records of heads stay. Default: 4.
+	MaxBroughtKept int
 	// TreeTimeout bounds one naming of a place's tree (Tree). Default: 30 seconds.
 	TreeTimeout time.Duration
 	// MaxKeptRuns is how many runs' output a place keeps: when a run keeps its output,
@@ -363,6 +374,24 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 	}
 	if opts.MaxBundle < 0 {
 		return nil, fmt.Errorf("checkout: max bundle %d is negative", opts.MaxBundle)
+	}
+	if opts.RestingMaxAge < 0 || opts.MaxTombstones < 0 || opts.TombstoneMaxAge < 0 {
+		return nil, errors.New("checkout: the resting age and the tombstone bounds may not be negative")
+	}
+	if opts.RestingMaxAge == 0 {
+		opts.RestingMaxAge = DefaultRestingMaxAge
+	}
+	if opts.MaxTombstones == 0 {
+		opts.MaxTombstones = DefaultMaxTombstones
+	}
+	if opts.TombstoneMaxAge == 0 {
+		opts.TombstoneMaxAge = DefaultTombstoneMaxAge
+	}
+	if opts.MaxBroughtKept < 0 {
+		return nil, errors.New("checkout: MaxBroughtKept may not be negative")
+	}
+	if opts.MaxBroughtKept == 0 {
+		opts.MaxBroughtKept = 4
 	}
 	if opts.TreeTimeout < 0 {
 		return nil, fmt.Errorf("checkout: tree timeout %v is negative", opts.TreeTimeout)
@@ -1297,7 +1326,7 @@ func (m *DockerMaker) placeHeld(ctx context.Context, id string, abandon bool) (*
 	m.mu.Unlock()
 	if lp != nil {
 		mf, err := ReadManifest(dir)
-		return lp, mf, err
+		return lp, mf, m.goneError(id, err)
 	}
 	lockDir, err := resolvedDir(m.o.LockDir)
 	if err != nil {
@@ -1305,11 +1334,11 @@ func (m *DockerMaker) placeHeld(ctx context.Context, id string, abandon bool) (*
 	}
 	lock, err := LockDir(dir)
 	if err != nil {
-		return nil, Manifest{}, err
+		return nil, Manifest{}, m.goneError(id, err)
 	}
 	mf, err := ReadManifest(dir)
 	if err != nil {
-		return nil, Manifest{}, errors.Join(err, lock.Unlock())
+		return nil, Manifest{}, errors.Join(m.goneError(id, err), lock.Unlock())
 	}
 	c, err := container.Attach(ctx, mf.ContainerID, container.WithDocker(m.o.Docker), container.WithLockDir(lockDir))
 	if err != nil && errors.Is(err, container.ErrNotRunning) && mf.Mode == rwModeName && (abandon || packed(&mf)) {

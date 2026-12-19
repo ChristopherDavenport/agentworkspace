@@ -5,6 +5,15 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added: one name for a place's tree that the place cannot bend. `Make` and `Derive` record the text of each
+  clone's `.git/info/exclude` in the manifest (`excludes`), and a new script names the tree from the tracked
+  `.gitignore` files and those recorded rules, never the place's own exclude file. The root gains `TreeNamer`
+  (`Tree(ctx, from)`, with `RepoTree`, `ErrTreeTooLarge` and `DockerOptions.TreeTimeout`), `RunResult.Trees` and
+  `ReturnedRepo.Tree`; `Run` and `Derive` snapshots use the same script. A place made before has no name
+  (`Tree` is `ErrNotDerivable`), and `Run` on it works with no `Trees` and a note. See `docs/derive.md`.
+
 ## v0.0.20 - 2026-12-18
 
 - Security: `checkout`'s `Make` with a `From` branch checked the branch's tip out

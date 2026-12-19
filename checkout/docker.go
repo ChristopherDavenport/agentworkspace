@@ -171,6 +171,8 @@ type DockerOptions struct {
 	// PlanTimeout is the longest a Run's two steps may take together, and what a
 	// plan that names no timeout takes. Default: 30 minutes.
 	PlanTimeout time.Duration
+	// TreeTimeout bounds one naming of a place's tree (Tree). Default: 30 seconds.
+	TreeTimeout time.Duration
 	// MaxKeptRuns is how many runs' output a place keeps: when a run keeps its output,
 	// the place's oldest kept runs beyond this many are removed. Default: 8.
 	MaxKeptRuns int
@@ -361,6 +363,12 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 	}
 	if opts.MaxBundle < 0 {
 		return nil, fmt.Errorf("checkout: max bundle %d is negative", opts.MaxBundle)
+	}
+	if opts.TreeTimeout < 0 {
+		return nil, fmt.Errorf("checkout: tree timeout %v is negative", opts.TreeTimeout)
+	}
+	if opts.TreeTimeout == 0 {
+		opts.TreeTimeout = 30 * time.Second
 	}
 	if opts.MaxKeptRuns < 0 {
 		return nil, fmt.Errorf("checkout: max kept runs %d is negative", opts.MaxKeptRuns)
@@ -966,6 +974,18 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 			}
 		}
 	}
+	// The ignore rules of each clone, as they stand now that every mount point and
+	// copied file is excluded: what the tree's name is made with. Recorded host
+	// side before the place starts, since the place may edit its own file.
+	for i, r := range tree.Repos {
+		if r.Unclonable != "" || left[i] {
+			continue
+		}
+		if err = recordExcludes(dir, works[i].clone); err != nil {
+			return agentworkspace.Made{}, err
+		}
+	}
+
 	// Each clone is mounted at its repository's host path; a repository that
 	// cannot be cloned is bound read-only from the host.
 	for i, r := range tree.Repos {
@@ -1642,4 +1662,22 @@ func newPlaceID() (string, error) {
 		return "", fmt.Errorf("checkout: place id: %w", err)
 	}
 	return hex.EncodeToString(b[:]), nil
+}
+
+// recordExcludes reads the clone's .git/info/exclude, as the maker has left it, and
+// records its text in the place's manifest for the clone. The place has not started,
+// so nothing else writes the file.
+func recordExcludes(dir, clone string) error {
+	data, err := os.ReadFile(filepath.Join(clone, ".git", "info", "exclude"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	text := string(data)
+	return UpdateManifest(dir, func(mf *Manifest) {
+		for k := range mf.Repos {
+			if mf.Repos[k].Clone == clone {
+				mf.Repos[k].Excludes = &text
+			}
+		}
+	})
 }

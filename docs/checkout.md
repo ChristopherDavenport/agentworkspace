@@ -608,6 +608,15 @@ bounds how many places a maker holds. The design is `docs/derive.md`.
   keeps its output removes the older directories. Ending a place cancels its runs first, and a
   run that starts on a place being ended is refused.
 
+## The tree's name
+
+`Make` and `Derive` record each clone's `.git/info/exclude` text in the manifest
+(`excludes`) before the place starts. `Tree(from)` (a `TreeNamer`) names the running
+place's tree by those rules and the tracked `.gitignore` files, never the place's own
+exclude file; `Run` reports it as `RunResult.Trees`, and a return reports the tree of
+the head it carried as `ReturnedRepo.Tree`. `DockerOptions.TreeTimeout` bounds a
+naming. The design is `docs/derive.md`, "The tree's name".
+
 ## Persistent places
 
 A place made with `MakeRequest.Persistent` lives across sessions, where the

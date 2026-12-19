@@ -326,6 +326,41 @@ after its own; `Bring` takes only the turn of the place it brings into, and the
 directory lock of the returned place it reads. A failed `Derive` gives the state
 lock back before it cleans up, since cleaning takes the source's turn.
 
+## The tree's name
+
+A run, a status read and a return all need one name for "the place's tree
+now", and the place must not be able to bend it. `git add -A` in the place
+reads the place's own `.git/info/exclude`, which `Clone` writes and the agent
+can edit, so a line there hides a file. The maker therefore records, for each
+repository, the exact text it left in that file before the place started
+(`excludes` in the manifest, host side: the repository's and the person's
+excludes, the mount points and the copied files), and names the tree by a
+script (`NamedSnapshotScript`, `TreeScript`) that does not read the place's
+file or any global excludes: a temporary index from HEAD, the tracked files as
+`git add -u` takes them (edits and deletions), the untracked files that the
+tracked `.gitignore` files and the recorded rules leave, then the gitlinks the
+place started with. The recorded text is the script's standard input, passed as
+`-x` patterns: git reads an exclude file by its size, which a pipe has none of,
+and a file the script made is one the place could race. A `-x` pattern ranks
+above the `.gitignore` files', so a `!` in a `.gitignore` cannot undo a recorded
+rule (in the person's own repository the order is the other way). An untracked
+nested repository is left out of the name; `git add -A` would take it as a
+gitlink, which an intake refuses as new. The tree oid is the name: committing
+without changing a file does not change it.
+
+- `TreeNamer.Tree(from)` names the running place now, per repository, read-only
+  (nothing kept), within `DockerOptions.TreeTimeout` (30 s; past it
+  `ErrTreeTooLarge`).
+- `RunResult.Trees` is the tree the run was of, from the snapshot the run made
+  (`Derive` snapshots use the same script).
+- `ReturnedRepo.Tree` is the tree of the head the return carried, as the host
+  lists it. It is empty for a repository with nothing to land. The return's own
+  commit uses the place's rules, unchanged by this: when the agent has hidden a
+  file by editing its exclude file, `Tree` and `Run` hold the file and the
+  return's tree does not, and a test pins that difference.
+- A place made before the rules were recorded has no name: `Tree` is
+  `ErrNotDerivable`, and `Run` works as before with no `Trees` and a note.
+
 ## Running a plan
 
 `Run` starts no long-lived container. It derives a tree and runs

@@ -398,6 +398,11 @@ type ReturnedRepo struct {
 	// its uncommitted work or its refs are not lost. It is set whether or not
 	// a bundle of earlier commits was kept.
 	Clone string `json:"clone,omitempty"`
+	// Tree is the tree oid of the head the return carried, as the host lists it from
+	// the landed commit (a clone-mode return) or the held commit (a derived place's).
+	// It is empty where no single head was carried: a repository with nothing to land,
+	// one that did not land, and one whose return holds no head.
+	Tree string `json:"tree,omitempty"`
 	// Held says the work is held by the maker for Bring and is not in the
 	// person's repository. It is set for a derived place's return, whose Branch
 	// is empty: nothing landed.
@@ -522,6 +527,28 @@ type Deriver interface {
 	Derive(ctx context.Context, from string, req DeriveRequest) (Made, error)
 }
 
+// RepoTree is the name of one repository's tree in a place: the tree oid of its
+// work, over the tracked files and the untracked files the recorded ignore rules
+// and the tracked .gitignore files do not exclude.
+type RepoTree struct {
+	// Path is the repository's path relative to the location, as Repo.Path.
+	Path string `json:"path"`
+	// Tree is the tree oid.
+	Tree string `json:"tree"`
+}
+
+// TreeNamer is an optional interface of a Maker: it names a running place's tree.
+type TreeNamer interface {
+	// Tree names the tree of the running place from, one RepoTree for each
+	// repository, as it is now. It is a read: nothing is kept. The name depends on
+	// the ignore rules the maker recorded when it made the place and on the tracked
+	// .gitignore files, never on the place's own exclude file, so the place cannot
+	// hide a file from it. A place made before rules were recorded is
+	// ErrNotDerivable. A tree that takes longer than the maker's bound to name is
+	// ErrTreeTooLarge.
+	Tree(ctx context.Context, from string) ([]RepoTree, error)
+}
+
 // PlanRunner is an optional interface of a Maker: it derives a place, runs a
 // plan in it in two steps and unmakes it.
 type PlanRunner interface {
@@ -558,6 +585,9 @@ var (
 	// ErrTooManyPlaces is the error Make, Derive and Run return when the maker
 	// already holds as many places as its cap allows.
 	ErrTooManyPlaces = errors.New("agentworkspace: too many places")
+	// ErrTreeTooLarge is the error Tree returns, wrapped with the repository, when
+	// naming the tree takes longer than the maker's bound.
+	ErrTreeTooLarge = errors.New("agentworkspace: tree too large to name in time")
 	// ErrWider is the error a Derive returns when its request asks for more than
 	// the source has: a limit above the source's, or a network reaching hosts the
 	// source's does not.
@@ -656,6 +686,10 @@ type RunResult struct {
 	// Notes say what the maker found, such as a baseline command that failed, or a
 	// file of {out} that was not kept.
 	Notes []string `json:"notes,omitempty"`
+	// Trees is the tree the run was of, one for each repository, by the script Tree
+	// uses, taken from the snapshot the run made. It is empty, with a note, for a place
+	// made before trees had names.
+	Trees []RepoTree `json:"trees,omitempty"`
 	// Dir is the host path of the directory that keeps the run's output: one output
 	// file for each command and, in out/, the regular files the plan left in {out}.
 	// It lives until the place has had as many later runs as the maker keeps

@@ -1052,6 +1052,11 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 		if len(mr.Returned) > 0 {
 			rr.Held = true
 			rr.Head = heldHead(mr)
+			rr.Tree = m.hostTree(ctx, filepath.Join(dir, returnedDir, filepath.Base(mr.Clone)+".git"), rr.Head)
+		} else if mf.DerivedFrom == "" && mf.Mode != rwModeName && mr.LandedHead != "" {
+			// The tree of the commit the return landed, as the host lists it in the
+			// person's repository.
+			rr.Tree = m.hostTree(ctx, mr.Path, mr.LandedHead)
 		}
 		if !isClean(mr) {
 			if pending || keepsClone(mr) {
@@ -1154,6 +1159,23 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 		return out, fmt.Errorf("checkout: return %s: %w", id, err)
 	}
 	return out, nil
+}
+
+// hostTree is the tree oid of the commit head in the repository repo, read by host git,
+// or "" when head is not an object name or the repository does not have it.
+func (m *DockerMaker) hostTree(ctx context.Context, repo, head string) string {
+	if !validOID(head, "") {
+		return ""
+	}
+	out, err := m.o.Git.Run(ctx, repo, "rev-parse", "--verify", "--quiet", head+"^{tree}")
+	if err != nil {
+		return ""
+	}
+	tree := strings.TrimSpace(string(out))
+	if !validOID(tree, head) {
+		return ""
+	}
+	return tree
 }
 
 // forget drops the place id from the places the maker holds, once it has ended.

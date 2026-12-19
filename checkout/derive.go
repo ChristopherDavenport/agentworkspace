@@ -608,8 +608,20 @@ func (m *DockerMaker) deriveRepo(ctx context.Context, id, dir, srcDir, cloneDir 
 	if err != nil {
 		return ManifestRepo{}, fmt.Errorf("checkout: derive the clone of %s: %w", rc.Path, err)
 	}
+	// The ignore rules the derived clone has now, recorded for its tree's name.
+	var excludes *string
+	if data, rerr := os.ReadFile(filepath.Join(cloneDir, ".git", "info", "exclude")); rerr == nil {
+		text := string(data)
+		excludes = &text
+	} else if errors.Is(rerr, os.ErrNotExist) {
+		empty := ""
+		excludes = &empty
+	} else {
+		return ManifestRepo{}, rerr
+	}
 	return ManifestRepo{
-		Path: rc.Path, Clone: cloneDir, Objects: rc.Objects,
+		Excludes: excludes,
+		Path:     rc.Path, Clone: cloneDir, Objects: rc.Objects,
 		StartBranch: rc.StartBranch, StartHead: rc.StartHead, StartRefs: rc.StartRefs, StartTree: rc.StartTree,
 		Pin: true, PinFrom: rc.PinFrom, Snapshot: commit,
 	}, nil

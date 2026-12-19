@@ -198,7 +198,7 @@ func (d *localDocker) Run(ctx context.Context, args []string, stdin io.Reader, s
 		if script == KillScript {
 			return 0, nil
 		}
-		if !isPackScript(script) && script != SnapshotScript && script != SnapshotBundleScript && script != snapshotDropScript && script != BringScript {
+		if !isPackScript(script) && script != SnapshotScript && script != NamedSnapshotScript && script != TreeScript && script != SnapshotBundleScript && script != snapshotDropScript && script != BringScript {
 			break
 		}
 		mf, err := ReadManifest(filepath.Join(d.state, d.placeOf(args[i-1])))

@@ -301,6 +301,19 @@ func (m *DockerMaker) prepareRun(ctx context.Context, from string, plan agentwor
 		return nil, err
 	}
 	rp.src, rp.plan = src, dplan
+	// The tree the run is of: the snapshots' own, when every one was named by the
+	// recorded rules, else none.
+	named := len(snaps) > 0
+	for _, sn := range snaps {
+		named = named && sn.snap.Named
+	}
+	if named {
+		for _, sn := range snaps {
+			rp.res.Trees = append(rp.res.Trees, agentworkspace.RepoTree{Path: relTo(src.Location, sn.rc.Path), Tree: sn.snap.Tree})
+		}
+	} else {
+		rp.res.Notes = append(rp.res.Notes, "the place was made before trees had names, so the run has no tree name")
+	}
 	rp.srcDir, err = m.placeDir(from)
 	if err != nil {
 		return nil, err

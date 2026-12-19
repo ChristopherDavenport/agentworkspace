@@ -1133,6 +1133,13 @@ func Remove(ctx context.Context, name string, opts ...Option) error {
 		return fmt.Errorf("container: lock %q: %w", name, err)
 	}
 	defer unlock(f)
+	// Whether the place has services is read from its labels before it is removed.
+	hasServices := false
+	if have != nil {
+		if info, ierr := inspect(ctx, o.docker, have.id); ierr == nil {
+			hasServices = info.Labels[serviceNetworkLabel] == "1"
+		}
+	}
 	if have != nil {
 		_, err = dockerOutput(ctx, o.docker, []string{"rm", "-f", "-v", have.id}, nil)
 		if err != nil && !noSuchContainer(err) {
@@ -1143,11 +1150,9 @@ func Remove(ctx context.Context, name string, opts ...Option) error {
 	if err := stopEgressOf(ctx, o.docker, name, owner, dir); err != nil {
 		return err
 	}
-	if have != nil {
-		if info, err := inspect(ctx, o.docker, have.id); err == nil && info.Labels[serviceNetworkLabel] == "1" {
-			if err := removeServicesOf(ctx, o.docker, name, owner); err != nil {
-				return err
-			}
+	if hasServices {
+		if err := removeServicesOf(ctx, o.docker, name, owner); err != nil {
+			return err
 		}
 	}
 	// A one-shot's lock file goes with its container and egress, under the

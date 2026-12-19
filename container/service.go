@@ -110,6 +110,11 @@ func (s ServiceSpec) check() error {
 		if !envName.MatchString(k) {
 			return fmt.Errorf("container: service %s: environment name %q is not an identifier", s.Service.Name, k)
 		}
+		// A value goes in the docker process's environment, so a name that changes how
+		// docker runs is refused, as for a secret of a place.
+		if reservedSecretName(k) {
+			return fmt.Errorf("container: service %s: environment name %q is one the docker command reads; choose another", s.Service.Name, k)
+		}
 	}
 	if u := s.Service.User; u != "" && (strings.HasPrefix(u, "-") || strings.ContainsAny(u, " \t\n")) {
 		return fmt.Errorf("container: service %s: user %q is not a user", s.Service.Name, u)
@@ -151,12 +156,12 @@ func limitArgs(r Runtime, l Limits) []string {
 // healthcheck the file gave it or none at all (the image's own is switched off, so
 // "running" means ready when the file named none). The environment's values are in the
 // arguments, so a caller never prints them.
-func (s ServiceSpec) ServiceRunArgs(owner string) ([]string, error) {
+func (s ServiceSpec) ServiceRunArgs(owner string) (args, env []string, err error) {
 	if err := s.check(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	sv := s.Service
-	args := []string{"run", "-d", "--init", "--pull", "never", "--name", s.Name(),
+	args = []string{"run", "-d", "--init", "--pull", "never", "--name", s.Name(),
 		"--label", label + "=1", "--label", OwnerLabel + "=" + owner, "--label", serviceLabel + "=" + sv.Name}
 	for _, k := range slices.Sorted(maps.Keys(s.Labels)) {
 		args = append(args, "--label", k+"="+s.Labels[k])
@@ -183,7 +188,10 @@ func (s ServiceSpec) ServiceRunArgs(owner string) ([]string, error) {
 		args = append(args, "-w", sv.WorkingDir)
 	}
 	for _, k := range slices.Sorted(maps.Keys(sv.Environment)) {
-		args = append(args, "-e", k+"="+sv.Environment[k])
+		// Only the name is an argument; the value is in the docker process's own
+		// environment (EnvDocker), so no error or log of ours holds it.
+		args = append(args, "-e", k)
+		env = append(env, k+"="+sv.Environment[k])
 	}
 	args = append(args, s.writeArgs()...)
 	args = append(args, healthArgs(sv.Healthcheck)...)
@@ -194,7 +202,7 @@ func (s ServiceSpec) ServiceRunArgs(owner string) ([]string, error) {
 	if len(sv.Entrypoint) > 1 {
 		args = append(args, sv.Entrypoint[1:]...)
 	}
-	return append(args, sv.Command...), nil
+	return append(args, sv.Command...), env, nil
 }
 
 func (s ServiceSpec) runtimeName() string {

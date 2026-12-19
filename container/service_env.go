@@ -343,11 +343,11 @@ func (e *ServiceEnv) start(ctx context.Context) error {
 
 // run makes and starts the service's container.
 func (e *ServiceEnv) run(ctx context.Context, s workspace.Service) error {
-	args, err := e.cfg.spec(s).ServiceRunArgs(e.owner)
+	args, denv, err := e.cfg.spec(s).ServiceRunArgs(e.owner)
 	if err != nil {
 		return err
 	}
-	if _, err := dockerOutput(ctx, e.d, args, nil); err != nil {
+	if _, err := dockerOutputEnv(ctx, e.d, denv, args, nil); err != nil {
 		// A run that failed may have left its container; it goes with Close.
 		return fmt.Errorf("could not be started: %s", cleanText(err.Error()))
 	}

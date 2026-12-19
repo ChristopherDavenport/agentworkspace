@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.20 - 2026-12-18
 
 - Security: `checkout`'s `Make` with a `From` branch checked the branch's tip out
   on the host with the person's git configuration, so a filter driver of theirs,

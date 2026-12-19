@@ -13,6 +13,7 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/ChristopherDavenport/agentworkspace"
@@ -391,4 +392,71 @@ func (m *DockerMaker) restServicesOf(ctx context.Context, id string, mf Manifest
 	}
 	m.dropServices(id)
 	return nil
+}
+
+// runServices is the plan for the services a run names: those of the place whose
+// manifest is src, with the services they depend on, as fresh instances (no starts
+// counted). Nil when the plan names none. It refuses a name that is not one of the place's,
+// and a place with none, and counts the services against MaxHeld.
+func (m *DockerMaker) runServices(src Manifest, names []string) (*servicePlan, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	if src.Services == nil {
+		return nil, fmt.Errorf("checkout: the plan is refused: it names services (%s) and the place has none", strings.Join(names, ", "))
+	}
+	byName := map[string]agentworkspace.Service{}
+	for _, s := range src.Services.Services {
+		byName[s.Name] = s
+	}
+	need := map[string]bool{}
+	var add func(n string)
+	add = func(n string) {
+		if need[n] {
+			return
+		}
+		need[n] = true
+		for _, d := range byName[n].DependsOn {
+			add(d.Name)
+		}
+	}
+	for _, n := range names {
+		if _, ok := byName[n]; !ok {
+			return nil, fmt.Errorf("checkout: the plan is refused: %q is not a service of the place", n)
+		}
+		add(n)
+	}
+	rec := ManifestServices{ImageIDs: map[string]string{}, ImageVolumes: map[string][]string{}}
+	for _, s := range src.Services.Services { // the place's order, so a start order is reproducible
+		if !need[s.Name] {
+			continue
+		}
+		rec.Services = append(rec.Services, s)
+		rec.ImageIDs[s.Name] = src.Services.ImageIDs[s.Name]
+		if v := src.Services.ImageVolumes[s.Name]; len(v) > 0 {
+			rec.ImageVolumes[s.Name] = v
+		}
+	}
+	return m.reserveServices(rec, "the plan")
+}
+
+// runServicesName is the name the services of the run rp are made under: their network,
+// containers and volumes carry it, and the run's steps join its network. It holds neither
+// "-svc" nor "-vol-" apart from what the services add.
+func runServicesName(rp *runPlace) string { return placePrefix + rp.id + "-r" }
+
+// startRunServices starts the run's services on a network of their own, before the run
+// step. The caller ends them with the returned environment's Close. They are not in the
+// registry the ServiceRunner reads, and the place's own services are not touched.
+func (m *DockerMaker) startRunServices(ctx context.Context, rp *runPlace) (*container.ServiceEnv, error) {
+	lockDir, err := resolvedDir(m.o.LockDir)
+	if err != nil {
+		return nil, err
+	}
+	cfg := m.serviceEnvConfig(runServicesName(rp), rp.id, rp.svc.rec, rp.src.Runtime)
+	env, err := container.StartServices(ctx, cfg, container.WithDocker(m.o.Docker), container.WithLockDir(lockDir))
+	if err != nil {
+		return nil, fmt.Errorf("checkout: the run's services: %w", err)
+	}
+	return env, nil
 }

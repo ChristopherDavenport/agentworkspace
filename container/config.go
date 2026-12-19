@@ -159,6 +159,12 @@ type Config struct {
 	// NetworkAllow the place is also connected to it once it runs. The services must
 	// be started first. The names of the services are ServiceNames.
 	ServiceNetwork bool
+	// ServicesOf names a place, other than this container, whose services' network
+	// (ServiceNetworkName) the container joins with NetworkNone, as the steps of a plan
+	// run join the network of the run's own services. The services are started first by
+	// whoever owns them and end with them: the container ends nothing of theirs. Not
+	// with ServiceNetwork or NetworkAllow.
+	ServicesOf string
 	// ServiceNames are the services' names, which the place reaches by name: an allow
 	// network's proxy bypass list takes them. Only with ServiceNetwork.
 	ServiceNames []string
@@ -215,6 +221,12 @@ func (c Config) Validate() error {
 	}
 
 	errs = append(errs, nameError(c.Name))
+	if c.ServicesOf != "" {
+		errs = append(errs, nameError(c.ServicesOf))
+		if c.ServiceNetwork || c.Network.Mode != NetworkNone {
+			bad("ServicesOf is for a container with network none and no services of its own")
+		}
+	}
 	if !c.ServiceNetwork && len(c.ServiceNames) > 0 {
 		bad("ServiceNames need ServiceNetwork")
 	}

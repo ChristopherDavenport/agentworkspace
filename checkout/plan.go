@@ -199,6 +199,9 @@ type runPlace struct {
 	// baselineDir is the baseline the per-place caches of the build lie over, or "".
 	baselineDir, baselineKey string
 	baselineRes              baselineResult
+	// svc is the services of the run, reserved against MaxHeld by prepareRun and given back
+	// by discard; its network and containers are the execute's, ended when it returns.
+	svc *servicePlan
 	// serial is the run-serialising turn of the source, given back by discard.
 	serial func()
 }
@@ -247,6 +250,9 @@ func (m *DockerMaker) prepareRun(ctx context.Context, from string, plan agentwor
 		return nil, err
 	}
 	rp.src, rp.plan = src, dplan
+	if rp.svc, err = m.runServices(src, plan.Services); err != nil {
+		return nil, err
+	}
 	// The tree the run is of: the snapshots' own, when every one was named by the
 	// recorded rules, else none.
 	named := len(snaps) > 0
@@ -453,6 +459,8 @@ func (rp *runPlace) discard(ctx context.Context, m *DockerMaker) error {
 		return nil
 	}
 	var errs []error
+	m.releaseServices(rp.svc)
+	rp.svc = nil
 	if rp.dir != "" {
 		errs = append(errs, m.endRun(ctx, rp.id, rp.dir, rp.src.ImageID))
 	}

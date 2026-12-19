@@ -147,6 +147,9 @@ func (e *svcEngine) handle(args []string, joined string, stdout, stderr io.Write
 		e.ownerSeen = o
 	}
 	switch {
+	case strings.Contains(joined, "{{json .Created}}") || strings.Contains(joined, "{{json .CreatedAt}}"):
+		io.WriteString(stdout, "\"2020-01-01T00:00:00Z\"\n")
+		return 0, true
 	case args[0] == "version":
 		io.WriteString(stdout, "28.1.0\n")
 		return 0, true
@@ -214,6 +217,10 @@ func (e *svcEngine) handle(args []string, joined string, stdout, stderr io.Write
 		for _, n := range slices.Sorted(maps.Keys(e.containers)) {
 			c := e.containers[n]
 			if (name != "" && n != name) || !svcHas(c.labels, labels) {
+				continue
+			}
+			if !strings.Contains(joined, "{{.Names}}") && strings.Contains(joined, `{{.Label "io.github.christopherdavenport.agentworkspace.container.service.place"}}`) {
+				fmt.Fprintln(stdout, c.labels["io.github.christopherdavenport.agentworkspace.container.service.place"])
 				continue
 			}
 			fmt.Fprintf(stdout, "%s\t%s\trunning\t%s\t%s\n", n, c.id, c.labels["io.github.christopherdavenport.agentworkspace.container"], c.labels[svcOwnerLabel])

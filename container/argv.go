@@ -339,6 +339,9 @@ func (c Config) specArgs(via netip.AddrPort) (args, env []string, err error) {
 // networkArg is the value of docker's --network: none, or for an allow
 // network the container's own internal network (NetworkName).
 func (c Config) networkArg() string {
+	if c.Network.Mode == NetworkNone && c.ServicesOf != "" {
+		return ServiceNetworkName(c.ServicesOf)
+	}
 	if c.Network.Mode == NetworkNone && c.ServiceNetwork {
 		return ServiceNetworkName(c.Name)
 	}

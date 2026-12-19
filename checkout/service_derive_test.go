@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ChristopherDavenport/agentworkspace"
+	"github.com/ChristopherDavenport/agentworkspace/container"
 )
 
 // newSvcDeriveFixture is a derive fixture whose source place has services (svcRequest): the
@@ -292,4 +293,226 @@ func btoi(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// runStepsOf are the run step commands the localDocker played: the one-shot containers.
+func runStepsOf(f *deriveFixture) []string {
+	_, runs := execs(f)
+	var out []string
+	for _, r := range runs {
+		if strings.Contains(r, "--rm") || strings.Contains(r, "--network") {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+var svcPlan2 = agentworkspace.Plan{
+	Build: []agentworkspace.PlanCommand{cmd("echo", "build")},
+	Run:   []agentworkspace.PlanCommand{cmd("echo", "one"), cmd("echo", "two")},
+}
+
+func TestARunWithoutServicesIsAsItWas(t *testing.T) {
+	ctx := context.Background()
+	f, e := newSvcDeriveFixture(t, 0)
+	res, err := f.m.Run(ctx, f.srcID, svcPlan2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Services) != 0 {
+		t.Errorf("services = %+v", res.Services)
+	}
+	for _, r := range runStepsOf(f) {
+		if strings.Contains(r, "-svc") {
+			t.Errorf("a step joined a services network: %s", r)
+		}
+		if !strings.Contains(r, "--network none") {
+			t.Errorf("a step lacks network none: %s", r)
+		}
+	}
+	if e.count("network create") != 1 { // the source's alone
+		t.Errorf("networks made: %d", e.count("network create"))
+	}
+}
+
+func TestARunWithServicesStartsItsOwnAfterTheBuildAndRemovesThem(t *testing.T) {
+	ctx := context.Background()
+	f, e := newSvcDeriveFixture(t, 0)
+	src := placePrefix + f.srcID
+	before := e.names()
+	plan := svcPlan2
+	plan.Services = []string{"cache"} // depends on db: both start, db first
+	res, err := f.m.Run(ctx, f.srcID, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Services) != 2 || res.Services[0].Name != "db" || res.Services[1].Name != "cache" ||
+		res.Services[0].State != agentworkspace.ServiceStateReady || res.Services[1].State != agentworkspace.ServiceStateReady {
+		t.Fatalf("RunResult.Services = %+v", res.Services)
+	}
+	// The place's own services are untouched, and the run's are gone.
+	if !slices.Equal(e.names(), before) {
+		t.Errorf("containers after the run: %v, before %v", e.names(), before)
+	}
+	for n := range e.networks {
+		if n != src+"-svc" {
+			t.Errorf("a network is left: %s", n)
+		}
+	}
+	if len(e.volumes) != 0 {
+		t.Errorf("volumes left: %v", e.volumes)
+	}
+	// The services started after the build container, by the recorded ids, under the
+	// run's name, which is not the place's.
+	build := e.index("run -d --init --name " + placePrefix) // the build step's container
+	var starts []string
+	for _, c := range e.calls {
+		if strings.HasPrefix(c, "run -d --init --pull never --name ") && !strings.Contains(c, src+"-svc-") {
+			starts = append(starts, c)
+		}
+	}
+	if len(starts) != 2 || !strings.Contains(starts[0], "-svc-db ") || !strings.Contains(starts[1], "-svc-cache ") {
+		t.Fatalf("the run's service starts = %q", starts)
+	}
+	for _, s := range starts {
+		if !strings.Contains(s, "sha256:") || strings.Contains(s, "--name "+src) {
+			t.Errorf("a run service: %s", s)
+		}
+	}
+	if first := e.index(starts[0]); build < 0 || first < build {
+		t.Errorf("the services started (%d) before the build container (%d)", first, build)
+	}
+	// Every run step joined the run's network and no other; the build step none.
+	netName := ""
+	for _, s := range starts {
+		fields := strings.Fields(s)
+		netName = fields[slices.Index(fields, "--network")+1]
+	}
+	if !strings.HasSuffix(netName, "-r-svc") || netName == src+"-svc" {
+		t.Fatalf("the run's network = %q", netName)
+	}
+	steps := runStepsOf(f)
+	if len(steps) != 2 {
+		t.Fatalf("run steps = %q", steps)
+	}
+	for _, r := range steps {
+		if !strings.Contains(r, "--network "+netName+" ") || strings.Contains(r, "--network none") {
+			t.Errorf("a run step's network: %s", r)
+		}
+	}
+	for _, b := range buildBoxes(f) {
+		if strings.Contains(b, "-svc") {
+			t.Errorf("the build step has services: %s", b)
+		}
+	}
+	// ServiceRunner never shows the run's.
+	if st, err := f.m.Services(ctx, f.srcID); err != nil || len(st) != 2 || st[0].Starts != 1 {
+		t.Errorf("the place's Services = %+v, %v", st, err)
+	}
+	// The count is given back: another run fits.
+	if _, err := f.m.Run(ctx, f.srcID, plan); err != nil {
+		t.Errorf("a second run: %v", err)
+	}
+}
+
+func TestARunNamingBadServicesIsRefusedBeforeAnythingStarts(t *testing.T) {
+	ctx := context.Background()
+	f, e := newSvcDeriveFixture(t, 0)
+	calls := len(e.calls)
+	for name, svcs := range map[string][]string{"unknown": {"web"}, "bad name": {"DB"}, "twice": {"db", "db"}} {
+		plan := svcPlan2
+		plan.Services = svcs
+		if _, err := f.m.Run(ctx, f.srcID, plan); err == nil {
+			t.Errorf("%s: a run was made", name)
+		}
+	}
+	if e.count("network create") != 1 || e.count("run -d --init --pull never") != 2 {
+		t.Errorf("something started: %d networks", e.count("network create"))
+	}
+	_ = calls
+	// A place with no services refuses a list.
+	pf := newPlanFixture(t)
+	plan := svcPlan2
+	plan.Services = []string{"db"}
+	if _, err := pf.m.Run(ctx, pf.srcID, plan); err == nil || !strings.Contains(err.Error(), "the place has none") {
+		t.Errorf("a place with no services: %v", err)
+	}
+}
+
+func TestARunPastMaxHeldIsRefusedBeforeAnythingStarts(t *testing.T) {
+	ctx := context.Background()
+	f, e := newSvcDeriveFixture(t, 3) // the place's two, and room for one more
+	plan := svcPlan2
+	plan.Services = []string{"cache"} // two with its dependency
+	_, err := f.m.Run(ctx, f.srcID, plan)
+	if err == nil || !strings.Contains(err.Error(), "holds 2 services and is allowed 3") {
+		t.Fatalf("Run = %v", err)
+	}
+	if e.count("network create") != 1 {
+		t.Errorf("a network was made")
+	}
+	plan.Services = []string{"db"}
+	if _, err := f.m.Run(ctx, f.srcID, plan); err != nil {
+		t.Errorf("a run of one service: %v", err)
+	}
+}
+
+func TestARunsServicesGoWhenAStepFails(t *testing.T) {
+	ctx := context.Background()
+	f, e := newSvcDeriveFixture(t, 0)
+	before := e.names()
+	plan := svcPlan2
+	plan.Services = []string{"db"}
+	plan.Run = []agentworkspace.PlanCommand{cmd("false"), cmd("echo", "two")}
+	// The localDocker plays a command's exit from its argv; a cancelled context is the
+	// timeout and the cancel paths.
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := f.m.Run(cctx, f.srcID, plan); err == nil {
+		t.Log("a cancelled run ended without an error")
+	}
+	if !slices.Equal(e.names(), before) || len(e.volumes) != 0 || len(e.networks) != 1 {
+		t.Errorf("left after a cancelled run: %s", e.left())
+	}
+	plan.TimeoutSeconds = 1
+	res, err := f.m.Run(ctx, f.srcID, plan)
+	_ = res
+	_ = err
+	if !slices.Equal(e.names(), before) || len(e.networks) != 1 {
+		t.Errorf("left after a run: %s", e.left())
+	}
+}
+
+func TestSweepFindsACrashedRunsServices(t *testing.T) {
+	ctx := context.Background()
+	f, e := newSvcDeriveFixture(t, 0)
+	// What a crash leaves: a run's services under its name, with no lock file.
+	name := placePrefix + "0123456789ab-r"
+	f.m.o.Services.Caps.AnyImage = true
+	rp := &runPlace{id: "0123456789ab", src: mustManifest(t, f.srcDir)}
+	rec, err := f.m.runServices(rp.src, []string{"db"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rp.svc = rec
+	if _, err := f.m.startRunServices(ctx, rp); err != nil {
+		t.Fatal(err)
+	}
+	if !e.hasNetwork(name+"-svc") || !e.has(name+"-svc-db") {
+		t.Fatalf("not started: %s", e.left())
+	}
+	lockDir, err := resolvedDir(f.m.o.LockDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleared, err := container.SweepServices(ctx, container.WithDocker(e), container.WithLockDir(lockDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(cleared, name) || e.hasNetwork(name+"-svc") || e.has(name+"-svc-db") {
+		t.Errorf("cleared %v: %s", cleared, e.left())
+	}
+	if !e.has(placePrefix + f.srcID + "-svc-db") {
+		t.Error("the place's own services were swept")
+	}
 }

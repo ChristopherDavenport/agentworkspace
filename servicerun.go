@@ -105,3 +105,72 @@ type PlaceService struct {
 	// State is the state the service was in when make returned.
 	State ServiceState `json:"state"`
 }
+
+// ServiceErrorKind says which way a request for services failed, so a caller tells them
+// apart without reading text.
+type ServiceErrorKind string
+
+const (
+	// ServiceImageNotListed: a service's image is not in the program's list of images.
+	ServiceImageNotListed ServiceErrorKind = "image_not_listed"
+	// ServiceImageMissing: a service's image is not on the host, and a maker never pulls.
+	ServiceImageMissing ServiceErrorKind = "image_missing"
+	// ServiceNotReady: a service did not become ready, or could not be started.
+	ServiceNotReady ServiceErrorKind = "not_ready"
+	// ServiceTooMany: more services (or volumes) than a request may name, or than the maker
+	// holds (MaxHeld).
+	ServiceTooMany ServiceErrorKind = "too_many"
+	// ServiceUnknown: a plan names a service the place does not have.
+	ServiceUnknown ServiceErrorKind = "unknown"
+)
+
+// ServiceError is a failure of a service request that a caller may act on by kind. Its text
+// is Err's, so what a person reads is what it always was; the fields name no environment
+// value, host path or place id. Find one with errors.As, or all of them in a joined or wrapped
+// error with ServiceErrors.
+type ServiceError struct {
+	// Kind is the way it failed.
+	Kind ServiceErrorKind
+	// Service is the service concerned, when one is. For a plan that names services to a
+	// place that has none, the first name.
+	Service string
+	// Image is the image concerned (ServiceImageNotListed and ServiceImageMissing).
+	Image string
+	// State is the state the service reached (ServiceNotReady).
+	State ServiceState
+	// Output is the service's last output, cleaned and clipped to 2 KiB (ServiceNotReady).
+	Output string
+	// Err is the underlying error, whose text is the error's.
+	Err error
+}
+
+func (e *ServiceError) Error() string {
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return "agentworkspace: service " + e.Service + ": " + string(e.Kind)
+}
+
+func (e *ServiceError) Unwrap() error { return e.Err }
+
+// ServiceErrors returns every *ServiceError in err, walking wrapped and joined errors, in
+// order. It does not look inside one it finds.
+func ServiceErrors(err error) []*ServiceError {
+	var out []*ServiceError
+	var walk func(error)
+	walk = func(err error) {
+		switch e := err.(type) {
+		case nil:
+		case *ServiceError:
+			out = append(out, e)
+		case interface{ Unwrap() []error }:
+			for _, x := range e.Unwrap() {
+				walk(x)
+			}
+		case interface{ Unwrap() error }:
+			walk(e.Unwrap())
+		}
+	}
+	walk(err)
+	return out
+}

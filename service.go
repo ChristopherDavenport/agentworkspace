@@ -191,7 +191,7 @@ func ValidateServices(svcs []Service, caps ServiceCaps) error {
 		errs = append(errs, fmt.Errorf("agentworkspace: service %s: %s: %s", name, field, fmt.Sprintf(format, args...)))
 	}
 	if caps.MaxServices > 0 && len(svcs) > caps.MaxServices {
-		errs = append(errs, fmt.Errorf("agentworkspace: %d services, at most %d", len(svcs), caps.MaxServices))
+		errs = append(errs, &ServiceError{Kind: ServiceTooMany, Err: fmt.Errorf("agentworkspace: %d services, at most %d", len(svcs), caps.MaxServices)})
 	}
 	byName := map[string]*Service{}
 	volumes := map[string]bool{}
@@ -215,7 +215,8 @@ func ValidateServices(svcs []Service, caps ServiceCaps) error {
 		if s.Image == "" || strings.IndexFunc(s.Image, func(r rune) bool { return r <= ' ' || r == 0x7f || r == ' ' }) >= 0 || strings.HasPrefix(s.Image, "-") {
 			bad(label, "image", "%q is not an image name: it is empty, holds whitespace or starts with -", s.Image)
 		} else if !caps.AnyImage && !imageAllowed(caps.Images, s.Image) {
-			bad(label, fmt.Sprintf("image %q", s.Image), "not in the program's list of service images")
+			errs = append(errs, &ServiceError{Kind: ServiceImageNotListed, Service: name, Image: s.Image,
+				Err: fmt.Errorf("agentworkspace: service %s: image %q: not in the program's list of service images", label, s.Image)})
 		}
 		for _, f := range []struct {
 			field string
@@ -354,7 +355,7 @@ func ValidateServices(svcs []Service, caps ServiceCaps) error {
 		errs = append(errs, fmt.Errorf("agentworkspace: the services' pids add up to %d, at most %d", total.PIDs, c.PIDs))
 	}
 	if caps.MaxVolumes > 0 && len(volumes) > caps.MaxVolumes {
-		errs = append(errs, fmt.Errorf("agentworkspace: %d volumes, at most %d", len(volumes), caps.MaxVolumes))
+		errs = append(errs, &ServiceError{Kind: ServiceTooMany, Err: fmt.Errorf("agentworkspace: %d volumes, at most %d", len(volumes), caps.MaxVolumes)})
 	}
 	// Dependencies, once every name is known.
 	for i := range svcs {

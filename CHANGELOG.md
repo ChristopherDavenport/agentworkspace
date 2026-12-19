@@ -7,6 +7,11 @@ versions may break the API.
 
 ## Unreleased
 
+- Added: `ServiceError` (`Kind`, `Service`, `Image`, `State`, `Output`, `Err`) with the kinds `ServiceImageNotListed`,
+  `ServiceImageMissing`, `ServiceNotReady`, `ServiceTooMany` and `ServiceUnknown`, and `ServiceErrors`, so a consumer tells a
+  service failure apart without matching text. `ValidateServices`, `Make`, `Derive`, `Reopen`, `Run` and `RestartService`
+  return them; the text of each error is unchanged.
+
 - Changed: a service restart starts the service empty: `ServiceEnv.Restart` and `RestartService` remove the service's
   container and the volumes only it mounts and make them again from the recorded image id, since docker drops a memory-backed
   volume's contents when its last container stops. `ServiceEnv.Reset` and `ServiceRunner.ResetService` are removed (they

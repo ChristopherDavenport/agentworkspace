@@ -94,7 +94,8 @@ func (m *DockerMaker) prepareServices(ctx context.Context, req agentworkspace.Ma
 	for _, s := range req.Services {
 		id, err := container.ImageDigest(ctx, m.o.Docker, s.Image)
 		if err != nil {
-			return nil, fmt.Errorf("checkout: service %s: the image %s is not on this machine, and a maker never pulls: pull it first (%w)", s.Name, s.Image, err)
+			return nil, &agentworkspace.ServiceError{Kind: agentworkspace.ServiceImageMissing, Service: s.Name, Image: s.Image,
+				Err: fmt.Errorf("checkout: service %s: the image %s is not on this machine, and a maker never pulls: pull it first (%w)", s.Name, s.Image, err)}
 		}
 		vols, err := container.ImageVolumes(ctx, m.o.Docker, id)
 		if err != nil {
@@ -115,7 +116,8 @@ func (m *DockerMaker) reserveServices(rec ManifestServices, what string) (*servi
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if max := m.o.Services.MaxHeld; m.svcHeld+n > max {
-		return nil, fmt.Errorf("checkout: the request is refused: this maker holds %d services and is allowed %d, and %s names %d", m.svcHeld, max, what, n)
+		return nil, &agentworkspace.ServiceError{Kind: agentworkspace.ServiceTooMany,
+			Err: fmt.Errorf("checkout: the request is refused: this maker holds %d services and is allowed %d, and %s names %d", m.svcHeld, max, what, n)}
 	}
 	m.svcHeld += n
 	return &servicePlan{rec: rec, n: n}, nil
@@ -392,7 +394,8 @@ func (m *DockerMaker) runServices(src Manifest, names []string) (*servicePlan, e
 		return nil, nil
 	}
 	if src.Services == nil {
-		return nil, fmt.Errorf("checkout: the plan is refused: it names services (%s) and the place has none", strings.Join(names, ", "))
+		return nil, &agentworkspace.ServiceError{Kind: agentworkspace.ServiceUnknown, Service: names[0],
+			Err: fmt.Errorf("checkout: the plan is refused: it names services (%s) and the place has none", strings.Join(names, ", "))}
 	}
 	byName := map[string]agentworkspace.Service{}
 	for _, s := range src.Services.Services {
@@ -411,7 +414,8 @@ func (m *DockerMaker) runServices(src Manifest, names []string) (*servicePlan, e
 	}
 	for _, n := range names {
 		if _, ok := byName[n]; !ok {
-			return nil, fmt.Errorf("checkout: the plan is refused: %q is not a service of the place", n)
+			return nil, &agentworkspace.ServiceError{Kind: agentworkspace.ServiceUnknown, Service: n,
+				Err: fmt.Errorf("checkout: the plan is refused: %q is not a service of the place", n)}
 		}
 		add(n)
 	}

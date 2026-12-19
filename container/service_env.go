@@ -405,7 +405,8 @@ func (e *ServiceEnv) run(ctx context.Context, s workspace.Service) error {
 	}
 	if _, err := dockerOutputEnv(ctx, e.d, denv, args, nil); err != nil {
 		// A run that failed may have left its container; it goes with Close.
-		return fmt.Errorf("could not be started: %s", cleanText(err.Error()))
+		return &workspace.ServiceError{Kind: workspace.ServiceNotReady, Service: s.Name, State: workspace.ServiceStateFailed,
+			Err: fmt.Errorf("could not be started: %s", cleanText(err.Error()))}
 	}
 	e.mu.Lock()
 	e.starts[s.Name]++
@@ -458,10 +459,12 @@ func (e *ServiceEnv) notReady(ctx context.Context, st workspace.ServiceStatus) e
 	if st.Health != "" {
 		msg += "; its healthcheck said: " + st.Health
 	}
+	var output string
 	if l, err := e.Logs(context.WithoutCancel(ctx), st.Name, workspace.ServiceLogOptions{MaxBytes: healthClip}); err == nil && l.Text != "" {
+		output = clipClean(l.Text, healthClip)
 		msg += "; its output ends: " + l.Text
 	}
-	return errors.New(msg)
+	return &workspace.ServiceError{Kind: workspace.ServiceNotReady, Service: st.Name, State: st.State, Output: output, Err: errors.New(msg)}
 }
 
 // dockerState is docker's State of a container, as inspect reports it.

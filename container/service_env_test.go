@@ -858,3 +858,31 @@ func TestCleanTextReplacesBidirectionalControls(t *testing.T) {
 		t.Errorf("cleanText = %q, want %q", got, want)
 	}
 }
+
+func TestNotReadyIsAServiceErrorWithItsOutput(t *testing.T) {
+	fastServicePolls(t)
+	e := newEngine()
+	e.unhealthy["aw-place-svc-db"] = true
+	cfg := svcConfig()
+	cfg.ReadyWithin = 300 * time.Millisecond
+	_, err := StartServices(context.Background(), cfg, svcOpts(t, e)...)
+	var se *workspace.ServiceError
+	if !errors.As(err, &se) || se.Kind != workspace.ServiceNotReady || se.Service != "db" || se.State != workspace.ServiceStateUnhealthy {
+		t.Fatalf("err = %v (%+v)", err, se)
+	}
+	// The output is cleaned and clipped, and comes last in the text.
+	e2 := newEngine()
+	env, err := StartServices(context.Background(), svcConfig(), svcOpts(t, e2)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer env.Close(context.Background())
+	e2.mu.Lock()
+	e2.containers["aw-place-svc-cache"].logs = "2026-12-19T10:00:01.000000000Z boom\x1b[31m " + strings.Repeat("x", 5000) + "\u202e\n"
+	e2.mu.Unlock()
+	err = env.notReady(context.Background(), workspace.ServiceStatus{Name: "cache", State: workspace.ServiceStateEnded})
+	if !errors.As(err, &se) || se.Kind != workspace.ServiceNotReady || se.State != workspace.ServiceStateEnded ||
+		se.Output == "" || len(se.Output) > healthClip+4 || strings.ContainsAny(se.Output, "\x1b\u202e") || !strings.Contains(err.Error(), "its output ends: ") {
+		t.Errorf("err = %v, output %q", err, se.Output)
+	}
+}

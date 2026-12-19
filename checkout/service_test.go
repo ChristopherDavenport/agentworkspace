@@ -32,6 +32,7 @@ type svcEngine struct {
 	networks   map[string]bool
 	volumes    map[string]bool
 	images     map[string]string // service image reference -> content id
+	stuckOnRun string            // containers run from now on whose name ends so never become ready
 	neverReady string            // a service whose healthcheck never passes, by the end of its container name
 	nextID     int
 	ownerSeen  string
@@ -42,6 +43,7 @@ type svcContainer struct {
 	labels   map[string]string
 	hasCheck bool
 	inspects int
+	stuck    bool // a healthcheck that never passes, for a container made after stuckOnRun was set
 }
 
 const svcOwnerLabel = "io.github.christopherdavenport.agentworkspace.container.owner"
@@ -172,7 +174,8 @@ func (e *svcEngine) handle(args []string, joined string, stdout, stderr io.Write
 			return no("network " + net + " not found")
 		}
 		e.nextID++
-		e.containers[name] = &svcContainer{id: fmt.Sprintf("%064d", 7000+e.nextID), name: name, labels: svcLabels(args), hasCheck: slices.Contains(args, "--health-cmd")}
+		e.containers[name] = &svcContainer{id: fmt.Sprintf("%064d", 7000+e.nextID), name: name, labels: svcLabels(args), hasCheck: slices.Contains(args, "--health-cmd"),
+			stuck: e.stuckOnRun != "" && strings.HasSuffix(name, e.stuckOnRun)}
 		fmt.Fprintln(stdout, e.containers[name].id)
 		return 0, true
 	case args[0] == "network" && args[1] != "connect" && strings.Contains(joined, "-svc"):
@@ -237,7 +240,7 @@ func (e *svcEngine) handle(args []string, joined string, stdout, stderr io.Write
 		}
 		c.inspects++
 		health := map[string]any{"Status": "healthy"}
-		if e.neverReady != "" && strings.HasSuffix(c.name, e.neverReady) {
+		if c.stuck || (e.neverReady != "" && strings.HasSuffix(c.name, e.neverReady)) {
 			health["Status"] = "starting"
 		}
 		st := map[string]any{"Status": "running", "Running": true, "StartedAt": "2026-12-19T10:00:00Z"}

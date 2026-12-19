@@ -143,6 +143,15 @@ service and place labels. A place name holding `-svc-` or `-vol-`, or ending in 
 `-svc` network that is not internal with IPv6 off. A service whose container has vanished reads as failed, with the health
 note `container is gone`; its output has control and bidirectional-control characters replaced.
 
+**Failures a caller can tell apart.** The failures of a request for services are `*agentworkspace.ServiceError`, found
+with `errors.As`, or all of them in a joined or wrapped error with `agentworkspace.ServiceErrors`. `Kind` is one of
+`ServiceImageNotListed` (`ValidateServices` joins one for each image, with `Service` and `Image`), `ServiceImageMissing`
+(not on the host), `ServiceNotReady` (`Service`, the `State` reached and the service's last `Output`, cleaned and clipped to
+2 KiB; also a service that could not be started), `ServiceTooMany` (a count over a cap, or the maker's `MaxHeld`, in `Make`,
+`Derive`, `Reopen` and a run) and `ServiceUnknown` (a `Plan.Services` name the place does not have; for a place with
+none, the first name). The text of the error is what it always was, and no field holds an environment value, a host path or
+a place id. Every other problem with a request is a plain error.
+
 **Derived places.** A place made by `Derive` from a place with services gets its own, by default: fresh instances of the
 same services (the same data, the same recorded image content ids and declared volumes, never the tag again), made
 under the derived place's name on a network of its own, started before its container and recorded in its manifest. A

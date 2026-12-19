@@ -46,6 +46,10 @@ type DerivedChild struct {
 	// Held are the heads of a held or brought place, as the host listed them: each
 	// ref's name in the place's returned repository and its oid.
 	Held []BroughtRepo `json:"held,omitempty"`
+	// Refetchable is whether a brought place's work can still be brought again: the
+	// maker holds it, and a repeated bring writes back a ref the parent lost. It is
+	// false once the maker freed it to bound its disk.
+	Refetchable bool `json:"refetchable,omitempty"`
 }
 
 // Dropped is what Drop ended.

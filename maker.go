@@ -589,10 +589,11 @@ type BringerAs interface {
 	// BringAs brings the work the returned derived place from holds into the running
 	// place into, as refs/remotes/derived/<as>/<branch>, and only there. as is
 	// [a-z0-9][a-z0-9-]{0,31}. The result names the refs written, with the oids the
-	// host listed. The held work is freed once it is brought: a repeated BringAs with
-	// the same into and as returns the recorded refs after checking they are still in
-	// the place (Brought.Missing names those that are not), writes nothing, and one
-	// with another into or as is refused.
+	// host listed. The held work is kept after a bring, up to the maker's bound on
+	// brought places a parent has: a repeated BringAs with the same into and as checks
+	// the refs are still in the place and writes again those that are missing or
+	// changed (Brought.Rewritten); what the maker freed to bound its disk is named in
+	// Brought.Missing instead. One with another into or as is refused.
 	BringAs(ctx context.Context, into, from, as string) (Brought, error)
 }
 
@@ -789,9 +790,12 @@ type Brought struct {
 	// Repos are the repositories that received refs.
 	Repos []BroughtRepo `json:"repos,omitempty"`
 	// Missing names the refs a repeated bring found gone from the place, or at another
-	// oid, as "<repository>: <ref>": the work was brought before, the maker kept the
-	// record and freed what it held, and it does not write them again.
+	// oid, as "<repository>: <ref>", that it could not write again: the maker freed
+	// what held the work (see Rewritten).
 	Missing []string `json:"missing,omitempty"`
+	// Rewritten names the refs a repeated bring found missing or changed and wrote
+	// again from the work the maker still holds, as "<repository>: <ref>".
+	Rewritten []string `json:"rewritten,omitempty"`
 }
 
 // BroughtRepo is one repository's part of a Bring.

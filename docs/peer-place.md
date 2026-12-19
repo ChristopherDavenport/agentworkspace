@@ -86,9 +86,14 @@ name no id (`DerivedChild.ID` is the one place the id is, for the harness that m
 error text can still hold a container name; checkout removes the id from the text it returns.
 
 Once the work is brought the heads are recorded in the manifest (`brought_refs`, `brought_into`,
-`brought_as`) and `returned/` is removed, which bounds the disk a parent holds. A repeated `BringAs`
-with the same `into` and `as` answers from the record without fetching, and asks the place whether
-each ref is still there at its oid: `Brought.Missing` names those that are not, and they are not
-written again. Another `into` or `as` is refused. `Derived` reports a brought child's heads from the
-record, and a gone child's reason from its tombstone before any guess. `Derived` and `Drop` read
-state from disk alone, so a fresh process finds a resting child.
+`brought_as`, `brought_at`), and the held repositories (`returned/`) are kept, so a repeated `BringAs`
+with the same `into` and `as` asks the place whether each recorded ref is still there at its oid and
+fetches again, from the held repository, every head of a repository whose refs are missing or moved;
+`Brought.Rewritten` names what it wrote again. The disk is bounded per parent: only the newest
+`DockerOptions.MaxBroughtKept` (default 4) brought children keep their held repositories; freeing
+the oldest sets `freed` in its manifest first and then removes the files, so a record never claims data
+that is gone. A freed child keeps its record: a repeat bring names the lost refs in `Brought.Missing` and
+writes nothing. `Derived` reports a brought child's heads from the record and `Refetchable` says whether
+its work can still be fetched again. The parent's end and `Drop` free everything. Another `into` or `as`
+is refused. `Derived` reports a gone child's reason from its tombstone before any guess, and `Derived`
+and `Drop` read state from disk alone, so a fresh process finds a resting child.

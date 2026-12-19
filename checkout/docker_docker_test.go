@@ -1255,7 +1255,16 @@ func TestDockerBringAsNeverShowsTheChildsID(t *testing.T) {
 	if out := peerExec(t, m, parent, "git -C "+repo+" for-each-ref refs/remotes/derived"); strings.Contains(out, child) || !strings.Contains(out, "peer-1/derived") {
 		t.Errorf("refs after the bring:\n%s", out)
 	}
-	if again, err := m.BringAs(ctx, parent, child, "peer-1"); err != nil || len(again.Missing) != 0 {
+	if again, err := m.BringAs(ctx, parent, child, "peer-1"); err != nil || len(again.Missing) != 0 || len(again.Rewritten) != 0 {
 		t.Errorf("repeated bring = %+v, %v", again, err)
+	}
+	// The parent loses the ref; a repeated bring writes it back from the held repository.
+	peerExec(t, m, parent, "git -C "+repo+" update-ref -d refs/remotes/derived/peer-1/derived")
+	back, err := m.BringAs(ctx, parent, child, "peer-1")
+	if err != nil || len(back.Rewritten) != 1 || len(back.Missing) != 0 {
+		t.Fatalf("bring after the delete = %+v, %v", back, err)
+	}
+	if out := peerExec(t, m, parent, "git -C "+repo+" for-each-ref refs/remotes/derived"); !strings.Contains(out, "peer-1/derived") || strings.Contains(out, child) {
+		t.Errorf("refs after the restore:\n%s", out)
 	}
 }

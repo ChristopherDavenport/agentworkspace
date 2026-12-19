@@ -180,6 +180,11 @@ type Manifest struct {
 	BroughtRefs []agentworkspace.BroughtRepo `json:"brought_refs,omitempty"`
 	BroughtInto string                       `json:"brought_into,omitempty"`
 	BroughtAs   string                       `json:"brought_as,omitempty"`
+	// BroughtAt is when the work was brought, which orders the places whose held
+	// repositories are kept (DockerOptions.MaxBroughtKept); Freed is whether this one's
+	// were removed, so a repeat bring cannot write back a ref it lost.
+	BroughtAt time.Time `json:"brought_at,omitzero"`
+	Freed     bool      `json:"freed,omitempty"`
 	// Brought is whether the work a derived place holds was brought into a running
 	// place (Bring), which a later Bring of the same place leaves as it is.
 	Brought bool `json:"brought,omitempty"`

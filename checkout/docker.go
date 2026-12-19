@@ -178,6 +178,10 @@ type DockerOptions struct {
 	// TombstoneMaxAge how long. Defaults: 256 and 7 days.
 	MaxTombstones   int
 	TombstoneMaxAge time.Duration
+	// MaxBroughtKept is how many brought derived places of one parent keep their held
+	// repositories, so a repeat bring can write back a ref the parent lost; the oldest
+	// brought beyond it are freed, and their records of heads stay. Default: 4.
+	MaxBroughtKept int
 	// TreeTimeout bounds one naming of a place's tree (Tree). Default: 30 seconds.
 	TreeTimeout time.Duration
 	// MaxKeptRuns is how many runs' output a place keeps: when a run keeps its output,
@@ -382,6 +386,12 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 	}
 	if opts.TombstoneMaxAge == 0 {
 		opts.TombstoneMaxAge = DefaultTombstoneMaxAge
+	}
+	if opts.MaxBroughtKept < 0 {
+		return nil, errors.New("checkout: MaxBroughtKept may not be negative")
+	}
+	if opts.MaxBroughtKept == 0 {
+		opts.MaxBroughtKept = 4
 	}
 	if opts.TreeTimeout < 0 {
 		return nil, fmt.Errorf("checkout: tree timeout %v is negative", opts.TreeTimeout)

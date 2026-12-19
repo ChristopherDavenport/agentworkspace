@@ -547,6 +547,11 @@ func (m *DockerMaker) Derived(ctx context.Context, parent string) ([]agentworksp
 			}
 			st, since := childState(mf)
 			c := agentworkspace.DerivedChild{ID: did, State: st, Since: since, Held: heldOf(mf)}
+			if st == agentworkspace.StateBrought {
+				if _, serr := os.Stat(filepath.Join(ddir, returnedDir)); serr == nil && !mf.Freed {
+					c.Refetchable = true
+				}
+			}
 			if st == agentworkspace.StateGone {
 				// How it ended, as the maker recorded it, before any guess.
 				c.Reason = "abandoned"

@@ -48,7 +48,7 @@ func TestBringAsWritesOnlyUnderTheNameAndNoRefHoldsTheChildsID(t *testing.T) {
 	}
 }
 
-func TestABroughtPlaceIsFreedAndARepeatedBringAnswersFromTheRecord(t *testing.T) {
+func TestARepeatedBringWritesBackARefTheParentLost(t *testing.T) {
 	ctx := context.Background()
 	f := newDeriveFixture(t)
 	a := f.repo(t, "a")
@@ -58,43 +58,99 @@ func TestABroughtPlaceIsFreedAndARepeatedBringAnswersFromTheRecord(t *testing.T)
 		t.Fatal(err)
 	}
 	dir := f.childDir(id)
-	if _, err := os.Stat(filepath.Join(dir, returnedDir)); err == nil {
-		t.Error("the held repositories are still there after the bring")
+	if _, err := os.Stat(filepath.Join(dir, returnedDir)); err != nil {
+		t.Errorf("the held repositories were freed at the first bring: %v", err)
 	}
 	mf := mustManifest(t, dir)
-	if !mf.Brought || mf.BroughtAs != "p1" || mf.BroughtInto != f.srcID || len(mf.BroughtRefs) != 1 {
+	if !mf.Brought || mf.BroughtAs != "p1" || mf.BroughtInto != f.srcID || len(mf.BroughtRefs) != 1 || mf.BroughtAt.IsZero() || mf.Freed {
 		t.Fatalf("manifest: %+v", mf.BroughtRefs)
 	}
 	kids, _ := f.m.Derived(ctx, f.srcID)
-	if len(kids) != 1 || kids[0].State != agentworkspace.StateBrought || len(kids[0].Held) != 1 || kids[0].Held[0].Refs[0].OID != first.Repos[0].Refs[0].OID {
+	if len(kids) != 1 || kids[0].State != agentworkspace.StateBrought || !kids[0].Refetchable || kids[0].Held[0].Refs[0].OID != first.Repos[0].Refs[0].OID {
 		t.Fatalf("Derived = %+v", kids)
 	}
-	// Repeated: the record, with nothing missing and nothing fetched.
-	before := len(f.docker.find(BringScript[:20]))
+	// Nothing lost: nothing written again.
 	again, err := f.m.BringAs(ctx, f.srcID, id, "p1")
-	if err != nil || len(again.Missing) != 0 || again.Repos[0].Refs[0] != first.Repos[0].Refs[0] {
+	if err != nil || len(again.Missing) != 0 || len(again.Rewritten) != 0 || again.Repos[0].Refs[0] != first.Repos[0].Refs[0] {
 		t.Fatalf("repeated = %+v, %v", again, err)
 	}
-	if entries, _ := os.ReadDir(filepath.Join(a.Clone, ".git", "workspace-in")); len(entries) != 0 {
-		t.Errorf("a bundle was written for a repeated bring: %d", len(entries))
+	// The model deleted the ref: it is written again, at the same oid.
+	const ref = "refs/remotes/derived/p1/derived"
+	gitRun(t, f.g, a.Clone, "update-ref", "-d", ref)
+	back, err := f.m.BringAs(ctx, f.srcID, id, "p1")
+	if err != nil || len(back.Missing) != 0 || len(back.Rewritten) != 1 || back.Rewritten[0] != "a: "+ref {
+		t.Fatalf("after the delete: %+v, %v", back, err)
 	}
-	_ = before
-	// The model deleted the ref: it is named, not re-created.
-	gitRun(t, f.g, a.Clone, "update-ref", "-d", "refs/remotes/derived/p1/derived")
-	gone, err := f.m.BringAs(ctx, f.srcID, id, "p1")
-	if err != nil || len(gone.Missing) != 1 || gone.Missing[0] != "a: refs/remotes/derived/p1/derived" {
-		t.Fatalf("after the delete: %+v, %v", gone, err)
+	if oid := gitRun(t, f.g, a.Clone, "rev-parse", ref); oid != first.Repos[0].Refs[0].OID {
+		t.Errorf("the ref is %s, want %s", oid, first.Repos[0].Refs[0].OID)
 	}
-	if out, err := f.g.Run(ctx, a.Clone, "rev-parse", "--verify", "-q", "refs/remotes/derived/p1/derived"); err == nil {
-		t.Errorf("the ref was written again: %s", out)
+	// Moved: put back too.
+	gitRun(t, f.g, a.Clone, "update-ref", ref, a.StartHead)
+	if back, err = f.m.BringAs(ctx, f.srcID, id, "p1"); err != nil || len(back.Rewritten) != 1 {
+		t.Fatalf("after the move: %+v, %v", back, err)
 	}
-	// Another name is refused: what held the work is freed.
+	if oid := gitRun(t, f.g, a.Clone, "rev-parse", ref); oid != first.Repos[0].Refs[0].OID {
+		t.Errorf("the moved ref is %s", oid)
+	}
+	// Another name is refused, and its text names no id.
 	if _, err := f.m.BringAs(ctx, f.srcID, id, "p2"); err == nil || strings.Contains(err.Error(), id) {
 		t.Errorf("another name: %v", err)
 	}
-	// Bring is BringAs with the id, so it is a different name here.
 	if _, err := f.m.Bring(ctx, f.srcID, id); err == nil {
 		t.Error("Bring after BringAs with another name succeeded")
+	}
+}
+
+func TestTheOldestBroughtPlacesAreFreedBeyondTheBound(t *testing.T) {
+	ctx := context.Background()
+	f := newDeriveFixture(t)
+	a := f.repo(t, "a")
+	var ids []string
+	for i := range 5 {
+		id, _ := f.deriveWork(t)
+		ids = append(ids, id)
+		if _, err := f.m.BringAs(ctx, f.srcID, id, "p"+strings.Repeat("x", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, id := range ids {
+		_, err := os.Stat(filepath.Join(f.childDir(id), returnedDir))
+		freed := mustManifest(t, f.childDir(id)).Freed
+		if i == 0 && (err == nil || !freed) {
+			t.Errorf("the first brought place still holds its repository (freed %t)", freed)
+		}
+		if i > 0 && (err != nil || freed) {
+			t.Errorf("place %d lost its repository: %v", i, err)
+		}
+	}
+	// The first keeps its record, and a repeat bring says what it cannot restore.
+	gitRun(t, f.g, a.Clone, "update-ref", "-d", "refs/remotes/derived/p/derived")
+	got, err := f.m.BringAs(ctx, f.srcID, ids[0], "p")
+	if err != nil || len(got.Missing) != 1 || len(got.Rewritten) != 0 {
+		t.Fatalf("repeat on the freed place = %+v, %v", got, err)
+	}
+	if _, err := f.g.Run(ctx, a.Clone, "rev-parse", "--verify", "-q", "refs/remotes/derived/p/derived"); err == nil {
+		t.Error("a freed place's ref was written again")
+	}
+	kids, _ := f.m.Derived(ctx, f.srcID)
+	refetch := map[string]bool{}
+	for _, k := range kids {
+		refetch[k.ID] = k.Refetchable
+		if k.State != agentworkspace.StateBrought || len(k.Held) == 0 {
+			t.Errorf("%+v", k)
+		}
+	}
+	if refetch[ids[0]] || !refetch[ids[4]] {
+		t.Errorf("Refetchable = %v", refetch)
+	}
+	// Ending the parent frees the rest.
+	if _, err := f.m.Abandon(ctx, f.srcID); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range ids {
+		if _, err := os.Stat(f.childDir(id)); err == nil {
+			t.Errorf("%s remains after the parent's end", id)
+		}
 	}
 }
 

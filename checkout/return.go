@@ -1080,6 +1080,8 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 			// The tree of the commit the return landed, as the host lists it in the
 			// person's repository.
 			rr.Tree = m.hostTree(ctx, mr.Path, mr.LandedHead)
+		} else {
+			rr.Tree = m.unchangedTree(ctx, mf, mr)
 		}
 		if !isClean(mr) {
 			if pending || keepsClone(mr) {
@@ -1182,6 +1184,28 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 		return out, fmt.Errorf("checkout: return %s: %w", id, err)
 	}
 	return out, nil
+}
+
+// unchangedTree is the tree of a repository a return found with nothing new: the
+// start tree, the very name a plan run over the unchanged place records (a clean
+// snapshot is the start tree). It is "" unless that is true of the files: a clone
+// mode place made here, not derived (its start tree is its source's, not what its
+// own files began as) and not rw (the files are the person's, which may differ
+// from the start tree with no commit); the commit step found the worktree clean,
+// no ref moved, nothing was held or landed and the repository is done; the
+// excludes the tree's name is made under were recorded; and the start tree is the
+// start head's own tree, so a place that began with uncommitted changes, whose
+// "clean" may be the head's tree rather than the start tree, names nothing.
+func (m *DockerMaker) unchangedTree(ctx context.Context, mf Manifest, mr ManifestRepo) string {
+	if mf.DerivedFrom != "" || mf.Mode == rwModeName || mr.ReadOnly || !isClean(mr) ||
+		mr.Committed != "clean" || mr.Bundle != "" || mr.LandedHead != "" || len(mr.Returned) > 0 ||
+		mr.Excludes == nil || mr.StartTree == "" || mr.StartHead == "" {
+		return ""
+	}
+	if m.hostTree(ctx, mr.Path, mr.StartHead) != mr.StartTree {
+		return ""
+	}
+	return mr.StartTree
 }
 
 // hostTree is the tree oid of the commit head in the repository repo, read by host git,

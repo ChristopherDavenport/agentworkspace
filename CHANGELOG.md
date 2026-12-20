@@ -11,6 +11,11 @@ versions may break the API.
   image installs elsewhere (`/usr/local/go/bin`, `/usr/local/cargo/bin`) exited 127 there while the run steps found it.
   The commands now run with the PATH a run step has: the maker's `Env` PATH when it names one, else the image's. The PATH
   is part of the baseline's key, so a baseline built before is not taken for this one and is built again.
+- Fixed: a return of a place with nothing new left `ReturnedRepo.Tree` empty, so a check that ran on that very tree could
+  not be matched to it. A clone-mode place that was not derived, whose worktree the commit step found clean, with no ref
+  moved, nothing landed or held and a start tree equal to its start head's own, now names that start tree, the tree a plan
+  run over the unchanged place records. An rw place, a derived place, and a place that began with uncommitted changes
+  still name none.
 
 ## v0.0.25 - 2026-12-19
 

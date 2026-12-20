@@ -417,6 +417,16 @@ in_location() {
 	return 1
 }
 
+# say_clean prints the clean line and, for a main worktree named by the recorded
+# rules, the tree it computed for it (t_tree), so a return knows which files the
+# clean worktree is, whether it equals HEAD's tree or the start tree.
+say_clean() {
+	printf 'clean %s\n' "$w_wt"
+	if [ -n "$c_suf" ] && [ "$w_wt" = "$c_main" ]; then
+		printf 'tree %s %s\n' "$t_tree" "$w_wt"
+	fi
+}
+
 # commit_wt REPO WT START HEAD N PATH OID...: commits what WT left uncommitted.
 # WT is clean when its tree is HEAD's tree, or when HEAD is still HEAD (the start
 # head) and its tree is START; HEAD is "" for a linked worktree, which has no
@@ -424,7 +434,7 @@ in_location() {
 # tree that is neither clean case is left there, and nothing is committed or
 # staged. A worktree outside the location is committed as clone mode commits it,
 # since the place's own files do not outlive it. It prints committed, clean or
-# left for WT.
+# left for WT, and a tree line after a main worktree's clean line.
 commit_wt() {
 	w_repo=$1 w_wt=$2 w_start=$3 w_head=$4 w_n=$5
 	shift 5
@@ -450,11 +460,11 @@ commit_wt() {
 		return 1
 	fi
 	if [ "$t_tree" = "$w_htree" ]; then
-		printf 'clean %s\n' "$w_wt"
+		say_clean
 		return 0
 	fi
 	if [ "$t_tree" = "$w_start" ] && [ -n "$w_head" ] && [ "$w_cur" = "$w_head" ]; then
-		printf 'clean %s\n' "$w_wt"
+		say_clean
 		return 0
 	fi
 	# rw mode, inside the location: the worktree is the person's own and keeps what
@@ -479,7 +489,7 @@ commit_wt() {
 	g -C "$w_wt" diff --cached --quiet || w_rc=$?
 	case $w_rc in
 	0)
-		printf 'clean %s\n' "$w_wt"
+		say_clean
 		return 0
 		;;
 	1) ;;
@@ -753,6 +763,7 @@ func CommitArgs(rw bool, location string, repos []CommitRepo) []string {
 }
 
 // CommitLine is one line of CommitScript's output. State is "committed",
+// "tree" (the line after a clean main worktree's, with the tree computed for it),
 // "clean", "left" (rw mode: a worktree inside the location whose tree differs
 // from HEAD's and is kept as it is), "lost" (a linked worktree that is gone; Dir
 // is its path) or "failed".
@@ -762,6 +773,10 @@ type CommitLine struct {
 	State  string
 	Dir    string
 	Reason string
+	// Tree is the oid a "tree" line gives: the tree the script computed for the
+	// main worktree Dir, under the rules the maker recorded, which it found clean.
+	// It follows that worktree's "clean" line and is empty for every other state.
+	Tree string
 }
 
 // ParseCommitOutput reads the lines CommitScript printed. A failure's
@@ -784,6 +799,12 @@ func ParseCommitOutput(out []byte) ([]CommitLine, error) {
 				return nil, fmt.Errorf("checkout: commit output line %q names no directory", line)
 			}
 			lines = append(lines, CommitLine{State: state, Dir: rest})
+		case "tree":
+			oid, dir, ok := strings.Cut(rest, " ")
+			if !ok || dir == "" || !validOID(oid, "") {
+				return nil, fmt.Errorf("checkout: commit output line %q is not a tree line", line)
+			}
+			lines = append(lines, CommitLine{State: state, Dir: dir, Tree: oid})
 		case "failed":
 			dir, reason, ok := strings.Cut(rest, ": ")
 			if !ok {

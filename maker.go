@@ -408,8 +408,15 @@ type ReturnedRepo struct {
 	Clone string `json:"clone,omitempty"`
 	// Tree is the tree oid of the head the return carried, as the host lists it from
 	// the landed commit (a clone-mode return) or the held commit (a derived place's).
-	// It is empty where no single head was carried: a repository with nothing to land,
-	// one that did not land, and one whose return holds no head.
+	// A clone-mode place that was not derived and found nothing new (no commit, no
+	// change to the files) names the tree its files are, as the commit step computed
+	// it under the ignore rules recorded at make: the start tree when they are as they
+	// started (a place that began with uncommitted changes included), or the head's
+	// tree when they were brought back to it. It is the name a plan run over the
+	// unchanged place records, so a check that ran on it can be matched. It is empty
+	// where no single head was carried and nothing is known of the files: one that did
+	// not land, one whose return holds no head, an rw place, a derived place with no
+	// work, and a place made before the commit step recorded the tree.
 	Tree string `json:"tree,omitempty"`
 	// Unnamed are the refs this return carried, landed or held, other than the head
 	// Tree is of, as the host lists them: carried, and not covered by Tree. A branch

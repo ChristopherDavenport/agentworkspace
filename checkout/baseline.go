@@ -71,6 +71,10 @@ type baselineKeyInput struct {
 	User       string               `json:"user"`
 	Ecosystems []string             `json:"ecosystems"`
 	Build      []baselineKeyCommand `json:"build"`
+	// Path is the PATH the commands run with. It is in the key so a baseline built
+	// before the commands ran with the image's PATH (and may have failed to find
+	// its programs) is not taken for the one built now.
+	Path string `json:"path"`
 }
 
 type baselineKeyRepo struct {
@@ -117,10 +121,12 @@ func shellWord(s string) string {
 // directory and its environment (through env, so no name or value is read as shell),
 // writes the exit status of each to the status directory, and stops at the first
 // non-zero one. Each word is quoted, so the commands are argument lists and no shell
-// syntax in them is read. A directory that is not there is status 126.
-func commandScript(cmds []agentworkspace.PlanCommand) string {
+// syntax in them is read. A directory that is not there is status 126. The
+// commands run with path as their PATH, the one a run step has (the image's, or
+// the maker's own); /bin/sh itself is found by the absolute name it is started by.
+func commandScript(cmds []agentworkspace.PlanCommand, path string) string {
 	var sb strings.Builder
-	sb.WriteString(placePath)
+	sb.WriteString("PATH=" + shellWord(path) + "; export PATH\n")
 	for _, c := range cmds {
 		sb.WriteString("(")
 		if c.Dir != "" {
@@ -141,6 +147,23 @@ func commandScript(cmds []agentworkspace.PlanCommand) string {
 	return sb.String()
 }
 
+// baselinePATH is the PATH a baseline's commands run with, as a run step has it:
+// the last PATH the maker's environment (with the cache variables) names, else the
+// PATH of the image src was made from.
+func baselinePATH(src Manifest, env []string) string {
+	path := ""
+	named := false
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "PATH="); ok {
+			path, named = v, true
+		}
+	}
+	if named {
+		return path
+	}
+	return src.imagePATH()
+}
+
 // baselineFor makes sure the baseline b names exists for the place src, building
 // it when it does not, and returns its key, its directory and its result. It
 // holds neither a place's turn nor the state directory's lock; at most one build
@@ -151,6 +174,7 @@ func (m *DockerMaker) baselineFor(ctx context.Context, src Manifest, srcDir, sta
 		Image: src.ImageID, Runtime: string(src.Runtime), User: src.User,
 		Ecosystems: slices.Sorted(slices.Values(src.Ecosystems)),
 		Build:      canonicalCommands(b.Build),
+		Path:       baselinePATH(src, m.o.Env),
 	}
 	if in.Ecosystems == nil {
 		in.Ecosystems = []string{}
@@ -320,7 +344,7 @@ func (m *DockerMaker) buildBaseline(ctx context.Context, src Manifest, srcDir, s
 	defer cancel()
 	sink := &bundleSink{w: out, max: m.o.MaxPlanOutput, cancel: cancel}
 	locked := &lockedWriter{w: sink}
-	_, rerr := container.RunStream(bctx, cfg, []string{"/bin/sh", "-c", commandScript(b.Build), "sh"}, nil, locked, locked,
+	_, rerr := container.RunStream(bctx, cfg, []string{"/bin/sh", "-c", commandScript(b.Build, baselinePATH(src, m.o.Env)), "sh"}, nil, locked, locked,
 		container.WithDocker(m.o.Docker), container.WithLockDir(lockDir))
 	out.Close()
 	res.Overflow = sink.over

@@ -5,6 +5,19 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Fixed: a plan's baseline build ran its commands with the fixed PATH (`/usr/local/sbin:...:/bin`), so a program an
+  image installs elsewhere (`/usr/local/go/bin`, `/usr/local/cargo/bin`) exited 127 there while the run steps found it.
+  The commands now run with the PATH a run step has: the maker's `Env` PATH when it names one, else the image's. The PATH
+  is part of the baseline's key, so a baseline built before is not taken for this one and is built again.
+- Fixed: a return of a place with nothing new left `ReturnedRepo.Tree` empty, so a check that ran on that very tree could
+  not be matched to it. The commit step now reports the tree it computed for a clean main worktree under the recorded
+  ignore rules (a `tree` line, kept in the manifest as `clean_tree`), and a clone-mode place that was not derived, with no
+  ref moved and nothing landed or held, names it: the start tree, a place that began with uncommitted changes included,
+  or the head's tree when the files were brought back to it. An rw place, a derived place and a place whose commit step
+  ran before the tree was recorded still name none.
+
 ## v0.0.25 - 2026-12-19
 
 - Fixed: a plan `Run` over a derived place was refused with `ErrNotDerivable` ("itself derived"), so a peer could not

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -107,6 +108,41 @@ func TestBaselineKeyChangesWithEachInput(t *testing.T) {
 		if baselineKey(in) == key {
 			t.Errorf("the key does not change with the %s", name)
 		}
+	}
+}
+
+func TestTheBaselineKeyChangesWithThePATHTheCommandsRunWith(t *testing.T) {
+	in := baselineKeyInput{Image: "sha256:1", Build: canonicalCommands(twoCommands.Build), Path: fixedPATH}
+	old := baselineKey(in)
+	in.Path = "/usr/local/go/bin:" + fixedPATH
+	if baselineKey(in) == old {
+		t.Error("the key does not change with the PATH")
+	}
+}
+
+func TestTheBaselineScriptRunsTheCommandsWithTheImagePATH(t *testing.T) {
+	f := newBaselineFixture(t, nil)
+	mustUpdate(t, f.srcDir, func(m *Manifest) { m.ImagePath = "/usr/local/go/bin:/usr/bin" })
+	if _, err := f.m.Derive(context.Background(), f.srcID, agentworkspace.DeriveRequest{Baseline: twoCommands}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(f.ld.lastBuild, "PATH='/usr/local/go/bin:/usr/bin'; export PATH") {
+		t.Errorf("the build's script does not set the image's PATH: %s", f.ld.lastBuild)
+	}
+	if strings.Contains(f.ld.lastBuild, "PATH='"+fixedPATH+"'") {
+		t.Errorf("the build's script sets the fixed PATH: %s", f.ld.lastBuild)
+	}
+}
+
+func TestTheBaselineScriptRunsTheCommandsWithTheMakersPATHWhenItNamesOne(t *testing.T) {
+	f := newBaselineFixture(t, nil)
+	mustUpdate(t, f.srcDir, func(m *Manifest) { m.ImagePath = "/usr/local/go/bin:/usr/bin" })
+	f.m.o.Env = append(slices.Clone(f.m.o.Env), "PATH=/opt/tools/bin:/usr/bin")
+	if _, err := f.m.Derive(context.Background(), f.srcID, agentworkspace.DeriveRequest{Baseline: twoCommands}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(f.ld.lastBuild, "PATH='/opt/tools/bin:/usr/bin'; export PATH") || strings.Contains(f.ld.lastBuild, "/usr/local/go/bin") {
+		t.Errorf("the build's script does not set the maker's PATH: %s", f.ld.lastBuild)
 	}
 }
 

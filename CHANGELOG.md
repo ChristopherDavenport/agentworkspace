@@ -5,6 +5,13 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Fixed: a plan's baseline build ran its commands with the fixed PATH (`/usr/local/sbin:...:/bin`), so a program an
+  image installs elsewhere (`/usr/local/go/bin`, `/usr/local/cargo/bin`) exited 127 there while the run steps found it.
+  The commands now run with the PATH a run step has: the maker's `Env` PATH when it names one, else the image's. The PATH
+  is part of the baseline's key, so a baseline built before is not taken for this one and is built again.
+
 ## v0.0.25 - 2026-12-19
 
 - Fixed: a plan `Run` over a derived place was refused with `ErrNotDerivable` ("itself derived"), so a peer could not

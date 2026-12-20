@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.25 - 2026-12-19
 
 - Fixed: a plan `Run` over a derived place was refused with `ErrNotDerivable` ("itself derived"), so a peer could not
   check its own work. It now runs as over a made place, restoring the person's tests from the pin the derived place

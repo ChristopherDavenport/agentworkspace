@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.26 - 2026-12-19
 
 - Fixed: a plan's baseline build ran its commands with the fixed PATH (`/usr/local/sbin:...:/bin`), so a program an
   image installs elsewhere (`/usr/local/go/bin`, `/usr/local/cargo/bin`) exited 127 there while the run steps found it.

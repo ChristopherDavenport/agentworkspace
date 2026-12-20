@@ -139,14 +139,17 @@ func (m *DockerMaker) narrow(src Manifest, req agentworkspace.DeriveRequest) (de
 }
 
 // derivable refuses a source place that cannot be derived from, with
-// ErrNotDerivable and the reason.
-func derivable(lp *livePlace, mf Manifest) error {
+// ErrNotDerivable and the reason. A derived place is refused (ErrDerivedDerives)
+// unless the caller only snapshots it for a plan run (forRun): a run place is
+// throwaway, holds no listing under its source and is never itself a source, so
+// nothing is derived deeper.
+func derivable(lp *livePlace, mf Manifest, forRun bool) error {
 	switch {
 	case !mf.Made:
 		return notDerivable("the place's Make did not finish")
 	case mf.Mode == rwModeName:
 		return notDerivable("the place is in rw mode")
-	case mf.DerivedFrom != "":
+	case mf.DerivedFrom != "" && !forRun:
 		return fmt.Errorf("%w: the place is itself derived: %w", agentworkspace.ErrNotDerivable, agentworkspace.ErrDerivedDerives)
 	case mf.Returning || mf.Rerun || mf.Abandoning || mf.Abandoned || mf.Ended:
 		return notDerivable("the place is being returned or has ended")
@@ -246,7 +249,7 @@ type snapped struct {
 // from and that the request narrows it, and snapshots each repository through
 // its container, with the bundles in a temporary directory under the state
 // directory that the caller removes. The turn is given back before it returns.
-func (m *DockerMaker) snapshotSource(ctx context.Context, from, stateDir string, req agentworkspace.DeriveRequest) (src Manifest, plan derivePlan, snaps []snapped, tmp *deriveTmp, err error) {
+func (m *DockerMaker) snapshotSource(ctx context.Context, from, stateDir string, req agentworkspace.DeriveRequest, forRun bool) (src Manifest, plan derivePlan, snaps []snapped, tmp *deriveTmp, err error) {
 	release, err := m.takeTurn(ctx, from)
 	if err != nil {
 		return
@@ -256,7 +259,7 @@ func (m *DockerMaker) snapshotSource(ctx context.Context, from, stateDir string,
 	if err != nil {
 		return
 	}
-	if err = derivable(lp, src); err != nil {
+	if err = derivable(lp, src, forRun); err != nil {
 		return
 	}
 	if plan, err = m.narrow(src, req); err != nil {
@@ -315,7 +318,7 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 	if err != nil {
 		return agentworkspace.Made{}, err
 	}
-	src, plan, snaps, tmp, err := m.snapshotSource(ctx, from, stateDir, req)
+	src, plan, snaps, tmp, err := m.snapshotSource(ctx, from, stateDir, req, false)
 	defer func() { err = errors.Join(err, tmp.remove()) }()
 	if err != nil {
 		return agentworkspace.Made{}, err
@@ -578,7 +581,7 @@ func (m *DockerMaker) listDerived(ctx context.Context, from, srcDir, id string) 
 	if err != nil {
 		return err
 	}
-	if err := derivable(lp, mf); err != nil {
+	if err := derivable(lp, mf, false); err != nil {
 		return err
 	}
 	return UpdateManifest(srcDir, func(mf *Manifest) { mf.Derived = append(mf.Derived, id) })

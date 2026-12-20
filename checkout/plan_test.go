@@ -179,17 +179,48 @@ func TestRunOfASourceWithNoPinOfThePersons(t *testing.T) {
 	}
 }
 
-func TestRunRefusesAPlaceItCannotDeriveFrom(t *testing.T) {
+func TestRunRefusesAPlaceThatIsNotThere(t *testing.T) {
 	f := newPlanFixture(t)
-	made, err := f.m.Derive(context.Background(), f.srcID, agentworkspace.DeriveRequest{})
+	if _, err := f.m.prepareRun(context.Background(), "0123456789ab", runPlan); err == nil {
+		t.Error("a place that is not there was run")
+	}
+}
+
+// A plan runs over a derived place as over a made one: the run is of the derived
+// place's state, the person's pin restores the test, the run is not listed under the
+// derived place, and the derived place still derives nothing.
+func TestRunOverADerivedPlace(t *testing.T) {
+	f := newPlanFixture(t)
+	ctx := context.Background()
+	made, err := f.m.Derive(ctx, f.srcID, agentworkspace.DeriveRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.m.prepareRun(context.Background(), made.ID, runPlan); !errors.Is(err, agentworkspace.ErrNotDerivable) {
-		t.Fatalf("err = %v, want ErrNotDerivable for a derived place", err)
+	plan := runPlan
+	plan.Restore = []string{"a/x_test.go"}
+	rp, err := f.m.prepareRun(ctx, made.ID, plan)
+	if err != nil {
+		t.Fatalf("a run over a derived place: %v", err)
 	}
-	if _, err := f.m.prepareRun(context.Background(), "0123456789ab", runPlan); err == nil {
-		t.Error("a place that is not there was run")
+	t.Cleanup(func() { rp.discard(ctx, f.m) })
+	if got, _ := os.ReadFile(filepath.Join(f.clone(rp, "a"), "x_test.go")); string(got) != "pinned test\n" {
+		t.Errorf("x_test.go = %q, want the person's pin's bytes", got)
+	}
+	if want := []string{"a/x_test.go"}; !slices.Equal(rp.res.Restored, want) {
+		t.Errorf("Restored = %v, want %v", rp.res.Restored, want)
+	}
+	if len(mustManifest(t, f.srcDir).Derived) != 1 {
+		t.Errorf("the parent lists %v, want the one child", mustManifest(t, f.srcDir).Derived)
+	}
+	childDir, err := f.m.placeDir(made.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cm := mustManifest(t, childDir); len(cm.Derived) != 0 || cm.Runs != 1 {
+		t.Errorf("the child lists %v and counts %d runs; want no listing and one run", cm.Derived, cm.Runs)
+	}
+	if _, err := f.m.Derive(ctx, made.ID, agentworkspace.DeriveRequest{}); !errors.Is(err, agentworkspace.ErrDerivedDerives) {
+		t.Errorf("deriving from the derived place: %v, want ErrDerivedDerives", err)
 	}
 }
 

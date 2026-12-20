@@ -156,6 +156,7 @@ The parent's view, by handle `h`:
 | offered | not opened within the bound (minutes) | place | gone | `derived` says expired |
 | working | the child's session ends, unreturned | place | resting | - |
 | resting | a connection opened with the secret, or `make` with it in a new session | harness | working | to the child: its statement, as it left the place |
+| working | the child's `check` (a plan run over its place) | harness (child) | working | machine 1's result for the child's tree; `Restore` lays back the person's tests from the root parent's pin, the run place is throwaway, is listed under no one and derives nothing |
 | working | the child's `return` | harness (child) | held | to the child: the heads held, per repository |
 | working | the child's `abandon` | harness (child) | gone | - |
 | held | `bring` h | model or harness (parent) | brought | the refs written, `refs/remotes/derived/<h>/…`, with the host's oids |

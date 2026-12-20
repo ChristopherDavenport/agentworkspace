@@ -485,8 +485,12 @@ output is the caller's.
 
 As built (`checkout/plan.go`, `checkout/planrun.go`):
 
-- `from` is any place that can be derived from (a running clone-mode place that
-  is not itself derived), as for `Derive`. Runs on one place go one at a time, by
+- `from` is a running clone-mode place, as for `Derive`, except that it may itself
+  be derived: a peer checks its own work. The run is snapshotted from the derived
+  place's state, `Restore` reads the person's pin (a derived place carries its
+  parent's), and the run place is a throwaway marked `run`, never listed under
+  the derived place and never a source, so `Derive` over a derived place stays
+  `ErrDerivedDerives`. Runs on one place go one at a time, by
   a turn of their own, so the snapshot's short turn on the place is all a run holds
   of it, and a baseline is built with neither held.
 - The run has a state directory of its own, locked for its life, counted against

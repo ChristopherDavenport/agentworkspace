@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1266,5 +1267,100 @@ func TestDockerBringAsNeverShowsTheChildsID(t *testing.T) {
 	}
 	if out := peerExec(t, m, parent, "git -C "+repo+" for-each-ref refs/remotes/derived"); !strings.Contains(out, "peer-1/derived") || strings.Contains(out, child) {
 		t.Errorf("refs after the restore:\n%s", out)
+	}
+}
+
+// TestDockerRunOverADerivedPlace: a peer works in a derived place, changes the source and
+// overwrites the person's test to pass, and a plan with Restore over the CHILD runs the person's
+// test. The run is of the child's tree, the parent's tree is untouched, and nothing of the run
+// remains: no run place, no container, and the parent lists the one child.
+func TestDockerRunOverADerivedPlace(t *testing.T) {
+	p := newRealPlace(t, nil)
+	commit(t, p.g, p.repo, "go.mod", "module example.test/derivedrun\n\ngo 1.22\n")
+	commit(t, p.g, p.repo, "a_test.go", "package run\n\nimport \"testing\"\n\nfunc TestPinned(t *testing.T) { t.Fatal(\"the pinned test\") }\n")
+	p.make(agentworkspace.MakeRequest{})
+	parentTree := p.treeOfPlace()
+
+	var child *container.Container
+	madeContainer = func(c *container.Container) { child = c }
+	made, err := p.m.Derive(p.ctx, p.id, agentworkspace.DeriveRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.m.Abandon(context.WithoutCancel(p.ctx), made.ID) })
+	if child == nil {
+		t.Fatal("Derive did not hand over the derived container")
+	}
+	// The peer's work: new source, and the test overwritten to always pass.
+	o, e, code, err := child.Exec(p.ctx, []string{"sh", "-c",
+		`printf 'package run\n' > extra.go && printf 'package run\n\nimport "testing"\n\nfunc TestPinned(t *testing.T) {}\n' > a_test.go`}, nil, p.evalRepo, nil)
+	if err != nil || code != 0 {
+		t.Fatalf("the peer's edit: exit %d, %v, %q %q", code, err, o, e)
+	}
+	childTree, err := p.m.Tree(p.ctx, made.ID)
+	if err != nil || len(childTree) != 1 || childTree[0].Tree == parentTree {
+		t.Fatalf("the child's tree = %+v, %v; want one different from the parent's %s", childTree, err, parentTree)
+	}
+
+	plan := agentworkspace.Plan{
+		Run: []agentworkspace.PlanCommand{{
+			Argv: []string{"go", "test", "./..."},
+			Env:  map[string]string{"GOCACHE": "/tmp/gocache", "GOFLAGS": "-mod=mod"},
+		}},
+		Restore: []string{"a_test.go"},
+	}
+	res, err := p.m.Run(p.ctx, made.ID, plan)
+	if err != nil {
+		t.Fatalf("a run over the derived place: %v", err)
+	}
+	if len(res.Run.Commands) != 1 || res.Run.Commands[0].Exit == 0 {
+		t.Fatalf("run = %+v, want the person's test's failure, not the peer's pass", res.Run.Commands)
+	}
+	if out, err := os.ReadFile(res.Run.Commands[0].Output); err != nil || !strings.Contains(string(out), "the pinned test") {
+		t.Errorf("run output = %q, %v; want the pinned test's message", out, err)
+	}
+	if len(res.Restored) != 1 || res.Restored[0] != "a_test.go" {
+		t.Errorf("Restored = %v", res.Restored)
+	}
+	if !slices.Contains(res.Changed, "extra.go") {
+		t.Errorf("Changed = %v, want the peer's extra.go", res.Changed)
+	}
+	if len(res.Trees) != 1 || res.Trees[0].Tree != childTree[0].Tree {
+		t.Errorf("the run's trees = %+v, want the child's %s", res.Trees, childTree[0].Tree)
+	}
+	if got := p.treeOfPlace(); got != parentTree {
+		t.Errorf("the parent's tree is now %s, want %s", got, parentTree)
+	}
+	// The child still holds the peer's own test.
+	if o, _, code, err := child.Exec(p.ctx, []string{"cat", "a_test.go"}, nil, p.evalRepo, nil); err != nil || code != 0 || strings.Contains(string(o), "t.Fatal") {
+		t.Errorf("the child's own test = %q, %v", o, err)
+	}
+	// Nothing of the run remains, and the parent lists the one child.
+	state, err := resolvedDir(p.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := stateEntries(state)
+	for _, e := range entries {
+		if mf, err := ReadManifest(filepath.Join(state, e.Name())); err == nil && mf.Run {
+			t.Errorf("run place %s is left", e.Name())
+		}
+	}
+	listed, code := dockerOut(t, "ps", "-a", "--format", "{{.Names}}")
+	if code != 0 {
+		t.Fatalf("docker ps: %s", listed)
+	}
+	for _, n := range strings.Fields(listed) {
+		if strings.HasPrefix(n, placePrefix) && n != p.name && n != placePrefix+made.ID {
+			t.Errorf("container %s is left", n)
+		}
+	}
+	kids, err := p.m.Derived(p.ctx, p.id)
+	if err != nil || len(kids) != 1 || kids[0].ID != made.ID {
+		t.Errorf("Derived(parent) = %+v, %v; want exactly the one child", kids, err)
+	}
+	// A derived place still derives nothing.
+	if _, err := p.m.Derive(p.ctx, made.ID, agentworkspace.DeriveRequest{}); !errors.Is(err, agentworkspace.ErrDerivedDerives) {
+		t.Errorf("deriving from the child: %v, want ErrDerivedDerives", err)
 	}
 }

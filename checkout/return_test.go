@@ -438,7 +438,7 @@ func TestAFailedReturnStopsThePlaceAgainAndTakesNoFetch(t *testing.T) {
 		case isKill(joined):
 			return 0, "", true
 		case isCommit(joined):
-			return 0, "clean " + a.Path + "\nclean " + b.Path + "\n", true
+			return 0, "clean " + a.Path + "\ntree " + a.StartTree + " " + a.Path + "\nclean " + b.Path + "\ntree " + b.StartTree + " " + b.Path + "\n", true
 		case isRefs(a.Path)(joined):
 			return 0, a.StartHead + " refs/heads/main\n", true
 		case isRefs(b.Path)(joined):
@@ -1445,7 +1445,7 @@ func unchangedAnswers(a, b ManifestRepo) func(string, io.Reader) (int, string, b
 		case isKill(joined):
 			return 0, "", true
 		case isCommit(joined):
-			return 0, "clean " + a.Path + "\nclean " + b.Path + "\n", true
+			return 0, "clean " + a.Path + "\ntree " + a.StartTree + " " + a.Path + "\nclean " + b.Path + "\ntree " + b.StartTree + " " + b.Path + "\n", true
 		case isRefs(a.Path)(joined):
 			return 0, a.StartHead + " refs/heads/main\n", true
 		case isRefs(b.Path)(joined):
@@ -1496,7 +1496,7 @@ func TestAReturnWithWorkKeepsTheLandedTreeAndALeftAloneRepoNamesItsStart(t *test
 		case isKill(joined):
 			return 0, "", true
 		case isCommit(joined):
-			return 0, "clean " + a.Path + "\nclean " + b.Path + "\n", true
+			return 0, "clean " + a.Path + "\nclean " + b.Path + "\ntree " + b.StartTree + " " + b.Path + "\n", true
 		case isRefs(a.Path)(joined):
 			return 0, newA + " refs/heads/main\n", true
 		case isRefs(b.Path)(joined):
@@ -1521,35 +1521,45 @@ func TestAReturnWithWorkKeepsTheLandedTreeAndALeftAloneRepoNamesItsStart(t *test
 	}
 }
 
-// TestUnchangedTreeNamesNothingItCannotVouchFor is the cases that leave Tree
-// empty though nothing was committed: an rw place, a derived one, a repository
-// read-only, one that began with uncommitted changes, one with no recorded
-// excludes, and one whose commit step did not find the worktree clean.
-func TestUnchangedTreeNamesNothingItCannotVouchFor(t *testing.T) {
+// TestUnchangedTreeNamesTheCleanTreeTheCommitStepGaveAndNothingElse is the cases
+// of unchangedTree: the tree the commit step gave for a clean main worktree is the
+// name whether the files are the start tree (a place that began with uncommitted
+// changes included) or were brought back to HEAD's tree, and Tree is empty for an
+// rw place, a derived one, a read-only repository, one with no tree recorded (a
+// manifest written before the field), no recorded excludes, or any work.
+func TestUnchangedTreeNamesTheCleanTreeTheCommitStepGaveAndNothingElse(t *testing.T) {
 	f, _, _, _, mf := packFixture(t)
 	mr := mf.Repos[0]
 	mr.Committed, mr.Landed = "clean", true
-	if got := f.m.unchangedTree(context.Background(), mf, mr); got != mr.StartTree || got == "" {
-		t.Fatalf("the plain case: %q, want the start tree %q", got, mr.StartTree)
+	other := strings.Repeat("e", len(mr.StartHead))
+	mr.CleanTree = other
+	if got := unchangedTree(mf, mr); got != other {
+		t.Fatalf("a clean tree that is not the start tree (dirty start, reverted to HEAD): %q, want %q", got, other)
 	}
+	mr.CleanTree = mr.StartTree
+	if got := unchangedTree(mf, mr); got != mr.StartTree || got == "" {
+		t.Fatalf("the start tree: %q, want %q", got, mr.StartTree)
+	}
+	_ = f
 	cases := map[string]func(*Manifest, *ManifestRepo){
-		"rw":            func(m *Manifest, _ *ManifestRepo) { m.Mode = rwModeName },
-		"derived":       func(m *Manifest, _ *ManifestRepo) { m.DerivedFrom = "abcdefabcdef" },
-		"read-only":     func(_ *Manifest, r *ManifestRepo) { r.ReadOnly = true },
-		"dirty start":   func(_ *Manifest, r *ManifestRepo) { r.StartTree = strings.Repeat("e", len(r.StartTree)) },
-		"no excludes":   func(_ *Manifest, r *ManifestRepo) { r.Excludes = nil },
-		"committed":     func(_ *Manifest, r *ManifestRepo) { r.Committed = "committed" },
-		"a bundle":      func(_ *Manifest, r *ManifestRepo) { r.Bundle = "/x" },
-		"left (rw)":     func(_ *Manifest, r *ManifestRepo) { r.Committed = "left" },
-		"landed work":   func(_ *Manifest, r *ManifestRepo) { r.LandedHead = r.StartHead },
-		"held work":     func(_ *Manifest, r *ManifestRepo) { r.Returned = []HeldHead{{Ref: "refs/heads/x", OID: r.StartHead}} },
-		"not landed":    func(_ *Manifest, r *ManifestRepo) { r.Landed = false },
-		"landing error": func(_ *Manifest, r *ManifestRepo) { r.Err = "boom" },
+		"rw":                func(m *Manifest, _ *ManifestRepo) { m.Mode = rwModeName },
+		"derived":           func(m *Manifest, _ *ManifestRepo) { m.DerivedFrom = "abcdefabcdef" },
+		"read-only":         func(_ *Manifest, r *ManifestRepo) { r.ReadOnly = true },
+		"an older manifest": func(_ *Manifest, r *ManifestRepo) { r.CleanTree = "" },
+		"a bad tree":        func(_ *Manifest, r *ManifestRepo) { r.CleanTree = "not a tree" },
+		"no excludes":       func(_ *Manifest, r *ManifestRepo) { r.Excludes = nil },
+		"committed":         func(_ *Manifest, r *ManifestRepo) { r.Committed = "committed" },
+		"a bundle":          func(_ *Manifest, r *ManifestRepo) { r.Bundle = "/x" },
+		"left (rw)":         func(_ *Manifest, r *ManifestRepo) { r.Committed = "left" },
+		"landed work":       func(_ *Manifest, r *ManifestRepo) { r.LandedHead = r.StartHead },
+		"held work":         func(_ *Manifest, r *ManifestRepo) { r.Returned = []HeldHead{{Ref: "refs/heads/x", OID: r.StartHead}} },
+		"not landed":        func(_ *Manifest, r *ManifestRepo) { r.Landed = false },
+		"landing error":     func(_ *Manifest, r *ManifestRepo) { r.Err = "boom" },
 	}
 	for name, change := range cases {
 		m, r := mf, mr
 		change(&m, &r)
-		if got := f.m.unchangedTree(context.Background(), m, r); got != "" {
+		if got := unchangedTree(m, r); got != "" {
 			t.Errorf("%s: Tree = %q, want none", name, got)
 		}
 	}

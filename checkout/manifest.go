@@ -360,6 +360,11 @@ type ManifestRepo struct {
 	// and is kept in the person's tree, uncommitted) or "failed: <reason>". It is
 	// "" before that step has run for the clone.
 	Committed string `json:"committed,omitempty"`
+	// CleanTree is the tree the commit step computed for the clone's main worktree,
+	// under the rules the maker recorded (the name a plan run over the place
+	// records), when it found the worktree clean. "" otherwise, and for a place
+	// whose commit step ran before it was recorded or ran without recorded rules.
+	CleanTree string `json:"clean_tree,omitempty"`
 	// Bundle is the host path of the bundle a return saved of the clone's moved
 	// refs, or "" when none is saved.
 	Bundle string `json:"bundle,omitempty"`

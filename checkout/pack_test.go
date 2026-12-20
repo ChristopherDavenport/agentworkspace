@@ -1543,3 +1543,60 @@ func TestCommitArgsCarryTheSuffixAndTheRules(t *testing.T) {
 		t.Errorf("args = %q, want %q", args, want)
 	}
 }
+
+// TestCommitReportsTheTreeOfACleanMainWorktreeWhichEverTreeItIs has a place begin
+// with an untracked file. Left as it started, the worktree is clean as the start
+// tree, and the script gives that tree; with the file removed it is clean as HEAD's
+// tree, and the script gives HEAD's. A repository with no recorded rules gives no
+// tree line, and a worktree with work gives none either.
+func TestCommitReportsTheTreeOfACleanMainWorktreeWhichEverTreeItIs(t *testing.T) {
+	g := testGit(t)
+	repo := filepath.Join(t.TempDir(), "repo")
+	newRepo(t, g, repo)
+	writeFile(t, filepath.Join(repo, "untracked.txt"), "there at the start\n")
+	start := nameWith(t, g, repo, "")
+	head := headSHA(t, g, repo)
+	headTree := gitRun(t, g, repo, "rev-parse", "HEAD^{tree}")
+	if start == headTree {
+		t.Fatal("the start tree is HEAD's")
+	}
+	// Rules "" means the place's own, so a recorded rule is needed to name the tree
+	// the way a return does: any non-empty list.
+	rules := func() CommitRepo {
+		return CommitRepo{Dir: repo, StartTree: start, StartHead: head, Suffix: suf(t), Rules: "ignored.tmp\n"}
+	}
+	start = nameWith(t, g, repo, "ignored.tmp\n")
+
+	c := rules()
+	c.StartTree = start
+	lines, status := commitRepos(t, c)
+	if status != 0 || len(lines) != 2 || lines[0] != (CommitLine{State: "clean", Dir: repo}) || lines[1] != (CommitLine{State: "tree", Dir: repo, Tree: start}) {
+		t.Fatalf("unchanged: %v, exit %d, want clean and the start tree %s", lines, status, start)
+	}
+
+	if err := os.Remove(filepath.Join(repo, "untracked.txt")); err != nil {
+		t.Fatal(err)
+	}
+	c = rules()
+	c.StartTree = start
+	lines, status = commitRepos(t, c)
+	if status != 0 || len(lines) != 2 || lines[1] != (CommitLine{State: "tree", Dir: repo, Tree: headTree}) {
+		t.Fatalf("reverted: %v, exit %d, want clean and HEAD's tree %s", lines, status, headTree)
+	}
+
+	// no rules recorded: no tree line
+	lines, _ = commitRepos(t, CommitRepo{Dir: repo, StartTree: start, StartHead: head})
+	for _, l := range lines {
+		if l.State == "tree" {
+			t.Errorf("a tree line for a place with no recorded rules: %v", lines)
+		}
+	}
+
+	writeFile(t, filepath.Join(repo, "work.txt"), "new work\n")
+	c = rules()
+	c.StartTree = start
+	lines, _ = commitRepos(t, c)
+	if len(lines) != 1 || lines[0].State != "committed" {
+		t.Errorf("with work: %v, want committed alone", lines)
+	}
+}

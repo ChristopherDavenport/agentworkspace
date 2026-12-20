@@ -223,6 +223,7 @@ func (m *DockerMaker) commit(ctx context.Context, ex placeExec, dir string, mf *
 	// is missing or does not parse keeps its clone, since the exit status alone
 	// does not say what was committed.
 	states := commitStates(out, commitDirs(repos))
+	trees := commitTrees(out, commitDirs(repos), states)
 	// The script exits 4 when a repository failed, and a failure can be a
 	// transient one (git could not start a thread under a full pids limit), so
 	// each repository whose own line said failed gets one more run. Only its
@@ -238,7 +239,7 @@ func (m *DockerMaker) commit(ctx context.Context, ex placeExec, dir string, mf *
 	// The repositories this run settled are recorded now. The retried ones wait
 	// for their second run, so a run that cannot finish leaves them uncommitted,
 	// and the next return runs them again.
-	if err := recordCommits(dir, mf, idx, states, lostPaths(out), again); err != nil {
+	if err := recordCommits(dir, mf, idx, states, trees, lostPaths(out), again); err != nil {
 		return err
 	}
 	if len(again) == 0 {
@@ -254,7 +255,8 @@ func (m *DockerMaker) commit(ctx context.Context, ex placeExec, dir string, mf *
 	if err != nil {
 		return err
 	}
-	return recordCommits(dir, mf, retryIdx, commitStates(out2, commitDirs(retry)), lostPaths(out2), nil)
+	states2 := commitStates(out2, commitDirs(retry))
+	return recordCommits(dir, mf, retryIdx, states2, commitTrees(out2, commitDirs(retry), states2), lostPaths(out2), nil)
 }
 
 // runCommit runs CommitScript over repos under commitTimeout, in rw mode when rw
@@ -296,7 +298,7 @@ func commitDirs(repos []CommitRepo) []string {
 // recordCommits records the lost worktrees of a commit run's output and the
 // Committed state of each repository idx names, from states in idx's order. The
 // positions in skip are left out: their state is not recorded yet.
-func recordCommits(dir string, mf *Manifest, idx []int, states []string, lost []string, skip []int) error {
+func recordCommits(dir string, mf *Manifest, idx []int, states, trees []string, lost []string, skip []int) error {
 	if err := recordLost(dir, mf, lost); err != nil {
 		return err
 	}
@@ -304,8 +306,8 @@ func recordCommits(dir string, mf *Manifest, idx []int, states []string, lost []
 		if slices.Contains(skip, k) {
 			continue
 		}
-		state := states[k]
-		if err := recordRepo(dir, mf, i, func(r *ManifestRepo) { r.Committed = state }); err != nil {
+		state, tree := states[k], trees[k]
+		if err := recordRepo(dir, mf, i, func(r *ManifestRepo) { r.Committed, r.CleanTree = state, tree }); err != nil {
 			return err
 		}
 	}
@@ -336,6 +338,9 @@ func commitStates(out []byte, dirs []string) []string {
 	failed := make([]bool, len(dirs))
 	reasons := make([]string, len(dirs))
 	for _, line := range lines {
+		if line.State == "tree" {
+			continue
+		}
 		if line.State == "lost" {
 			// A lost worktree says nothing about its repository's commit; its
 			// repository's own line does. lostPaths reads it.
@@ -372,6 +377,28 @@ func commitStates(out []byte, dirs []string) []string {
 		}
 	}
 	return states
+}
+
+// commitTrees is, for each repository in dirs' order, the tree the script gave
+// for the repository's own main worktree (a tree line whose directory is the
+// repository's), when the repository's state is "clean"; "" for every other.
+func commitTrees(out []byte, dirs, states []string) []string {
+	trees := make([]string, len(dirs))
+	lines, err := ParseCommitOutput(out)
+	if err != nil {
+		return trees
+	}
+	for _, line := range lines {
+		if line.State != "tree" {
+			continue
+		}
+		for k, d := range dirs {
+			if line.Dir == d && states[k] == "clean" {
+				trees[k] = line.Tree
+			}
+		}
+	}
+	return trees
 }
 
 // lostPaths is the path of each worktree CommitScript reported lost, in the
@@ -1081,7 +1108,7 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 			// person's repository.
 			rr.Tree = m.hostTree(ctx, mr.Path, mr.LandedHead)
 		} else {
-			rr.Tree = m.unchangedTree(ctx, mf, mr)
+			rr.Tree = unchangedTree(mf, mr)
 		}
 		if !isClean(mr) {
 			if pending || keepsClone(mr) {
@@ -1187,25 +1214,26 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 }
 
 // unchangedTree is the tree of a repository a return found with nothing new: the
-// start tree, the very name a plan run over the unchanged place records (a clean
-// snapshot is the start tree). It is "" unless that is true of the files: a clone
-// mode place made here, not derived (its start tree is its source's, not what its
-// own files began as) and not rw (the files are the person's, which may differ
-// from the start tree with no commit); the commit step found the worktree clean,
-// no ref moved, nothing was held or landed and the repository is done; the
-// excludes the tree's name is made under were recorded; and the start tree is the
-// start head's own tree, so a place that began with uncommitted changes, whose
-// "clean" may be the head's tree rather than the start tree, names nothing.
-func (m *DockerMaker) unchangedTree(ctx context.Context, mf Manifest, mr ManifestRepo) string {
+// tree the commit step computed for the clean main worktree (mr.CleanTree), under
+// the rules the maker recorded, which is the name a plan run over the unchanged
+// place records, since the snapshot and the commit step name a tree with the same
+// function. That is the start tree when the files are as they started, whether or
+// not the start had uncommitted changes, and the head's tree when they were
+// brought back to it. It is "" unless that holds of the files: a clone-mode place
+// made here, not derived (its start tree is its source's) and not rw (the files
+// are the person's, which may differ with no commit); the commit step found the
+// worktree clean, no ref moved, nothing was held or landed and the repository is
+// done; the excludes were recorded; and the step reported a tree (a place whose
+// commit step ran before it did names none). The value is the script's, taken as
+// a snapshot's tree is (parseSnapshot): checked to be an object name, and, when it
+// is not the start tree, nothing more.
+func unchangedTree(mf Manifest, mr ManifestRepo) string {
 	if mf.DerivedFrom != "" || mf.Mode == rwModeName || mr.ReadOnly || !isClean(mr) ||
 		mr.Committed != "clean" || mr.Bundle != "" || mr.LandedHead != "" || len(mr.Returned) > 0 ||
-		mr.Excludes == nil || mr.StartTree == "" || mr.StartHead == "" {
+		mr.Excludes == nil || !validOID(mr.CleanTree, mr.StartHead) {
 		return ""
 	}
-	if m.hostTree(ctx, mr.Path, mr.StartHead) != mr.StartTree {
-		return ""
-	}
-	return mr.StartTree
+	return mr.CleanTree
 }
 
 // hostTree is the tree oid of the commit head in the repository repo, read by host git,

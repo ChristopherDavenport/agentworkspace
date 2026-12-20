@@ -240,7 +240,7 @@ func (m *DockerMaker) prepareRun(ctx context.Context, from string, plan agentwor
 		}
 	}()
 
-	src, dplan, snaps, tmp, err := m.snapshotSource(ctx, from, stateDir, agentworkspace.DeriveRequest{Baseline: plan.Baseline})
+	src, dplan, snaps, tmp, err := m.snapshotSource(ctx, from, stateDir, agentworkspace.DeriveRequest{Baseline: plan.Baseline}, true)
 	defer func() { err = errors.Join(err, tmp.remove()) }()
 	if err != nil {
 		return nil, err

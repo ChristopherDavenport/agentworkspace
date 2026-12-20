@@ -5,7 +5,15 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Fixed: a plan `Run` over a derived place was refused with `ErrNotDerivable` ("itself derived"), so a peer could not
+  check its own work. It now runs as over a made place, restoring the person's tests from the pin the derived place
+  carries. A derived place still derives nothing (`ErrDerivedDerives`), and a run place is listed under no place.
+
 ## v0.0.24 - 2026-12-19
+
+- Added: `Place.ProjectText` (`ProjectText`: `Source`, `Path`, `Text`, `Clipped`), text a project wrote for whoever works in it, declared, bounded by `MaxProjectTexts`, `MaxProjectTextBytes` and `MaxProjectTextTotal`. `Validate` checks it, `Made` drops it, and `MergePlace` keeps made's and other's valid items, made's first, trimmed to the bounds.
 
 - Added: `ServiceError` (`Kind`, `Service`, `Image`, `State`, `Output`, `Err`) with the kinds `ServiceImageNotListed`,
   `ServiceImageMissing`, `ServiceNotReady`, `ServiceTooMany` and `ServiceUnknown`, and `ServiceErrors`, so a consumer tells a

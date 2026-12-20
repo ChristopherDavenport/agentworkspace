@@ -152,10 +152,11 @@ The parent's view, by handle `h`:
 | --- | --- | --- | --- | --- |
 | none | `derive` | harness (parent session) | offered(h) | `h`, the redeem secret, the tree `s` it was taken from |
 | none | `derive` from a derived place | harness | none | refused: a derived place derives nothing |
-| offered | `make` with the secret, in a new session | harness | working | to the child: its statement |
+| offered | a connection opened with the secret, or `make` with it in a new session | harness | working | to the child: its statement |
 | offered | not opened within the bound (minutes) | place | gone | `derived` says expired |
 | working | the child's session ends, unreturned | place | resting | - |
-| resting | `make` with the secret, in a new session | harness | working | to the child: its statement, as it left the place |
+| resting | a connection opened with the secret, or `make` with it in a new session | harness | working | to the child: its statement, as it left the place |
+| working | the child's `check` (a plan run over its place) | harness (child) | working | machine 1's result for the child's tree; `Restore` lays back the person's tests from the root parent's pin, the run place is throwaway, is listed under no one and derives nothing |
 | working | the child's `return` | harness (child) | held | to the child: the heads held, per repository |
 | working | the child's `abandon` | harness (child) | gone | - |
 | held | `bring` h | model or harness (parent) | brought | the refs written, `refs/remotes/derived/<h>/…`, with the host's oids |
@@ -194,10 +195,43 @@ The parent's view, by handle `h`:
 - **Resting is bounded.** A resting child's container is stopped after
   a bound and started again when opened; `sweep` leaves a resting
   child whose parent lives.
-- **Not ready to build.** `checkout` today abandons a derived place it
-  finds at `sweep`, records no reason a child can be told, and has no
-  stopped-and-reopened derived place. Machine 2 is built after
-  machines 1 and 3, when those are sized.
+- **The server makes places generally: many connections, a place
+  each.** One server process may be reached by any number of
+  connections at once, each a session with a place of its own: made
+  from the location, or opened with a redeem secret. Over standard
+  input and output that is one connection, which is the case built
+  first; asked to listen, the same server takes more over HTTP on this
+  machine, each presenting the server's token. A peer's place is then
+  nothing special: its agent's connection opens it. The parent cannot
+  read it because no call of the parent's session names it, as before.
+- **A secret given with the connection, not in a call.** A connection
+  may present a redeem secret as it is opened (a header). Its session
+  is then the child's from its first request, and `make` is refused in
+  it. A harness that only passes tools to models can so give a
+  sub-agent its place without the secret ever being an argument a
+  model writes or a transcript holds. `make` with a secret stays for a
+  harness that calls the lifecycle itself.
+- **The floor: a `place` argument, which is focus and not isolation.**
+  Some harnesses give a sub-agent no connection of its own. For those,
+  and only when the server's configuration turns it on, the place's
+  file and command tools take an optional `place`: a peer's public
+  handle. A call naming it acts in that peer's place. The parent's
+  model can name it too, so nothing is kept from the parent; the
+  statement says so, and a child's processes and resources are not
+  reached this way.
+- **Not built: a mark in a call's metadata.** One connection could
+  carry every place with isolation if the harness marked each call out
+  of the model's sight. It was designed and set aside: it needs the
+  mark carried through the tool contract, the claims, tasks, processes
+  and resources, and the hosts that could write it can open a second
+  connection as easily.
+- **A harness may let the model end a peer.** `drop` stays the
+  harness's, since it destroys work no call can read first. A harness
+  that offers the model a way to end a peer (dax's `peer_close`) puts
+  the call under its policy: ending a peer whose place is held or
+  brought, or was never opened, is plain; ending one that is working
+  or resting, whose work the parent has not been given, asks first, and
+  the result says what was dropped.
 
 ## Machine 3: a language server
 
@@ -358,6 +392,116 @@ command that is not in it (rule 4).
 - **Elsewhere.** A local directory and a remote workspace start
   nothing: the person's own services, if any, are theirs. The tools
   are not served there, and the place statement has no `services`.
+
+## Where a machine's rules come from: `workspace.md`
+
+Rule 4 says what fixes a machine's rules is not a model transition. So
+far the rules came from two places: what an ecosystem ships (a Go
+module has `go-test`) and what the person configured for the harness.
+A project has rules of its own (its lint, its generator's verify step,
+the database its tests need), and without a place to say them every
+harness needs outside knowledge of every project. `workspace.md` is
+that place: to a workspace what a compose file is to its services. It
+adds no machine and no tool. It is a third source for machines 1, 3
+and 4.
+
+```markdown
+---
+checks:
+  lint:
+    description: static analysis
+    run: ["golangci-lint", "run", "./..."]
+    timeout: 5m
+  integration:
+    build: ["go", "test", "-c", "-o", "{out}/it.test", "./integration"]
+    run: ["{out}/it.test"]
+    reader: exit
+    restore: ["**/*_test.go", "**/testdata/**"]
+    services: [db]
+    env: {DATABASE_URL: "postgres://postgres:example@db:5432/app"}
+services:
+  file: compose.yaml
+---
+Run `lint` before `integration`; the integration tests need the `db`
+service and take a minute.
+```
+
+- **Who wins, by name.** The person's configuration replaces anything
+  of the same name. A project adds checks and may not take a name an
+  ecosystem ships: a project's `go-test` is refused with a note that
+  says to name it differently, since a weaker check under a shipped
+  name would be read as the shipped one, with its protections. Only
+  the person replaces a shipped check. `check_status` says where each
+  check came from.
+- **A closed list, as the compose reader's.** The front matter may
+  say: `checks` (for each: `description`, `build` and `run` as argument
+  lists or lists of them, `dir`, `env`, `timeout`, `reader` by name,
+  `restore` and `remove` patterns, `services`), `services.file` (the
+  compose file's path), and `language_servers` (a command for an
+  ecosystem; read and checked now, in force in a second step). Every
+  other key is refused, naming file, key and line, never quoting a
+  value. Nothing in the list runs on the host or reaches outside: no
+  image, no cache, no fetch, no host, no secret, no limit. A project
+  may change how its checks run and may not change what the maker
+  does. An `env` name the docker client or the C library reads is
+  refused, and a `timeout` over the maker's cap refuses that check
+  alone. The reader is a nested module (YAML is a dependency); what it
+  returns is plain data.
+- **Which file is read: the person's, as they left it.** In a place
+  cloned from the person's directory, that is the file in their
+  directory when the place is made, uncommitted edits included: it is
+  what the place's pin holds, the agent cannot write it, and a
+  definitive run restores every `workspace.md` from the pin. The
+  compose file `services.file` names is read the same way.
+- **Where an earlier session could have written the file, it is not
+  in force.** A place over the person's own directory (rw mode) ends
+  by moving the person's HEAD to the session's commits, so there a
+  `workspace.md` in the directory may be an agent's. So may the file
+  of a place resumed from a branch an agent wrote. In both, the checks
+  and services of the file are not in force and the statement says
+  why; consent by content, as in a local directory, is the later step
+  that brings them back.
+- **A check that restores nothing is not definitive.** A project may
+  write a check with no `restore`: it runs in a fresh place and
+  protects nothing, so its result says `definitive: false` and why.
+- **Several files.** A `workspace.md` lower in the tree adds checks
+  for its own directory and overrides nothing above: its checks run
+  there (`dir` is relative to the file and cannot leave its
+  directory), and their names carry the directory's slug (`lint-web`)
+  by the rule an ecosystem's checks below the root use, with a suffix
+  when two would collide. Only the root file may name
+  `services.file`. The files are found by the walk that finds
+  ecosystems, with its skips and bounds on count, depth and size;
+  past a bound the statement says which were not read.
+- **Services stay bounded by the person.** `services.file` chooses the
+  compose file; the images a service may use are still the person's
+  list, and with no list a project's services are refused with the
+  setting's name. The person's own `file` wins.
+- **The body is context,** shown in the place statement under a line
+  that says it is the project's text and not the person's or the
+  harness's, cleaned, clipped to a few kilobytes, each line prefixed
+  so it cannot pass for a line of the statement. It is read as an
+  instruction file is, needs no consent, and decides nothing.
+- **Outside a made place a project's commands need consent.** In a
+  box, a command from `workspace.md` runs inside the isolation the
+  person chose. In a local directory the same line is a command on
+  the person's machine from a file that arrived with a clone. There a
+  project's check carries a claim that names its file's content hash,
+  so the first run asks, showing the file, the command, its directory
+  and its environment; a grant covers that content alone, and a
+  changed file asks again, whoever changed it. Consent covers the
+  line, not the scripts it calls, as running a project's tests does.
+  Served by workspace-mcp with no one to ask, a setting gives the
+  consent beforehand and is off by default. Services are not started
+  there.
+- **What the first step does not do,** and says: no baseline for a
+  project's check, so its build is cold in each run; ignored
+  directories are not carried, so a check that needs `node_modules`
+  or a virtual environment fails in a definitive run (dependencies
+  that live in the maker's caches, Go's and cargo's, work); a command
+  the image lacks is reported as that; language server commands are
+  not in force; a project check passes on its exit status and its
+  reader's failures, with no list of expected tests.
 
 ## What the test of the rule found
 

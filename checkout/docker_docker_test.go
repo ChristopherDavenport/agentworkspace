@@ -1159,6 +1159,16 @@ func TestDockerRestAndReopenKeepTheWork(t *testing.T) {
 	if got := peerExec(t, m, child, "git -C "+repo+" status --porcelain"); !strings.Contains(got, "rested.txt") {
 		t.Errorf("git status after Reopen = %q", got)
 	}
+	// Its holder dies with no Rest: Reopen needs no sweep, and the container is started
+	// again, so its memory mounts are empty.
+	peerExec(t, m, child, "echo gone > /tmp/marker")
+	orphan(t, m, child)
+	if _, err := m.Reopen(ctx, child); err != nil {
+		t.Fatal(err)
+	}
+	if got := peerExec(t, m, child, "cat "+repo+"/rested.txt; ls /tmp"); !strings.Contains(got, "before\n") || strings.Contains(got, "marker") {
+		t.Errorf("after reopening the orphan = %q", got)
+	}
 }
 
 // TestDockerTheSourcesEndLeavesAWorkingChild abandons the source while the place

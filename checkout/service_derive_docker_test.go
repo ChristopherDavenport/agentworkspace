@@ -224,4 +224,16 @@ func TestDockerRestAndReopenRestartsServices(t *testing.T) {
 	if st := p.status(t, "web"); st.State != agentworkspace.ServiceStateReady || st.Starts != 1 {
 		t.Errorf("the parent's web = %+v", st)
 	}
+	// Its holder dies with no Rest, its service running: Reopen replaces it.
+	orphan(t, p.m, made.ID)
+	if _, err := p.m.Reopen(p.ctx, made.ID); err != nil {
+		t.Fatal(err)
+	}
+	if out, code := inChild("wget -q -T 3 -O- http://web:8080/"); code != 0 || !strings.Contains(out, "hello-from-service") {
+		t.Errorf("the child's wget of web after reopening the orphan: %d %q", code, out)
+	}
+	st, err = p.m.Services(p.ctx, made.ID)
+	if err != nil || len(st) != 1 || st[0].Starts != 3 {
+		t.Errorf("the child's services after reopening the orphan = %+v, %v", st, err)
+	}
 }

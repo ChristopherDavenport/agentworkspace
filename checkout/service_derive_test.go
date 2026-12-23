@@ -3,6 +3,7 @@ package checkout
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -253,6 +254,41 @@ func TestRestRemovesAChildsServicesAndReopenStartsThemFresh(t *testing.T) {
 	}
 	if mf := mustManifest(t, f.childDir(made.ID)); mf.Services.Starts["db"] != 2 {
 		t.Errorf("recorded starts = %v", mf.Services.Starts)
+	}
+}
+
+// TestAnOrphansServicesEndAndReopenStartsThemFresh covers a derived place with services
+// whose holder died with no Rest, reopened at once or swept first.
+func TestAnOrphansServicesEndAndReopenStartsThemFresh(t *testing.T) {
+	for _, swept := range []bool{false, true} {
+		t.Run(fmt.Sprintf("swept %t", swept), func(t *testing.T) {
+			ctx := context.Background()
+			f, e := newSvcDeriveFixture(t, 0)
+			made, err := f.m.Derive(ctx, f.srcID, agentworkspace.DeriveRequest{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			child := placePrefix + made.ID
+			orphan(t, f.m, made.ID)
+			if swept {
+				if _, err := f.m.Sweep(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if e.has(child+"-svc-db") || e.has(child+"-svc-cache") || !e.hasNetwork(child+"-svc") {
+					t.Errorf("after the sweep: %v", e.names())
+				}
+			}
+			if _, err := f.m.Reopen(ctx, made.ID); err != nil {
+				t.Fatal(err)
+			}
+			if !e.has(child+"-svc-db") || !e.has(child+"-svc-cache") || e.count("network create") != 2 {
+				t.Errorf("after Reopen: %v, network creates %d", e.names(), e.count("network create"))
+			}
+			st, err := f.m.Services(ctx, made.ID)
+			if err != nil || st[0].Starts != 2 || st[1].Starts != 2 {
+				t.Errorf("starts after Reopen = %+v, %v", st, err)
+			}
+		})
 	}
 }
 

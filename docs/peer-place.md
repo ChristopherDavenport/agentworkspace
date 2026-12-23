@@ -20,7 +20,7 @@ needed it, and it dropped their held work.
 | State | How it is reached | What follows |
 | --- | --- | --- |
 | working | `Derive`; `Reopen` | `Rest`, `Return`, `Abandon`, `Drop` |
-| resting | `Rest` by the holder; or a `Sweep` that finds a derived place nobody holds | `Reopen`, `Drop`; a `Sweep` returns it once `RestingMaxAge` (24 h) passed |
+| resting | `Rest` by the holder; or a `Sweep`, or a `Reopen`, that finds a derived place nobody holds | `Reopen`, `Drop`; a `Sweep` returns it once `RestingMaxAge` (24 h) passed |
 | held | the place's `Return` with work | `Bring`, `LandHeld`, `Drop`; a `Sweep` lands it once `RestingMaxAge` passed |
 | gone | `Bring`, `Abandon`, `Drop`, `LandHeld`, a `Return` with nothing to hold | a tombstone says how |
 
@@ -38,7 +38,9 @@ container and holds none.
 - `Reopen(ctx, id) (Made, error)`: starts the container again (`container.Attach` with
   `WithStart`), checks the image id, finds the new keep-alive process, holds the place, and
   returns the statement the place was made with. No host git runs: the tree is as it was.
-  `ErrNotResting` (wrapped with the state, or "working here/elsewhere") otherwise.
+  A place recorded working whose holder died (its lock is free) is first rested, as a
+  `Sweep` rests it: container stopped, services removed. `ErrNotResting` (wrapped with the
+  state, or "working here/elsewhere") otherwise.
 - `Drop(ctx, id) (Dropped, error)`: ends a derived place in any state but gone
   (container, volumes, held work, pins), frees its slot, names the state and the held heads.
   It ends the place's runs first, as `Abandon` does, and takes no other place's turn. A
@@ -86,7 +88,7 @@ landed nor brought.
 ## Services
 
 A derived place has its own instances of its source's services (`docs/services.md`). `Rest` removes them, with their
-data, and `Reopen` starts them fresh; `Drop`, return and sweep remove them with the place.
+data, as does resting a place whose holder died, and `Reopen` starts them fresh; `Drop`, return and sweep remove them with the place.
 
 ## Tombstones
 

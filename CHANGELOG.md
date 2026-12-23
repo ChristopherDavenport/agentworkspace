@@ -5,6 +5,13 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Changed: `DockerMaker.Reopen` opens a derived place left working by a process that died, with no `Sweep` first: it rests it,
+  then reopens it. A place a process holds is `ErrNotResting` as before.
+- Fixed: `DockerMaker.Sweep` ends the services of a derived place it puts to rest, as `Rest` does, and reports one whose
+  container it cannot stop as failed rather than recording it stopped.
+
 ## v0.0.27 - 2026-12-23
 
 - Changed: a derived place depends on the place it was derived from for its snapshot alone. It has pins of its own in the

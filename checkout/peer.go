@@ -236,6 +236,31 @@ func childState(mf Manifest) (agentworkspace.DerivedState, time.Time) {
 	return agentworkspace.StateWorking, time.Time{}
 }
 
+// restable is whether mf is of a derived place that a session holds or held, or that
+// rests: made, and neither ending nor over.
+func restable(mf Manifest) bool {
+	return mf.DerivedFrom != "" && mf.Made && !mf.Run && !mf.Returning && !mf.Rerun && !mf.Abandoning && !mf.Abandoned && !mf.Ended
+}
+
+// restDerived records that the derived place id, whose container is stopped, rests. Its
+// services end with the session: their data does not survive a rest. The network stays,
+// which the stopped container still points at.
+func (m *DockerMaker) restDerived(ctx context.Context, id, dir string, mf Manifest) error {
+	if err := m.restServicesOf(ctx, id, mf); err != nil {
+		return fmt.Errorf("checkout: end the services of %s: %w", id, err)
+	}
+	return UpdateManifest(dir, func(d *Manifest) { d.RestingSince, d.Stopped = time.Now().UTC(), true })
+}
+
+// restOrphan rests the derived place id, whose holder is gone with no Rest. The caller
+// holds the place's directory lock. A container that is stopped or gone is no error.
+func (m *DockerMaker) restOrphan(ctx context.Context, id, dir string, mf Manifest) error {
+	if _, err := runDocker(ctx, m.o.Docker, nil, "stop", mf.ContainerID); err != nil && !noSuchContainer(err) {
+		return fmt.Errorf("checkout: stop the container of %s: %w", id, err)
+	}
+	return m.restDerived(ctx, id, dir, mf)
+}
+
 // heldOf is the heads a derived place holds, per repository, as the host listed them.
 func heldOf(mf Manifest) []agentworkspace.BroughtRepo {
 	var out []agentworkspace.BroughtRepo
@@ -280,7 +305,7 @@ func (m *DockerMaker) Rest(ctx context.Context, id string) error {
 	switch {
 	case mf.DerivedFrom == "":
 		return fmt.Errorf("checkout: place %s is not a derived place, and only a derived place rests", id)
-	case !mf.Made || mf.Returning || mf.Rerun || mf.Abandoning || mf.Abandoned || mf.Ended:
+	case !restable(mf):
 		return fmt.Errorf("checkout: place %s is being returned or has ended, so it does not rest", id)
 	}
 	if lp.c != nil && !lp.ended {
@@ -289,12 +314,7 @@ func (m *DockerMaker) Rest(ctx context.Context, id string) error {
 		}
 		lp.ended = true
 	}
-	// Its services end with the session: their data does not survive a rest. The network
-	// stays, which the stopped container still points at.
-	if err := m.restServicesOf(ctx, id, mf); err != nil {
-		return fmt.Errorf("checkout: end the services of %s: %w", id, err)
-	}
-	if err := UpdateManifest(dir, func(d *Manifest) { d.RestingSince, d.Stopped = time.Now().UTC(), true }); err != nil {
+	if err := m.restDerived(ctx, id, dir, mf); err != nil {
 		return err
 	}
 	m.mu.Lock()
@@ -303,7 +323,8 @@ func (m *DockerMaker) Rest(ctx context.Context, id string) error {
 	return lp.lock.Unlock()
 }
 
-// Reopen takes the resting derived place id again. See PeerPlaces.Reopen. Its
+// Reopen takes the resting derived place id again, or one its holder left working
+// when it died, which it rests first. See PeerPlaces.Reopen. Its
 // container is started with the container package's WithStart, the place's own
 // image, mounts, limits and network are those it was made with, and no host git
 // runs: its work tree is as the place left it.
@@ -344,7 +365,9 @@ func (m *DockerMaker) Reopen(ctx context.Context, id string) (agentworkspace.Mad
 	if mf.DerivedFrom == "" {
 		return fail(fmt.Errorf("%w: place %s is not a derived place", agentworkspace.ErrNotResting, id))
 	}
-	if st, _ := childState(mf); st != agentworkspace.StateResting {
+	// The lock is ours, so no process holds it: one still working is an orphan.
+	orphan := restable(mf) && mf.RestingSince.IsZero()
+	if st, _ := childState(mf); st != agentworkspace.StateResting && !orphan {
 		if st == agentworkspace.StateGone {
 			if terr := m.tombstoneError(id); terr != nil {
 				return fail(terr)
@@ -357,6 +380,11 @@ func (m *DockerMaker) Reopen(ctx context.Context, id string) (agentworkspace.Mad
 	}
 	if err := container.CheckLocalEndpoint(ctx, m.o.Docker); err != nil {
 		return fail(fmt.Errorf("checkout: %w", err))
+	}
+	if orphan {
+		if err := m.restOrphan(ctx, id, dir, mf); err != nil {
+			return fail(err)
+		}
 	}
 	// Fresh instances of its services first, on the network it kept: the container joins
 	// it as it starts. The starts continue from the count recorded.
@@ -575,10 +603,7 @@ func (m *DockerMaker) sweepDerived(ctx context.Context, id, dir string, lock *Lo
 	switch {
 	case mf.RestingSince.IsZero():
 		// Its session ended without Rest: it rests from now.
-		if mf.ContainerID != "" {
-			runDocker(ctx, m.o.Docker, nil, "stop", mf.ContainerID)
-		}
-		if err := UpdateManifest(dir, func(d *Manifest) { d.RestingSince, d.Stopped = time.Now().UTC(), true }); err != nil {
+		if err := m.restOrphan(ctx, id, dir, mf); err != nil {
 			return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: %w", id, err))
 		}
 		o := sweepDone(lock, sweepKept, nil)

@@ -23,36 +23,30 @@ const (
 	// StateResting: its session ended unreturned. The place is kept, counts against
 	// the cap, and can be reopened.
 	StateResting DerivedState = "resting"
-	// StateHeld: the child returned, and its work is held, not yet brought.
+	// StateHeld: the child returned, and its work is held, not yet brought or landed.
 	StateHeld DerivedState = "held"
-	// StateBrought: the held work was brought into a running place.
-	StateBrought DerivedState = "brought"
 	// StateGone: the place is over, and DerivedChild.Reason says how.
 	StateGone DerivedState = "gone"
 )
 
 // DerivedChild is one place derived from another: its state, why it is gone when it
-// is, and for a held or brought one the heads it holds, per repository.
+// is, and for a held one the heads it holds, per repository.
 type DerivedChild struct {
 	// ID is the derived place's id.
 	ID string `json:"id"`
 	// State is where the place is.
 	State DerivedState `json:"state"`
 	// Reason says how a gone place ended: "abandoned", "dropped",
-	// "returned work dropped", "resting bound passed", "landed", "brought",
-	// "returned" (it returned and held nothing). A place an earlier
-	// version ended with the place it was derived from says "parent returned",
-	// "parent abandoned" or "parent gone".
+	// "returned work dropped", "landed", "brought",
+	// "returned" (it returned and held nothing). A place an earlier version ended
+	// says "resting bound passed", "parent returned", "parent abandoned" or
+	// "parent gone".
 	Reason string `json:"reason,omitempty"`
 	// Since is when the place took its state, when the maker knows.
 	Since time.Time `json:"since,omitzero"`
-	// Held are the heads of a held or brought place, as the host listed them: each
-	// ref's name in the place's returned repository and its oid.
+	// Held are the heads of a held place, as the host listed them: each ref's name
+	// in the place's returned repository and its oid.
 	Held []BroughtRepo `json:"held,omitempty"`
-	// Refetchable is whether a brought place's work can still be brought again: the
-	// maker holds it, and a repeated bring writes back a ref the other place lost. It
-	// is false once the maker freed it to bound its disk.
-	Refetchable bool `json:"refetchable,omitempty"`
 }
 
 // Dropped is what Drop ended.
@@ -104,8 +98,8 @@ type HeldLander interface {
 	// one fails, the place keeps holding all its work, the result says which failed,
 	// with an error, and a later call tries again without landing the others twice;
 	// one refused for good (ReturnedRepo.Retryable false) is not tried again.
-	// A place that holds no work is an error that names its state, and so is one
-	// whose brought work the maker has freed. A place that is over is ErrPlaceGone.
+	// A place that holds no work is an error that names its state. A place that is
+	// over, its work brought included, is ErrPlaceGone.
 	LandHeld(ctx context.Context, id string) (Returned, error)
 }
 

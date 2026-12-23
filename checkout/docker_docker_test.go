@@ -4,6 +4,7 @@ package checkout
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -1215,7 +1216,7 @@ func TestDockerDeriveFromADerivedPlace(t *testing.T) {
 	if _, err := m.Bring(ctx, top, leaves[0]); err != nil {
 		t.Fatal(err)
 	}
-	ref := "refs/remotes/derived/" + leaves[0] + "/derived"
+	ref := "refs/heads/brought/" + leaves[0] + "/derived"
 	if got := peerExec(t, m, top, "cd "+repo+" && git "+as+" merge -q "+ref+" && cat mid.txt leaf0.txt"); got != "committed\n0\n" {
 		t.Errorf("after the merge in the top place: %q", got)
 	}
@@ -1256,10 +1257,10 @@ func TestDockerDropEndsAChild(t *testing.T) {
 }
 
 // TestDockerBringAsNeverShowsTheChildsID brings a child's work into the parent under a
-// name of the caller's while a watcher samples the parent's refs/remotes/derived: no
+// name of the caller's while a watcher samples the parent's refs/heads/brought: no
 // sample holds the child's id.
 func TestDockerBringAsNeverShowsTheChildsID(t *testing.T) {
-	m, parent, child, repo, _ := peerPlace(t)
+	m, parent, child, repo, g := peerPlace(t)
 	ctx := context.Background()
 	peerExec(t, m, child, "cd "+repo+" && echo work > w.txt && git add w.txt && git -c user.name=t -c user.email=t@example.com commit -q -m peer")
 	if _, err := m.Return(ctx, child); err != nil {
@@ -1275,7 +1276,7 @@ func TestDockerBringAsNeverShowsTheChildsID(t *testing.T) {
 				return
 			default:
 			}
-			if argv, err := m.ExecArgv(ctx, parent, ExecRequest{Argv: []string{"git", "-C", repo, "for-each-ref", "refs/remotes/derived"}}); err == nil {
+			if argv, err := m.ExecArgv(ctx, parent, ExecRequest{Argv: []string{"git", "-C", repo, "for-each-ref", "refs/heads/brought"}}); err == nil {
 				out, _ := exec.Command(argv[0], argv[1:]...).CombinedOutput()
 				if strings.Contains(string(out), child) {
 					seen <- string(out)
@@ -1292,23 +1293,47 @@ func TestDockerBringAsNeverShowsTheChildsID(t *testing.T) {
 	if s, ok := <-seen; ok && s != "" {
 		t.Errorf("a sample of the parent's refs held the child's id:\n%s", s)
 	}
-	if len(got.Repos) != 1 || got.Repos[0].Refs[0].Name != "refs/remotes/derived/peer-1/derived" {
+	if len(got.Repos) != 1 || got.Repos[0].Refs[0].Name != "refs/heads/brought/peer-1/derived" {
 		t.Errorf("brought = %+v", got)
 	}
-	if out := peerExec(t, m, parent, "git -C "+repo+" for-each-ref refs/remotes/derived"); strings.Contains(out, child) || !strings.Contains(out, "peer-1/derived") {
+	if out := peerExec(t, m, parent, "git -C "+repo+" for-each-ref refs/heads/brought"); strings.Contains(out, child) || !strings.Contains(out, "peer-1/derived") {
 		t.Errorf("refs after the bring:\n%s", out)
 	}
-	if again, err := m.BringAs(ctx, parent, child, "peer-1"); err != nil || len(again.Missing) != 0 || len(again.Rewritten) != 0 {
-		t.Errorf("repeated bring = %+v, %v", again, err)
+	// The child is over, and the parent's own return carries what it did not merge.
+	if _, err := m.BringAs(ctx, parent, child, "peer-1"); !errors.Is(err, agentworkspace.ErrPlaceGone) {
+		t.Errorf("a second bring: %v", err)
 	}
-	// The parent loses the ref; a repeated bring writes it back from the held repository.
-	peerExec(t, m, parent, "git -C "+repo+" update-ref -d refs/remotes/derived/peer-1/derived")
-	back, err := m.BringAs(ctx, parent, child, "peer-1")
-	if err != nil || len(back.Rewritten) != 1 || len(back.Missing) != 0 {
-		t.Fatalf("bring after the delete = %+v, %v", back, err)
+	if _, err := m.Return(ctx, parent); err != nil {
+		t.Fatal(err)
 	}
-	if out := peerExec(t, m, parent, "git -C "+repo+" for-each-ref refs/remotes/derived"); !strings.Contains(out, "peer-1/derived") || strings.Contains(out, child) {
-		t.Errorf("refs after the restore:\n%s", out)
+	if out := gitRun(t, g, repo, "show", "workspace/"+parent+"/brought/peer-1/derived:w.txt"); out != "work" {
+		t.Errorf("w.txt on the returned branch = %q", out)
+	}
+}
+
+// TestDockerARestingPlaceBecomesABranch rests a place with work and ages it past the
+// bound: one sweep returns it through fresh containers, the next lands its branch.
+func TestDockerARestingPlaceBecomesABranch(t *testing.T) {
+	m, _, child, repo, g := peerPlace(t)
+	ctx := context.Background()
+	peerExec(t, m, child, "cd "+repo+" && echo rested > r.txt && echo loose > l.txt && git add r.txt && git -c user.name=t -c user.email=t@example.com commit -q -m peer")
+	if err := m.Rest(ctx, child); err != nil {
+		t.Fatal(err)
+	}
+	state, err := resolvedDir(m.o.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustUpdate(t, filepath.Join(state, child), func(mf *Manifest) { mf.RestingSince = time.Now().Add(-48 * time.Hour) })
+	for range 2 {
+		if _, err := m.Sweep(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for file, want := range map[string]string{"r.txt": "rested", "l.txt": "loose"} {
+		if got := gitRun(t, g, repo, "show", "workspace/"+child+"/derived:"+file); got != want {
+			t.Errorf("%s on the landed branch = %q, want %q", file, got, want)
+		}
 	}
 }
 

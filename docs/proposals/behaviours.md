@@ -159,13 +159,12 @@ The parent's view, by handle `h`:
 | working | the child's `check` (a plan run over its place) | harness (child) | working | machine 1's result for the child's tree; `Restore` lays back the person's tests from the root parent's pin, the run place is throwaway, is listed under no one and derives nothing |
 | working | the child's `return` | harness (child) | held | to the child: the heads held, per repository |
 | working | the child's `abandon` | harness (child) | gone | - |
-| held | `bring` h | model or harness (parent) | brought | the refs written, `refs/remotes/derived/<h>/…`, with the host's oids |
-| brought | `bring` h | same | brought | the same refs; nothing new |
+| held | `bring` h | model or harness (parent) | gone | the branches written, `brought/<h>/…`, with the host's oids; `derived` says brought |
+| gone, brought | `bring` h | same | gone | refused, saying when and where the work went |
 | offered, working, resting | `bring` h | same | same | refused, naming the state: nothing is held yet |
 | any but gone | `drop` h | harness (parent) | gone | what was ended or dropped: a working child is stopped, held heads are named |
 | held | the holding passes a bound, at a `sweep` | place | gone | the work is landed as a branch in the person's repository; `derived` says landed |
-| brought | a bound passes since the `bring`, at a `sweep` | place | gone | `derived` says brought |
-| any | `derived` | either (parent) | same | each handle: its state, and for held and brought the heads |
+| any | `derived` | either (parent) | same | each handle: its state, and for a held one the heads |
 
 - **No call reads the child.** The parent has a handle and no place id,
   and no tool takes a handle and returns a file. Isolation is not a
@@ -176,7 +175,7 @@ The parent's view, by handle `h`:
 - **Offered, working and resting each hold a place against the cap.**
   Expiry, `drop`, `return` and `abandon` free it. `derived` shows what
   is held.
-- **Merging is not in the machine.** After `bring` the refs are in the
+- **Merging is not in the machine.** After `bring` the branches are in the
   parent's repository and merging is the model's own git, which
   machine 1 then sees as a different tree.
 - **`derive` is the harness's,** called when it creates a peer with
@@ -194,7 +193,7 @@ The parent's view, by handle `h`:
   child's `return` or `abandon`, so a leaked secret opens nothing
   that was returned.
 - **Resting is bounded.** A resting child's container is stopped after
-  a bound and started again when opened; `sweep` abandons a resting
+  a bound and started again when opened; `sweep` returns a resting
   child past the bound, whatever became of the parent.
 - **The server makes places generally: many connections, a place
   each.** One server process may be reached by any number of

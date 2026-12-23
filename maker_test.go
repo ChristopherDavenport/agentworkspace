@@ -319,7 +319,7 @@ func TestDeriveTypesRoundTrip(t *testing.T) {
 			Restored: []string{"a"}, Removed: []string{"b"}, Changed: []string{"c"},
 			Unsplit: true, NoPin: true, Notes: []string{"n"},
 		}, &RunResult{}},
-		{"brought", Brought{Repos: []BroughtRepo{{Path: ".", Refs: []BroughtRef{{Name: "refs/remotes/derived/x/main", OID: "abc"}}}}}, &Brought{}},
+		{"brought", Brought{Repos: []BroughtRepo{{Path: ".", Refs: []BroughtRef{{Name: "refs/heads/brought/x/main", OID: "abc"}}}}}, &Brought{}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

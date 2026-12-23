@@ -557,12 +557,14 @@ bounds how many places a maker holds. The design is `docs/derive.md`.
   clone-mode place that holds the same repositories: the host bundles the held heads against
   the start head of `into`'s clone, writes the bundle into the clone's `.git/workspace-in/`
   through an `os.Root` (created exclusively and without blocking, so a link or a FIFO is
-  refused), and the in-place git fetches it into `refs/remotes/derived/<from>/<name>`. `Brought`
-  lists the refs with the oids the host read from the bundle.
+  refused), and the in-place git fetches it into the branches `brought/<from>/<name>`, moving none
+  that the work does not contain. `Brought` lists them with the oids the host read from the bundle,
+  and `from` is over once each is read back from `into`.
 - `LandHeld(id)` (a `HeldLander`) lands the held work in the person's repository as a
   plain place's return does (`Land`, on `workspace/<id>/<branch>`, the snapshot commit
   included). A `Sweep` does so for work held longer than `RestingMaxAge`; it never drops
-  held work. It removes a place whose work was brought that long ago. `Return` and `Abandon` of a source change nothing about the places derived
+  held work, and it returns a place that rested that long, whose work the next sweep lands.
+  `Return` and `Abandon` of a source change nothing about the places derived
   from it (`docs/peer-place.md`).
 - A `Derive` keeps its snapshot bundles in `derive-tmp-*` under the state directory, locked
   for its life; `Sweep` removes one that no process holds. A `Derive` that fails after its

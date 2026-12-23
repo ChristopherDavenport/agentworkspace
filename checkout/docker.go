@@ -172,18 +172,14 @@ type DockerOptions struct {
 	// plan that names no timeout takes. Default: 30 minutes.
 	PlanTimeout time.Duration
 	// RestingMaxAge is how long a derived place that rests is kept before a Sweep
-	// abandons it, how long returned work is held before a Sweep lands it, and how
-	// long after its work was brought a place is kept before a Sweep removes it.
-	// Default: 24 hours.
+	// returns it, and how long returned work is held before a Sweep lands it. A
+	// resting place's work reaches a branch in two sweeps, since its hold is dated
+	// from when it began to rest. Default: 24 hours.
 	RestingMaxAge time.Duration
 	// MaxTombstones is how many records of ended derived places the maker keeps, and
 	// TombstoneMaxAge how long. Defaults: 256 and 7 days.
 	MaxTombstones   int
 	TombstoneMaxAge time.Duration
-	// MaxBroughtKept is how many brought places derived from one place keep their held
-	// repositories, so a repeat bring can write back a ref that was lost; the oldest
-	// brought beyond it are freed, and their records of heads stay. Default: 4.
-	MaxBroughtKept int
 	// TreeTimeout bounds one naming of a place's tree (Tree). Default: 30 seconds.
 	TreeTimeout time.Duration
 	// MaxKeptRuns is how many runs' output a place keeps: when a run keeps its output,
@@ -396,12 +392,6 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 	}
 	if opts.TombstoneMaxAge == 0 {
 		opts.TombstoneMaxAge = DefaultTombstoneMaxAge
-	}
-	if opts.MaxBroughtKept < 0 {
-		return nil, errors.New("checkout: MaxBroughtKept may not be negative")
-	}
-	if opts.MaxBroughtKept == 0 {
-		opts.MaxBroughtKept = 4
 	}
 	if opts.TreeTimeout < 0 {
 		return nil, fmt.Errorf("checkout: tree timeout %v is negative", opts.TreeTimeout)

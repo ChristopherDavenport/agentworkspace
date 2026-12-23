@@ -481,8 +481,7 @@ type Swept struct {
 	// ID is the place's ID.
 	ID string `json:"id"`
 	// Action is what the sweep did: "unmade" (the place's Make did not finish,
-	// so it was removed; or a derived place whose returned work was brought longer
-	// ago than the maker's bound), "returned" (its container ran, or was gone and the
+	// so it was removed; or what a bring left of a derived place), "returned" (its container ran, or was gone and the
 	// pack was rerun, so its work was returned), "abandoned" (an abandon began
 	// and did not finish, so it was finished by abandoning), "kept" (it ended or
 	// was abandoned with work kept, or it is a persistent place whose container
@@ -499,10 +498,9 @@ type Swept struct {
 	// the partial result. It is nil for an action that ran neither.
 	Returned *Returned `json:"returned,omitempty"`
 	// Why says why the action was taken, when the sweep judged it: a derived place
-	// that rests is kept until it is older than the maker's bound, one that holds
-	// returned work is kept that long and then landed (an action "returned", or
-	// "kept" with Err when the landing failed), and one whose work was brought is
-	// removed that long after. It also names what of an earlier version's derived
+	// that rests is kept until it is older than the maker's bound and then returned,
+	// and one that holds returned work is kept that long and then landed (an action
+	// "returned", or "kept" with Err when the landing failed). It also names what of an earlier version's derived
 	// place could not be pinned. Empty when there is nothing to say.
 	Why string `json:"why,omitempty"`
 }
@@ -597,15 +595,11 @@ type PinReader interface {
 // reaches the place it is brought into. Bringer.Bring is BringAs with the place's own id.
 type BringerAs interface {
 	// BringAs brings the work the returned derived place from holds into the running
-	// place into, as refs/remotes/derived/<as>/<branch>, and only there. as is
-	// [a-z0-9][a-z0-9-]{0,31}. The result names the refs written, with the oids the
-	// host listed. The held work is kept after a bring, up to the maker's bound on
-	// brought places derived from one place: a repeated BringAs with the same into and
-	// as checks the refs are still in the place and writes again those that are
-	// missing or changed (Brought.Rewritten); what the maker freed to bound its disk
-	// is named in Brought.Missing instead. One with another into or as is refused. The
-	// maker removes a brought place once its age bound has passed since the bring, and
-	// a BringAs after that is ErrPlaceGone.
+	// place into, as branches brought/<as>/<branch>, and only there, and ends from: a
+	// second bring of it is ErrPlaceGone, saying when and where the work went. as is
+	// [a-z0-9][a-z0-9-]{0,31}. A branch of that name that the work does not contain is
+	// never moved: the bring fails, and from holds its work as before. The result
+	// names the branches written, with the oids the host listed.
 	BringAs(ctx context.Context, into, from, as string) (Brought, error)
 }
 
@@ -622,8 +616,8 @@ type PlanRunner interface {
 // returned derived place holds into a running place.
 type Bringer interface {
 	// Bring writes the returned heads of the derived place from into the
-	// running place into, under refs/remotes/derived/<from>/. Merging is the
-	// agent's.
+	// running place into, as branches brought/<from>/, and ends from. Merging is
+	// the agent's.
 	Bring(ctx context.Context, into, from string) (Brought, error)
 }
 
@@ -818,13 +812,6 @@ type CommandResult struct {
 type Brought struct {
 	// Repos are the repositories that received refs.
 	Repos []BroughtRepo `json:"repos,omitempty"`
-	// Missing names the refs a repeated bring found gone from the place, or at another
-	// oid, as "<repository>: <ref>", that it could not write again: the maker freed
-	// what held the work (see Rewritten).
-	Missing []string `json:"missing,omitempty"`
-	// Rewritten names the refs a repeated bring found missing or changed and wrote
-	// again from the work the maker still holds, as "<repository>: <ref>".
-	Rewritten []string `json:"rewritten,omitempty"`
 }
 
 // BroughtRepo is one repository's part of a Bring.
@@ -837,7 +824,7 @@ type BroughtRepo struct {
 
 // BroughtRef is one ref a Bring wrote.
 type BroughtRef struct {
-	// Name is the ref written in the place, refs/remotes/derived/<from>/<branch>.
+	// Name is the ref written in the place, refs/heads/brought/<from>/<branch>.
 	Name string `json:"name"`
 	// OID is the oid of the ref's head as the host listed it, not as the place
 	// reports it.

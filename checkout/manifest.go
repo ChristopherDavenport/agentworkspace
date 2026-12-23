@@ -6,6 +6,7 @@ package checkout
 // that was can be recovered. The design is docs/checkout.md, Recovery.
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -176,21 +177,16 @@ type Manifest struct {
 	// Stopped is whether Rest, or a sweep that found the place unheld, stopped its
 	// container.
 	Stopped bool `json:"stopped,omitempty"`
-	// BroughtRefs are the refs a Bring wrote for the held work, per repository, with the
-	// oids the host listed, once it was brought; BroughtInto and BroughtAs are the place
-	// and the name. The returned repositories are freed then, and a repeated Bring answers
-	// from this record.
+	// Brought is whether the work a derived place held was brought into a running
+	// place, which ends it: BroughtInto and BroughtAs are that place and the name the
+	// branches were written under, BroughtAt when.
+	Brought     bool      `json:"brought,omitempty"`
+	BroughtInto string    `json:"brought_into,omitempty"`
+	BroughtAs   string    `json:"brought_as,omitempty"`
+	BroughtAt   time.Time `json:"brought_at,omitzero"`
+	// BroughtRefs is what an earlier version recorded of a bring. It is read, to
+	// tell its manifests (ReadManifest), and no bring writes it.
 	BroughtRefs []agentworkspace.BroughtRepo `json:"brought_refs,omitempty"`
-	BroughtInto string                       `json:"brought_into,omitempty"`
-	BroughtAs   string                       `json:"brought_as,omitempty"`
-	// BroughtAt is when the work was brought, which orders the places whose held
-	// repositories are kept (DockerOptions.MaxBroughtKept); Freed is whether this one's
-	// were removed, so a repeat bring cannot write back a ref it lost.
-	BroughtAt time.Time `json:"brought_at,omitzero"`
-	Freed     bool      `json:"freed,omitempty"`
-	// Brought is whether the work a derived place holds was brought into a running
-	// place (Bring), which a later Bring of the same place leaves as it is.
-	Brought bool `json:"brought,omitempty"`
 	// Recorded is the Made Make returned for the place, written when Make finished.
 	// DockerMaker.Persistent returns it as it is, so a found place has the place
 	// statement, descriptor, repositories and notes it was made with. It is nil for
@@ -372,6 +368,9 @@ type ManifestRepo struct {
 	// their names are not ones a return carries. The clone keeps them, so the
 	// repository is not clean while any remains.
 	DroppedRefs []string `json:"dropped_refs,omitempty"`
+	// LeftOut says, of each brought branch a return did not carry on its own, which
+	// head it travels with.
+	LeftOut []string `json:"left_out,omitempty"`
 	// Stashes is how many stashes the place's git directory held when the pack
 	// counted them (StashScript), for an rw repository: each is bundled under a
 	// temporary ref. nil when no pack or abandon has counted them.
@@ -490,6 +489,15 @@ func ReadManifest(dir string) (Manifest, error) {
 	}
 	if m.Version != manifestVersion {
 		return Manifest{}, fmt.Errorf("checkout: manifest in %s has version %d; this package reads version %d", dir, m.Version, manifestVersion)
+	}
+	// An earlier version brought work into refs/remotes/derived/, which a return does
+	// not carry, and kept the held repositories: while they are there the work is
+	// held, not brought.
+	if m.Brought && len(m.BroughtRefs) > 0 {
+		if _, err := os.Stat(filepath.Join(dir, returnedDir)); err == nil {
+			m.HeldSince = cmp.Or(m.HeldSince, m.BroughtAt)
+			m.Brought, m.BroughtInto, m.BroughtAs, m.BroughtAt = false, "", "", time.Time{}
+		}
 	}
 	return m, nil
 }

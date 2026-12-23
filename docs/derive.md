@@ -107,7 +107,7 @@ type BroughtRepo struct {
 }
 
 type BroughtRef struct {
-    Name string `json:"name"` // the ref written in the place, refs/remotes/derived/<from>/<branch>
+    Name string `json:"name"` // the ref written in the place, refs/heads/brought/<from>/<branch>
     OID  string `json:"oid"`  // the head's oid as the host listed it
 }
 ```
@@ -236,7 +236,7 @@ ignored. Ignored files are not in it. Files outside the repositories
   the person's object directories alone (an alternate that names the
   quarantine would lead git in the place through the quarantine's own
   alternates, host paths the place does not have). The work tree is the
-  snapshot's tree; HEAD is a branch `derived/<id>` at the snapshot. A
+  snapshot's tree; HEAD is a branch `derived` at the snapshot. A
   snapshot with nothing to carry has no bundle, and the clone starts at a
   commit of the start tree, made on the host from the pin, with the start
   head as its parent. Either commit is recorded as the repository's
@@ -266,7 +266,7 @@ ignored. Ignored files are not in it. Files outside the repositories
   them so that a `Sweep` unpins for a process that died before the place's
   manifest. Its clone, its pin repository and the
   repositories that hold its work borrow what those keep, so they stay
-  until the place is over or its held files are freed.
+  until the place is over.
 - **Its mode** is clone. A source in rw mode is `ErrNotDerivable`. A
   derived place can be a source: its snapshot is the commit of its
   work on top of its own HEAD, so the next place has what it committed,
@@ -301,7 +301,7 @@ ignored. Ignored files are not in it. Files outside the repositories
   persistent.
 - **Its life** is its own. It ends with `Abandon`, `Drop`, `LandHeld`, a
   `Return` with nothing to hold, or a `Sweep` past `RestingMaxAge` of a
-  place nobody holds, or past it after its work was brought. Returning, abandoning or losing the source changes
+  place nobody holds, or a `Bring` of its work. Returning, abandoning or losing the source changes
   nothing about it (`docs/peer-place.md`).
 
 The source place keeps running throughout. `Derive` takes the source's
@@ -579,13 +579,14 @@ returned:
    file of a random name created exclusively and without blocking, so a
    link, a FIFO or a file put there beforehand is refused, not
    followed.
-4. In the place, `git fetch <bundle> '+refs/returned/heads/<name>:refs/remotes/derived/<from>/<name>'`
+4. In the place, `git fetch <bundle> 'refs/returned/heads/<name>:refs/heads/brought/<from>/<name>'`
    (one refspec for each head, which the host built from the bundle's own
    listing; a detached head is `detached/<n>`) runs with the in-place git, and the
-   file is removed.
-5. `Brought` lists the refs, with the oids of the bundle's heads as the
-   host listed them, not as the place reports. Merging is the agent's,
-   with git in its place.
+   file is removed. No refspec is forced.
+5. Each branch is read back from the place; when every one is at its oid,
+   `from` is over and its held repositories are removed (`docs/peer-place.md`).
+6. `Brought` lists the branches, with the oids of the bundle's heads as the
+   host listed them. Merging is the agent's, with git in its place.
 
 The objects were checked on the host when `from` returned, so what
 enters is a file the host made from objects it checked. Host git does not run
@@ -677,7 +678,7 @@ Without docker:
   unmade, and a dead `Run`'s directory does not count;
 - a returned derived place writes nothing to the person's repository but
   its pins;
-  `Bring` writes only under `refs/remotes/derived/<from>/`, works after
+  `Bring` writes only under `brought/<from>/`, works after
   the source place has pruned unreferenced objects, and refuses a FIFO,
   a link and an existing file at its target.
 

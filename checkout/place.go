@@ -335,7 +335,7 @@ func (m *DockerMaker) sweepPlace(ctx context.Context, id string) (out sweepOutco
 		return sweepDone(lock, sweepUnmade, nil), true
 	case mf.DerivedFrom != "" && mf.Ended && !mf.Abandoned:
 		return m.sweepHeld(ctx, id, dir, lock, mf), true
-	case mf.DerivedFrom != "" && !mf.Ended && !mf.Abandoned && !mf.Abandoning && !mf.Returning && !mf.Rerun:
+	case restable(mf):
 		return m.sweepDerived(ctx, id, dir, lock, mf), true
 	case mf.Ended || mf.Abandoned:
 		o := sweepDone(lock, sweepKept, nil)

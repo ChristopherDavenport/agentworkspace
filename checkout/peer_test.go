@@ -5,11 +5,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ChristopherDavenport/agentworkspace"
+	"github.com/ChristopherDavenport/agentworkspace/container"
 )
 
 // derivedChild derives a place from the fixture's source and returns its id.
@@ -31,6 +33,122 @@ func (f *deriveFixture) running(t *testing.T, id string) bool {
 	defer f.ld.sweepDocker.mu.Unlock()
 	b := f.ld.sweepDocker.boxes[mf.ContainerID]
 	return b != nil && b.running
+}
+
+// orphan lets go of the place id as its process dying with no Rest does: its
+// directory and container locks are free, and nothing else of it changes.
+func orphan(t *testing.T, m *DockerMaker, id string) {
+	t.Helper()
+	m.mu.Lock()
+	lp := m.live[id]
+	delete(m.live, id)
+	m.mu.Unlock()
+	if lp == nil {
+		t.Fatalf("place %s is not live", id)
+	}
+	if err := lp.lock.Unlock(); err != nil {
+		t.Fatal(err)
+	}
+	lockDir, err := resolvedDir(m.o.LockDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(lockDir, placePrefix+id+".lock")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// lockFree checks that nobody holds the place's directory lock.
+func lockFree(t *testing.T, dir string) {
+	t.Helper()
+	lock, err := LockDir(dir)
+	if err != nil {
+		t.Errorf("the place's lock is not free: %v", err)
+		return
+	}
+	lock.Unlock()
+}
+
+func TestReopenOpensAPlaceItsHolderLeftWorking(t *testing.T) {
+	ctx := context.Background()
+	f := newDeriveFixture(t)
+	id := f.derivedChild(t)
+	da := repoNamed(t, mustManifest(t, f.childDir(id)), "a")
+	writeFile(t, filepath.Join(da.Clone, "kept.txt"), "written before the holder died\n")
+	orphan(t, f.m, id)
+	kids, err := f.m.Derived(ctx, f.srcID)
+	if err != nil || len(kids) != 1 || kids[0].State != agentworkspace.StateWorking || !f.running(t, id) {
+		t.Fatalf("the orphan: %+v, %v, running %t", kids, err, f.running(t, id))
+	}
+	made, err := f.m.Reopen(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cid := mustManifest(t, f.childDir(id)).ContainerID
+	if calls := f.docker.calls; !slices.Contains(calls, "stop "+cid) {
+		t.Error("the orphan's container was not stopped, so what it ran is still running")
+	}
+	if made.ID != id || !f.running(t, id) || !f.m.holds(id) {
+		t.Errorf("after Reopen: id %s, running %t, held %t", made.ID, f.running(t, id), f.m.holds(id))
+	}
+	if mf := mustManifest(t, f.childDir(id)); !mf.RestingSince.IsZero() || mf.Stopped || mf.SleepPID == 0 {
+		t.Errorf("manifest after Reopen: resting %v, stopped %t, pid %d", mf.RestingSince, mf.Stopped, mf.SleepPID)
+	}
+	if got, _ := os.ReadFile(filepath.Join(da.Clone, "kept.txt")); string(got) != "written before the holder died\n" {
+		t.Errorf("kept.txt = %q", got)
+	}
+}
+
+func TestReopenOfAnOrphan(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		name string
+		// change alters the orphan before the Reopen.
+		change func(t *testing.T, f *deriveFixture, id string)
+		is     error
+		want   string
+		rests  bool
+	}{
+		{name: "returning", is: agentworkspace.ErrNotResting, want: "working",
+			change: func(t *testing.T, f *deriveFixture, id string) {
+				mustUpdate(t, f.childDir(id), func(m *Manifest) { m.Returning = true })
+			}},
+		{name: "abandoning", is: agentworkspace.ErrNotResting, want: "working",
+			change: func(t *testing.T, f *deriveFixture, id string) {
+				mustUpdate(t, f.childDir(id), func(m *Manifest) { m.Abandoning = true })
+			}},
+		{name: "a run", is: agentworkspace.ErrNotResting, want: "working",
+			change: func(t *testing.T, f *deriveFixture, id string) {
+				mustUpdate(t, f.childDir(id), func(m *Manifest) { m.Run = true })
+			}},
+		{name: "locked by another", is: agentworkspace.ErrNotResting, want: "elsewhere",
+			change: func(t *testing.T, f *deriveFixture, id string) {
+				lock, err := LockDir(f.childDir(id))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { lock.Unlock() })
+			}},
+		// It is put to rest before the container is found to be gone.
+		{name: "container gone", is: container.ErrNotRunning, want: "no container", rests: true,
+			change: func(t *testing.T, f *deriveFixture, id string) { f.ld.sweepDocker.drop(placePrefix + id) }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newDeriveFixture(t)
+			id := f.derivedChild(t)
+			orphan(t, f.m, id)
+			c.change(t, f, id)
+			if _, err := f.m.Reopen(ctx, id); !errors.Is(err, c.is) || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("Reopen = %v, want %v with %q", err, c.is, c.want)
+			}
+			if mf := mustManifest(t, f.childDir(id)); mf.RestingSince.IsZero() == c.rests || f.m.holds(id) {
+				t.Errorf("after the refusal: resting %v, held %t", mf.RestingSince, f.m.holds(id))
+			}
+			if c.name != "locked by another" {
+				lockFree(t, f.childDir(id))
+			}
+		})
+	}
 }
 
 func TestRestStopsTheContainerAndReopenStartsItAgain(t *testing.T) {

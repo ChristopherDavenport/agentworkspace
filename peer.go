@@ -18,7 +18,8 @@ import (
 type DerivedState string
 
 const (
-	// StateWorking: a session holds the place.
+	// StateWorking: a session holds the place, or held it and died, which leaves it so
+	// until it is reopened or swept.
 	StateWorking DerivedState = "working"
 	// StateResting: its session ended unreturned. The place is kept, counts against
 	// the cap, and can be reopened.
@@ -71,10 +72,11 @@ type PeerPlaces interface {
 	// overlays) survives; the container's memory mounts (/tmp and the home directory)
 	// do not.
 	Rest(ctx context.Context, id string) error
-	// Reopen takes a resting derived place again: its container is started and the
-	// place is held by this maker. It returns the place statement as the Derive that
-	// made it returned it. It is ErrNotResting, wrapped with the state, for a place
-	// that is working elsewhere or returned, and ErrPlaceGone for one that is over.
+	// Reopen takes a derived place that nobody holds again: a resting one, or one left
+	// working by a session that died. Its container is started and the place is held by
+	// this maker. It returns the place statement as the Derive that made it returned it.
+	// It is ErrNotResting, wrapped with the state, for a place a session holds or one
+	// that is returning or returned, and ErrPlaceGone for one that is over.
 	Reopen(ctx context.Context, id string) (Made, error)
 	// Drop ends the derived place id in any state but gone: a working or resting place
 	// is stopped and removed, its runs ended first, and held work is dropped. It reports
@@ -105,7 +107,7 @@ type HeldLander interface {
 
 var (
 	// ErrNotResting is the error Reopen returns, wrapped with the state, for a derived
-	// place that is not resting.
+	// place that is neither resting nor left working by a session that died.
 	ErrNotResting = errors.New("agentworkspace: place is not resting")
 	// ErrPlaceGone is the error a call on a place that is over returns, wrapped with
 	// how it ended when the maker remembers.

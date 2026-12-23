@@ -1318,6 +1318,11 @@ func TestDockerBringAsNeverShowsTheChildsID(t *testing.T) {
 // remains: no run place, no container, and the one derived place is all there is.
 func TestDockerRunOverADerivedPlace(t *testing.T) {
 	p := newRealPlace(t, nil)
+	there, code := dockerOut(t, "ps", "-a", "--format", "{{.Names}}")
+	if code != 0 {
+		t.Fatalf("docker ps: %s", there)
+	}
+	before := strings.Fields(there)
 	commit(t, p.g, p.repo, "go.mod", "module example.test/derivedrun\n\ngo 1.22\n")
 	commit(t, p.g, p.repo, "a_test.go", "package run\n\nimport \"testing\"\n\nfunc TestPinned(t *testing.T) { t.Fatal(\"the pinned test\") }\n")
 	p.make(agentworkspace.MakeRequest{})
@@ -1393,7 +1398,8 @@ func TestDockerRunOverADerivedPlace(t *testing.T) {
 		t.Fatalf("docker ps: %s", listed)
 	}
 	for _, n := range strings.Fields(listed) {
-		if strings.HasPrefix(n, placePrefix) && n != p.name && n != placePrefix+made.ID {
+		// Another process of this machine may have places of its own.
+		if strings.HasPrefix(n, placePrefix) && n != p.name && n != placePrefix+made.ID && !slices.Contains(before, n) {
 			t.Errorf("container %s is left", n)
 		}
 	}

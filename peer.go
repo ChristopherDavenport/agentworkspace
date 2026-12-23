@@ -3,17 +3,18 @@ package agentworkspace
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 )
 
 // A derived place is a peer's place: a copy of a running place that a peer works in,
-// whose work reaches the parent only when the parent brings it. The design is
-// docs/peer-place.md. A maker that keeps derived places across their sessions also
+// whose work reaches another place only when it is brought, or the person's
+// repository only when it is landed. The design is docs/peer-place.md. It depends on
+// the place it was derived from for the snapshot alone: how that place ends changes
+// nothing about it. A maker that keeps derived places across their sessions also
 // implements PeerPlaces. Everything here is keyed by place id: the secrets and
 // handles a harness gives its users are the harness's own.
 
-// DerivedState is where a derived place is, as its parent sees it.
+// DerivedState is where a derived place is.
 type DerivedState string
 
 const (
@@ -30,7 +31,7 @@ const (
 	StateGone DerivedState = "gone"
 )
 
-// DerivedChild is one derived place of a parent: its state, why it is gone when it
+// DerivedChild is one place derived from another: its state, why it is gone when it
 // is, and for a held or brought one the heads it holds, per repository.
 type DerivedChild struct {
 	// ID is the derived place's id.
@@ -38,8 +39,10 @@ type DerivedChild struct {
 	// State is where the place is.
 	State DerivedState `json:"state"`
 	// Reason says how a gone place ended: "abandoned", "dropped",
-	// "returned work dropped", "parent returned", "parent abandoned",
-	// "parent gone", "resting bound passed".
+	// "returned work dropped", "resting bound passed", "landed", "brought",
+	// "returned" (it returned and held nothing). A place an earlier
+	// version ended with the place it was derived from says "parent returned",
+	// "parent abandoned" or "parent gone".
 	Reason string `json:"reason,omitempty"`
 	// Since is when the place took its state, when the maker knows.
 	Since time.Time `json:"since,omitzero"`
@@ -47,8 +50,8 @@ type DerivedChild struct {
 	// ref's name in the place's returned repository and its oid.
 	Held []BroughtRepo `json:"held,omitempty"`
 	// Refetchable is whether a brought place's work can still be brought again: the
-	// maker holds it, and a repeated bring writes back a ref the parent lost. It is
-	// false once the maker freed it to bound its disk.
+	// maker holds it, and a repeated bring writes back a ref the other place lost. It
+	// is false once the maker freed it to bound its disk.
 	Refetchable bool `json:"refetchable,omitempty"`
 }
 
@@ -60,6 +63,9 @@ type Dropped struct {
 	State DerivedState `json:"state"`
 	// Held are the heads that were dropped with a held place, as Derived lists them.
 	Held []BroughtRepo `json:"held,omitempty"`
+	// Notes name what stays of the place: the bundle or clone of a repository its
+	// return refused, by repository and path.
+	Notes []string `json:"notes,omitempty"`
 }
 
 // PeerPlaces is an optional interface of a Maker: what a harness needs to keep a
@@ -74,48 +80,40 @@ type PeerPlaces interface {
 	// Reopen takes a resting derived place again: its container is started and the
 	// place is held by this maker. It returns the place statement as the Derive that
 	// made it returned it. It is ErrNotResting, wrapped with the state, for a place
-	// that is working elsewhere, returned or gone, and ErrParentEnded when the place's
-	// parent has ended.
+	// that is working elsewhere or returned, and ErrPlaceGone for one that is over.
 	Reopen(ctx context.Context, id string) (Made, error)
 	// Drop ends the derived place id in any state but gone: a working or resting place
-	// is stopped and removed, held work is dropped. It reports what it ended.
+	// is stopped and removed, its runs ended first, and held work is dropped. It reports
+	// what it ended. A place that is gone is ErrPlaceGone, and whatever it keeps (a
+	// bundle or a clone of work that did not return) stays, as does that of a
+	// repository a held place's return refused.
 	Drop(ctx context.Context, id string) (Dropped, error)
-	// Derived lists each derived place of the place parent with its state, the places
-	// that are gone included for as long as the maker remembers them.
+	// Derived lists each place derived from the place parent with its state, the
+	// places that are gone included for as long as the maker remembers them. It
+	// answers whatever became of parent.
 	Derived(ctx context.Context, parent string) ([]DerivedChild, error)
+}
+
+// HeldLander is an optional interface of a Maker: it lands the work a returned
+// derived place holds in the person's repository, as a place's own return does.
+type HeldLander interface {
+	// LandHeld lands each repository's held work on a branch of the person's
+	// repository, with the branch names, checks, review items and refusals of a
+	// return. The branch holds the snapshot commit the place began from, since the
+	// work is on top of it. Once every repository is landed the place is over. When
+	// one fails, the place keeps holding all its work, the result says which failed,
+	// with an error, and a later call tries again without landing the others twice;
+	// one refused for good (ReturnedRepo.Retryable false) is not tried again.
+	// A place that holds no work is an error that names its state, and so is one
+	// whose brought work the maker has freed. A place that is over is ErrPlaceGone.
+	LandHeld(ctx context.Context, id string) (Returned, error)
 }
 
 var (
 	// ErrNotResting is the error Reopen returns, wrapped with the state, for a derived
 	// place that is not resting.
 	ErrNotResting = errors.New("agentworkspace: place is not resting")
-	// ErrDerivedDerives is wrapped, with ErrNotDerivable, in the error Derive returns
-	// for a source that is itself a derived place.
-	ErrDerivedDerives = errors.New("agentworkspace: a derived place derives nothing")
 	// ErrPlaceGone is the error a call on a place that is over returns, wrapped with
 	// how it ended when the maker remembers.
 	ErrPlaceGone = errors.New("agentworkspace: place is gone")
-	// ErrParentEnded is the error a call on a derived place returns once its parent
-	// has ended. It is a *ParentEndedError.
-	ErrParentEnded = errors.New("agentworkspace: the parent place has ended")
 )
-
-// ParentEndedError is what a derived place's holder gets, from Return, Status,
-// ExecArgv, Rest, Reopen and the other calls on the place, once its parent ended.
-// errors.Is(err, ErrParentEnded) is true.
-type ParentEndedError struct {
-	// Parent is the parent place's id.
-	Parent string
-	// Kind is how the parent ended: "returned", "abandoned" or "gone" (swept, or its
-	// directory is missing).
-	Kind string
-	// At is when the child was ended.
-	At time.Time
-}
-
-func (e *ParentEndedError) Error() string {
-	return fmt.Sprintf("agentworkspace: the parent place %s ended (%s), so this place is over", e.Parent, e.Kind)
-}
-
-// Is makes errors.Is(err, ErrParentEnded) true.
-func (e *ParentEndedError) Is(target error) bool { return target == ErrParentEnded }

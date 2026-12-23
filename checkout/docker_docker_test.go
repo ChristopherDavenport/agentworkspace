@@ -4,7 +4,6 @@ package checkout
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -1093,12 +1092,14 @@ func peerPlace(t *testing.T) (m *DockerMaker, parent, child, repo string, g *Git
 	if err != nil {
 		t.Fatal(err)
 	}
+	var made agentworkspace.Made
 	t.Cleanup(func() {
 		cctx := context.WithoutCancel(ctx)
-		m.Abandon(cctx, src.ID) // ends its children too
+		m.Drop(cctx, made.ID)
+		m.Abandon(cctx, src.ID)
 		os.RemoveAll(filepath.Join(root, "state"))
 	})
-	made, err := m.Derive(ctx, src.ID, agentworkspace.DeriveRequest{})
+	made, err = m.Derive(ctx, src.ID, agentworkspace.DeriveRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1159,36 +1160,77 @@ func TestDockerRestAndReopenKeepTheWork(t *testing.T) {
 	}
 }
 
-// TestDockerTheParentsEndStopsAWorkingChild abandons the parent while its child works:
-// the child's container is gone, and its holder's next call says the parent ended.
-func TestDockerTheParentsEndStopsAWorkingChild(t *testing.T) {
-	m, parent, child, _, _ := peerPlace(t)
+// TestDockerTheSourcesEndLeavesAWorkingChild abandons the source while the place
+// derived from it works: its container runs on, and its work returns and lands.
+func TestDockerTheSourcesEndLeavesAWorkingChild(t *testing.T) {
+	m, parent, child, repo, g := peerPlace(t)
 	ctx := context.Background()
-	state, err := resolvedDir(m.o.StateDir)
-	if err != nil {
+	if _, err := m.Abandon(ctx, parent); err != nil {
 		t.Fatal(err)
 	}
-	cid := mustManifest(t, filepath.Join(state, child)).ContainerID
-	out, err := m.Abandon(ctx, parent)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(out.Derived) != 1 || out.Derived[0].ID != child || out.Derived[0].State != agentworkspace.StateWorking {
-		t.Errorf("Derived = %+v", out.Derived)
-	}
-	if err := exec.Command("docker", "inspect", cid).Run(); err == nil {
-		t.Error("the child's container still exists")
-	}
-	if _, err := m.Status(ctx, child); !errors.Is(err, agentworkspace.ErrParentEnded) {
+	if _, err := m.Status(ctx, child); err != nil {
 		t.Errorf("Status of the child: %v", err)
 	}
-	if _, err := m.ExecArgv(ctx, child, ExecRequest{Argv: []string{"true"}}); !errors.Is(err, agentworkspace.ErrParentEnded) {
-		t.Errorf("ExecArgv of the child: %v", err)
+	peerExec(t, m, child, "cd "+repo+" && echo work > w.txt && git add w.txt && git -c user.name=t -c user.email=t@example.com commit -q -m peer")
+	if _, err := m.Return(ctx, child); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.LandHeld(ctx, child); err != nil {
+		t.Fatal(err)
+	}
+	if got := gitRun(t, g, repo, "show", "workspace/"+child+"/derived:w.txt"); got != "work" {
+		t.Errorf("w.txt = %q", got)
+	}
+}
+
+// TestDockerDeriveFromADerivedPlace derives twice over, with work committed and not in
+// the middle place, ends the middle one, brings one leaf's work into the top place and
+// lands the other's as a branch.
+func TestDockerDeriveFromADerivedPlace(t *testing.T) {
+	m, top, mid, repo, g := peerPlace(t)
+	ctx := context.Background()
+	const as = "-c user.name=t -c user.email=t@example.com"
+	peerExec(t, m, mid, "cd "+repo+" && echo committed > mid.txt && git add mid.txt && git "+as+" commit -q -m mid && echo loose > loose.txt")
+	var leaves [2]string
+	for i := range leaves {
+		made, err := m.Derive(ctx, mid, agentworkspace.DeriveRequest{})
+		if err != nil {
+			t.Fatalf("Derive from a derived place: %v", err)
+		}
+		leaves[i] = made.ID
+		t.Cleanup(func() { m.Drop(context.WithoutCancel(ctx), made.ID) })
+	}
+	if _, err := m.Drop(ctx, mid); err != nil {
+		t.Fatal(err)
+	}
+	for i, leaf := range leaves {
+		if got := peerExec(t, m, leaf, "cat "+repo+"/mid.txt "+repo+"/loose.txt"); got != "committed\nloose\n" {
+			t.Errorf("leaf %d holds %q", i, got)
+		}
+		peerExec(t, m, leaf, fmt.Sprintf("cd %s && echo %d > leaf%d.txt && git add leaf%d.txt && git %s commit -q -m leaf", repo, i, i, i, as))
+		if _, err := m.Return(ctx, leaf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := m.Bring(ctx, top, leaves[0]); err != nil {
+		t.Fatal(err)
+	}
+	ref := "refs/remotes/derived/" + leaves[0] + "/derived"
+	if got := peerExec(t, m, top, "cd "+repo+" && git "+as+" merge -q "+ref+" && cat mid.txt leaf0.txt"); got != "committed\n0\n" {
+		t.Errorf("after the merge in the top place: %q", got)
+	}
+	if _, err := m.LandHeld(ctx, leaves[1]); err != nil {
+		t.Fatal(err)
+	}
+	for file, want := range map[string]string{"mid.txt": "committed", "leaf1.txt": "1"} {
+		if got := gitRun(t, g, repo, "show", "workspace/"+leaves[1]+"/derived:"+file); got != want {
+			t.Errorf("%s on the landed branch = %q, want %q", file, got, want)
+		}
 	}
 }
 
 // TestDockerDropEndsAChild drops a working child: its container and volumes go and the
-// parent lists it gone.
+// list of what was derived from its source has it gone.
 func TestDockerDropEndsAChild(t *testing.T) {
 	m, parent, child, _, _ := peerPlace(t)
 	ctx := context.Background()
@@ -1273,9 +1315,14 @@ func TestDockerBringAsNeverShowsTheChildsID(t *testing.T) {
 // TestDockerRunOverADerivedPlace: a peer works in a derived place, changes the source and
 // overwrites the person's test to pass, and a plan with Restore over the CHILD runs the person's
 // test. The run is of the child's tree, the parent's tree is untouched, and nothing of the run
-// remains: no run place, no container, and the parent lists the one child.
+// remains: no run place, no container, and the one derived place is all there is.
 func TestDockerRunOverADerivedPlace(t *testing.T) {
 	p := newRealPlace(t, nil)
+	there, code := dockerOut(t, "ps", "-a", "--format", "{{.Names}}")
+	if code != 0 {
+		t.Fatalf("docker ps: %s", there)
+	}
+	before := strings.Fields(there)
 	commit(t, p.g, p.repo, "go.mod", "module example.test/derivedrun\n\ngo 1.22\n")
 	commit(t, p.g, p.repo, "a_test.go", "package run\n\nimport \"testing\"\n\nfunc TestPinned(t *testing.T) { t.Fatal(\"the pinned test\") }\n")
 	p.make(agentworkspace.MakeRequest{})
@@ -1351,16 +1398,13 @@ func TestDockerRunOverADerivedPlace(t *testing.T) {
 		t.Fatalf("docker ps: %s", listed)
 	}
 	for _, n := range strings.Fields(listed) {
-		if strings.HasPrefix(n, placePrefix) && n != p.name && n != placePrefix+made.ID {
+		// Another process of this machine may have places of its own.
+		if strings.HasPrefix(n, placePrefix) && n != p.name && n != placePrefix+made.ID && !slices.Contains(before, n) {
 			t.Errorf("container %s is left", n)
 		}
 	}
 	kids, err := p.m.Derived(p.ctx, p.id)
 	if err != nil || len(kids) != 1 || kids[0].ID != made.ID {
 		t.Errorf("Derived(parent) = %+v, %v; want exactly the one child", kids, err)
-	}
-	// A derived place still derives nothing.
-	if _, err := p.m.Derive(p.ctx, made.ID, agentworkspace.DeriveRequest{}); !errors.Is(err, agentworkspace.ErrDerivedDerives) {
-		t.Errorf("deriving from the child: %v, want ErrDerivedDerives", err)
 	}
 }

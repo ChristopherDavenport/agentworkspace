@@ -2,7 +2,8 @@ package checkout
 
 // A derived place's return into state, and Bring: the work a derived place
 // returned is held by the maker, checked, in a repository only the host writes,
-// and brought into a running place on request. The design is docs/derive.md.
+// and brought into a running place on request (or landed, held.go). The design is
+// docs/derive.md.
 
 import (
 	"context"
@@ -105,42 +106,45 @@ func heldNotes(mr ManifestRepo) []string {
 	return notes
 }
 
-// removeReturnedDerived ends a derived place that was returned: its directory,
-// with the work it holds, is removed. It returns the notes naming the heads that
-// were dropped, and false when the place is not a returned derived place of
-// source (source "" for any). The caller holds the place's turn.
-func (m *DockerMaker) removeReturnedDerived(ctx context.Context, id, source string) (notes []string, from string, handled bool, err error) {
+// removeReturnedDerived ends a returned derived place that holds work, held or
+// brought (childState), as endDerived does. It returns the notes naming the heads that
+// were dropped and what is kept, and false for any other place: one that is over is left as a plain
+// place's is, with what it keeps. The caller holds the place's turn.
+func (m *DockerMaker) removeReturnedDerived(ctx context.Context, id string) (notes []string, handled bool, err error) {
 	dir, err := m.placeDir(id)
 	if err != nil {
-		return nil, "", false, err
+		return nil, false, err
 	}
 	if _, serr := os.Stat(dir); serr != nil {
-		return nil, "", false, nil
+		return nil, false, nil
 	}
 	lock, err := LockDir(dir)
 	if errors.Is(err, ErrLocked) {
-		return nil, "", false, nil // held: a place that is running, or another call's
+		return nil, false, nil // held: a place that is running, or another call's
 	}
 	if err != nil {
-		return nil, "", false, err
+		return nil, false, err
 	}
 	defer lock.Unlock()
 	mf, err := ReadManifest(dir)
-	if err != nil || mf.DerivedFrom == "" || !mf.Ended || mf.Abandoned || (source != "" && mf.DerivedFrom != source) {
-		return nil, "", false, nil
+	if err != nil || mf.DerivedFrom == "" {
+		return nil, false, nil
 	}
-	notes = heldDropNotes(mf)
-	if err := removeTree(dir); err != nil {
-		return notes, mf.DerivedFrom, true, err
+	if st, _ := childState(mf); st != agentworkspace.StateHeld && st != agentworkspace.StateBrought {
+		return nil, false, nil
 	}
-	return notes, mf.DerivedFrom, true, nil
+	kept, err := m.endDerived(ctx, id, dir, mf, endHeldDropped)
+	return append(heldDropNotes(mf), kept...), true, err
 }
 
 // heldDropNotes names each head a returned derived place holds, for a note that its
-// work is dropped without having been brought.
+// work is dropped without having been brought or landed.
 func heldDropNotes(mf Manifest) []string {
 	var notes []string
 	for _, mr := range mf.Repos {
+		if mr.LandedHead != "" {
+			continue
+		}
 		for _, h := range mr.Returned {
 			notes = append(notes, fmt.Sprintf("checkout: a derived place held %s at %s in %s, which was not brought, and is dropped", strings.TrimPrefix(h.Ref, heldPrefix), h.OID, mr.Path))
 		}
@@ -202,14 +206,6 @@ func scrubErr(err error, ids ...string) error {
 	return &scrubbed{msg: msg, err: err}
 }
 
-// scrubText is the same for a note.
-func scrubText(s string, ids ...string) string {
-	for _, id := range ids {
-		s = strings.ReplaceAll(s, id, "<derived place>")
-	}
-	return s
-}
-
 // BringCheckScript prints, for each ref after its first argument (a repository's
 // directory), "<ref> <oid>" with the commit the ref names in that repository, or
 // "<ref> -" when it names none. It is the check of a repeated Bring.
@@ -255,13 +251,11 @@ func (m *DockerMaker) bringAs(ctx context.Context, into, from, as string) (agent
 	if into == from {
 		return agentworkspace.Brought{}, errors.New("checkout: a place is not brought into itself")
 	}
-	// Lock order. Ending a source (returnPlace, abandonPlace) holds the source's
-	// turn and then takes the turn of each place derived from it (endChildren), so
-	// the order is the source's turn first, its derived places after. Bring takes the
-	// turn of into alone, which is never a returned derived place. The place from,
-	// which is returned, is guarded by its directory's lock (below) against
-	// removeReturnedDerived, which takes the same lock without waiting: whichever
-	// holds it first wins, and the other sees the place held or gone.
+	// Bring takes the turn of into alone, which is never a returned derived place.
+	// The place from, which is returned, is guarded by its directory's lock (below)
+	// against removeReturnedDerived, Drop, LandHeld and a sweep, which take the same
+	// lock without waiting: whichever holds it first wins, and the others see the
+	// place held or gone.
 	release, err := m.takeTurn(ctx, into)
 	if err != nil {
 		return agentworkspace.Brought{}, err
@@ -277,7 +271,7 @@ func (m *DockerMaker) bringAs(ctx context.Context, into, from, as string) (agent
 		return agentworkspace.Brought{}, m.goneError(from, fmt.Errorf("checkout: place %s does not exist: %w", from, err))
 	}
 	if errors.Is(err, ErrLocked) {
-		return agentworkspace.Brought{}, fmt.Errorf("checkout: place %s is not a returned derived place: it is held, so it is running", from)
+		return agentworkspace.Brought{}, fmt.Errorf("checkout: place %s is not a returned derived place: it is locked, so it is running or another call is using it", from)
 	}
 	if err != nil {
 		return agentworkspace.Brought{}, fmt.Errorf("checkout: place %s: %w", from, err)
@@ -362,52 +356,36 @@ func (m *DockerMaker) bringAs(ctx context.Context, into, from, as string) (agent
 	}); err != nil {
 		return out, err
 	}
-	m.freeOldBrought(fmf.DerivedFrom, from)
+	m.freeOldBrought(context.WithoutCancel(ctx), fmf.DerivedFrom, from)
 	return out, nil
 }
 
-// freeOldBrought frees the held repositories of the brought children of the place
-// parent beyond the newest MaxBroughtKept (current, which was just brought, counts and
-// is kept first). A freed place keeps its record of heads. Each is marked freed in its
-// manifest before its files go, so a record never claims data that is gone. A place
-// that is held by another call is skipped, to be freed by a later bring.
-func (m *DockerMaker) freeOldBrought(parent, current string) {
-	pdir, err := m.placeDir(parent)
+// freeOldBrought frees the held repositories of the brought places derived from the
+// place parent beyond the newest MaxBroughtKept (current, which was just brought, counts
+// and is kept first). A freed place keeps its record of heads. Each is marked freed in
+// its manifest before its files and its pins go, so a record never claims data that is
+// gone. A place that is locked by another call is skipped, to be freed by a later bring.
+func (m *DockerMaker) freeOldBrought(ctx context.Context, parent, current string) {
+	all, err := m.derivedFrom(parent)
 	if err != nil {
 		return
 	}
-	pmf, err := ReadManifest(pdir)
-	if err != nil {
-		return
-	}
-	type kept struct {
-		id string
-		at time.Time
-	}
-	var all []kept
-	for _, did := range pmf.Derived {
-		ddir, err := m.placeDir(did)
-		if err != nil {
-			continue
-		}
-		mf, err := ReadManifest(ddir)
-		if err != nil || !mf.Brought || mf.Freed {
-			continue
-		}
-		all = append(all, kept{did, mf.BroughtAt})
-	}
-	slices.SortFunc(all, func(a, b kept) int { return b.at.Compare(a.at) }) // newest first
+	all = slices.DeleteFunc(all, func(d derivedPlace) bool { return !d.mf.Brought || d.mf.Freed })
+	slices.SortFunc(all, func(a, b derivedPlace) int { return b.mf.BroughtAt.Compare(a.mf.BroughtAt) }) // newest first
 	for i, k := range all {
 		if i < m.o.MaxBroughtKept || k.id == current {
 			continue
 		}
-		ddir, _ := m.placeDir(k.id)
-		lock, err := LockDir(ddir)
+		lock, err := LockDir(k.dir)
 		if err != nil {
 			continue
 		}
-		if err := UpdateManifest(ddir, func(d *Manifest) { d.Freed = true }); err == nil {
-			removeTree(filepath.Join(ddir, returnedDir))
+		if err := UpdateManifest(k.dir, func(d *Manifest) { d.Freed = true }); err == nil {
+			removeTree(filepath.Join(k.dir, returnedDir))
+			// A repository refused at the return keeps its bundle, which needs the pins.
+			if !slices.ContainsFunc(k.mf.Repos, func(mr ManifestRepo) bool { return !isClean(mr) }) {
+				unpinPlace(ctx, m.o.Git, k.id, k.mf)
+			}
 		}
 		lock.Unlock()
 	}

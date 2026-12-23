@@ -379,10 +379,6 @@ type Returned struct {
 	Review []ReviewItem `json:"review,omitempty"`
 	// Notes are short notes on the return.
 	Notes []string `json:"notes,omitempty"`
-	// Derived lists the derived places of the returned place and the state each was
-	// in when it ended with its parent, which a harness maps to the handles it gave.
-	// A held place's work is dropped with the parent. Empty for a place with none.
-	Derived []DerivedChild `json:"derived,omitempty"`
 }
 
 // ReturnedRepo is one repository's part of a return.
@@ -485,7 +481,8 @@ type Swept struct {
 	// ID is the place's ID.
 	ID string `json:"id"`
 	// Action is what the sweep did: "unmade" (the place's Make did not finish,
-	// so it was removed), "returned" (its container ran, or was gone and the
+	// so it was removed; or a derived place whose returned work was brought longer
+	// ago than the maker's bound), "returned" (its container ran, or was gone and the
 	// pack was rerun, so its work was returned), "abandoned" (an abandon began
 	// and did not finish, so it was finished by abandoning), "kept" (it ended or
 	// was abandoned with work kept, or it is a persistent place whose container
@@ -502,9 +499,11 @@ type Swept struct {
 	// the partial result. It is nil for an action that ran neither.
 	Returned *Returned `json:"returned,omitempty"`
 	// Why says why the action was taken, when the sweep judged it: a derived place
-	// that rests is kept "resting, the parent place lives" until it is older than the
-	// maker's bound, and one it ends is "its parent place is gone" or "the resting
-	// bound passed". Empty when there is nothing to say.
+	// that rests is kept until it is older than the maker's bound, one that holds
+	// returned work is kept that long and then landed (an action "returned", or
+	// "kept" with Err when the landing failed), and one whose work was brought is
+	// removed that long after. It also names what of an earlier version's derived
+	// place could not be pinned. Empty when there is nothing to say.
 	Why string `json:"why,omitempty"`
 }
 
@@ -601,10 +600,12 @@ type BringerAs interface {
 	// place into, as refs/remotes/derived/<as>/<branch>, and only there. as is
 	// [a-z0-9][a-z0-9-]{0,31}. The result names the refs written, with the oids the
 	// host listed. The held work is kept after a bring, up to the maker's bound on
-	// brought places a parent has: a repeated BringAs with the same into and as checks
-	// the refs are still in the place and writes again those that are missing or
-	// changed (Brought.Rewritten); what the maker freed to bound its disk is named in
-	// Brought.Missing instead. One with another into or as is refused.
+	// brought places derived from one place: a repeated BringAs with the same into and
+	// as checks the refs are still in the place and writes again those that are
+	// missing or changed (Brought.Rewritten); what the maker freed to bound its disk
+	// is named in Brought.Missing instead. One with another into or as is refused. The
+	// maker removes a brought place once its age bound has passed since the bring, and
+	// a BringAs after that is ErrPlaceGone.
 	BringAs(ctx context.Context, into, from, as string) (Brought, error)
 }
 
@@ -634,8 +635,8 @@ const PlanOut = "{out}"
 var (
 	// ErrNotDerivable is the error a Derive or a Run returns, wrapped with its
 	// reason, when the source place cannot be derived from: it is in rw mode,
-	// it is itself derived, it is not running, or it was made before pins were
-	// kept. Test it with errors.Is.
+	// it is not running, or it was made before pins were kept. Test it with
+	// errors.Is.
 	ErrNotDerivable = errors.New("agentworkspace: place not derivable")
 	// ErrNoPin is the error a Derive or a Run returns when a Restore or a
 	// baseline is asked of a source that has no pin of the person's, such as a

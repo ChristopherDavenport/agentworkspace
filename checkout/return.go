@@ -870,16 +870,6 @@ func (m *DockerMaker) Return(ctx context.Context, id string) (agentworkspace.Ret
 // no repository is left to retry, the place ends and lp's lock is released; when
 // the return must be tried again, or fails, the place stays held.
 func (m *DockerMaker) returnPlace(ctx context.Context, id string, lp *livePlace, mf Manifest) (agentworkspace.Returned, error) {
-	notes, children := m.endChildren(ctx, mf, endParentReturned)
-	out, err := m.returnSource(ctx, id, lp, mf)
-	out.Notes = append(notes, out.Notes...)
-	out.Derived = children
-	return out, err
-}
-
-// returnSource is returnPlace for a place that is not derived, after the places
-// derived from it have been abandoned.
-func (m *DockerMaker) returnSource(ctx context.Context, id string, lp *livePlace, mf Manifest) (agentworkspace.Returned, error) {
 	dir, err := m.placeDir(id)
 	if err != nil {
 		return agentworkspace.Returned{}, err
@@ -1163,23 +1153,27 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 	if err != nil {
 		errs = append(errs, err)
 	}
-	kept := false
+	held := false
 	if mf.DerivedFrom != "" {
 		// The kept quarantine's work is in returned/ now. The directory stays while
-		// work is held, with the pin and the manifest, until the source ends or the
-		// place is abandoned.
+		// work is held, with the pin, the pins in the person's repository (the held
+		// work borrows what they keep) and the manifest, until the work is brought
+		// and freed, landed or dropped.
 		errs = append(errs, removeTree(filepath.Join(dir, quarantineDir)))
 		for _, mr := range mf.Repos {
 			if len(mr.Returned) > 0 {
-				kept = true
+				held = true
 				out.Notes = append(out.Notes, heldNotes(mr)...)
 			}
 		}
 	}
+	kept := held
 	for _, mr := range mf.Repos {
 		if isClean(mr) {
-			if err := Unpin(cctx, m.o.Git, mr.Path, id); err != nil {
-				errs = append(errs, err)
+			if !held {
+				if err := Unpin(cctx, m.o.Git, mr.Path, id); err != nil {
+					errs = append(errs, err)
+				}
 			}
 			errs = append(errs, removeTree(mr.Clone))
 			if mr.Bundle != "" {
@@ -1201,13 +1195,25 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 	if err := errors.Join(errs...); err != nil {
 		return out, fmt.Errorf("checkout: return %s: %w", id, err)
 	}
+	if mf.DerivedFrom != "" && !held {
+		// What is kept is named by the result's Repos already.
+		if _, err := m.endDerived(cctx, id, dir, mf, endReturned); err != nil {
+			return out, fmt.Errorf("checkout: return %s: %w", id, err)
+		}
+		return out, nil
+	}
 	if !kept {
 		if err := removeTree(dir); err != nil {
 			return out, fmt.Errorf("checkout: return %s: %w", id, err)
 		}
 		return out, nil
 	}
-	if err := UpdateManifest(dir, func(d *Manifest) { d.Ended = true }); err != nil {
+	if err := UpdateManifest(dir, func(d *Manifest) {
+		d.Ended = true
+		if held {
+			d.HeldSince = time.Now().UTC()
+		}
+	}); err != nil {
 		return out, fmt.Errorf("checkout: return %s: %w", id, err)
 	}
 	return out, nil

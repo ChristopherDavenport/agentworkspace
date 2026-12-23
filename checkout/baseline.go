@@ -165,11 +165,12 @@ func baselinePATH(src Manifest, env []string) string {
 }
 
 // baselineFor makes sure the baseline b names exists for the place src, building
-// it when it does not, and returns its key, its directory and its result. It
+// it when it does not, and returns its key, its directory and its result. pins is
+// the directory the source's pin repositories were copied under. It
 // holds neither a place's turn nor the state directory's lock; at most one build
 // runs in a maker at a time. A source with a repository started from a resume
 // branch has no baseline (ErrNoPin): the tree it would run is an agent's.
-func (m *DockerMaker) baselineFor(ctx context.Context, src Manifest, srcDir, stateDir, lockDir string, b *agentworkspace.Baseline) (string, string, baselineResult, error) {
+func (m *DockerMaker) baselineFor(ctx context.Context, src Manifest, pins, stateDir, lockDir string, b *agentworkspace.Baseline) (string, string, baselineResult, error) {
 	in := baselineKeyInput{
 		Image: src.ImageID, Runtime: string(src.Runtime), User: src.User,
 		Ecosystems: slices.Sorted(slices.Values(src.Ecosystems)),
@@ -183,7 +184,7 @@ func (m *DockerMaker) baselineFor(ctx context.Context, src Manifest, srcDir, sta
 		if rc.PinFrom {
 			return "", "", baselineResult{}, fmt.Errorf("%w: %s was resumed from a branch an agent wrote, so no baseline is built over it", agentworkspace.ErrNoPin, rc.Path)
 		}
-		tree, err := pinTree(ctx, m.o.Git, pinPathOf(srcDir, rc.Clone))
+		tree, err := pinTree(ctx, m.o.Git, pinPathOf(pins, rc.Clone))
 		if err != nil {
 			return "", "", baselineResult{}, err
 		}
@@ -208,7 +209,7 @@ func (m *DockerMaker) baselineFor(ctx context.Context, src Manifest, srcDir, sta
 		touchBaseline(dir)
 		return key, dir, res, nil
 	}
-	res, err := m.buildBaseline(ctx, src, srcDir, stateDir, lockDir, dir, b)
+	res, err := m.buildBaseline(ctx, src, pins, stateDir, lockDir, dir, b)
 	if err != nil {
 		return "", "", baselineResult{}, err
 	}
@@ -242,7 +243,7 @@ func readBaseline(dir string) (baselineResult, bool) {
 // and b's commands run in one container over it, with no network, the per-place
 // caches as the baseline's directories and the shared caches as a place has them.
 // A command that exits non-zero ends the commands but not the baseline.
-func (m *DockerMaker) buildBaseline(ctx context.Context, src Manifest, srcDir, stateDir, lockDir, dir string, b *agentworkspace.Baseline) (res baselineResult, err error) {
+func (m *DockerMaker) buildBaseline(ctx context.Context, src Manifest, pins, stateDir, lockDir, dir string, b *agentworkspace.Baseline) (res baselineResult, err error) {
 	if err := os.RemoveAll(dir); err != nil {
 		return res, err
 	}
@@ -284,7 +285,7 @@ func (m *DockerMaker) buildBaseline(ctx context.Context, src Manifest, srcDir, s
 		if err := os.MkdirAll(dest, 0o700); err != nil {
 			return res, err
 		}
-		if err := m.checkoutPin(ctx, pinPathOf(srcDir, rc.Clone), dest, filepath.Join(tree, "index-"+strconv.Itoa(i))); err != nil {
+		if err := m.checkoutPin(ctx, pinPathOf(pins, rc.Clone), dest, filepath.Join(tree, "index-"+strconv.Itoa(i))); err != nil {
 			return res, fmt.Errorf("checkout: baseline: check out %s: %w", rc.Path, err)
 		}
 		if rc.Path == src.Location {

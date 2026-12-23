@@ -186,14 +186,17 @@ func TestRunRefusesAPlaceThatIsNotThere(t *testing.T) {
 	}
 }
 
-// A plan runs over a derived place as over a made one: the run is of the derived
-// place's state, the person's pin restores the test, the run is not listed under the
-// derived place, and the derived place still derives nothing.
+// A plan runs over a derived place as over a made one, after the place it was derived
+// from has ended: the run is of the derived place's state, the person's pin restores
+// the test, and the run is not listed as derived from the derived place.
 func TestRunOverADerivedPlace(t *testing.T) {
 	f := newPlanFixture(t)
 	ctx := context.Background()
 	made, err := f.m.Derive(ctx, f.srcID, agentworkspace.DeriveRequest{})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.Abandon(ctx, f.srcID); err != nil {
 		t.Fatal(err)
 	}
 	plan := runPlan
@@ -209,18 +212,15 @@ func TestRunOverADerivedPlace(t *testing.T) {
 	if want := []string{"a/x_test.go"}; !slices.Equal(rp.res.Restored, want) {
 		t.Errorf("Restored = %v, want %v", rp.res.Restored, want)
 	}
-	if len(mustManifest(t, f.srcDir).Derived) != 1 {
-		t.Errorf("the parent lists %v, want the one child", mustManifest(t, f.srcDir).Derived)
-	}
 	childDir, err := f.m.placeDir(made.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cm := mustManifest(t, childDir); len(cm.Derived) != 0 || cm.Runs != 1 {
-		t.Errorf("the child lists %v and counts %d runs; want no listing and one run", cm.Derived, cm.Runs)
+	if cm := mustManifest(t, childDir); cm.Runs != 1 {
+		t.Errorf("the derived place counts %d runs, want one", cm.Runs)
 	}
-	if _, err := f.m.Derive(ctx, made.ID, agentworkspace.DeriveRequest{}); !errors.Is(err, agentworkspace.ErrDerivedDerives) {
-		t.Errorf("deriving from the derived place: %v, want ErrDerivedDerives", err)
+	if kids, err := f.m.Derived(ctx, made.ID); err != nil || len(kids) != 0 {
+		t.Errorf("Derived of the derived place = %+v, %v; a run is not listed", kids, err)
 	}
 }
 

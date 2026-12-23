@@ -5,6 +5,7 @@ package checkout
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -139,18 +140,13 @@ func (m *DockerMaker) narrow(src Manifest, req agentworkspace.DeriveRequest) (de
 }
 
 // derivable refuses a source place that cannot be derived from, with
-// ErrNotDerivable and the reason. A derived place is refused (ErrDerivedDerives)
-// unless the caller only snapshots it for a plan run (forRun): a run place is
-// throwaway, holds no listing under its source and is never itself a source, so
-// nothing is derived deeper.
-func derivable(lp *livePlace, mf Manifest, forRun bool) error {
+// ErrNotDerivable and the reason. A derived place is a source like any other.
+func derivable(lp *livePlace, mf Manifest) error {
 	switch {
 	case !mf.Made:
 		return notDerivable("the place's Make did not finish")
 	case mf.Mode == rwModeName:
 		return notDerivable("the place is in rw mode")
-	case mf.DerivedFrom != "" && !forRun:
-		return fmt.Errorf("%w: the place is itself derived: %w", agentworkspace.ErrNotDerivable, agentworkspace.ErrDerivedDerives)
 	case mf.Returning || mf.Rerun || mf.Abandoning || mf.Abandoned || mf.Ended:
 		return notDerivable("the place is being returned or has ended")
 	case lp.c == nil || lp.ended:
@@ -176,6 +172,10 @@ func derivable(lp *livePlace, mf Manifest, forRun bool) error {
 // state lock is given back. A test sets it to check that the lock is free.
 var deriveCleanupHook = func() {}
 
+// afterSnapshot is called by Derive once the source's turn is given back, when
+// nothing more is read from the source. A test sets it to end the source there.
+var afterSnapshot = func() {}
+
 // afterPlaceLock is called by Derive once its new place's directory is made and
 // locked, before its manifest is written. A test sets it to make the write fail.
 var afterPlaceLock = func(dir string) {}
@@ -191,18 +191,61 @@ type deriveTmp struct {
 	lock *Lock
 }
 
-// makeDeriveTmp makes a locked temporary directory under stateDir.
+// deriveTmpHook is called by makeDeriveTmp between making its directory and locking
+// it. A test sets it to take the directory there, as a Sweep can.
+var deriveTmpHook = func(dir string) {}
+
+// makeDeriveTmp makes a locked temporary directory under stateDir. A Sweep can lock
+// and remove a directory before this has its lock, so one that is locked, gone, or
+// no longer the one locked is left to the Sweep and another is made.
 func makeDeriveTmp(stateDir string) (*deriveTmp, error) {
-	dir, err := os.MkdirTemp(stateDir, deriveTmpPrefix)
-	if err != nil {
-		return nil, err
+	for {
+		dir, err := os.MkdirTemp(stateDir, deriveTmpPrefix)
+		if err != nil {
+			return nil, err
+		}
+		deriveTmpHook(dir)
+		lock, err := LockDir(dir)
+		switch {
+		case errors.Is(err, ErrLocked), errors.Is(err, os.ErrNotExist):
+			continue
+		case err != nil:
+			os.RemoveAll(dir)
+			return nil, err
+		case !lockIsThere(lock, dir):
+			lock.Unlock()
+			continue
+		}
+		return &deriveTmp{dir: dir, lock: lock}, nil
 	}
-	lock, err := LockDir(dir)
+}
+
+// lockIsThere is whether lock is on the lock file dir holds now.
+func lockIsThere(lock *Lock, dir string) bool {
+	held, err := lock.file.Stat()
 	if err != nil {
-		os.RemoveAll(dir)
-		return nil, err
+		return false
 	}
-	return &deriveTmp{dir: dir, lock: lock}, nil
+	there, err := os.Stat(filepath.Join(dir, lockName))
+	return err == nil && os.SameFile(held, there)
+}
+
+// freeID is an id from newID that names nothing under stateDir, so that pinning for
+// it, and unpinning when a Derive fails, touch no other place's pins.
+func freeID(stateDir string, newID func() (string, error)) (string, error) {
+	for {
+		id, err := newID()
+		if err != nil {
+			return "", err
+		}
+		_, err = os.Lstat(filepath.Join(stateDir, id))
+		if errors.Is(err, os.ErrNotExist) {
+			return id, nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
 }
 
 // remove releases the lock and removes the directory.
@@ -210,12 +253,41 @@ func (t *deriveTmp) remove() error {
 	if t == nil {
 		return nil
 	}
-	return errors.Join(t.lock.Unlock(), os.RemoveAll(t.dir))
+	// Removed while locked, so no Sweep takes it in between.
+	return errors.Join(os.RemoveAll(t.dir), t.lock.Unlock())
+}
+
+// pinRecordName is the file a Derive leaves in its temporary directory before it
+// pins, so a Sweep can unpin for one that its process died in.
+const pinRecordName = "pins.json"
+
+// pinRecord is that file: the new place's id and the repositories it pins in.
+type pinRecord struct {
+	ID    string   `json:"id"`
+	Repos []string `json:"repos"`
+}
+
+// unpinRecorded deletes the pins the record in the temporary directory dir names,
+// when the place never got a manifest: one that has a manifest answers for its own.
+func unpinRecorded(ctx context.Context, g *Git, stateDir, dir string) error {
+	var rec pinRecord
+	data, err := os.ReadFile(filepath.Join(dir, pinRecordName))
+	if err != nil || json.Unmarshal(data, &rec) != nil || !placeIDPattern.MatchString(rec.ID) {
+		return nil // no record, or one cut short: it is written before any pin
+	}
+	if _, err := os.Lstat(manifestFile(filepath.Join(stateDir, rec.ID))); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	var errs []error
+	for _, repo := range rec.Repos {
+		errs = append(errs, Unpin(ctx, g, repo, rec.ID))
+	}
+	return errors.Join(errs...)
 }
 
 // sweepDeriveTmp removes each temporary Derive directory in stateDir that no
-// process holds.
-func sweepDeriveTmp(stateDir string) error {
+// process holds, and the pins of a Derive that died before its place was written.
+func sweepDeriveTmp(ctx context.Context, g *Git, stateDir string) error {
 	entries, err := os.ReadDir(stateDir)
 	if err != nil {
 		return err
@@ -234,7 +306,13 @@ func sweepDeriveTmp(stateDir string) error {
 			errs = append(errs, err)
 			continue
 		}
-		errs = append(errs, lock.Unlock(), os.RemoveAll(dir))
+		if err := unpinRecorded(ctx, g, stateDir, dir); err != nil {
+			errs = append(errs, err, lock.Unlock()) // a later sweep tries again
+			continue
+		}
+		// Removed while locked: a Derive that was about to lock it sees that it is
+		// gone (makeDeriveTmp).
+		errs = append(errs, os.RemoveAll(dir), lock.Unlock())
 	}
 	return errors.Join(errs...)
 }
@@ -243,13 +321,19 @@ func sweepDeriveTmp(stateDir string) error {
 type snapped struct {
 	rc   ManifestRepo
 	snap snapshot
+	pins []string // the new place's pins in the repository; none for a run
 }
 
 // snapshotSource takes the turn of the place from, checks it can be derived
 // from and that the request narrows it, and snapshots each repository through
-// its container, with the bundles in a temporary directory under the state
-// directory that the caller removes. The turn is given back before it returns.
-func (m *DockerMaker) snapshotSource(ctx context.Context, from, stateDir string, req agentworkspace.DeriveRequest, forRun bool) (src Manifest, plan derivePlan, snaps []snapped, tmp *deriveTmp, err error) {
+// its container, with the bundles and a copy of each pin repository in a
+// temporary directory under the state directory that the caller removes. The
+// turn is given back before it returns, and nothing reads the source's state
+// directory after that: tmp.dir stands for it where a pin is read (pinPathOf).
+// With id, the new place's, it also pins for that place in the person's
+// repositories, while the source's own pins are there; the caller unpins on a
+// failure. A run gives no id.
+func (m *DockerMaker) snapshotSource(ctx context.Context, from, id, stateDir string, req agentworkspace.DeriveRequest) (src Manifest, plan derivePlan, snaps []snapped, tmp *deriveTmp, err error) {
 	release, err := m.takeTurn(ctx, from)
 	if err != nil {
 		return
@@ -259,7 +343,7 @@ func (m *DockerMaker) snapshotSource(ctx context.Context, from, stateDir string,
 	if err != nil {
 		return
 	}
-	if err = derivable(lp, src, forRun); err != nil {
+	if err = derivable(lp, src); err != nil {
 		return
 	}
 	if plan, err = m.narrow(src, req); err != nil {
@@ -279,22 +363,53 @@ func (m *DockerMaker) snapshotSource(ctx context.Context, from, stateDir string,
 			return
 		}
 	}
+	srcDir, err := m.placeDir(from)
+	if err != nil {
+		return
+	}
 	if tmp, err = makeDeriveTmp(stateDir); err != nil {
 		return
 	}
+	if id != "" {
+		rec := pinRecord{ID: id}
+		for _, rc := range src.Repos {
+			rec.Repos = append(rec.Repos, rc.Path)
+		}
+		var data []byte
+		if data, err = json.Marshal(rec); err != nil {
+			return
+		}
+		if err = os.WriteFile(filepath.Join(tmp.dir, pinRecordName), data, 0o600); err != nil {
+			return
+		}
+	}
 	for i, rc := range src.Repos {
+		var pinned ManifestRepo
+		if id != "" {
+			pinned = rc
+			pinned.Pins = nil
+			if err = pinClone(ctx, m.o.Git, id, &pinned); err != nil {
+				err = fmt.Errorf("checkout: pin %s: %w", rc.Path, err)
+				return
+			}
+		}
+		if err = fetchPin(ctx, m.o.Git, pinPathOf(srcDir, rc.Clone), pinPathOf(tmp.dir, rc.Clone), rc.Objects); err != nil {
+			return
+		}
 		var s snapshot
 		s, err = m.snapshotRepo(ctx, lp, rc, filepath.Join(tmp.dir, strconv.Itoa(i)+".bundle"))
 		if err != nil {
 			return
 		}
-		snaps = append(snaps, snapped{rc: rc, snap: s})
+		snaps = append(snaps, snapped{rc: rc, snap: s, pins: pinned.Pins})
 	}
 	return
 }
 
 // Derive makes a place from a snapshot of the running place from, as the request
-// narrows it. The source keeps running; its turn is held for the snapshot alone.
+// narrows it. The source keeps running; its turn is held for the snapshot alone,
+// and the derived place depends on it for nothing after that: it has pins of its
+// own, and however the source ends, it goes on. A derived place can be a source.
 // The derived place is clone mode and is never persistent. It keeps the source's
 // image, runtime, user and ecosystems, and has the source's limits and network or
 // narrower ones (ErrWider otherwise). Each repository's snapshot is checked as it
@@ -318,15 +433,23 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 	if err != nil {
 		return agentworkspace.Made{}, err
 	}
-	src, plan, snaps, tmp, err := m.snapshotSource(ctx, from, stateDir, req, false)
+	// The new place's id is chosen first: the snapshot pins for it.
+	id, err := freeID(stateDir, newPlaceID)
+	if err != nil {
+		return agentworkspace.Made{}, err
+	}
+	src, plan, snaps, tmp, err := m.snapshotSource(ctx, from, id, stateDir, req)
 	defer func() { err = errors.Join(err, tmp.remove()) }()
+	// However the Derive fails, the pins made for the new place go.
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, unpinPlace(context.WithoutCancel(ctx), m.o.Git, id, src))
+		}
+	}()
 	if err != nil {
 		return agentworkspace.Made{}, err
 	}
-	srcDir, err := m.placeDir(from)
-	if err != nil {
-		return agentworkspace.Made{}, err
-	}
+	afterSnapshot()
 	// The source's services, as fresh instances for the new place: reserved against the
 	// cap before anything is made, so a refusal leaves nothing.
 	svcPlan, err := m.freshServices(src, req.Labels, req.WithoutServices)
@@ -349,7 +472,7 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 	var blKey, blDir string
 	var blRes baselineResult
 	if req.Baseline != nil {
-		blKey, blDir, blRes, err = m.baselineFor(ctx, src, srcDir, stateDir, lockDir, req.Baseline)
+		blKey, blDir, blRes, err = m.baselineFor(ctx, src, tmp.dir, stateDir, lockDir, req.Baseline)
 		if err != nil {
 			return agentworkspace.Made{}, err
 		}
@@ -365,10 +488,6 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 	if err := m.checkCap(stateDir); err != nil {
 		return agentworkspace.Made{}, err
 	}
-	id, err := newPlaceID()
-	if err != nil {
-		return agentworkspace.Made{}, err
-	}
 	dir := filepath.Join(stateDir, id)
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		return agentworkspace.Made{}, fmt.Errorf("checkout: place directory: %w", err)
@@ -381,16 +500,21 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 	afterPlaceLock(dir)
 	name := placePrefix + id
 	st := &makeState{id: id, name: name, image: src.ImageID, dir: dir, overlays: filepath.Join(dir, overlaysDir)}
+	// Every repository is in the manifest from its first writing, so whatever
+	// unmakes the place unpins in each.
+	var made0 []ManifestRepo
+	for _, s := range snaps {
+		made0 = append(made0, ManifestRepo{Path: s.rc.Path, Clone: filepath.Join(dir, clonesDir, filepath.Base(s.rc.Clone))})
+		st.cloned = append(st.cloned, s.rc.Path)
+	}
 	kept := false
 	defer func() {
 		if err != nil {
 			made = agentworkspace.Made{}
-			// The state lock goes first: unlistDerived takes the source's turn, and
-			// the lock order is the turn before the state lock (runTurnKey).
+			// The state lock goes first: the cleanup can be long and needs none.
 			err = errors.Join(err, stateLock.Unlock())
 			deriveCleanupHook()
 			err = errors.Join(err, m.unmake(context.WithoutCancel(ctx), st))
-			m.unlistDerived(context.WithoutCancel(ctx), from, id)
 		}
 		if !kept {
 			err = errors.Join(err, lock.Unlock())
@@ -411,6 +535,7 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 		FetchHosts:    src.FetchHosts,
 		Network:       placeNetworkRecord(plan.netw),
 		DerivedFrom:   from,
+		Repos:         made0,
 		BaselineKey:   blKey,
 		Unclonable:    slices.Clone(src.Unclonable),
 		Services:      svcPlan.manifest(),
@@ -430,15 +555,13 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 	slots := &ObjectSlots{}
 	rcs := make([]ManifestRepo, len(snaps))
 	for i, s := range snaps {
-		cloneDir := filepath.Join(dir, clonesDir, filepath.Base(s.rc.Clone))
-		if err = UpdateManifest(dir, func(mf *Manifest) {
-			mf.Repos = append(mf.Repos, ManifestRepo{Path: s.rc.Path, Clone: cloneDir})
-		}); err != nil {
+		cloneDir := made0[i].Clone
+		if rcs[i], err = m.deriveRepo(ctx, id, dir, tmp.dir, cloneDir, s, forbidden, slots); err != nil {
 			return agentworkspace.Made{}, err
 		}
-		if rcs[i], err = m.deriveRepo(ctx, id, dir, srcDir, cloneDir, s, forbidden, slots); err != nil {
-			return agentworkspace.Made{}, err
-		}
+		// The place's own pins, made with the snapshot, so what it borrows from the
+		// person's repository stays when the source's pins go.
+		rcs[i].Pins = s.pins
 		if err = UpdateManifest(dir, func(mf *Manifest) {
 			for j := range mf.Repos {
 				if mf.Repos[j].Clone == cloneDir {
@@ -559,42 +682,23 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 		return agentworkspace.Made{}, err
 	}
 
-	// The source lists the new place, under its turn, unless it has ended since.
-	if err = m.listDerived(ctx, from, srcDir, id); err != nil {
-		return agentworkspace.Made{}, err
-	}
 	m.keep(id, &livePlace{c: c, lock: lock})
 	kept = true
 	return statement, nil
 }
 
-// listDerived adds id to the source place from's Derived, under the source's turn.
-// A source that is being returned or has ended since the snapshot is an error:
-// the derived place would outlive what it was made from.
-func (m *DockerMaker) listDerived(ctx context.Context, from, srcDir, id string) error {
-	release, err := m.takeTurn(ctx, from)
-	if err != nil {
-		return err
-	}
-	defer release()
-	lp, mf, err := m.place(ctx, from)
-	if err != nil {
-		return err
-	}
-	if err := derivable(lp, mf, false); err != nil {
-		return err
-	}
-	return UpdateManifest(srcDir, func(mf *Manifest) { mf.Derived = append(mf.Derived, id) })
-}
-
 // deriveRepo makes one repository of the derived place dir, from the snapshot s
-// of the source's repository: the pin fetched from the source's, the quarantine
-// that holds the snapshot, and the clone. It returns the clone's manifest record.
-func (m *DockerMaker) deriveRepo(ctx context.Context, id, dir, srcDir, cloneDir string, s snapped, forbidden []string, slots *ObjectSlots) (ManifestRepo, error) {
+// of the source's repository: the pin moved from the copy of the source's under
+// pins, the quarantine that holds the snapshot, and the clone. It returns the
+// clone's manifest record.
+func (m *DockerMaker) deriveRepo(ctx context.Context, id, dir, pins, cloneDir string, s snapped, forbidden []string, slots *ObjectSlots) (ManifestRepo, error) {
 	rc := s.rc
 	g := m.o.Git
 	pin := pinPathOf(dir, cloneDir)
-	if err := fetchPin(ctx, g, pinPathOf(srcDir, rc.Clone), pin, rc.Objects); err != nil {
+	if err := os.MkdirAll(filepath.Dir(pin), 0o700); err != nil {
+		return ManifestRepo{}, err
+	}
+	if err := os.Rename(pinPathOf(pins, rc.Clone), pin); err != nil {
 		return ManifestRepo{}, err
 	}
 	quar := filepath.Join(dir, quarantineDir, filepath.Base(rc.Clone)+".git")
@@ -650,7 +754,7 @@ func (m *DockerMaker) deriveRepo(ctx context.Context, id, dir, srcDir, cloneDir 
 		Excludes: excludes,
 		Path:     rc.Path, Clone: cloneDir, Objects: rc.Objects,
 		StartBranch: rc.StartBranch, StartHead: rc.StartHead, StartRefs: rc.StartRefs, StartTree: rc.StartTree,
-		Pin: true, PinFrom: rc.PinFrom, Snapshot: commit,
+		Pin: true, PinFrom: rc.PinFrom, Snapshot: commit, Stash: rc.Stash,
 	}, nil
 }
 
@@ -774,31 +878,4 @@ func deriveClone(ctx context.Context, g *Git, id, cloneDir, quar, quarRef string
 		return "", err
 	}
 	return commit, nil
-}
-
-// unlistDerived removes id from the Derived list of the place from, under its
-// turn, when that place still exists. A source that cannot be reached leaves a
-// stale id, which is skipped wherever the list is read.
-func (m *DockerMaker) unlistDerived(ctx context.Context, from, id string) {
-	if from == "" || !placeIDPattern.MatchString(from) {
-		return
-	}
-	dir, err := m.placeDir(from)
-	if err != nil {
-		return
-	}
-	if _, serr := os.Stat(dir); serr != nil {
-		return
-	}
-	release, err := m.takeTurn(ctx, from)
-	if err != nil {
-		return
-	}
-	defer release()
-	if _, _, err := m.place(ctx, from); err != nil {
-		return
-	}
-	_ = UpdateManifest(dir, func(mf *Manifest) {
-		mf.Derived = slices.DeleteFunc(mf.Derived, func(d string) bool { return d == id })
-	})
 }

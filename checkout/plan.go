@@ -240,7 +240,7 @@ func (m *DockerMaker) prepareRun(ctx context.Context, from string, plan agentwor
 		}
 	}()
 
-	src, dplan, snaps, tmp, err := m.snapshotSource(ctx, from, stateDir, agentworkspace.DeriveRequest{Baseline: plan.Baseline}, true)
+	src, dplan, snaps, tmp, err := m.snapshotSource(ctx, from, "", stateDir, agentworkspace.DeriveRequest{Baseline: plan.Baseline})
 	defer func() { err = errors.Join(err, tmp.remove()) }()
 	if err != nil {
 		return nil, err
@@ -279,7 +279,7 @@ func (m *DockerMaker) prepareRun(ctx context.Context, from string, plan agentwor
 		}
 	}
 	if plan.Baseline != nil {
-		rp.baselineKey, rp.baselineDir, rp.baselineRes, err = m.baselineFor(ctx, src, rp.srcDir, stateDir, lockDir, plan.Baseline)
+		rp.baselineKey, rp.baselineDir, rp.baselineRes, err = m.baselineFor(ctx, src, tmp.dir, stateDir, lockDir, plan.Baseline)
 		if err != nil {
 			return nil, err
 		}
@@ -340,7 +340,7 @@ func (m *DockerMaker) prepareRun(ctx context.Context, from string, plan agentwor
 	rp.slots = &ObjectSlots{}
 	for _, s := range snaps {
 		cloneDir := filepath.Join(rp.dir, clonesDir, filepath.Base(s.rc.Clone))
-		rc, derr := m.deriveRepo(ctx, rp.id, rp.dir, rp.srcDir, cloneDir, s, forbidden, rp.slots)
+		rc, derr := m.deriveRepo(ctx, rp.id, rp.dir, tmp.dir, cloneDir, s, forbidden, rp.slots)
 		if derr != nil {
 			return nil, derr
 		}

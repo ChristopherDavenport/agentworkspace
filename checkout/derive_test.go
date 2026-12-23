@@ -363,8 +363,8 @@ func TestDeriveMakesAPlaceFromTheSourcesWork(t *testing.T) {
 	if dmf.DerivedFrom != f.srcID || !dmf.Made || dmf.Mode != "" || dmf.Persistent {
 		t.Errorf("derived manifest: from %q made %t mode %q persistent %t", dmf.DerivedFrom, dmf.Made, dmf.Mode, dmf.Persistent)
 	}
-	if got := mustManifest(t, f.srcDir).Derived; len(got) != 1 || got[0] != made.ID {
-		t.Errorf("the source lists %v, want [%s]", got, made.ID)
+	if kids, err := f.m.Derived(ctx, f.srcID); err != nil || len(kids) != 1 || kids[0].ID != made.ID {
+		t.Errorf("Derived of the source = %+v, %v; want [%s]", kids, err, made.ID)
 	}
 	da := repoNamed(t, dmf, "a")
 	if da.StartHead != a.StartHead || da.StartTree != a.StartTree || !da.Pin || da.PinFrom || da.Snapshot == "" || da.Clone == a.Clone {
@@ -474,9 +474,6 @@ func TestDeriveRefusesASourceItCannotDeriveFrom(t *testing.T) {
 		{"rw mode", func(t *testing.T, f *deriveFixture) {
 			mustUpdate(t, f.srcDir, func(m *Manifest) { m.Mode = rwModeName })
 		}, "rw mode"},
-		{"itself derived", func(t *testing.T, f *deriveFixture) {
-			mustUpdate(t, f.srcDir, func(m *Manifest) { m.DerivedFrom = "0123456789ab" })
-		}, "itself derived"},
 		{"returning", func(t *testing.T, f *deriveFixture) {
 			mustUpdate(t, f.srcDir, func(m *Manifest) { m.Returning = true })
 		}, "returned"},
@@ -586,8 +583,8 @@ func TestTheCapRefusesAtTheLimitAndFreesASlotOnAbandon(t *testing.T) {
 	if _, err := f.m.Abandon(ctx, first.ID); err != nil {
 		t.Fatal(err)
 	}
-	if got := mustManifest(t, f.srcDir).Derived; len(got) != 0 {
-		t.Errorf("the source still lists %v after the derived place was abandoned", got)
+	if kids, err := f.m.Derived(ctx, f.srcID); err != nil || len(kids) != 1 || kids[0].State != agentworkspace.StateGone || kids[0].Reason != "abandoned" {
+		t.Errorf("Derived after the abandon = %+v, %v; want the place gone, abandoned", kids, err)
 	}
 	if _, err := f.m.Derive(ctx, f.srcID, agentworkspace.DeriveRequest{}); err != nil {
 		t.Fatalf("a slot was not freed by the abandon: %v", err)
@@ -600,7 +597,7 @@ func TestANegativeCapIsRefused(t *testing.T) {
 	}
 }
 
-func TestAbandoningTheSourceAbandonsItsDerivedPlaces(t *testing.T) {
+func TestAbandoningTheSourceLeavesItsDerivedPlaces(t *testing.T) {
 	ctx := context.Background()
 	f := newDeriveFixture(t)
 	f.work(t)
@@ -612,18 +609,18 @@ func TestAbandoningTheSourceAbandonsItsDerivedPlaces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if notes := strings.Join(out.Notes, "\n"); strings.Contains(notes, made.ID) || !strings.Contains(notes, "abandoned") {
-		t.Errorf("notes do not say a derived place was abandoned, or name %s:\n%s", made.ID, notes)
+	if notes := strings.Join(out.Notes, "\n"); strings.Contains(notes, made.ID) || strings.Contains(notes, "derived") {
+		t.Errorf("the source's abandon speaks of the derived place:\n%s", notes)
 	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(f.srcDir), made.ID)); err == nil {
-		t.Error("the derived place's directory is still there")
+	if _, err := os.Stat(filepath.Join(filepath.Dir(f.srcDir), made.ID)); err != nil {
+		t.Errorf("the derived place's directory is gone: %v", err)
 	}
-	if f.m.live[made.ID] != nil {
-		t.Error("the derived place is still held")
+	if f.m.live[made.ID] == nil {
+		t.Error("the derived place is not held any more")
 	}
 }
 
-func TestSweepAbandonsADerivedPlaceWhoseSourceIsGone(t *testing.T) {
+func TestSweepRestsADerivedPlaceWhoseSourceIsGone(t *testing.T) {
 	ctx := context.Background()
 	f := newDeriveFixture(t)
 	made, err := f.m.Derive(ctx, f.srcID, agentworkspace.DeriveRequest{})
@@ -654,16 +651,16 @@ func TestSweepAbandonsADerivedPlaceWhoseSourceIsGone(t *testing.T) {
 	for _, s := range swept {
 		if s.ID == made.ID {
 			found = true
-			if s.Action != sweepAbandoned {
-				t.Errorf("sweep of the derived place: %+v, want abandoned", s)
+			if s.Action != sweepKept || !strings.Contains(s.Why, "rests") {
+				t.Errorf("sweep of the derived place: %+v, want kept to rest", s)
 			}
 		}
 	}
 	if !found {
 		t.Fatalf("sweep did not list the derived place: %+v", swept)
 	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(f.srcDir), made.ID)); err == nil {
-		t.Error("the derived place's directory is still there")
+	if mf := mustManifest(t, filepath.Join(filepath.Dir(f.srcDir), made.ID)); mf.RestingSince.IsZero() {
+		t.Error("the derived place does not rest")
 	}
 }
 
@@ -732,8 +729,16 @@ func TestADeriveThatFailsAfterTheContainerStartedLeavesNothing(t *testing.T) {
 		}
 		t.Errorf("the state directory holds %v, want the source alone", names)
 	}
-	if got := mustManifest(t, f.srcDir).Derived; len(got) != 0 {
-		t.Errorf("the source lists %v", got)
+	if kids, err := f.m.Derived(ctx, f.srcID); err != nil || len(kids) != 0 {
+		t.Errorf("Derived of the source = %+v, %v; want none", kids, err)
+	}
+	for _, name := range []string{"a", "b"} {
+		repo := f.repo(t, name).Path
+		for _, ref := range strings.Fields(gitRun(t, f.g, repo, "for-each-ref", "--format=%(refname)", "refs/workspace-pin/")) {
+			if !strings.HasPrefix(ref, "refs/workspace-pin/"+f.srcID+"/") {
+				t.Errorf("the failed derive left the pin %s", ref)
+			}
+		}
 	}
 	// The derived container was removed, as were its volumes.
 	if len(f.docker.find("rm -f -v")) == 0 {

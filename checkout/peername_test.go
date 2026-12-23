@@ -143,14 +143,23 @@ func TestTheOldestBroughtPlacesAreFreedBeyondTheBound(t *testing.T) {
 	if refetch[ids[0]] || !refetch[ids[4]] {
 		t.Errorf("Refetchable = %v", refetch)
 	}
-	// Ending the parent frees the rest.
+	// A freed place holds no pin; one that keeps its repository does.
+	for i, id := range []string{ids[0], ids[4]} {
+		if pins := gitRun(t, f.g, a.Path, "for-each-ref", "refs/workspace-pin/"+id+"/"); (pins == "") != (i == 0) {
+			t.Errorf("pins of %s = %q", id, pins)
+		}
+	}
+	// The source's end leaves them all: what each holds is its own.
 	if _, err := f.m.Abandon(ctx, f.srcID); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range ids {
-		if _, err := os.Stat(f.childDir(id)); err == nil {
-			t.Errorf("%s remains after the parent's end", id)
+		if _, err := os.Stat(f.childDir(id)); err != nil {
+			t.Errorf("%s is gone after the source's end: %v", id, err)
 		}
+	}
+	if kids, err := f.m.Derived(ctx, f.srcID); err != nil || len(kids) != 5 {
+		t.Errorf("Derived of the ended source = %+v, %v", kids, err)
 	}
 }
 
@@ -178,7 +187,11 @@ func TestWhatReachesTheParentNamesNoChildID(t *testing.T) {
 			t.Errorf("the parent's notes name a child's id %s:\n%s", id, text)
 		}
 	}
-	for _, c := range out.Derived {
+	kids, err := f.m.Derived(ctx, f.srcID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range kids {
 		for _, h := range c.Held {
 			for _, r := range h.Refs {
 				if strings.Contains(r.Name, c.ID) {

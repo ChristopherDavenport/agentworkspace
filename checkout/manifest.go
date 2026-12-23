@@ -152,13 +152,9 @@ type Manifest struct {
 	// it by its location.
 	Persistent bool `json:"persistent,omitempty"`
 	// DerivedFrom is the id of the place this one was derived from (Derive), or
-	// "" for a place Make made. A derived place is clone mode and never
-	// persistent.
+	// "" for a place Make made. It records where the place came from and decides
+	// nothing about its life. A derived place is clone mode and never persistent.
 	DerivedFrom string `json:"derived_from,omitempty"`
-	// Derived are the ids of the places derived from this one that were made
-	// and not yet ended, in the order they were made. An id whose state
-	// directory is gone is stale and skipped.
-	Derived []string `json:"derived,omitempty"`
 	// Run is whether the directory is a Run's: its clones, overlays and quarantine
 	// for as long as the run lasts, which Sweep removes once nobody holds its lock.
 	Run bool `json:"run,omitempty"`
@@ -173,6 +169,10 @@ type Manifest struct {
 	// reopened or the maker's resting bound passes. Zero for a place that is not
 	// resting.
 	RestingSince time.Time `json:"resting_since,omitzero"`
+	// HeldSince is when a derived place's return began to hold work: past the
+	// maker's resting bound a Sweep lands it. Zero for a place that holds none, and
+	// for one returned before this was recorded, which a Sweep then stamps.
+	HeldSince time.Time `json:"held_since,omitzero"`
 	// Stopped is whether Rest, or a sweep that found the place unheld, stopped its
 	// container.
 	Stopped bool `json:"stopped,omitempty"`
@@ -401,6 +401,12 @@ type ManifestRepo struct {
 	// LandedReview is the review items the landing raised, which a later return
 	// reports again with the rest.
 	LandedReview []agentworkspace.ReviewItem `json:"landed_review,omitempty"`
+	// LandErr is why a landing of a derived place's held work was refused for good,
+	// after which it is not tried again. It is never cleared: the held work does not
+	// change after the return, so another try would meet the same refusal. Heads that
+	// landed before the refusal stay in the person's repository; they passed the
+	// landing's checks and are the person's now.
+	LandErr string `json:"land_err,omitempty"`
 }
 
 // HeldHead is one head of a derived place's returned work: the ref it is held

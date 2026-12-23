@@ -34,6 +34,17 @@ func (f *deriveFixture) deriveWork(t *testing.T) (string, agentworkspace.Returne
 	return made.ID, out
 }
 
+// withoutPins is state without the refs that pin what the place id borrows.
+func withoutPins(state, id string) string {
+	var out []string
+	for _, line := range strings.Split(state, "\n") {
+		if !strings.Contains(line, "refs/workspace-pin/"+id+"/") {
+			out = append(out, line)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
 // personState is the person's repository as a return must leave it: its refs and
 // every file in its object store.
 func personState(t *testing.T, g *Git, repo string) string {
@@ -56,7 +67,11 @@ func TestReturnOfADerivedPlaceHoldsItsWorkAndWritesNothingToThePerson(t *testing
 	a := f.repo(t, "a")
 	before := personState(t, f.g, a.Path)
 	id, out := f.deriveWork(t)
-	if after := personState(t, f.g, a.Path); after != before {
+	// Its own pins are all it wrote there: the held work borrows what they keep.
+	if gitRun(t, f.g, a.Path, "for-each-ref", "refs/workspace-pin/"+id+"/") == "" {
+		t.Error("the place holding work has no pin in the person's repository")
+	}
+	if after := withoutPins(personState(t, f.g, a.Path), id); after != before {
 		t.Errorf("the person's repository changed:\nbefore %s\nafter  %s", before, after)
 	}
 	var got agentworkspace.ReturnedRepo
@@ -292,12 +307,15 @@ func TestAbandoningADerivedPlaceThatWasReturnedDropsItsWork(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(filepath.Dir(f.srcDir), id)); err == nil {
 		t.Error("the place's directory is still there")
 	}
-	if got := mustManifest(t, f.srcDir).Derived; len(got) != 0 {
-		t.Errorf("the source still lists %v", got)
+	if kids, err := f.m.Derived(ctx, f.srcID); err != nil || len(kids) != 1 || kids[0].Reason != "returned work dropped" {
+		t.Errorf("Derived after the drop = %+v, %v", kids, err)
+	}
+	if pins := gitRun(t, f.g, f.repo(t, "a").Path, "for-each-ref", "refs/workspace-pin/"+id+"/"); pins != "" {
+		t.Errorf("the dropped place's pins are left: %s", pins)
 	}
 }
 
-func TestEndingTheSourceDropsWhatWasHeldAndNotBrought(t *testing.T) {
+func TestEndingTheSourceKeepsWhatWasHeld(t *testing.T) {
 	ctx := context.Background()
 	f := newDeriveFixture(t)
 	id, _ := f.deriveWork(t)
@@ -305,11 +323,11 @@ func TestEndingTheSourceDropsWhatWasHeldAndNotBrought(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if notes := strings.Join(out.Notes, "\n"); strings.Contains(notes, id) || !strings.Contains(notes, "not brought") {
-		t.Errorf("notes do not say the work was dropped, or name the id %s:\n%s", id, notes)
+	if notes := strings.Join(out.Notes, "\n"); strings.Contains(notes, id) || strings.Contains(notes, "not brought") {
+		t.Errorf("the source's abandon speaks of the held work:\n%s", notes)
 	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(f.srcDir), id)); err == nil {
-		t.Error("the held work's directory is still there")
+	if kids, err := f.m.Derived(ctx, f.srcID); err != nil || len(kids) != 1 || kids[0].State != agentworkspace.StateHeld || len(kids[0].Held) != 1 {
+		t.Errorf("Derived of the ended source = %+v, %v; want the held place", kids, err)
 	}
 }
 
@@ -360,7 +378,7 @@ func TestAReturnWhoseBundleIsRefusedHoldsNothing(t *testing.T) {
 			}
 		}
 	}
-	if after := personState(t, f.g, a.Path); after != before {
+	if after := withoutPins(personState(t, f.g, a.Path), made.ID); after != before {
 		t.Errorf("the person's repository changed:\nbefore %s\nafter  %s", before, after)
 	}
 	if _, err := f.m.Bring(ctx, f.srcID, made.ID); err == nil {
@@ -368,11 +386,10 @@ func TestAReturnWhoseBundleIsRefusedHoldsNothing(t *testing.T) {
 	}
 }
 
-// TestSweepKeepsAReturnedDerivedPlaceWhileItsSourceLivesAndDropsItAfter: with the
-// source there, the place is listed as kept with its held work, and Bring still works.
-// With the source gone, nothing can bring the work, so the sweep removes the place and
-// names the heads it dropped.
-func TestSweepKeepsAReturnedDerivedPlaceWhileItsSourceLivesAndDropsItAfter(t *testing.T) {
+// TestSweepKeepsAReturnedDerivedPlaceWhateverBecameOfItsSource: the place is listed
+// as kept with its held work, and Bring still works; with the source gone it is kept
+// the same, and nothing is dropped.
+func TestSweepKeepsAReturnedDerivedPlaceWhateverBecameOfItsSource(t *testing.T) {
 	ctx := context.Background()
 	f := newDeriveFixture(t)
 	id, _ := f.deriveWork(t)
@@ -395,7 +412,7 @@ func TestSweepKeepsAReturnedDerivedPlaceWhileItsSourceLivesAndDropsItAfter(t *te
 		t.Errorf("Bring after the sweep: %v", err)
 	}
 
-	// The source ends and its directory is gone; the held work is left behind.
+	// The source ends and its directory is gone.
 	if err := os.RemoveAll(f.srcDir); err != nil {
 		t.Fatal(err)
 	}
@@ -406,18 +423,17 @@ func TestSweepKeepsAReturnedDerivedPlaceWhileItsSourceLivesAndDropsItAfter(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := find(swept)
-	if s == nil || s.Action != sweepAbandoned || s.Returned == nil || !strings.Contains(strings.Join(s.Returned.Notes, "\n"), "not brought") {
-		t.Fatalf("source gone: sweep listed %+v, want the place removed with its held heads named", s)
+	if s := find(swept); s == nil || s.Action != sweepKept || s.Returned != nil {
+		t.Fatalf("source gone: sweep listed %+v, want the place kept", s)
 	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(f.srcDir), id)); err == nil {
-		t.Error("the orphaned returned place is still there")
+	if _, err := os.Stat(filepath.Join(filepath.Dir(f.srcDir), id, returnedDir)); err != nil {
+		t.Errorf("the held work is gone: %v", err)
 	}
 }
 
 // TestBringRacingTheEndOfItsSourceDoesNotWaitOnItself: Bring takes the turn of the
 // place it brings into and nothing of the returned place, and ending the source
-// takes its own turn and then each derived place's. Neither waits on the other.
+// takes its own turn alone. Neither waits on the other.
 func TestBringRacingTheEndOfItsSourceDoesNotWaitOnItself(t *testing.T) {
 	f := newDeriveFixture(t)
 	id, _ := f.deriveWork(t)

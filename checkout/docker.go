@@ -171,15 +171,17 @@ type DockerOptions struct {
 	// PlanTimeout is the longest a Run's two steps may take together, and what a
 	// plan that names no timeout takes. Default: 30 minutes.
 	PlanTimeout time.Duration
-	// RestingMaxAge is how long a derived place that rests is kept while its parent
-	// lives. Default: 24 hours.
+	// RestingMaxAge is how long a derived place that rests is kept before a Sweep
+	// abandons it, how long returned work is held before a Sweep lands it, and how
+	// long after its work was brought a place is kept before a Sweep removes it.
+	// Default: 24 hours.
 	RestingMaxAge time.Duration
 	// MaxTombstones is how many records of ended derived places the maker keeps, and
 	// TombstoneMaxAge how long. Defaults: 256 and 7 days.
 	MaxTombstones   int
 	TombstoneMaxAge time.Duration
-	// MaxBroughtKept is how many brought derived places of one parent keep their held
-	// repositories, so a repeat bring can write back a ref the parent lost; the oldest
+	// MaxBroughtKept is how many brought places derived from one place keep their held
+	// repositories, so a repeat bring can write back a ref that was lost; the oldest
 	// brought beyond it are freed, and their records of heads stay. Default: 4.
 	MaxBroughtKept int
 	// TreeTimeout bounds one naming of a place's tree (Tree). Default: 30 seconds.
@@ -324,9 +326,9 @@ func (m *DockerMaker) cancelRuns(id string) {
 // turn and, inside it, the place's turn for the snapshot and the run counter, and
 // the state lock for its directory. Return, Abandon and Sweep of a place cancel its
 // runs, take the run turn, and then the place's turn, so a run is gone, or waited
-// for, before the place ends and nothing writes its directory after. Ending a
-// source then takes the turn of each place derived from it, after its own. A
-// baseline is built holding none of them but the run turn.
+// for, before the place ends and nothing writes its directory after. No call holds
+// the turns of two places: a Derive gives the source's back before it makes
+// anything. A baseline is built holding none of them but the run turn.
 func runTurnKey(id string) string { return "run:" + id }
 
 // placeIDPattern is the form of a place id: the twelve lowercase hex digits

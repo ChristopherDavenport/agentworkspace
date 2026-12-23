@@ -112,83 +112,6 @@ func TestReopenRefusals(t *testing.T) {
 	lp.lock.Unlock()
 }
 
-func TestTheParentsEndEndsEachChildAndTellsTheirHolders(t *testing.T) {
-	for _, end := range []string{"returned", "abandoned"} {
-		t.Run(end, func(t *testing.T) {
-			ctx := context.Background()
-			f := newDeriveFixture(t)
-			working := f.derivedChild(t)
-			resting := f.derivedChild(t)
-			if err := f.m.Rest(ctx, resting); err != nil {
-				t.Fatal(err)
-			}
-			held, _ := f.deriveWork(t)
-			brought, _ := f.deriveWork(t)
-			if _, err := f.m.Bring(ctx, f.srcID, brought); err != nil {
-				t.Fatal(err)
-			}
-			var out agentworkspace.Returned
-			var err error
-			if end == "returned" {
-				out, err = f.m.Return(ctx, f.srcID)
-			} else {
-				out, err = f.m.Abandon(ctx, f.srcID)
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			states := map[string]agentworkspace.DerivedState{}
-			for _, c := range out.Derived {
-				states[c.ID] = c.State
-				if c.Reason != "parent "+end {
-					t.Errorf("%s reason = %q", c.ID, c.Reason)
-				}
-			}
-			want := map[string]agentworkspace.DerivedState{working: "working", resting: "resting", held: "held", brought: "brought"}
-			for id, st := range want {
-				if states[id] != st {
-					t.Errorf("%s ended as %q, want %q (%+v)", id, states[id], st, out.Derived)
-				}
-			}
-			for _, c := range out.Derived {
-				if (c.ID == held || c.ID == brought) && len(c.Held) == 0 {
-					t.Errorf("%s names no held heads", c.ID)
-				}
-			}
-			if text := strings.Join(out.Notes, "\n"); strings.Contains(text, held) || !strings.Contains(text, "not brought, and is dropped") {
-				t.Errorf("the notes do not name the held work dropped: %q", out.Notes)
-			}
-			for id := range want {
-				if _, err := os.Stat(f.childDir(id)); err == nil {
-					t.Errorf("%s's directory is still there", id)
-				}
-				if f.m.holds(id) {
-					t.Errorf("%s is still held", id)
-				}
-			}
-			// The cap is free, and the holders are told.
-			if entries, _ := stateEntries(f.state); end == "returned" && len(entries) > 3 {
-				t.Errorf("state directory holds %d entries", len(entries))
-			}
-			for _, id := range []string{working, resting} {
-				for name, call := range map[string]func() error{
-					"Return": func() error { _, e := f.m.Return(ctx, id); return e },
-					"Status": func() error { _, e := f.m.Status(ctx, id); return e },
-					"Reopen": func() error { _, e := f.m.Reopen(ctx, id); return e },
-					"Rest":   func() error { return f.m.Rest(ctx, id) },
-					"Exec":   func() error { _, e := f.m.ExecArgv(ctx, id, ExecRequest{Argv: []string{"true"}}); return e },
-				} {
-					err := call()
-					var pe *agentworkspace.ParentEndedError
-					if !errors.Is(err, agentworkspace.ErrParentEnded) || !errors.As(err, &pe) || pe.Kind != end || pe.Parent != f.srcID {
-						t.Errorf("%s of %s after the parent %s: %v", name, id, end, err)
-					}
-				}
-			}
-		})
-	}
-}
-
 func TestDropEndsAChildInAnyStateButGone(t *testing.T) {
 	ctx := context.Background()
 	f := newDeriveFixture(t)
@@ -265,12 +188,11 @@ func TestDerivedListsStatesAndBroughtIsRecorded(t *testing.T) {
 	}
 }
 
-func TestADerivedPlaceDerivesNothingAndIsNeverWider(t *testing.T) {
+func TestADerivedPlaceIsASourceAndIsNeverWider(t *testing.T) {
 	ctx := context.Background()
 	f := newDeriveFixture(t)
 	id := f.derivedChild(t)
-	_, err := f.m.Derive(ctx, id, agentworkspace.DeriveRequest{})
-	if !errors.Is(err, agentworkspace.ErrNotDerivable) || !errors.Is(err, agentworkspace.ErrDerivedDerives) {
+	if _, err := f.m.Derive(ctx, id, agentworkspace.DeriveRequest{}); err != nil {
 		t.Errorf("Derive from a derived place: %v", err)
 	}
 	parent, child := mustManifest(t, f.srcDir), mustManifest(t, f.childDir(id))
@@ -290,7 +212,7 @@ func TestADerivedPlaceDerivesNothingAndIsNeverWider(t *testing.T) {
 	}
 }
 
-func TestSweepKeepsARestingChildWhileItsParentLivesAndEndsItAfter(t *testing.T) {
+func TestSweepKeepsARestingChildUntilTheBound(t *testing.T) {
 	ctx := context.Background()
 	f := newDeriveFixture(t)
 	id := f.derivedChild(t)
@@ -321,7 +243,7 @@ func TestSweepKeepsARestingChildWhileItsParentLivesAndEndsItAfter(t *testing.T) 
 		t.Fatalf("the place does not rest: %v, running %t", mf.RestingSince, f.running(t, id))
 	}
 	sw, _ = f.m.Sweep(ctx)
-	if s := find(sw); s == nil || s.Action != sweepKept || !strings.Contains(s.Why, "parent place lives") {
+	if s := find(sw); s == nil || s.Action != sweepKept || !strings.Contains(s.Why, "resting since") {
 		t.Fatalf("second sweep: %+v", s)
 	}
 	// Past the bound it is abandoned, and says why.
@@ -347,14 +269,14 @@ func TestSweepKeepsARestingChildWhileItsParentLivesAndEndsItAfter(t *testing.T) 
 	}
 }
 
-func TestSweepEndsARestingChildWhoseParentIsGone(t *testing.T) {
+func TestSweepKeepsARestingChildWhoseSourceIsGone(t *testing.T) {
 	ctx := context.Background()
 	f := newDeriveFixture(t)
 	id := f.derivedChild(t)
 	if err := f.m.Rest(ctx, id); err != nil {
 		t.Fatal(err)
 	}
-	// The parent is released and its directory gone.
+	// The source is released and its directory gone.
 	f.m.mu.Lock()
 	lp := f.m.live[f.srcID]
 	delete(f.m.live, f.srcID)
@@ -368,11 +290,11 @@ func TestSweepEndsARestingChildWhoseParentIsGone(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, s := range sw {
-		if s.ID == id && (s.Action != sweepAbandoned || s.Why != "its parent place is gone") {
+		if s.ID == id && s.Action != sweepKept {
 			t.Errorf("sweep: %+v", s)
 		}
 	}
-	if _, err := f.m.Reopen(ctx, id); !errors.Is(err, agentworkspace.ErrParentEnded) {
+	if _, err := f.m.Reopen(ctx, id); err != nil {
 		t.Errorf("Reopen after the sweep: %v", err)
 	}
 }

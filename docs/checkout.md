@@ -533,37 +533,40 @@ returns the `docker exec` argv, which the harness starts itself.
 bounds how many places a maker holds. The design is `docs/derive.md`.
 
 - `DockerMaker` is a `Deriver`. The source must be a running clone-mode place with a
-  pin for each repository; a source in rw mode, one that is itself derived, one being
-  returned or ended, one made before pins were kept, and one with nested repositories
-  are `ErrNotDerivable`. Limits and network are the source's or narrower
+  pin for each repository; a source in rw mode, one being returned or ended, one made
+  before pins were kept, and one with nested repositories are `ErrNotDerivable`. A
+  derived place can be a source. Limits and network are the source's or narrower
   (`ErrWider` otherwise). A request with a `Baseline` is refused for now.
 - The snapshot of each repository is taken in the source's container (`snapshotRepo`),
   checked on the host into a kept quarantine (`takeBundle`) under
   `quarantine/<clone>.git`, and the clone is made from it with none of the person's
-  git configuration over its tree. The derived place has its own pin, fetched from the
-  source's. Ignored files and files outside the repositories are not carried.
-- Manifest members: a place's `derived_from` and `derived` (ids of the places derived
-  from it and not yet ended), and for a repository `pin`, `pin_from` and `snapshot`.
+  git configuration over its tree. The derived place has its own pin repository, fetched
+  from a copy of the source's that the snapshot takes, and its own pins in the person's
+  repository (`refs/workspace-pin/<id>/`, the start head and the person's stash), so it
+  needs nothing of the source once the snapshot is taken. Ignored files and files outside the repositories are not carried.
+- Manifest members: a place's `derived_from` (where it came from; it decides nothing about
+  its life) and `held_since`, and for a repository `pin`, `pin_from` and `snapshot`.
 - `Return` of a derived place packs it as any place's, and then holds the work: each
   bundle is taken, with its objects checked, into `returned/<clone>.git`, which leans on
   the person's objects alone, and the heads are recorded in the manifest (`returned`) as the
-  host listed them. Nothing is written to the person's repository. `ReturnedRepo.Held` says
+  host listed them. No branch and no object is written to the person's repository. `ReturnedRepo.Held` says
   so, and `Branch` is empty. The place's container, volumes, clones and kept quarantine are
   removed; its directory, with `returned/`, `pin/` and the manifest, stays while work is held.
-  `Abandon` of a returned derived place drops the work.
+  The pins stay while work is held. `Abandon` of a returned derived place drops the work.
 - `Bring(into, from)` brings the work a returned derived place holds into a running
   clone-mode place that holds the same repositories: the host bundles the held heads against
   the start head of `into`'s clone, writes the bundle into the clone's `.git/workspace-in/`
   through an `os.Root` (created exclusively and without blocking, so a link or a FIFO is
   refused), and the in-place git fetches it into `refs/remotes/derived/<from>/<name>`. `Brought`
   lists the refs with the oids the host read from the bundle.
-- `Return` and `Abandon` of a source first abandon each derived place that was not
-  returned, and drop the held work of those that were, saying so in `Returned.Notes`.
-  `Sweep` abandons a derived place.
+- `LandHeld(id)` (a `HeldLander`) lands the held work in the person's repository as a
+  plain place's return does (`Land`, on `workspace/<id>/<branch>`, the snapshot commit
+  included). A `Sweep` does so for work held longer than `RestingMaxAge`; it never drops
+  held work. It removes a place whose work was brought that long ago. `Return` and `Abandon` of a source change nothing about the places derived
+  from it (`docs/peer-place.md`).
 - A `Derive` keeps its snapshot bundles in `derive-tmp-*` under the state directory, locked
   for its life; `Sweep` removes one that no process holds. A `Derive` that fails after its
-  container started removes the container, the volumes and the place, and leaves the
-  source's `derived` list as it was.
+  container started removes the container, the volumes, the pins and the place.
 - A `Derive` with a `Baseline` builds it first when `StateDir/baselines/<key>/` has no `done`
   (never while holding a place's turn or the state lock, and one build at a time in a maker). The
   key is the SHA-256 of each repository's path and pin tree, the image id, runtime, user,

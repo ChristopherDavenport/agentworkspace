@@ -36,13 +36,14 @@ interface.
   mode), returns them (`Return`, `Abandon`, `Sweep`) and, as optional
   interfaces of the root (`Deriver`, `PlanRunner`, `Bringer`, `TreeNamer`, `PinReader`, `PeerPlaces`, `ServiceRunner`), derives a
   place from a snapshot of a running one, runs a plan over such a snapshot
-  brings a derived place's returned work into a running place, runs a request's services beside a place (an internal network of its own, images by content id from the program's list, none pulled; `docs/services.md`) and names a
+  brings a derived place's returned work into a running place or lands it in the person's repository (`HeldLander`), runs a request's services beside a place (an internal network of its own, images by content id from the program's list, none pulled; `docs/services.md`) and names a
   running place's tree by ignore rules recorded at make; the design
   is `docs/checkout.md` and `docs/derive.md`. Host git over a tree an agent
   wrote (a resume branch, a snapshot, a derived clone, a baseline's checkout)
   runs with `Git.NoPersonConfig`, so no filter driver of the person's runs. The
   restore and remove pattern grammar lives in the root (`RestorePattern`), not here. A derived
-  place rests, reopens, ends with its parent and is told so (`docs/peer-place.md`); the redeem
+  place depends on its source for the snapshot alone; it rests, reopens and is listed by the place it came
+  from, and its held work is never dropped because that place is gone (`docs/peer-place.md`); the redeem
   secrets and handles of a harness are not checkout's, which is keyed by place id.
 - `fetch` (`github.com/ChristopherDavenport/agentworkspace/fetch`):
   brings files from outside into a place with no network. A request's

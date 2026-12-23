@@ -47,7 +47,7 @@ Already built; written down because the others hang from it.
 | running | the session ends | place | returned, or left for `sweep` | read by `status` in a later session |
 | running, derived | the session ends | place | resting (machine 2) | read by the parent's `derived` |
 | running, derived | the parent drops it | place | ended | the child's next call of any tool is refused, saying the parent dropped it |
-| running, derived | the parent's place ends | place | ended | the child's next call of any tool is refused, saying the parent ended |
+| running, derived | the parent's place ends | place | running, derived | nothing: the child goes on |
 | returned, ended, left | `sweep` | harness | ended | what it finished or removed |
 | any | `status`, `discards` | either | same | the state, read |
 
@@ -151,7 +151,7 @@ The parent's view, by handle `h`:
 | State | Transition | By | Next | The result says |
 | --- | --- | --- | --- | --- |
 | none | `derive` | harness (parent session) | offered(h) | `h`, the redeem secret, the tree `s` it was taken from |
-| none | `derive` from a derived place | harness | none | refused: a derived place derives nothing |
+| none | `derive` from a derived place | harness | offered(h) | as from any place |
 | offered | a connection opened with the secret, or `make` with it in a new session | harness | working | to the child: its statement |
 | offered | not opened within the bound (minutes) | place | gone | `derived` says expired |
 | working | the child's session ends, unreturned | place | resting | - |
@@ -163,7 +163,8 @@ The parent's view, by handle `h`:
 | brought | `bring` h | same | brought | the same refs; nothing new |
 | offered, working, resting | `bring` h | same | same | refused, naming the state: nothing is held yet |
 | any but gone | `drop` h | harness (parent) | gone | what was ended or dropped: a working child is stopped, held heads are named |
-| any but gone | the parent's place ends | place | gone | the parent's `return` result names each handle and what was dropped |
+| held | the holding passes a bound, at a `sweep` | place | gone | the work is landed as a branch in the person's repository; `derived` says landed |
+| brought | a bound passes since the `bring`, at a `sweep` | place | gone | `derived` says brought |
 | any | `derived` | either (parent) | same | each handle: its state, and for held and brought the heads |
 
 - **No call reads the child.** The parent has a handle and no place id,
@@ -171,7 +172,7 @@ The parent's view, by handle `h`:
   check made on each call; there is no call to check.
 - **The child's view is machine 0.** Its statement says its `return`
   gives its work to the parent, not to the person, and its tools are
-  refused with "the parent ended" once the parent's place has.
+  its own: the parent's place matters at the `derive` and not after.
 - **Offered, working and resting each hold a place against the cap.**
   Expiry, `drop`, `return` and `abandon` free it. `derived` shows what
   is held.
@@ -186,15 +187,15 @@ The parent's view, by handle `h`:
 - **One server process holds the parent and its children.** A maker's
   place has one holder, a process. So a secret is redeemed at the
   server that made it, each session owns its place inside that server,
-  and `drop` and the parent's end reach a working child because the
-  same process holds both. A child in another process is not offered.
+  and `drop` reaches a working child because the same process holds
+  both. A child in another process is not offered.
 - **The secret is kept as a hash,** mapped to the place, and opens it
   only from offered or resting. It is forgotten at `drop`, expiry, the
-  child's `return` or `abandon` and the parent's end, so a leaked
-  secret opens nothing that was returned.
+  child's `return` or `abandon`, so a leaked secret opens nothing
+  that was returned.
 - **Resting is bounded.** A resting child's container is stopped after
-  a bound and started again when opened; `sweep` leaves a resting
-  child whose parent lives.
+  a bound and started again when opened; `sweep` abandons a resting
+  child past the bound, whatever became of the parent.
 - **The server makes places generally: many connections, a place
   each.** One server process may be reached by any number of
   connections at once, each a session with a place of its own: made
@@ -314,7 +315,7 @@ command that is not in it (rule 4).
 | starting | ready within the bound | place | ready | the waiting call's result |
 | starting | the bound passes or the process ends | place | failed | what it printed, clipped |
 | starting | `service_restart` | model | starting | refused: already starting |
-| any | the place ends (`return`, `abandon`, `sweep`, the parent's end) | harness | none | - |
+| any | the place ends (`return`, `abandon`, `sweep`, `drop`) | harness | none | - |
 
 - **The compose file is plain data by the time the maker sees it.** A
   reader (a nested module, since YAML is a dependency) turns the file
@@ -559,7 +560,6 @@ list, as `make` and `return` are today.
    and adds result readers. The machines do not change.
 
 What agentworkspace itself needs for 1, found while writing this: a
-tree name under ignore rules recorded at `make`; a derived place that
-rests when its session ends and can be opened again; a parent's end
-that a child's next call reports. Each is confirmed against
+tree name under ignore rules recorded at `make`; and a derived place
+that rests when its session ends and can be opened again. Each is confirmed against
 `checkout` before it is built.

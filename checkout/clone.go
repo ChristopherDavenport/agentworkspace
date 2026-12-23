@@ -282,21 +282,9 @@ func Clone(ctx context.Context, g *Git, id, repo, cloneDir string, slots *Object
 		}
 	}
 
-	// Step 7: the pins in the repository, so no gc prunes what the clone
-	// borrows. Worktrees of one repository share its refs, so each clone's
-	// pins are under its own directory's name.
-	for _, p := range pinRefs(id, cloneDir) {
-		target := rc.StartHead
-		if strings.HasSuffix(p, "/stash") {
-			if stash == "" {
-				continue
-			}
-			target = stash
-		}
-		if _, err := gitText(ctx, g, top, "update-ref", p, target); err != nil {
-			return rc, err
-		}
-		rc.Pins = append(rc.Pins, p)
+	// Step 7: the pins in the repository.
+	if err := pinClone(ctx, g, id, &rc); err != nil {
+		return rc, err
 	}
 
 	// Step 8: the alternates at the place's paths. Host git does not run in
@@ -898,6 +886,36 @@ func flagged(ctx context.Context, g *Git, dir string, env []string) bool {
 func pinRefs(id, cloneDir string) [2]string {
 	prefix := "refs/workspace-pin/" + id + "/" + filepath.Base(cloneDir) + "/"
 	return [2]string{prefix + "start", prefix + "stash"}
+}
+
+// pinClone pins, in the repository of rc, what the place id's clone of it borrows:
+// its start head and, when the person had tracked changes, their stash, so no gc
+// prunes them. Worktrees of one repository share its refs, so each clone's pins are
+// under its own directory's name. It records the pins in rc.
+func pinClone(ctx context.Context, g *Git, id string, rc *ManifestRepo) error {
+	refs := pinRefs(id, rc.Clone)
+	for i, target := range []string{rc.StartHead, rc.Stash} {
+		if i > 0 && target == "" {
+			continue
+		}
+		if _, err := gitText(ctx, g, rc.Path, "update-ref", refs[i], target); err != nil {
+			return err
+		}
+		rc.Pins = append(rc.Pins, refs[i])
+	}
+	return nil
+}
+
+// unpinPlace deletes the pins of the place id in every repository it cloned, once
+// nothing it keeps borrows from them.
+func unpinPlace(ctx context.Context, g *Git, id string, mf Manifest) error {
+	var errs []error
+	for _, mr := range mf.Repos {
+		if mr.Clone != "" {
+			errs = append(errs, Unpin(ctx, g, mr.Path, id))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // Unpin deletes the refs/workspace-pin/<id>/ pins in repo, which keep what a

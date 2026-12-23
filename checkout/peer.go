@@ -1,11 +1,13 @@
 package checkout
 
-// A peer's place: a derived place that rests when its session ends, opens again,
-// ends with its parent and tells its holder so, and that its parent lists and drops.
-// The design is docs/peer-place.md. Everything here is keyed by place id; the secrets
-// and handles of a harness are its own.
+// A peer's place: a derived place that rests when its session ends, opens again, and
+// that a harness lists and drops by the place it was derived from. That place is a
+// record of where it came from: how it ends changes nothing here. The design is
+// docs/peer-place.md. Everything here is keyed by place id; the secrets and handles of
+// a harness are its own.
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,7 +24,10 @@ import (
 )
 
 // The docker maker keeps peers' places.
-var _ agentworkspace.PeerPlaces = (*DockerMaker)(nil)
+var (
+	_ agentworkspace.PeerPlaces = (*DockerMaker)(nil)
+	_ agentworkspace.HeldLander = (*DockerMaker)(nil)
+)
 
 const (
 	// DefaultRestingMaxAge is how long a resting derived place is kept when
@@ -38,19 +43,20 @@ const (
 	tombstonesDir = "tombstones"
 )
 
-// The kinds of a tombstone: how a derived place ended.
+// The kinds of a tombstone: how a derived place ended. An earlier version also wrote
+// kinds that begin "parent-", each with its reason.
 const (
-	endParentReturned  = "parent-returned"
-	endParentAbandoned = "parent-abandoned"
-	endParentGone      = "parent-gone"
-	endAbandoned       = "abandoned"
-	endDropped         = "dropped"
-	endHeldDropped     = "held-dropped"
-	endRestingBound    = "resting-bound"
+	endAbandoned    = "abandoned"
+	endDropped      = "dropped"
+	endHeldDropped  = "held-dropped"
+	endRestingBound = "resting-bound"
+	endLanded       = "landed"
+	endBrought      = "brought"
+	endReturned     = "returned"
 )
 
 // tombstone records that a derived place is over, for the holder that calls on it
-// afterwards and for its parent's list.
+// afterwards and for the list of the place it was derived from (Parent).
 type tombstone struct {
 	ID     string    `json:"id"`
 	Parent string    `json:"parent"`
@@ -59,20 +65,8 @@ type tombstone struct {
 	At     time.Time `json:"at"`
 }
 
-func (t tombstone) parentEnded() bool { return strings.HasPrefix(t.Kind, "parent-") }
-
 func tombstoneReason(kind string) string {
 	switch kind {
-	case endParentReturned:
-		return "parent returned"
-	case endParentAbandoned:
-		return "parent abandoned"
-	case endParentGone:
-		return "parent gone"
-	case endAbandoned:
-		return "abandoned"
-	case endDropped:
-		return "dropped"
 	case endHeldDropped:
 		return "returned work dropped"
 	case endRestingBound:
@@ -166,8 +160,8 @@ func (m *DockerMaker) pruneTombstones() {
 }
 
 // goneError is the error a call on the place id returns when its directory is not
-// there (cause): a *ParentEndedError when its parent ended, ErrPlaceGone with how it
-// ended when the maker remembers, and cause otherwise.
+// there (cause): ErrPlaceGone with how it ended when the maker remembers, and cause
+// otherwise.
 func (m *DockerMaker) goneError(id string, cause error) error {
 	if !errors.Is(cause, os.ErrNotExist) {
 		return cause
@@ -185,20 +179,45 @@ func (m *DockerMaker) tombstoneError(id string) error {
 	if !ok {
 		return nil
 	}
-	if t.parentEnded() {
-		return &agentworkspace.ParentEndedError{Parent: t.Parent, Kind: strings.TrimPrefix(t.Kind, "parent-"), At: t.At}
-	}
 	return fmt.Errorf("%w: %s", agentworkspace.ErrPlaceGone, t.Reason)
 }
 
-// parentLives is whether the place id exists and has not ended.
-func (m *DockerMaker) parentLives(id string) bool {
-	dir, err := m.placeDir(id)
+// derivedPlace is one place found in the state directory that was derived from
+// another: its id, directory and manifest.
+type derivedPlace struct {
+	id, dir string
+	mf      Manifest
+}
+
+// derivedFrom is the made places derived from the place parent, in the order of their
+// ids, read from the manifests in the state directory, as checkCap reads them. A run's
+// directory is not one.
+func (m *DockerMaker) derivedFrom(parent string) ([]derivedPlace, error) {
+	stateDir, err := resolvedDir(m.o.StateDir)
 	if err != nil {
-		return false
+		return nil, err
 	}
-	mf, err := ReadManifest(dir)
-	return err == nil && mf.Made && !mf.Ended && !mf.Abandoned && !mf.Abandoning && !mf.Returning
+	entries, err := os.ReadDir(stateDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("checkout: read the state directory: %w", err)
+	}
+	var out []derivedPlace
+	for _, e := range entries {
+		id := e.Name()
+		if !e.IsDir() || !placeIDPattern.MatchString(id) {
+			continue
+		}
+		dir := filepath.Join(stateDir, id)
+		mf, err := ReadManifest(dir)
+		if err != nil || mf.DerivedFrom != parent || mf.Run || !mf.Made {
+			continue
+		}
+		out = append(out, derivedPlace{id: id, dir: dir, mf: mf})
+	}
+	return out, nil
 }
 
 // childState is the state of the derived place whose manifest is mf.
@@ -241,93 +260,6 @@ func heldOf(mf Manifest) []agentworkspace.BroughtRepo {
 	return out
 }
 
-// endChild ends the derived place did, in any state but gone: a place a session
-// holds, here or at rest, is stopped and removed with its state; held work is
-// dropped. The caller holds the parent's turn. It records a tombstone of kind, and
-// returns the place as it was, with notes naming any held work dropped.
-func (m *DockerMaker) endChild(ctx context.Context, did, parent, kind string) (agentworkspace.DerivedChild, []string, error) {
-	dir, err := m.placeDir(did)
-	if err != nil {
-		return agentworkspace.DerivedChild{}, nil, err
-	}
-	release, err := m.takeTurn(ctx, did)
-	if err != nil {
-		return agentworkspace.DerivedChild{}, nil, err
-	}
-	defer release()
-	mf, err := ReadManifest(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return agentworkspace.DerivedChild{ID: did, State: agentworkspace.StateGone}, nil, nil
-	}
-	if err != nil {
-		return agentworkspace.DerivedChild{}, nil, err
-	}
-	st, since := childState(mf)
-	child := agentworkspace.DerivedChild{ID: did, State: st, Since: since, Held: heldOf(mf)}
-	var notes []string
-	if st == agentworkspace.StateHeld || st == agentworkspace.StateBrought {
-		notes = heldDropNotes(mf)
-	}
-
-	// Take the place down: the container goes, then what it made, then the directory.
-	m.mu.Lock()
-	lp := m.live[did]
-	delete(m.live, did)
-	m.mu.Unlock()
-	var lock *Lock
-	if lp != nil {
-		if lp.c != nil && !lp.ended {
-			if err := lp.c.Close(context.WithoutCancel(ctx)); err != nil {
-				m.keep(did, lp)
-				return child, nil, fmt.Errorf("checkout: end the container of %s: %w", did, err)
-			}
-			lp.ended = true
-		}
-		lock = lp.lock
-	} else if lock, err = LockDir(dir); err != nil {
-		if errors.Is(err, ErrLocked) {
-			return child, nil, fmt.Errorf("checkout: place %s is held by another process: %w", did, err)
-		}
-		return child, nil, err
-	}
-	if mf.Made && !mf.Ended && mf.ContainerName != "" {
-		err = m.unmakeRecorded(context.WithoutCancel(ctx), did, dir, mf)
-	} else {
-		err = removeTree(dir)
-	}
-	err = errors.Join(err, lock.Unlock())
-	if err != nil {
-		return child, notes, fmt.Errorf("checkout: end the derived place %s: %w", did, err)
-	}
-	m.writeTombstone(tombstone{ID: did, Parent: parent, Kind: kind})
-	return child, notes, nil
-}
-
-// endChildren ends each derived place of the parent mf, as the parent ends (kind is
-// endParentReturned or endParentAbandoned), and reports the notes and the places as
-// they were. The caller holds the parent's turn.
-func (m *DockerMaker) endChildren(ctx context.Context, mf Manifest, kind string) ([]string, []agentworkspace.DerivedChild) {
-	var notes []string
-	var out []agentworkspace.DerivedChild
-	for _, did := range mf.Derived {
-		child, held, err := m.endChild(ctx, did, mf.ID, kind)
-		if err != nil {
-			notes = append(notes, scrubText(fmt.Sprintf("checkout: a derived place was not abandoned: %v", err), did))
-			continue
-		}
-		if child.State == agentworkspace.StateGone {
-			continue
-		}
-		child.Reason = tombstoneReason(kind)
-		out = append(out, child)
-		notes = append(notes, held...)
-		if child.State == agentworkspace.StateWorking || child.State == agentworkspace.StateResting {
-			notes = append(notes, "checkout: a derived place had not been returned, so it was abandoned with its source")
-		}
-	}
-	return notes, out
-}
-
 // Rest ends the session that holds the derived place id without returning it. See
 // PeerPlaces.Rest. The container is stopped, not removed, and the place's directory
 // lock is given back, so any process of the maker may Reopen it.
@@ -358,8 +290,6 @@ func (m *DockerMaker) Rest(ctx context.Context, id string) error {
 		return fmt.Errorf("checkout: place %s is not a derived place, and only a derived place rests", id)
 	case !mf.Made || mf.Returning || mf.Rerun || mf.Abandoning || mf.Abandoned || mf.Ended:
 		return fmt.Errorf("checkout: place %s is being returned or has ended, so it does not rest", id)
-	case !m.parentLives(mf.DerivedFrom):
-		return &agentworkspace.ParentEndedError{Parent: mf.DerivedFrom, Kind: "gone", At: time.Now()}
 	}
 	if lp.c != nil && !lp.ended {
 		if err := lp.c.Stop(ctx); err != nil {
@@ -429,9 +359,6 @@ func (m *DockerMaker) Reopen(ctx context.Context, id string) (agentworkspace.Mad
 			}
 		}
 		return fail(fmt.Errorf("%w: it is %s", agentworkspace.ErrNotResting, st))
-	}
-	if !m.parentLives(mf.DerivedFrom) {
-		return fail(&agentworkspace.ParentEndedError{Parent: mf.DerivedFrom, Kind: "gone", At: time.Now()})
 	}
 	if mf.Recorded == nil {
 		return fail(fmt.Errorf("checkout: place %s recorded no statement", id))
@@ -507,105 +434,140 @@ func (m *DockerMaker) drop(ctx context.Context, id string) (agentworkspace.Dropp
 	if err != nil {
 		return agentworkspace.Dropped{}, err
 	}
-	mf, err := ReadManifest(dir)
-	if err != nil {
-		if e := m.goneError(id, err); !errors.Is(e, err) || e != err {
-			return agentworkspace.Dropped{}, e
-		}
-		return agentworkspace.Dropped{}, fmt.Errorf("%w: %v", agentworkspace.ErrPlaceGone, err)
+	// Refused before anything is touched, its runs included.
+	if _, err := m.droppable(id, dir); err != nil {
+		return agentworkspace.Dropped{}, err
 	}
-	if mf.DerivedFrom == "" {
-		return agentworkspace.Dropped{}, fmt.Errorf("checkout: place %s is not a derived place", id)
-	}
-	// The parent's turn first, then the place's: the order an ending parent takes.
-	parent := mf.DerivedFrom
-	if m.placeExists(parent) {
-		release, err := m.takeTurn(ctx, parent)
-		if err != nil {
-			return agentworkspace.Dropped{}, err
-		}
-		defer release()
-	}
-	child, _, err := m.endChild(ctx, id, parent, endDropped)
+	// The runs on the place end first, as for Abandon (the lock order is in runTurnKey).
+	defer m.markEnding(id)()
+	m.cancelRuns(id)
+	runTurn, err := m.takeTurn(ctx, runTurnKey(id))
 	if err != nil {
 		return agentworkspace.Dropped{}, err
 	}
-	if child.State == agentworkspace.StateGone {
-		return agentworkspace.Dropped{}, fmt.Errorf("%w: it was already over", agentworkspace.ErrPlaceGone)
-	}
-	m.unlistDerivedLocked(parent, id)
-	return agentworkspace.Dropped{ID: id, State: child.State, Held: child.Held}, nil
-}
-
-// unlistDerivedLocked removes id from the Derived list of the place from, whose turn
-// the caller holds.
-func (m *DockerMaker) unlistDerivedLocked(from, id string) {
-	dir, err := m.placeDir(from)
+	defer runTurn()
+	release, err := m.takeTurn(ctx, id)
 	if err != nil {
-		return
+		return agentworkspace.Dropped{}, err
 	}
-	if _, err := os.Stat(dir); err != nil {
-		return
+	defer release()
+	mf, err := m.droppable(id, dir)
+	if err != nil {
+		return agentworkspace.Dropped{}, err
 	}
-	_ = UpdateManifest(dir, func(mf *Manifest) {
-		mf.Derived = slices.DeleteFunc(mf.Derived, func(d string) bool { return d == id })
-	})
+	st, _ := childState(mf)
+	held := heldOf(mf)
+
+	// Take the place down: the container goes, then what it made, then the directory.
+	m.mu.Lock()
+	lp := m.live[id]
+	delete(m.live, id)
+	m.mu.Unlock()
+	var lock *Lock
+	if lp != nil {
+		if lp.c != nil && !lp.ended {
+			if err := lp.c.Close(context.WithoutCancel(ctx)); err != nil {
+				m.keep(id, lp)
+				return agentworkspace.Dropped{}, fmt.Errorf("checkout: end the container of %s: %w", id, err)
+			}
+			lp.ended = true
+		}
+		lock = lp.lock
+	} else if lock, err = LockDir(dir); err != nil {
+		if errors.Is(err, ErrLocked) {
+			return agentworkspace.Dropped{}, fmt.Errorf("checkout: place %s is held by another process: %w", id, err)
+		}
+		return agentworkspace.Dropped{}, err
+	}
+	cctx := context.WithoutCancel(ctx)
+	var notes []string
+	if mf.Ended {
+		notes, err = m.endDerived(cctx, id, dir, mf, endDropped)
+	} else {
+		// The tombstone goes first, so another process finds it or the manifest. A
+		// drop that fails after this leaves it beside the directory, which is safe:
+		// every reader takes the manifest while the directory has one, and Derived
+		// lists the place once, by it.
+		m.writeTombstone(tombstone{ID: id, Parent: mf.DerivedFrom, Kind: endDropped})
+		if mf.Made && mf.ContainerName != "" {
+			err = m.unmakeRecorded(cctx, id, dir, mf)
+		} else if err = unpinPlace(cctx, m.o.Git, id, mf); err == nil {
+			err = removeTree(dir)
+		}
+	}
+	if err = errors.Join(err, lock.Unlock()); err != nil {
+		return agentworkspace.Dropped{}, fmt.Errorf("checkout: end the derived place %s: %w", id, err)
+	}
+	return agentworkspace.Dropped{ID: id, State: st, Held: held, Notes: notes}, nil
 }
 
-// Derived lists the derived places of the place parent. See PeerPlaces.Derived.
+// droppable is the manifest of the place id when Drop may end it: a derived place
+// that is not over. One that is over is ErrPlaceGone, and what it keeps stays.
+func (m *DockerMaker) droppable(id, dir string) (Manifest, error) {
+	mf, err := ReadManifest(dir)
+	if err != nil {
+		if e := m.goneError(id, err); !errors.Is(e, err) || e != err {
+			return Manifest{}, e
+		}
+		return Manifest{}, fmt.Errorf("%w: %v", agentworkspace.ErrPlaceGone, err)
+	}
+	if mf.DerivedFrom == "" {
+		return Manifest{}, fmt.Errorf("checkout: place %s is not a derived place", id)
+	}
+	if st, _ := childState(mf); st == agentworkspace.StateGone {
+		if terr := m.tombstoneError(id); terr != nil {
+			return Manifest{}, terr
+		}
+		return Manifest{}, fmt.Errorf("%w: it was already over", agentworkspace.ErrPlaceGone)
+	}
+	return mf, nil
+}
+
+// Derived lists the places derived from the place parent. See PeerPlaces.Derived.
+// They are those whose manifest names parent, in the order of their ids, then those
+// only a tombstone remembers, oldest first.
 func (m *DockerMaker) Derived(ctx context.Context, parent string) ([]agentworkspace.DerivedChild, error) {
 	if !placeIDPattern.MatchString(parent) {
 		return nil, fmt.Errorf("checkout: place id %q is not twelve lowercase hex digits", parent)
 	}
-	dir, err := m.placeDir(parent)
+	found, err := m.derivedFrom(parent)
 	if err != nil {
 		return nil, err
 	}
-	pmf, perr := ReadManifest(dir)
 	var out []agentworkspace.DerivedChild
 	seen := map[string]bool{}
-	if perr == nil {
-		for _, did := range pmf.Derived {
-			seen[did] = true
-			ddir, err := m.placeDir(did)
-			if err != nil {
-				continue
+	for _, d := range found {
+		seen[d.id] = true
+		st, since := childState(d.mf)
+		c := agentworkspace.DerivedChild{ID: d.id, State: st, Since: since, Held: heldOf(d.mf)}
+		if st == agentworkspace.StateBrought {
+			if _, serr := os.Stat(filepath.Join(d.dir, returnedDir)); serr == nil && !d.mf.Freed {
+				c.Refetchable = true
 			}
-			mf, err := ReadManifest(ddir)
-			if err != nil {
-				c := agentworkspace.DerivedChild{ID: did, State: agentworkspace.StateGone, Reason: "unknown"}
-				if t, ok := m.readTombstone(did); ok {
-					c.Reason, c.Since = t.Reason, t.At
-				}
-				out = append(out, c)
-				continue
-			}
-			st, since := childState(mf)
-			c := agentworkspace.DerivedChild{ID: did, State: st, Since: since, Held: heldOf(mf)}
-			if st == agentworkspace.StateBrought {
-				if _, serr := os.Stat(filepath.Join(ddir, returnedDir)); serr == nil && !mf.Freed {
-					c.Refetchable = true
-				}
-			}
-			if st == agentworkspace.StateGone {
-				// How it ended, as the maker recorded it, before any guess.
-				c.Reason = "abandoned"
-				if t, ok := m.readTombstone(did); ok {
-					c.Reason, c.Since = t.Reason, t.At
-				}
-			}
-			out = append(out, c)
 		}
+		if st == agentworkspace.StateGone {
+			// How it ended, as the maker recorded it, before any guess.
+			c.Reason = "abandoned"
+			if t, ok := m.readTombstone(d.id); ok {
+				c.Reason, c.Since = t.Reason, t.At
+			}
+		}
+		out = append(out, c)
 	}
-	found := perr == nil
 	for _, t := range m.tombstones() {
 		if t.Parent == parent && !seen[t.ID] {
-			found = true
 			out = append(out, agentworkspace.DerivedChild{ID: t.ID, State: agentworkspace.StateGone, Reason: t.Reason, Since: t.At})
 		}
 	}
-	if !found {
-		return nil, fmt.Errorf("%w: %v", agentworkspace.ErrPlaceGone, perr)
+	if len(out) == 0 {
+		// Nothing was derived from it: that is an answer only for a place that is there.
+		dir, err := m.placeDir(parent)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := ReadManifest(dir); err != nil {
+			return nil, fmt.Errorf("%w: %v", agentworkspace.ErrPlaceGone, err)
+		}
 	}
 	return out, nil
 }
@@ -613,18 +575,11 @@ func (m *DockerMaker) Derived(ctx context.Context, parent string) ([]agentworksp
 // sweepDerived judges a derived place a sweep found that nobody holds and that has
 // neither ended nor begun to end. lock is the place's directory lock, which this
 // gives back. A place whose holder is gone starts to rest; a resting place is kept
-// while its parent lives and it is younger than RestingMaxAge, and abandoned
-// otherwise, with the reason in the outcome.
+// while it is younger than RestingMaxAge, and abandoned otherwise, with the reason
+// in the outcome.
 func (m *DockerMaker) sweepDerived(ctx context.Context, id, dir string, lock *Lock, mf Manifest) sweepOutcome {
-	alive := m.parentLives(mf.DerivedFrom)
-	resting := !mf.RestingSince.IsZero()
-	why := ""
 	switch {
-	case !alive:
-		why = "its parent place is gone"
-	case resting && time.Since(mf.RestingSince) >= m.o.RestingMaxAge:
-		why = "the resting bound passed"
-	case !resting:
+	case mf.RestingSince.IsZero():
 		// Its session ended without Rest: it rests from now.
 		if mf.ContainerID != "" {
 			runDocker(ctx, m.o.Docker, nil, "stop", mf.ContainerID)
@@ -633,14 +588,14 @@ func (m *DockerMaker) sweepDerived(ctx context.Context, id, dir string, lock *Lo
 			return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: %w", id, err))
 		}
 		o := sweepDone(lock, sweepKept, nil)
-		o.why = "its session ended unreturned, so it rests while its parent place lives"
+		o.why = "its session ended unreturned, so it rests"
 		return o
-	default:
+	case time.Since(mf.RestingSince) < m.o.RestingMaxAge:
 		o := sweepDone(lock, sweepKept, nil)
-		o.why = fmt.Sprintf("resting since %s, and its parent place lives", mf.RestingSince.Format(time.RFC3339))
+		o.why = "resting since " + mf.RestingSince.Format(time.RFC3339)
 		return o
 	}
-	// It is abandoned, not returned: nobody is left to bring its work in.
+	// It is abandoned, not returned: nobody came back for it.
 	if err := UpdateManifest(dir, func(d *Manifest) { d.Abandoning = true }); err != nil {
 		return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: %w", id, err))
 	}
@@ -649,16 +604,106 @@ func (m *DockerMaker) sweepDerived(ctx context.Context, id, dir string, lock *Lo
 	}
 	sweepHook(id)
 	o := m.sweepContainer(ctx, id, dir)
-	o.why = why
-	if o.err == nil && o.action == sweepAbandoned {
-		kind := endRestingBound
-		if !alive {
-			kind = endParentGone
+	o.why = "the resting bound passed"
+	return o
+}
+
+// pinEarlier gives a derived place that has no pins of its own the ones Derive makes,
+// so a place an earlier version derived stays whole when its source's pins go. Its
+// manifest names no stash, so that is read from the source's while it is there. It
+// returns what could not be pinned, or "".
+func (m *DockerMaker) pinEarlier(ctx context.Context, id, dir string, mf *Manifest) string {
+	if st, _ := childState(*mf); mf.DerivedFrom == "" || mf.Run || !mf.Made || mf.Freed || st == agentworkspace.StateGone {
+		return ""
+	}
+	var src Manifest
+	if sdir, err := m.placeDir(mf.DerivedFrom); err == nil {
+		src, _ = ReadManifest(sdir) // zero when the source is gone
+	}
+	var notes []string
+	for i, mr := range mf.Repos {
+		if mr.Clone == "" || len(mr.Pins) > 0 {
+			continue
 		}
-		m.writeTombstone(tombstone{ID: id, Parent: mf.DerivedFrom, Kind: kind})
-		if alive {
-			m.unlistDerived(ctx, mf.DerivedFrom, id)
+		for _, s := range src.Repos {
+			if s.Path == mr.Path {
+				mr.Stash = s.Stash
+			}
+		}
+		err := pinClone(ctx, m.o.Git, id, &mr) // fails when an object is gone
+		if err == nil {
+			err = recordRepo(dir, mf, i, func(r *ManifestRepo) { r.Pins, r.Stash = mr.Pins, mr.Stash })
+		}
+		if err != nil {
+			notes = append(notes, fmt.Sprintf("%s could not be pinned: %v", relTo(mf.Location, mr.Path), err))
 		}
 	}
+	return strings.Join(notes, "; ")
+}
+
+// sweepHeld judges a returned derived place a sweep found. lock is the place's
+// directory lock, which this gives back, and the caller holds the place's turn. Held
+// work is kept until it is brought, landed or dropped, and once it is older than
+// RestingMaxAge a sweep lands it; a landing that fails keeps it, with the reason, and
+// one refused for good is not tried again. Held work is never dropped here. Work brought longer ago than RestingMaxAge is done
+// with, and the place is removed.
+func (m *DockerMaker) sweepHeld(ctx context.Context, id, dir string, lock *Lock, mf Manifest) sweepOutcome {
+	kept := func(why string) sweepOutcome {
+		o := sweepDone(lock, sweepKept, nil)
+		o.why = why
+		return o
+	}
+	switch st, _ := childState(mf); {
+	case st == agentworkspace.StateBrought && mf.BroughtAt.IsZero():
+		// Brought before the time was recorded: the bound runs from now.
+		if err := UpdateManifest(dir, func(d *Manifest) { d.BroughtAt = time.Now().UTC() }); err != nil {
+			return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: %w", id, err))
+		}
+		return kept("its returned work was brought")
+	case st == agentworkspace.StateBrought && time.Since(mf.BroughtAt) < m.o.RestingMaxAge:
+		return kept("its returned work was brought")
+	case st == agentworkspace.StateBrought:
+		notes, err := m.endDerived(ctx, id, dir, mf, endBrought)
+		if err != nil {
+			return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: remove the brought place, so a later sweep can try again: %w", id, err))
+		}
+		// A directory that keeps a refused repository's work stays: nothing was unmade.
+		if _, serr := os.Lstat(dir); serr == nil {
+			o := kept(strings.Join(append([]string{"its returned work was brought longer ago than the bound, so its held files were removed"}, notes...), "; "))
+			o.returned = &agentworkspace.Returned{Notes: notes}
+			return o
+		}
+		o := sweepDone(lock, sweepUnmade, nil)
+		o.why = "its returned work was brought longer ago than the bound, so it was removed"
+		return o
+	case st != agentworkspace.StateHeld:
+		return kept(strings.Join(keptNotes(mf), "; "))
+	case refusedForGood(mf) != "":
+		return kept("its returned work cannot be landed, so it is kept: " + refusedForGood(mf))
+	case mf.HeldSince.IsZero():
+		// Returned before the time was recorded: the bound runs from now.
+		if err := UpdateManifest(dir, func(d *Manifest) { d.HeldSince = time.Now().UTC() }); err != nil {
+			return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: %w", id, err))
+		}
+		return kept("its returned work is held until it is brought, landed or dropped")
+	case time.Since(mf.HeldSince) < m.o.RestingMaxAge:
+		return kept("its returned work is held until it is brought, landed or dropped")
+	}
+	out, err := m.landHeld(ctx, id, dir, mf)
+	if err != nil {
+		why := "its returned work was held past the bound and did not land, so it is kept"
+		if now, rerr := ReadManifest(dir); rerr == nil && refusedForGood(now) != "" {
+			why = "its returned work cannot be landed, so it is kept: " + refusedForGood(now)
+		}
+		o := kept(why)
+		if o.err == nil {
+			o.refused = cmp.Or(unlanded(out), err.Error())
+			o.returned = &out
+		}
+		return o
+	}
+	o := sweepDone(lock, sweepReturned, nil)
+	o.why = "its returned work was held past the bound, so it was landed as a branch"
+	o.returned = &out
 	return o
 }

@@ -256,7 +256,7 @@ func TestRestRemovesAChildsServicesAndReopenStartsThemFresh(t *testing.T) {
 	}
 }
 
-func TestDropAndTheParentsEndRemoveAChildsServices(t *testing.T) {
+func TestDropRemovesAPlacesServicesAndTheSourcesEndDoesNot(t *testing.T) {
 	ctx := context.Background()
 	f, e := newSvcDeriveFixture(t, 0)
 	a, err := f.m.Derive(ctx, f.srcID, agentworkspace.DeriveRequest{})
@@ -279,8 +279,14 @@ func TestDropAndTheParentsEndRemoveAChildsServices(t *testing.T) {
 	if _, err := f.m.Services(ctx, a.ID); err == nil {
 		t.Error("a dropped place still has services")
 	}
-	// The parent ends with a resting child: nothing of any is left.
+	// The source ends and leaves what the resting place has; its drop leaves nothing.
 	if _, err := f.m.Abandon(ctx, f.srcID); err != nil {
+		t.Fatal(err)
+	}
+	if !e.hasNetwork(placePrefix+b.ID+"-svc") || e.hasNetwork(placePrefix+f.srcID+"-svc") {
+		t.Errorf("after the source's end: %s", e.left())
+	}
+	if _, err := f.m.Drop(ctx, b.ID); err != nil {
 		t.Fatal(err)
 	}
 	if !e.empty() {

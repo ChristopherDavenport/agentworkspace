@@ -137,7 +137,7 @@ In a plan's commands and environment, `{out}` is a directory the maker
 gives the plan: writable in the build step, read-only in the run step.
 
 Errors: `ErrNotDerivable`, wrapped with its reason (the source is in rw
-mode, is itself derived, is not running, or was made before pins were
+mode, is not running, or was made before pins were
 kept), `ErrNoPin` (a `Restore` or a baseline asked of a source with no
 pin of the person's), `ErrTooManyPlaces`, `ErrWider` (a request asks
 for more than the source has), and the existing sentinel errors of a
@@ -253,11 +253,24 @@ ignored. Ignored files are not in it. Files outside the repositories
   tree's attributes name a filter. `Make`'s resume from a `From` branch checks an agent's tip out the
   same way (`Git.NoPersonConfig`), so a resumed place holds a filtered
   file as it is stored too.
-- **Its pin** is the source's: its pin repository is made by fetching
-  the source's `refs/pin/start`, and its manifest copies the source's
-  start members and `pin_from`. `Restore` reads from it.
-- **Its mode** is clone. A source in rw mode, and a source that is
-  itself derived, are `ErrNotDerivable` in this stage.
+- **Its pin** is the source's: the snapshot copies the source's pin
+  repositories into the derive's temporary directory while it holds the
+  source's turn, the derived place's are those copies, moved
+  (`refs/pin/start`), and its manifest copies the source's start members
+  and `pin_from`. `Restore` and a baseline read from it.
+- **Its pins** in the person's repository are its own, as a made place's
+  are: `refs/workspace-pin/<id>/<clone>/start` at the start head and
+  `/stash` at the person's stash. `Derive` chooses the new place's id first
+  and makes them under the source's turn, while the source's pins hold the
+  same objects; every failure unpins, and the temporary directory records
+  them so that a `Sweep` unpins for a process that died before the place's
+  manifest. Its clone, its pin repository and the
+  repositories that hold its work borrow what those keep, so they stay
+  until the place is over or its held files are freed.
+- **Its mode** is clone. A source in rw mode is `ErrNotDerivable`. A
+  derived place can be a source: its snapshot is the commit of its
+  work on top of its own HEAD, so the next place has what it committed,
+  what it did not, and the snapshot it began from.
 - **Its image, runtime, user and ecosystems** are the source's. Limits
   and network are the source's or narrower (`ErrWider` otherwise): no
   limit above the source's, and a network whose hosts are a subset.
@@ -267,8 +280,9 @@ ignored. Ignored files are not in it. Files outside the repositories
 - **Per-place caches** are an overlay with a fresh upper layer over the
   baseline's directory for that cache (below), or an empty directory
   when there is no baseline.
-- **Its manifest** records `derived_from: <source id>`, and the source's
-  manifest lists its derived places.
+- **Its manifest** records `derived_from: <source id>`. That is where it
+  came from and decides nothing about its life; the places derived from a
+  place are found by reading the manifests.
 - **Its return** (`Return`, `Abandon`) packs in the place as any
   place's does. On the host the bundle is checked through a scratch
   quarantine whose alternates name the person's objects and the kept
@@ -277,22 +291,23 @@ ignored. Ignored files are not in it. Files outside the repositories
   checks into `StateDir/<id>/returned/<clone>.git`, whose own alternates
   name the person's objects alone: the fetch therefore copies the
   snapshot's objects in with the work, and the returned repository
-  needs nothing of the snapshot quarantine once it is made. Nothing is written
-  to the person's repository. `Returned` reports each repository with
-  `Held: true` and no landed `Branch`, and the manifest records each head as the
-  host listed it (`returned`). The place's container, volumes, clones and
-  kept quarantine are removed at the return; its directory, with
-  `returned/`, `pin/` and the manifest, stays while work is held. A derived
-  place is never persistent.
-  The objects are kept by the maker until the source place ends; the
-  person's objects they lean on are held by the source's own pins.
-- **Its life** ends with `Return` or `Abandon`, and `Sweep` unmakes one
-  whose source is gone. Returning or abandoning the source ends its
-  derived places first, abandoning those not returned and saying which.
+  needs nothing of the snapshot quarantine once it is made. No branch and
+  no object is written to the person's repository. `Returned` reports
+  each repository with `Held: true` and no landed `Branch`, and the
+  manifest records each head as the host listed it (`returned`). The
+  place's container, volumes, clones and kept quarantine are removed at
+  the return; its directory, with `returned/`, `pin/` and the manifest,
+  and its pins stay while work is held. A derived place is never
+  persistent.
+- **Its life** is its own. It ends with `Abandon`, `Drop`, `LandHeld`, a
+  `Return` with nothing to hold, or a `Sweep` past `RestingMaxAge` of a
+  place nobody holds, or past it after its work was brought. Returning, abandoning or losing the source changes
+  nothing about it (`docs/peer-place.md`).
 
 The source place keeps running throughout. `Derive` takes the source's
 turn (`takeTurn`) only for the snapshot, so a `Fetch` or a second
-`Derive` waits for that and no longer.
+`Derive` waits for that and no longer. It reads nothing of the source
+after that, so a source that ends right then does not fail it.
 
 ## Services
 
@@ -346,10 +361,9 @@ one baseline builds at a time in a maker. `Return`, `Abandon` and `Sweep` of a
 place cancel this maker's runs on it, which a place's single holder makes all of
 them, take its run turn and then its turn, so a run is gone before the place is,
 and nothing a run does afterwards makes the place's directory again (`keepOut`
-opens it, never makes it). Ending a source takes the turns of its derived places
-after its own; `Bring` takes only the turn of the place it brings into, and the
-directory lock of the returned place it reads. A failed `Derive` gives the state
-lock back before it cleans up, since cleaning takes the source's turn.
+opens it, never makes it). No call holds the turns of two places; `Bring` takes
+only the turn of the place it brings into, and the directory lock of the returned
+place it reads.
 
 ## The tree's name
 
@@ -488,9 +502,8 @@ As built (`checkout/plan.go`, `checkout/planrun.go`):
 - `from` is a running clone-mode place, as for `Derive`, except that it may itself
   be derived: a peer checks its own work. The run is snapshotted from the derived
   place's state, `Restore` reads the person's pin (a derived place carries its
-  parent's), and the run place is a throwaway marked `run`, never listed under
-  the derived place and never a source, so `Derive` over a derived place stays
-  `ErrDerivedDerives`. Runs on one place go one at a time, by
+  source's), and the run place is a throwaway marked `run`, never listed as derived
+  from the place and never a source. Runs on one place go one at a time, by
   a turn of their own, so the snapshot's short turn on the place is all a run holds
   of it, and a baseline is built with neither held.
 - The run has a state directory of its own, locked for its life, counted against
@@ -576,7 +589,12 @@ returned:
 
 The objects were checked on the host when `from` returned, so what
 enters is a file the host made from objects it checked. Host git does not run
-in the `into` clone.
+in the `into` clone. `into` may be any running clone-mode place with the
+repositories, another derived place included, and it does not matter what became
+of the place `from` was derived from.
+
+Held work also reaches the person's repository without a place to bring it
+into: `LandHeld` (`docs/peer-place.md`).
 
 ## The cap
 
@@ -599,7 +617,7 @@ needs.
 ## After a crash
 
 `Sweep` already unmakes a place whose `Make` did not finish. It also
-removes: a derived place whose source is gone; a `Run`'s clones,
+removes: a `Run`'s clones,
 overlays and quarantine whose lock nobody holds (a `Run` holds its
 directory's lock for its whole life, so a dead one does not count
 against the cap); a scratch quarantine; and a baseline directory with
@@ -608,9 +626,9 @@ no `done` file whose lock nobody holds.
 ## The manifest
 
 New members, each absent on a place made before: for a repository
-`pin`, `pin_from`, `snapshot` (the commit a derived clone began at); for a place `derived_from`, `derived` (ids),
-`baseline_key`, `returned` (a derived place's returned heads), and
-`runs` (count).
+`pin`, `pin_from`, `snapshot` (the commit a derived clone began at); for a place `derived_from`,
+`baseline_key`, `returned` (a derived place's returned heads), `held_since`, and
+`runs` (count). A `derived` member an earlier version wrote is ignored.
 
 ## Where the code goes
 
@@ -624,7 +642,8 @@ New members, each absent on a place made before: for a repository
 | `checkout/baseline.go` | the key, the lock, the build, the sweep |
 | `checkout/plan.go` | `DockerMaker.Run`, the tree layout, the one-shot containers of both steps, output files |
 | `checkout/bring.go` | `DockerMaker.Bring`, and a derived place's return into state |
-| `checkout/docker.go`, `place.go`, `manifest.go` | the cap, `derived_from`, sweep and end-of-source rules |
+| `checkout/held.go` | `DockerMaker.LandHeld` |
+| `checkout/docker.go`, `place.go`, `manifest.go` | the cap, `derived_from` and sweep rules |
 | `docs/checkout.md` | a section pointing here, and the manifest's new members |
 
 ## Tests
@@ -656,7 +675,8 @@ Without docker:
   it once; a non-zero command leaves a usable baseline and a note;
 - the cap refuses the ninth place and counts a place again once one is
   unmade, and a dead `Run`'s directory does not count;
-- a returned derived place writes nothing to the person's repository;
+- a returned derived place writes nothing to the person's repository but
+  its pins;
   `Bring` writes only under `refs/remotes/derived/<from>/`, works after
   the source place has pruned unreferenced objects, and refuses a FIFO,
   a link and an existing file at its target.
@@ -673,7 +693,8 @@ With docker:
 - the source place is unchanged and still running afterwards;
 - `Derive`, work in the derived place, `Return`, `Bring`, and a merge
   in the source place;
-- returning the source abandons a derived place not returned.
+- a place derived from a derived one holds its work, and goes on when
+  the one between has ended.
 
 ## What was measured
 
@@ -686,7 +707,7 @@ numbers.
 
 ## Not in this stage
 
-- A source in rw mode, and deriving from a derived place.
+- A source in rw mode.
 - A pin of the person's for a place resumed with `From`.
 - Carrying ignored files into a derived place.
 - Services beside a derived place (stage 5).

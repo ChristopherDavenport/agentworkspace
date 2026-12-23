@@ -158,7 +158,7 @@ under the derived place's name on a network of its own, started before its conta
 shared database would be a channel between two places that may not read each other, so nothing is shared. They are served
 by `ServiceRunner` under the derived place's id and count against `MaxHeld`; a derive past it is refused with the reason
 and leaves nothing. `DeriveRequest.WithoutServices` gives a place with none. Its statement lists them as a made place's
-does. The services end with the place: `Drop`, the parent's end, a return and a sweep remove them. When the place
+does. The services end with the place: `Drop`, a return and a sweep remove them. When the place
 **rests** (`PeerPlaces.Rest`) its services' containers and volumes are removed, so **a resting place's service data does
 not survive**, and what they held of `MaxHeld` is given back; the network stays, which the stopped container still points
 at. `Reopen` starts fresh instances on that network before the container starts (refused, and the place still resting, if

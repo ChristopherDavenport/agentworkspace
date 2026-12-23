@@ -5,6 +5,35 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Changed: a derived place depends on the place it was derived from for its snapshot alone. It has pins of its own in the
+  person's repository (`Derive` now writes `refs/workspace-pin/<id>/` there), a derived place can be a source, and
+  however its source ends it works, rests, reopens and holds its work as before. `DerivedFrom` is a record.
+- Changed: `DockerMaker.Return` and `Abandon` end no other place. `Rest`, `Reopen` and `Drop` ask nothing of the source.
+- Changed: `DockerMaker.Sweep` never drops held work. It keeps it, and lands it once it is older than
+  `DockerOptions.RestingMaxAge` (action "returned"; "kept" with `Swept.Err` when the landing fails). `Manifest.HeldSince`
+  records when the holding began.
+- Changed: `DockerMaker.Sweep` removes a derived place whose work was brought longer than `DockerOptions.RestingMaxAge`
+  ago (action "unmade", `DerivedChild.Reason` "brought"); one with no `Manifest.BroughtAt` is dated by its first sweep.
+  A repository the return refused keeps its bundle.
+- Changed: `DockerMaker.Sweep` pins, in the person's repository, a derived place an earlier version made, while the
+  objects it borrows are there; what it cannot pin is named in `Swept.Why`.
+- Changed: `PeerPlaces.Derived` reads the places derived from a place out of their manifests, in the order of their ids,
+  for an ended source too. A tombstone an earlier version wrote (`parent-*`) reads as `ErrPlaceGone` with its reason.
+- Changed: `DockerMaker.Drop` ends the place's runs first, and answers `ErrPlaceGone` for a place that is over before it
+  touches anything. `Drop` and `Abandon` keep the bundle or clone of a repository a return refused, and `Abandon` of a
+  place that is over is as of a plain one. A derived place that returns with nothing to hold leaves a tombstone
+  (`DerivedChild.Reason` "returned").
+- Added: `Dropped.Notes`, which names the bundle or clone a drop kept. The notes of `Abandon` and `LandHeld` and the
+  `Why` of a sweep name them too.
+- Added: `checkout.ManifestRepo.LandErr`, a landing of held work refused for good, which is not tried again.
+- Added: `HeldLander` and `DockerMaker.LandHeld`, which land a returned derived place's held work on
+  `workspace/<id>/<branch>` in the person's repository, as a return does. The branch holds the snapshot commit the place
+  began from.
+- Removed: `ErrDerivedDerives`, `ErrParentEnded`, `ParentEndedError`, `Returned.Derived` and `checkout.Manifest.Derived`
+  (a manifest that has the member is still read).
+
 ## v0.0.26 - 2026-12-19
 
 - Fixed: a plan's baseline build ran its commands with the fixed PATH (`/usr/local/sbin:...:/bin`), so a program an

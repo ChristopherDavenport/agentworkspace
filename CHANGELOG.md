@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.27 - 2026-12-23
 
 - Changed: a derived place depends on the place it was derived from for its snapshot alone. It has pins of its own in the
   person's repository (`Derive` now writes `refs/workspace-pin/<id>/` there), a derived place can be a source, and

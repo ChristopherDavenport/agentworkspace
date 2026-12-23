@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.28 - 2026-12-23
 
 - Changed: `DockerMaker.Reopen` opens a derived place left working by a process that died, with no `Sweep` first: it rests it,
   then reopens it. A place a process holds is `ErrNotResting` as before.

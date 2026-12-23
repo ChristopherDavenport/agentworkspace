@@ -7,7 +7,7 @@ go 1.26
 // name a version the proxy does not serve yet. Consumers ignore the
 // replace and get the require; make extracted builds the module with
 // it dropped, the way a consumer does.
-require github.com/ChristopherDavenport/agentworkspace v0.0.27
+require github.com/ChristopherDavenport/agentworkspace v0.0.28
 
 require go.yaml.in/yaml/v3 v3.0.6
 

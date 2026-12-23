@@ -71,10 +71,8 @@ func (m *DockerMaker) LandHeld(ctx context.Context, id string) (agentworkspace.R
 			return agentworkspace.Returned{}, terr
 		}
 		return agentworkspace.Returned{}, fmt.Errorf("%w: place %s is gone and holds no work", agentworkspace.ErrPlaceGone, id)
-	case st != agentworkspace.StateHeld && st != agentworkspace.StateBrought:
+	case st != agentworkspace.StateHeld:
 		return agentworkspace.Returned{}, fmt.Errorf("checkout: place %s is %s: only held work is landed", id, st)
-	case mf.Freed:
-		return agentworkspace.Returned{}, fmt.Errorf("checkout: place %s is %s and its files were freed, so there is nothing to land", id, st)
 	}
 	return m.landHeld(ctx, id, dir, mf)
 }
@@ -167,7 +165,7 @@ func (m *DockerMaker) landHeld(ctx context.Context, id, dir string, mf Manifest)
 }
 
 // endDerived ends the returned derived place id: its held work was landed, brought
-// long ago or dropped, or it held none. It unpins, writes the tombstone of kind and
+// or dropped, or it held none. It unpins, writes the tombstone of kind and
 // only then removes the directory, so another process finds the one or the other. A
 // repository a return refused keeps its bundle or clone, and so the directory and the
 // pins stay for it, holding nothing, and it returns a note for each that is kept. The
@@ -179,7 +177,11 @@ func (m *DockerMaker) endDerived(ctx context.Context, id, dir string, mf Manifes
 			return nil, err
 		}
 	}
-	m.writeTombstone(tombstone{ID: id, Parent: mf.DerivedFrom, Kind: kind})
+	t := tombstone{ID: id, Parent: mf.DerivedFrom, Kind: kind}
+	if mf.Brought {
+		t.Detail = broughtText(mf)
+	}
+	m.writeTombstone(t)
 	if !refused {
 		return nil, removeTree(dir)
 	}
@@ -187,7 +189,7 @@ func (m *DockerMaker) endDerived(ctx context.Context, id, dir string, mf Manifes
 		return nil, err
 	}
 	return keptNotes(mf), UpdateManifest(dir, func(d *Manifest) {
-		d.Ended, d.Brought, d.BroughtRefs, d.HeldSince = true, false, nil, time.Time{}
+		d.Ended, d.HeldSince = true, time.Time{}
 		for i := range d.Repos {
 			d.Repos[i].Returned = nil
 		}

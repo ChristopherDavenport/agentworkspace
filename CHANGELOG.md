@@ -14,9 +14,17 @@ versions may break the API.
 - Changed: `DockerMaker.Sweep` never drops held work. It keeps it, and lands it once it is older than
   `DockerOptions.RestingMaxAge` (action "returned"; "kept" with `Swept.Err` when the landing fails). `Manifest.HeldSince`
   records when the holding began.
-- Changed: `DockerMaker.Sweep` removes a derived place whose work was brought longer than `DockerOptions.RestingMaxAge`
-  ago (action "unmade", `DerivedChild.Reason` "brought"); one with no `Manifest.BroughtAt` is dated by its first sweep.
-  A repository the return refused keeps its bundle.
+- Changed (breaking): `Bring` and `BringAs` write branches, `refs/heads/brought/<as>/<branch>` (they wrote
+  `refs/remotes/derived/<as>/<branch>`), so the place's own return carries what it did not merge; a branch already there
+  that the work does not contain is never moved, and the bring fails. A return leaves out a `brought/` branch another
+  head it carries contains.
+- Changed (breaking): a place ends as soon as its work is brought. A second bring of it, like every call on it, is
+  `ErrPlaceGone`, saying when and where the work went.
+- Changed (breaking): a place v0.0.26 brought, whose held repositories are still there, is held work again, since its
+  bring wrote refs no return carries: it can be brought again, and a sweep lands it. Where that work had been merged, the
+  landed `workspace/<id>/` branch is a duplicate. One whose held files were freed is removed.
+- Changed (breaking): `DockerMaker.Sweep` returns a derived place that rested past `DockerOptions.RestingMaxAge`, where it
+  abandoned it, and the next sweep lands the work it then holds. A resting place's work reaches a branch in two sweeps.
 - Changed: `DockerMaker.Sweep` pins, in the person's repository, a derived place an earlier version made, while the
   objects it borrows are there; what it cannot pin is named in `Swept.Why`.
 - Changed: `PeerPlaces.Derived` reads the places derived from a place out of their manifests, in the order of their ids,
@@ -27,11 +35,15 @@ versions may break the API.
   (`DerivedChild.Reason` "returned").
 - Added: `Dropped.Notes`, which names the bundle or clone a drop kept. The notes of `Abandon` and `LandHeld` and the
   `Why` of a sweep name them too.
+- Added: `checkout.ManifestRepo.LeftOut`; a `BringAs` whose branch names a return would not carry is refused.
 - Added: `checkout.ManifestRepo.LandErr`, a landing of held work refused for good, which is not tried again.
 - Added: `HeldLander` and `DockerMaker.LandHeld`, which land a returned derived place's held work on
   `workspace/<id>/<branch>` in the person's repository, as a return does. The branch holds the snapshot commit the place
   began from.
-- Removed: `ErrDerivedDerives`, `ErrParentEnded`, `ParentEndedError`, `Returned.Derived` and `checkout.Manifest.Derived`
+- Removed (breaking): with the repeated bring, `Brought.Missing`, `Brought.Rewritten`, `StateBrought`,
+  `DerivedChild.Refetchable`, `DockerOptions.MaxBroughtKept`, `checkout.Manifest.Freed` and
+  `checkout.BringCheckScript`.
+- Removed (breaking): `ErrDerivedDerives`, `ErrParentEnded`, `ParentEndedError`, `Returned.Derived` and `checkout.Manifest.Derived`
   (a manifest that has the member is still read).
 
 ## v0.0.26 - 2026-12-19

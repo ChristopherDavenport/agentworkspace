@@ -123,7 +123,7 @@ func TestDeriveFromADerivedPlaceCarriesWhatItHad(t *testing.T) {
 	}
 	a := f.repo(t, "a")
 	for file, want := range map[string]string{"leaf.txt": "the leaf's work", "mid.txt": "the middle's commit"} {
-		if out := gitRun(t, f.g, a.Clone, "show", "refs/remotes/derived/leaf/derived:"+file); out != want {
+		if out := gitRun(t, f.g, a.Clone, "show", "refs/heads/brought/leaf/derived:"+file); out != want {
 			t.Errorf("%s in the top = %q", file, out)
 		}
 	}
@@ -171,6 +171,7 @@ func TestADerivedPlaceGoesOnHoweverItsSourceEnds(t *testing.T) {
 				t.Fatal(err)
 			}
 			held, _ := f.deriveWork(t)
+			toBring, _ := f.deriveWork(t)
 
 			end(t, f)
 
@@ -226,7 +227,7 @@ func TestADerivedPlaceGoesOnHoweverItsSourceEnds(t *testing.T) {
 			if err := f.m.Rest(ctx, resting); err != nil {
 				t.Errorf("Rest: %v", err)
 			}
-			if _, err := f.m.Bring(ctx, working, held); err != nil {
+			if _, err := f.m.Bring(ctx, working, toBring); err != nil {
 				t.Errorf("Bring of the held work: %v", err)
 			}
 			again := f.derive(t, working)
@@ -440,38 +441,11 @@ func TestLandHeldRefusesAPlaceThatHoldsNothingAndNamesItsState(t *testing.T) {
 	}
 }
 
-func TestLandHeldOfBroughtWorkUntilItIsFreed(t *testing.T) {
-	ctx := context.Background()
-	f := newDeriveFixture(t)
-	f.m.o.MaxBroughtKept = 1
-	first, _ := f.deriveWork(t)
-	second, _ := f.deriveWork(t)
-	for i, id := range []string{first, second} {
-		if _, err := f.m.BringAs(ctx, f.srcID, id, []string{"one", "two"}[i]); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := f.m.LandHeld(ctx, first); err == nil || !strings.Contains(err.Error(), "freed") {
-		t.Errorf("LandHeld of a freed place: %v", err)
-	}
-	out, err := f.m.LandHeld(ctx, second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := f.branches(t, f.repo(t, "a").Path); !strings.Contains(got, second) {
-		t.Errorf("branches = %q, %+v", got, out)
-	}
-}
-
 func TestSweepLandsHeldWorkPastTheBound(t *testing.T) {
 	ctx := context.Background()
 	f := newDeriveFixture(t)
 	a, b := f.repo(t, "a").Path, f.repo(t, "b").Path
 	id := f.twoHeld(t)
-	brought, _ := f.deriveWork(t)
-	if _, err := f.m.Bring(ctx, f.srcID, brought); err != nil {
-		t.Fatal(err)
-	}
 	f.removeSource(t)
 	find := func(id string) agentworkspace.Swept {
 		t.Helper()
@@ -524,11 +498,6 @@ func TestSweepLandsHeldWorkPastTheBound(t *testing.T) {
 	if _, err := os.Stat(f.childDir(id)); err == nil {
 		t.Error("the place's directory is still there")
 	}
-	// Brought work is not landed by a sweep.
-	mustUpdate(t, f.childDir(brought), func(m *Manifest) { m.HeldSince = time.Now().Add(-48 * time.Hour) })
-	if s := find(brought); s.Action != sweepKept || strings.Contains(f.branches(t, a), brought) {
-		t.Errorf("a brought place: %+v", s)
-	}
 }
 
 // sweptOf sweeps and returns what the sweep did with the place id.
@@ -547,54 +516,163 @@ func (f *deriveFixture) sweptOf(t *testing.T, id string) agentworkspace.Swept {
 	return agentworkspace.Swept{}
 }
 
-func TestSweepRemovesABroughtPlacePastTheBound(t *testing.T) {
+// brought is the sentence a call on a place whose work was brought answers with.
+func brought(into, as string) string {
+	return "its work was brought into place " + into + ` as "` + as + `" on 20`
+}
+
+func TestABroughtPlaceIsOverAndASecondBringSaysWhere(t *testing.T) {
 	ctx := context.Background()
 	f := newDeriveFixture(t)
-	repo := f.repo(t, "a").Path
+	a := f.repo(t, "a")
+	other := f.derive(t, f.srcID)
 	id, _ := f.deriveWork(t)
-	if _, err := f.m.Bring(ctx, f.srcID, id); err != nil {
+	if _, err := f.m.BringAs(ctx, f.srcID, id, "p1"); err != nil {
 		t.Fatal(err)
 	}
-	// One brought before the time was recorded is dated by its first sweep.
-	mustUpdate(t, f.childDir(id), func(m *Manifest) { m.BroughtAt = time.Time{} })
-	for range 2 { // before the bound
-		if s := f.sweptOf(t, id); s.Action != sweepKept {
-			t.Fatalf("before the bound: %+v", s)
-		}
-		if mustManifest(t, f.childDir(id)).BroughtAt.IsZero() {
-			t.Fatal("the sweep did not date the bring")
-		}
-	}
-	mustUpdate(t, f.childDir(id), func(m *Manifest) { m.BroughtAt = time.Now().Add(-48 * time.Hour) })
-	if s := f.sweptOf(t, id); s.Action != sweepUnmade || !strings.Contains(s.Why, "brought longer ago") {
-		t.Fatalf("past the bound: %+v", s)
+	if got := gitRun(t, f.g, a.Clone, "show", "refs/heads/brought/p1/derived:agent.txt"); got != "the agent's work" {
+		t.Errorf("agent.txt = %q", got)
 	}
 	if _, err := os.Stat(f.childDir(id)); err == nil {
-		t.Error("the place's directory is still there")
+		t.Error("the brought place's directory is still there")
 	}
-	if pins := f.pins(t, repo, id); pins != "" {
+	if pins := f.pins(t, a.Path, id); pins != "" {
 		t.Errorf("pins left: %s", pins)
 	}
-	kids, err := f.m.Derived(ctx, f.srcID)
-	if err != nil || len(kids) != 1 || kids[0].State != agentworkspace.StateGone || kids[0].Reason != "brought" {
-		t.Errorf("Derived = %+v, %v", kids, err)
+	if _, err := f.m.BringAs(ctx, other, id, "p2"); !errors.Is(err, agentworkspace.ErrPlaceGone) || !strings.Contains(err.Error(), brought(f.srcID, "p1")) {
+		t.Errorf("a second bring: %v", err)
 	}
-	if _, err := f.m.Bring(ctx, f.srcID, id); !errors.Is(err, agentworkspace.ErrPlaceGone) || !strings.Contains(err.Error(), "brought") {
-		t.Errorf("Bring of a removed place: %v", err)
+	for name, call := range map[string]func() error{
+		"LandHeld": func() error { _, err := f.m.LandHeld(ctx, id); return err },
+		"Drop":     func() error { _, err := f.m.Drop(ctx, id); return err },
+	} {
+		if err := call(); !errors.Is(err, agentworkspace.ErrPlaceGone) {
+			t.Errorf("%s of a brought place: %v", name, err)
+		}
+	}
+	kids, err := f.m.Derived(ctx, f.srcID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range kids {
+		if k.ID == id && (k.State != agentworkspace.StateGone || k.Reason != "brought" || len(k.Held) != 0) {
+			t.Errorf("Derived = %+v", k)
+		}
 	}
 }
 
-// A repository the return refused keeps its bundle when the brought place is removed.
-func TestSweepKeepsARefusedBundleOfABroughtPlace(t *testing.T) {
+func TestABringThatFailsHalfWayCanBeRunAgain(t *testing.T) {
+	ctx := context.Background()
+	f := newDeriveFixture(t)
+	a, b := f.repo(t, "a"), f.repo(t, "b")
+	id := f.twoHeld(t)
+	// A branch of that name in b with work the held one does not contain.
+	const branch = "brought/p1/derived"
+	gitRun(t, f.g, b.Clone, "checkout", "--quiet", "-b", branch)
+	commit(t, f.g, b.Clone, "mine.txt", "the other place's own\n")
+	mine := gitRun(t, f.g, b.Clone, "rev-parse", "HEAD")
+	gitRun(t, f.g, b.Clone, "checkout", "--quiet", "-")
+
+	if _, err := f.m.BringAs(ctx, f.srcID, id, "p1"); err == nil || !strings.Contains(err.Error(), "rejected") {
+		t.Fatalf("BringAs over a branch with other work = %v", err)
+	}
+	if got := gitRun(t, f.g, b.Clone, "rev-parse", branch); got != mine {
+		t.Errorf("the branch moved to %s", got)
+	}
+	gitRun(t, f.g, a.Clone, "rev-parse", "--verify", branch) // a's arrived
+	mf := mustManifest(t, f.childDir(id))
+	if st, _ := childState(mf); st != agentworkspace.StateHeld || mf.Brought {
+		t.Fatalf("the place is %s, brought %t; want it held", st, mf.Brought)
+	}
+
+	gitRun(t, f.g, b.Clone, "branch", "--quiet", "-D", branch)
+	if _, err := f.m.BringAs(ctx, f.srcID, id, "p1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := gitRun(t, f.g, b.Clone, "show", branch+":in-b.txt"); got != "b's work" {
+		t.Errorf("in-b.txt = %q", got)
+	}
+	if _, err := os.Stat(f.childDir(id)); err == nil {
+		t.Error("the brought place's directory is still there")
+	}
+}
+
+// Work brought into a place and not merged there returns with that place.
+func TestBroughtWorkAPlaceDidNotMergeReturnsWithIt(t *testing.T) {
+	ctx := context.Background()
+	f := newDeriveFixture(t)
+	a := f.repo(t, "a")
+	id, _ := f.deriveWork(t)
+	second := f.derive(t, f.srcID)
+	f.commitIn(t, second, "a", "second.txt", "another peer's\n")
+	if _, err := f.m.Return(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.BringAs(ctx, f.srcID, id, "p1"); err != nil {
+		t.Fatal(err)
+	}
+	// The same name for other work is refused, and that work stays held.
+	if _, err := f.m.BringAs(ctx, f.srcID, second, "p1"); err == nil {
+		t.Error("a second peer's work was brought over the first's")
+	}
+	if _, err := f.m.Return(ctx, f.srcID); err != nil {
+		t.Fatal(err)
+	}
+	if got := gitRun(t, f.g, a.Path, "show", "workspace/"+f.srcID+"/brought/p1/derived:agent.txt"); got != "the agent's work" {
+		t.Errorf("agent.txt = %q", got)
+	}
+	if _, err := f.m.LandHeld(ctx, second); err != nil {
+		t.Errorf("the refused work: %v", err)
+	}
+}
+
+func TestAMergedBroughtBranchTravelsWithTheHeadThatCarriesIt(t *testing.T) {
+	ctx := context.Background()
+	f := newDeriveFixture(t)
+	a := f.repo(t, "a")
+	merged, _ := f.deriveWork(t)
+	left := f.derive(t, f.srcID)
+	f.commitIn(t, left, "a", "left.txt", "not merged\n")
+	if _, err := f.m.Return(ctx, left); err != nil {
+		t.Fatal(err)
+	}
+	for as, id := range map[string]string{"p1": merged, "p2": left} {
+		if _, err := f.m.BringAs(ctx, f.srcID, id, as); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gitRun(t, f.g, a.Clone, "merge", "--no-edit", "--quiet", "brought/p1/derived")
+	// Two brought branches at one commit contain each other.
+	gitRun(t, f.g, a.Clone, "branch", "brought/p2/copy", "brought/p2/derived")
+	ret, err := f.m.Return(ctx, f.srcID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if notes := strings.Join(ret.Notes, "\n"); !strings.Contains(notes, "refs/heads/brought/p1/derived is not landed on its own: its work is in refs/heads/main") || strings.Contains(notes, "brought/p2/") {
+		t.Errorf("notes = %q", ret.Notes)
+	}
+	got := f.branches(t, a.Path)
+	prefix := "refs/heads/workspace/" + f.srcID + "/"
+	for _, want := range []string{"main", "brought/p2/derived", "brought/p2/copy"} {
+		if !strings.Contains(got+"\n", prefix+want+"\n") {
+			t.Errorf("no %s among %q", want, got)
+		}
+	}
+	if strings.Contains(got, "brought/p1") {
+		t.Errorf("the merged branch landed of its own: %q", got)
+	}
+	if out := gitRun(t, f.g, a.Path, "show", "workspace/"+f.srcID+"/main:agent.txt"); out != "the agent's work" {
+		t.Errorf("agent.txt on main = %q", out)
+	}
+}
+
+// A repository the return refused keeps its bundle when the rest is brought.
+func TestABringKeepsARefusedBundle(t *testing.T) {
 	ctx := context.Background()
 	f := newDeriveFixture(t)
 	id, bundle := f.refuse(t)
 	if _, err := f.m.Bring(ctx, f.srcID, id); err != nil {
 		t.Fatal(err)
-	}
-	mustUpdate(t, f.childDir(id), func(m *Manifest) { m.BroughtAt = time.Now().Add(-48 * time.Hour) })
-	if s := f.sweptOf(t, id); s.Action != sweepKept || !strings.Contains(s.Why, bundle) || s.Returned == nil || !strings.Contains(strings.Join(s.Returned.Notes, "\n"), bundle) {
-		t.Fatalf("past the bound: %+v", s)
 	}
 	if _, err := os.Stat(bundle); err != nil {
 		t.Errorf("the refused bundle is gone: %v", err)
@@ -602,8 +680,230 @@ func TestSweepKeepsARefusedBundleOfABroughtPlace(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(f.childDir(id), returnedDir)); err == nil {
 		t.Error("the brought work's files are still there")
 	}
+	if _, err := f.m.Bring(ctx, f.srcID, id); !errors.Is(err, agentworkspace.ErrPlaceGone) || !strings.Contains(err.Error(), "its work was brought") {
+		t.Errorf("a second bring: %v", err)
+	}
 	if s := f.sweptOf(t, id); s.Action != sweepKept || !strings.Contains(s.Why, bundle) {
-		t.Errorf("a second sweep: %+v", s)
+		t.Errorf("the sweep: %+v", s)
+	}
+}
+
+// writeBrought rewrites the held place id's manifest as brought into the place
+// into: with refs, as v0.0.26 wrote it, or without, as a bring of this version
+// does before it removes what was held.
+func (f *deriveFixture) writeBrought(t *testing.T, id, into string, refs bool) {
+	t.Helper()
+	file := manifestFile(f.childDir(id))
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	m["brought"], m["brought_into"], m["brought_as"] = true, into, "p1"
+	m["brought_at"] = time.Now().Add(-48 * time.Hour)
+	delete(m, "held_since")
+	if refs {
+		m["brought_refs"] = []any{map[string]any{"path": "a"}}
+	}
+	if raw, err = json.Marshal(m); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, file, string(raw))
+}
+
+// What v0.0.26 wrote for a brought place whose held files are still there: the work
+// is in the target only as refs no return carries, so it is held work again.
+func TestAnEarlierVersionsBroughtPlaceWithItsFilesIsHeldAgain(t *testing.T) {
+	ctx := context.Background()
+	t.Run("a sweep lands it", func(t *testing.T) {
+		f := newDeriveFixture(t)
+		a := f.repo(t, "a")
+		id, _ := f.deriveWork(t)
+		// An earlier version's derived place has no pins of its own.
+		if err := unpinPlace(ctx, f.g, id, mustManifest(t, f.childDir(id))); err != nil {
+			t.Fatal(err)
+		}
+		mustUpdate(t, f.childDir(id), func(m *Manifest) {
+			for i := range m.Repos {
+				m.Repos[i].Pins = nil
+			}
+		})
+		f.writeBrought(t, id, f.srcID, true)
+		kids, err := f.m.Derived(ctx, f.srcID)
+		if err != nil || len(kids) != 1 || kids[0].State != agentworkspace.StateHeld || len(kids[0].Held) != 1 {
+			t.Fatalf("Derived = %+v, %v", kids, err)
+		}
+		// Writing the manifest again keeps what says so.
+		if err := UpdateManifest(f.childDir(id), func(*Manifest) {}); err != nil {
+			t.Fatal(err)
+		}
+		if mf := mustManifest(t, f.childDir(id)); mf.Brought || len(mf.BroughtRefs) != 1 || mf.HeldSince.IsZero() {
+			t.Fatalf("after a write: brought %t, refs %v, held since %v", mf.Brought, mf.BroughtRefs, mf.HeldSince)
+		}
+		if s := f.sweptOf(t, id); s.Action != sweepReturned || !strings.Contains(s.Why, "landed") {
+			t.Fatalf("the sweep: %+v", s)
+		}
+		if got := gitRun(t, f.g, a.Path, "show", "workspace/"+id+"/derived:agent.txt"); got != "the agent's work" {
+			t.Errorf("agent.txt = %q", got)
+		}
+	})
+	t.Run("it is brought again", func(t *testing.T) {
+		f := newDeriveFixture(t)
+		// A refused repository keeps the directory, so the record can be read.
+		id, _ := f.refuse(t)
+		f.writeBrought(t, id, f.srcID, true)
+		if _, err := f.m.Bring(ctx, f.srcID, id); err != nil {
+			t.Fatal(err)
+		}
+		if mf := mustManifest(t, f.childDir(id)); !mf.Brought || len(mf.BroughtRefs) != 0 {
+			t.Errorf("after the bring: brought %t, refs %v", mf.Brought, mf.BroughtRefs)
+		}
+	})
+}
+
+// A brought place with nothing held: v0.0.26's with its files freed, and this
+// version's left by a process that died before it removed them.
+func TestABroughtPlaceWithNothingToSaveIsSweptAndNeverLanded(t *testing.T) {
+	for name, freed := range map[string]bool{"an earlier version's, freed": true, "left by a process that died": false} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			f := newDeriveFixture(t)
+			a := f.repo(t, "a")
+			id, _ := f.deriveWork(t)
+			dir := f.childDir(id)
+			f.writeBrought(t, id, f.srcID, freed)
+			if freed {
+				if err := os.RemoveAll(filepath.Join(dir, returnedDir)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := f.m.Bring(ctx, f.srcID, id); !errors.Is(err, agentworkspace.ErrPlaceGone) || !strings.Contains(err.Error(), "its work was brought") {
+				t.Errorf("Bring = %v", err)
+			}
+			if _, err := f.m.LandHeld(ctx, id); !errors.Is(err, agentworkspace.ErrPlaceGone) {
+				t.Errorf("LandHeld = %v", err)
+			}
+			if kids, err := f.m.Derived(ctx, f.srcID); err != nil || len(kids) != 1 || kids[0].State != agentworkspace.StateGone || kids[0].Reason != "brought" {
+				t.Errorf("Derived = %+v, %v", kids, err)
+			}
+			if s := f.sweptOf(t, id); s.Action != sweepUnmade || !strings.Contains(s.Why, "brought") {
+				t.Fatalf("the sweep: %+v", s)
+			}
+			if _, err := os.Stat(dir); err == nil {
+				t.Error("the leftover directory is still there")
+			}
+			if got := f.branches(t, a.Path); got != "" {
+				t.Errorf("brought work was landed: %s", got)
+			}
+			if pins := f.pins(t, a.Path, id); pins != "" {
+				t.Errorf("pins left: %s", pins)
+			}
+		})
+	}
+}
+
+func TestABringWhoseNamesAReturnWouldNotCarryIsRefused(t *testing.T) {
+	ctx := context.Background()
+	f := newDeriveFixture(t)
+	a := f.repo(t, "a")
+	id := f.derive(t, f.srcID)
+	// A branch git takes, and too long once under brought/<as>/.
+	long := strings.Repeat("x", 100) + "/" + strings.Repeat("y", 130)
+	r := repoNamed(t, mustManifest(t, f.childDir(id)), "a")
+	inHost(t, r, func() {
+		gitRun(t, f.g, r.Clone, "checkout", "--quiet", "-b", long)
+		commit(t, f.g, r.Clone, "long.txt", "work\n")
+	})
+	if _, err := f.m.Return(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.BringAs(ctx, f.srcID, id, strings.Repeat("a", 32)); err == nil || !strings.Contains(err.Error(), "a return does not carry") {
+		t.Fatalf("BringAs = %v", err)
+	}
+	if refs := gitRun(t, f.g, a.Clone, "for-each-ref", "refs/heads/brought/"); refs != "" {
+		t.Errorf("something was written: %s", refs)
+	}
+	if st, _ := childState(mustManifest(t, f.childDir(id))); st != agentworkspace.StateHeld {
+		t.Fatalf("the place is %s, want held", st)
+	}
+	if _, err := f.m.BringAs(ctx, f.srcID, id, "p1"); err != nil {
+		t.Errorf("under a shorter name: %v", err)
+	}
+}
+
+// The bring is done once it is recorded: a clean-up that fails is a sweep's.
+func TestABringWhoseCleanUpFailsSucceeds(t *testing.T) {
+	ctx := context.Background()
+	f := newDeriveFixture(t)
+	a := f.repo(t, "a")
+	id, _ := f.deriveWork(t)
+	r := repoNamed(t, mustManifest(t, f.childDir(id)), "a")
+	lock := filepath.Join(a.Path, ".git", "refs", "workspace-pin", id, filepath.Base(r.Clone), "start.lock")
+	writeFile(t, lock, "") // the pin cannot be deleted
+	if _, err := f.m.Bring(ctx, f.srcID, id); err != nil {
+		t.Fatalf("Bring = %v", err)
+	}
+	if _, err := os.Stat(f.childDir(id)); err != nil {
+		t.Fatalf("the clean-up did not fail: %v", err)
+	}
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	if s := f.sweptOf(t, id); s.Action != sweepUnmade {
+		t.Errorf("the sweep: %+v", s)
+	}
+	if got := f.branches(t, a.Path); got != "" {
+		t.Errorf("brought work was landed: %s", got)
+	}
+}
+
+// In rw mode a brought branch is the person's own, and lands like any other.
+func TestRWReturnLeavesNoBroughtBranchOut(t *testing.T) {
+	p := newRWPlacedScripts(t, nil)
+	gitRun(t, p.g, p.app, "checkout", "--quiet", "-b", "brought/mine")
+	commit(t, p.g, p.app, "mine.txt", "mine\n")
+	gitRun(t, p.g, p.app, "checkout", "--quiet", "-")
+	gitRun(t, p.g, p.app, "merge", "--quiet", "brought/mine")
+	p.release(t)
+	if _, err := p.m.Return(context.Background(), p.id); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, p.g, p.app, "rev-parse", "--verify", "refs/heads/workspace/"+p.id+"/brought/mine")
+}
+
+func TestARestingPlaceBecomesABranchAfterItsAge(t *testing.T) {
+	ctx := context.Background()
+	f := newDeriveFixture(t)
+	a := f.repo(t, "a")
+	id := f.derive(t, f.srcID)
+	f.commitIn(t, id, "a", "rested.txt", "never returned\n")
+	if err := f.m.Rest(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if s := f.sweptOf(t, id); s.Action != sweepKept {
+		t.Fatalf("before the age: %+v", s)
+	}
+	mustUpdate(t, f.childDir(id), func(m *Manifest) { m.RestingSince = time.Now().Add(-48 * time.Hour) })
+	// The first sweep past it returns the place, holding the work.
+	if s := f.sweptOf(t, id); s.Action != sweepReturned || s.Err != "" || s.Why != "the resting bound passed" {
+		t.Fatalf("the first sweep past the age: %+v", s)
+	}
+	mf := mustManifest(t, f.childDir(id))
+	if st, _ := childState(mf); st != agentworkspace.StateHeld || !mf.HeldSince.Equal(mf.RestingSince) {
+		t.Fatalf("the place is %s, held since %v", st, mf.HeldSince)
+	}
+	// The second lands it.
+	if s := f.sweptOf(t, id); s.Action != sweepReturned || !strings.Contains(s.Why, "landed") {
+		t.Fatalf("the second sweep past the age: %+v", s)
+	}
+	if got := gitRun(t, f.g, a.Path, "show", "workspace/"+id+"/derived:rested.txt"); got != "never returned" {
+		t.Errorf("rested.txt = %q", got)
+	}
+	if _, err := os.Stat(f.childDir(id)); err == nil {
+		t.Error("the place's directory is still there")
 	}
 }
 
@@ -830,17 +1130,12 @@ func TestDropAndAbandonLeaveWhatAGonePlaceKeeps(t *testing.T) {
 			}
 		})
 	}
-	t.Run("what the resting bound's abandon kept", func(t *testing.T) {
+	t.Run("what an abandon kept", func(t *testing.T) {
 		f := newDeriveFixture(t)
 		id := f.derive(t, f.srcID)
 		f.commitIn(t, id, "a", "work.txt", "never returned\n")
-		if err := f.m.Rest(ctx, id); err != nil {
+		if _, err := f.m.Abandon(ctx, id); err != nil {
 			t.Fatal(err)
-		}
-		f.m.o.RestingMaxAge = time.Nanosecond
-		time.Sleep(2 * time.Millisecond)
-		if s := f.sweptOf(t, id); s.Action != sweepAbandoned {
-			t.Fatalf("sweep: %+v", s)
 		}
 		kept := func() string {
 			var files []string
@@ -853,10 +1148,10 @@ func TestDropAndAbandonLeaveWhatAGonePlaceKeeps(t *testing.T) {
 			return strings.Join(files, "\n")
 		}
 		before := kept()
-		if !strings.Contains(before, "work.txt") && !strings.Contains(before, ".bundle") {
+		if !strings.Contains(before, ".bundle") {
 			t.Fatalf("the abandon kept no work: %s", before)
 		}
-		if _, err := f.m.Drop(ctx, id); !errors.Is(err, agentworkspace.ErrPlaceGone) || !strings.Contains(err.Error(), "resting bound passed") {
+		if _, err := f.m.Drop(ctx, id); !errors.Is(err, agentworkspace.ErrPlaceGone) || !strings.Contains(err.Error(), "abandoned") {
 			t.Errorf("Drop = %v", err)
 		}
 		if _, err := f.m.Abandon(ctx, id); err == nil {

@@ -46,31 +46,29 @@ const (
 // The kinds of a tombstone: how a derived place ended. An earlier version also wrote
 // kinds that begin "parent-", each with its reason.
 const (
-	endAbandoned    = "abandoned"
-	endDropped      = "dropped"
-	endHeldDropped  = "held-dropped"
-	endRestingBound = "resting-bound"
-	endLanded       = "landed"
-	endBrought      = "brought"
-	endReturned     = "returned"
+	endAbandoned   = "abandoned"
+	endDropped     = "dropped"
+	endHeldDropped = "held-dropped"
+	endLanded      = "landed"
+	endBrought     = "brought"
+	endReturned    = "returned"
 )
 
 // tombstone records that a derived place is over, for the holder that calls on it
 // afterwards and for the list of the place it was derived from (Parent).
 type tombstone struct {
-	ID     string    `json:"id"`
-	Parent string    `json:"parent"`
-	Kind   string    `json:"kind"`
-	Reason string    `json:"reason"`
+	ID     string `json:"id"`
+	Parent string `json:"parent"`
+	Kind   string `json:"kind"`
+	Reason string `json:"reason"`
+	// Detail says more than the reason to a holder that calls on the place.
+	Detail string    `json:"detail,omitempty"`
 	At     time.Time `json:"at"`
 }
 
 func tombstoneReason(kind string) string {
-	switch kind {
-	case endHeldDropped:
+	if kind == endHeldDropped {
 		return "returned work dropped"
-	case endRestingBound:
-		return "resting bound passed"
 	}
 	return kind
 }
@@ -179,7 +177,7 @@ func (m *DockerMaker) tombstoneError(id string) error {
 	if !ok {
 		return nil
 	}
-	return fmt.Errorf("%w: %s", agentworkspace.ErrPlaceGone, t.Reason)
+	return fmt.Errorf("%w: %s", agentworkspace.ErrPlaceGone, cmp.Or(t.Detail, t.Reason))
 }
 
 // derivedPlace is one place found in the state directory that was derived from
@@ -223,14 +221,11 @@ func (m *DockerMaker) derivedFrom(parent string) ([]derivedPlace, error) {
 // childState is the state of the derived place whose manifest is mf.
 func childState(mf Manifest) (agentworkspace.DerivedState, time.Time) {
 	switch {
-	case mf.Abandoned:
+	case mf.Abandoned || mf.Brought:
 		return agentworkspace.StateGone, time.Time{}
 	case mf.Ended:
 		for _, mr := range mf.Repos {
 			if len(mr.Returned) > 0 {
-				if mf.Brought {
-					return agentworkspace.StateBrought, time.Time{}
-				}
 				return agentworkspace.StateHeld, time.Time{}
 			}
 		}
@@ -243,9 +238,6 @@ func childState(mf Manifest) (agentworkspace.DerivedState, time.Time) {
 
 // heldOf is the heads a derived place holds, per repository, as the host listed them.
 func heldOf(mf Manifest) []agentworkspace.BroughtRepo {
-	if mf.Brought && len(mf.BroughtRefs) > 0 {
-		return slices.Clone(mf.BroughtRefs) // freed once brought: the record is what there is
-	}
 	var out []agentworkspace.BroughtRepo
 	for _, mr := range mf.Repos {
 		if len(mr.Returned) == 0 {
@@ -539,15 +531,16 @@ func (m *DockerMaker) Derived(ctx context.Context, parent string) ([]agentworksp
 	for _, d := range found {
 		seen[d.id] = true
 		st, since := childState(d.mf)
-		c := agentworkspace.DerivedChild{ID: d.id, State: st, Since: since, Held: heldOf(d.mf)}
-		if st == agentworkspace.StateBrought {
-			if _, serr := os.Stat(filepath.Join(d.dir, returnedDir)); serr == nil && !d.mf.Freed {
-				c.Refetchable = true
-			}
+		c := agentworkspace.DerivedChild{ID: d.id, State: st, Since: since}
+		if st == agentworkspace.StateHeld {
+			c.Held = heldOf(d.mf)
 		}
 		if st == agentworkspace.StateGone {
 			// How it ended, as the maker recorded it, before any guess.
 			c.Reason = "abandoned"
+			if d.mf.Brought {
+				c.Reason = endBrought
+			}
 			if t, ok := m.readTombstone(d.id); ok {
 				c.Reason, c.Since = t.Reason, t.At
 			}
@@ -575,8 +568,9 @@ func (m *DockerMaker) Derived(ctx context.Context, parent string) ([]agentworksp
 // sweepDerived judges a derived place a sweep found that nobody holds and that has
 // neither ended nor begun to end. lock is the place's directory lock, which this
 // gives back. A place whose holder is gone starts to rest; a resting place is kept
-// while it is younger than RestingMaxAge, and abandoned otherwise, with the reason
-// in the outcome.
+// while it is younger than RestingMaxAge, and returned otherwise. Its work then
+// reaches a branch in two sweeps: this one returns it, holding the work, and the
+// next lands what is held, as sweepHeld does.
 func (m *DockerMaker) sweepDerived(ctx context.Context, id, dir string, lock *Lock, mf Manifest) sweepOutcome {
 	switch {
 	case mf.RestingSince.IsZero():
@@ -595,10 +589,8 @@ func (m *DockerMaker) sweepDerived(ctx context.Context, id, dir string, lock *Lo
 		o.why = "resting since " + mf.RestingSince.Format(time.RFC3339)
 		return o
 	}
-	// It is abandoned, not returned: nobody came back for it.
-	if err := UpdateManifest(dir, func(d *Manifest) { d.Abandoning = true }); err != nil {
-		return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: %w", id, err))
-	}
+	// Nobody came back for it: it is returned, as a place whose session ends is. What
+	// it holds is held from when it began to rest, so the next sweep lands it.
 	if err := lock.Unlock(); err != nil {
 		return sweepOutcome{action: sweepFailed, err: fmt.Errorf("checkout: sweep %s: %w", id, err)}
 	}
@@ -613,7 +605,7 @@ func (m *DockerMaker) sweepDerived(ctx context.Context, id, dir string, lock *Lo
 // manifest names no stash, so that is read from the source's while it is there. It
 // returns what could not be pinned, or "".
 func (m *DockerMaker) pinEarlier(ctx context.Context, id, dir string, mf *Manifest) string {
-	if st, _ := childState(*mf); mf.DerivedFrom == "" || mf.Run || !mf.Made || mf.Freed || st == agentworkspace.StateGone {
+	if st, _ := childState(*mf); mf.DerivedFrom == "" || mf.Run || !mf.Made || st == agentworkspace.StateGone {
 		return ""
 	}
 	var src Manifest
@@ -645,8 +637,9 @@ func (m *DockerMaker) pinEarlier(ctx context.Context, id, dir string, mf *Manife
 // directory lock, which this gives back, and the caller holds the place's turn. Held
 // work is kept until it is brought, landed or dropped, and once it is older than
 // RestingMaxAge a sweep lands it; a landing that fails keeps it, with the reason, and
-// one refused for good is not tried again. Held work is never dropped here. Work brought longer ago than RestingMaxAge is done
-// with, and the place is removed.
+// one refused for good is not tried again. Held work is never dropped here. Files a
+// bring did not get to remove, its process having died, are removed and never landed:
+// the work is in the other place as branches.
 func (m *DockerMaker) sweepHeld(ctx context.Context, id, dir string, lock *Lock, mf Manifest) sweepOutcome {
 	kept := func(why string) sweepOutcome {
 		o := sweepDone(lock, sweepKept, nil)
@@ -654,27 +647,17 @@ func (m *DockerMaker) sweepHeld(ctx context.Context, id, dir string, lock *Lock,
 		return o
 	}
 	switch st, _ := childState(mf); {
-	case st == agentworkspace.StateBrought && mf.BroughtAt.IsZero():
-		// Brought before the time was recorded: the bound runs from now.
-		if err := UpdateManifest(dir, func(d *Manifest) { d.BroughtAt = time.Now().UTC() }); err != nil {
-			return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: %w", id, err))
-		}
-		return kept("its returned work was brought")
-	case st == agentworkspace.StateBrought && time.Since(mf.BroughtAt) < m.o.RestingMaxAge:
-		return kept("its returned work was brought")
-	case st == agentworkspace.StateBrought:
+	case mf.Brought && slices.ContainsFunc(mf.Repos, func(mr ManifestRepo) bool { return len(mr.Returned) > 0 }):
 		notes, err := m.endDerived(ctx, id, dir, mf, endBrought)
 		if err != nil {
-			return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: remove the brought place, so a later sweep can try again: %w", id, err))
+			return sweepDone(lock, sweepFailed, fmt.Errorf("checkout: sweep %s: remove what was brought, so a later sweep can try again: %w", id, err))
 		}
-		// A directory that keeps a refused repository's work stays: nothing was unmade.
+		action := sweepUnmade
 		if _, serr := os.Lstat(dir); serr == nil {
-			o := kept(strings.Join(append([]string{"its returned work was brought longer ago than the bound, so its held files were removed"}, notes...), "; "))
-			o.returned = &agentworkspace.Returned{Notes: notes}
-			return o
+			action = sweepKept // a refused repository's work stays
 		}
-		o := sweepDone(lock, sweepUnmade, nil)
-		o.why = "its returned work was brought longer ago than the bound, so it was removed"
+		o := sweepDone(lock, action, nil)
+		o.why = strings.Join(append([]string{"its work was brought, so what was held was removed"}, notes...), "; ")
 		return o
 	case st != agentworkspace.StateHeld:
 		return kept(strings.Join(keptNotes(mf), "; "))

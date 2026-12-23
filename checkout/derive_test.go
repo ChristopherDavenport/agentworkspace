@@ -177,6 +177,14 @@ func (d *localDocker) Run(ctx context.Context, args []string, stdin io.Reader, s
 			return d.runStep(ctx, args, args[cmdAt:], stdout, mounts)
 		}
 	}
+	// A rerun's one-shot runs a pack script over the place its label names.
+	if c := slices.Index(args, "-c"); len(args) > 0 && args[0] == "run" && c >= 0 && c+3 <= len(args) && isPackScript(args[c+1]) {
+		for _, a := range args {
+			if id, ok := strings.CutPrefix(a, checkoutLabel+"="); ok {
+				return d.script(args[c+1], id, args[c+3:], stdin, stdout, stderr)
+			}
+		}
+	}
 	if len(args) > 0 && args[0] == "run" && slices.Contains(args, "--rm") {
 		if strings.Contains(strings.Join(args, " "), baselineStatusTarget) {
 			return d.runBuild(ctx, args, stdout)
@@ -198,53 +206,58 @@ func (d *localDocker) Run(ctx context.Context, args []string, stdin io.Reader, s
 		if script == KillScript {
 			return 0, nil
 		}
-		if !isPackScript(script) && script != SnapshotScript && script != NamedSnapshotScript && script != TreeScript && script != SnapshotBundleScript && script != snapshotDropScript && script != BringScript && script != BringCheckScript {
+		if !isPackScript(script) && script != SnapshotScript && script != NamedSnapshotScript && script != TreeScript && script != SnapshotBundleScript && script != snapshotDropScript && script != BringScript {
 			break
 		}
-		mf, err := ReadManifest(filepath.Join(d.state, d.placeOf(args[i-1])))
-		if err != nil {
-			d.t.Fatal(err)
-		}
-		mapped := append([]string{}, args[i+4:]...)
-		for k, a := range mapped {
-			for _, r := range mf.Repos {
-				if a == r.Path {
-					mapped[k] = r.Clone
-				} else if rest, ok := strings.CutPrefix(a, r.Path+"/"); ok {
-					mapped[k] = filepath.Join(r.Clone, rest)
-				}
-			}
-		}
-		// The place's alternates name mounts that exist only inside it; the scripts
-		// run here, so each clone borrows the host's directories while they do.
-		// What a script prints names the clone; the place would say the repository's
-		// path, so it is put back, except in a bundle.
-		out := stdout
-		var printed bytes.Buffer
-		unmap := script != BundleScript && script != SnapshotBundleScript
-		if unmap {
-			out = &printed
-		}
-		var exit int
-		run := func() error { exit = runPackScript(d.t, script, mapped, stdin, out, stderr); return nil }
-		for _, r := range mf.Repos {
-			run = func(next func() error, r ManifestRepo) func() error {
-				return func() error { return WithHostObjects(r.Clone, r.Objects, next) }
-			}(run, r)
-		}
-		if err := run(); err != nil {
-			d.t.Fatal(err)
-		}
-		if unmap {
-			text := printed.String()
-			for _, r := range mf.Repos {
-				text = strings.ReplaceAll(text, r.Clone, r.Path)
-			}
-			io.WriteString(stdout, text)
-		}
-		return exit, nil
+		return d.script(script, d.placeOf(args[i-1]), args[i+4:], stdin, stdout, stderr)
 	}
 	return d.sweepDocker.Run(ctx, args, stdin, stdout, stderr)
+}
+
+// script runs one of the in-place scripts over the clones of the place id.
+func (d *localDocker) script(script, id string, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	mf, err := ReadManifest(filepath.Join(d.state, id))
+	if err != nil {
+		d.t.Fatal(err)
+	}
+	mapped := append([]string{}, args...)
+	for k, a := range mapped {
+		for _, r := range mf.Repos {
+			if a == r.Path {
+				mapped[k] = r.Clone
+			} else if rest, ok := strings.CutPrefix(a, r.Path+"/"); ok {
+				mapped[k] = filepath.Join(r.Clone, rest)
+			}
+		}
+	}
+	// The place's alternates name mounts that exist only inside it; the scripts
+	// run here, so each clone borrows the host's directories while they do.
+	// What a script prints names the clone; the place would say the repository's
+	// path, so it is put back, except in a bundle.
+	out := stdout
+	var printed bytes.Buffer
+	unmap := script != BundleScript && script != SnapshotBundleScript
+	if unmap {
+		out = &printed
+	}
+	var exit int
+	run := func() error { exit = runPackScript(d.t, script, mapped, stdin, out, stderr); return nil }
+	for _, r := range mf.Repos {
+		run = func(next func() error, r ManifestRepo) func() error {
+			return func() error { return WithHostObjects(r.Clone, r.Objects, next) }
+		}(run, r)
+	}
+	if err := run(); err != nil {
+		d.t.Fatal(err)
+	}
+	if unmap {
+		text := printed.String()
+		for _, r := range mf.Repos {
+			text = strings.ReplaceAll(text, r.Clone, r.Path)
+		}
+		io.WriteString(stdout, text)
+	}
+	return exit, nil
 }
 
 // deriveFixture is a made place over a folder of two repositories, a and b, on

@@ -156,7 +156,7 @@ func TestDropEndsAChildInAnyStateButGone(t *testing.T) {
 	}
 }
 
-func TestDerivedListsStatesAndBroughtIsRecorded(t *testing.T) {
+func TestDerivedListsStatesAndABroughtPlaceAsGone(t *testing.T) {
 	ctx := context.Background()
 	f := newDeriveFixture(t)
 	working := f.derivedChild(t)
@@ -172,15 +172,13 @@ func TestDerivedListsStatesAndBroughtIsRecorded(t *testing.T) {
 	if st[working].State != "working" || st[held].State != "held" || len(st[held].Held) != 1 || st[held].Held[0].Path != "a" {
 		t.Errorf("Derived = %+v", kids)
 	}
-	for range 2 { // brought, and a second Bring leaves it so
-		if _, err := f.m.Bring(ctx, f.srcID, held); err != nil {
-			t.Fatal(err)
-		}
-		kids, _ = f.m.Derived(ctx, f.srcID)
-		for _, k := range kids {
-			if k.ID == held && (k.State != agentworkspace.StateBrought || len(k.Held) == 0) {
-				t.Errorf("after Bring: %+v", k)
-			}
+	if _, err := f.m.Bring(ctx, f.srcID, held); err != nil {
+		t.Fatal(err)
+	}
+	kids, _ = f.m.Derived(ctx, f.srcID)
+	for _, k := range kids {
+		if k.ID == held && (k.State != agentworkspace.StateGone || k.Reason != "brought" || len(k.Held) != 0) {
+			t.Errorf("after Bring: %+v", k)
 		}
 	}
 	if _, err := f.m.Derived(ctx, "0123456789ab"); !errors.Is(err, agentworkspace.ErrPlaceGone) {
@@ -246,25 +244,21 @@ func TestSweepKeepsARestingChildUntilTheBound(t *testing.T) {
 	if s := find(sw); s == nil || s.Action != sweepKept || !strings.Contains(s.Why, "resting since") {
 		t.Fatalf("second sweep: %+v", s)
 	}
-	// Past the bound it is abandoned, and says why.
+	// Past the bound it is returned, and says why: with no work, that ends it.
 	f.m.o.RestingMaxAge = time.Nanosecond
 	time.Sleep(2 * time.Millisecond)
 	sw, err = f.m.Sweep(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s := find(sw); s == nil || s.Action != sweepAbandoned || s.Why != "the resting bound passed" {
+	if s := find(sw); s == nil || s.Action != sweepReturned || s.Why != "the resting bound passed" {
 		t.Fatalf("third sweep: %+v", s)
 	}
-	// Abandoning keeps what it could not pack, as it always has: the place is over.
-	if mf, err := ReadManifest(f.childDir(id)); err == nil && !(mf.Abandoned && mf.Ended) {
-		t.Errorf("the place remains and is not abandoned: %+v", mf.Ended)
-	}
-	if f.running(t, id) {
-		t.Error("its container still runs")
+	if _, err := os.Stat(f.childDir(id)); err == nil {
+		t.Error("the place's directory is still there")
 	}
 	kids, _ := f.m.Derived(ctx, f.srcID)
-	if len(kids) != 1 || kids[0].Reason != "resting bound passed" {
+	if len(kids) != 1 || kids[0].Reason != "returned" {
 		t.Errorf("Derived = %+v", kids)
 	}
 }

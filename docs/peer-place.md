@@ -20,12 +20,11 @@ needed it, and it dropped their held work.
 | State | How it is reached | What follows |
 | --- | --- | --- |
 | working | `Derive`; `Reopen` | `Rest`, `Return`, `Abandon`, `Drop` |
-| resting | `Rest` by the holder; or a `Sweep` that finds a derived place nobody holds | `Reopen`, `Drop`; a `Sweep` abandons it once `RestingMaxAge` (24 h) passed |
-| held | the place's `Return` with work | `Bring` (then brought), `LandHeld`, `Drop`; a `Sweep` lands it once `RestingMaxAge` passed |
-| brought | `Bring` of a held place (recorded; a second `Bring` leaves it) | `LandHeld` while its files are there, `Drop`; a `Sweep` removes it `RestingMaxAge` after the bring |
-| gone | `Abandon`, `Drop`, `LandHeld`, a `Return` with nothing to hold, a sweep | a tombstone says how |
+| resting | `Rest` by the holder; or a `Sweep` that finds a derived place nobody holds | `Reopen`, `Drop`; a `Sweep` returns it once `RestingMaxAge` (24 h) passed |
+| held | the place's `Return` with work | `Bring`, `LandHeld`, `Drop`; a `Sweep` lands it once `RestingMaxAge` passed |
+| gone | `Bring`, `Abandon`, `Drop`, `LandHeld`, a `Return` with nothing to hold | a tombstone says how |
 
-A working or resting place holds a slot of `MaxPlaces`. A held or brought one has no
+A working or resting place holds a slot of `MaxPlaces`. A held one has no
 container and holds none.
 
 ## Calls
@@ -71,17 +70,18 @@ repository fails to land, the place keeps holding all its work, the result says 
 Every held head of a repository must land, or the repository has failed. A refusal that is
 final is recorded (`land_err`) and not tried again: the result says the repository cannot be
 landed, the place stays held until it is dropped, and a sweep's `Why` says so.
-A place that holds no work is an error that names its state, a place that is over is
-`ErrPlaceGone`, and brought work whose files were freed is an error that says so.
+A place that holds no work is an error that names its state, and a place that is over is
+`ErrPlaceGone`.
 
 A `Sweep` lands work held longer than `RestingMaxAge` (`held_since`), so nothing held is left
 for ever and nothing held is dropped. A landing that fails keeps the place, with the reason in
 `Swept.Err`, and the next sweep tries again.
 
-Brought work is not landed by a sweep. `RestingMaxAge` after the bring (`brought_at`; a place
-with none is dated by its first sweep) a sweep removes the place, its files and its pins, with
-a tombstone that says "brought"; until then `MaxBroughtKept` bounds the files. A repository the
-return refused keeps its bundle, and the place's directory with it.
+A place that rested past `RestingMaxAge` with work reaches a branch the same way, in two
+sweeps: the first returns it through fresh containers over its volumes, and dates the hold
+from when the place began to rest; the next finds it held past the bound and lands it. A
+return that fails is tried again by a later sweep. No sweep removes work that was neither
+landed nor brought.
 
 ## Services
 
@@ -100,28 +100,40 @@ pruned at each write and each `Sweep`.
 
 ## Not done
 
-- `Abandon` of a resting place needs `Reopen` first, or use `Drop`; a `Sweep` abandons it.
+- `Abandon` of a resting place needs `Reopen` first, or use `Drop`.
 - A resting place's tmpfs content is lost; its work tree and overlays are not.
 - A directory that keeps a refused repository's bundle stays until it is dropped.
 
+## Bringing
+
+`BringAs(ctx, into, from, as)` (`BringerAs`, root) writes each held head as the branch
+`brought/<as>/<branch>` in `into`, `as` being `[a-z0-9][a-z0-9-]{0,31}`; `Bring` is `BringAs`
+with the id as the name. The fetch is not forced: a branch of that name whose tip the work
+does not contain is refused, and `from` holds its work as before. A caller that numbers its
+peers afresh can meet a name an earlier one used; renaming that branch in `into` frees it.
+
+Branches, because `into`'s own return then carries what it has not merged, to
+`workspace/<into>/brought/<as>/<branch>` when it lands. A `brought/` branch whose tip another
+carried head contains is left out: its work travels with that head.
+
+The read-back is `into`'s own git, so a place whose git is broken can lose only the work of its
+own child.
+
+Once every branch is read back from `into` at its oid, `from` is over: the manifest records
+the bring (`brought_into`, `brought_as`, `brought_at`), then the held repositories and pins
+go, with a tombstone that says "brought". A second bring, or any call on `from`, is
+`ErrPlaceGone` saying when and where the work went. A bring that fails before the record can
+be run again. A process that dies after the record leaves the held files; a sweep removes
+them and lands none. A place an earlier version brought, whose held files are still there, is
+held work again: that bring wrote refs no return carries. A repository
+the return refused keeps its bundle, and the place's directory with it.
+
 ## Names that reach the place that brings
 
-The place that brings must not learn a derived place's id from what checkout names. The derived clone's branch
-is `derived` (`derivedBranch`), not `derived/<id>`, so held heads are `refs/returned/heads/derived`.
-`BringAs(ctx, into, from, as)` (`BringerAs`, root) writes `refs/remotes/derived/<as>/<branch>` directly,
-`as` being `[a-z0-9][a-z0-9-]{0,31}`; `Bring` is `BringAs` with the id as the name. The errors of
-`Bring`, `BringAs` and `Drop`, and the held-work notes name no id (`DerivedChild.ID` is the one place the id is, for the harness that maps it). Docker's own
-error text can still hold a container name; checkout removes the id from the text it returns.
-
-Once the work is brought the heads are recorded in the manifest (`brought_refs`, `brought_into`,
-`brought_as`, `brought_at`), and the held repositories (`returned/`) are kept, so a repeated `BringAs`
-with the same `into` and `as` asks the place whether each recorded ref is still there at its oid and
-fetches again, from the held repository, every head of a repository whose refs are missing or moved;
-`Brought.Rewritten` names what it wrote again. The disk is bounded per source: only the newest
-`DockerOptions.MaxBroughtKept` (default 4) brought places derived from one keep their held repositories; freeing
-the oldest sets `freed` in its manifest first and then removes the files, so a record never claims data
-that is gone. A freed place keeps its record: a repeat bring names the lost refs in `Brought.Missing` and
-writes nothing. `Derived` reports a brought place's heads from the record and `Refetchable` says whether
-its work can still be fetched again. `Drop` and `LandHeld` free everything. Another `into` or `as`
-is refused. `Derived` reports a gone place's reason from its tombstone before any guess, and `Derived`
-and `Drop` read state from disk alone, so a fresh process finds a resting place.
+The place that brings must not learn a derived place's id from what checkout names. The derived
+clone's branch is `derived` (`derivedBranch`), not `derived/<id>`, so held heads are
+`refs/returned/heads/derived`. The errors of `Bring`, `BringAs` and `Drop`, and the held-work
+notes name no id (`DerivedChild.ID` is the one place the id is, for the harness that maps it).
+Docker's own error text can still hold a container name; checkout removes the id from the text
+it returns. `Derived` reports a gone place's reason from its tombstone before any guess, and
+`Derived` and `Drop` read state from disk alone, so a fresh process finds a resting place.

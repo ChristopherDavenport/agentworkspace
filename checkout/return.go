@@ -6,6 +6,7 @@ package checkout
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -491,6 +492,39 @@ func (m *DockerMaker) packRepo(ctx context.Context, ex placeExec, dir string, mf
 			return err
 		}
 	}
+	// A brought branch another carried head contains (the agent merged it) travels
+	// with that head, and is left out, with a note. Only a head that is not itself
+	// brought counts, so brought branches that contain each other are all kept. Not
+	// in rw mode, whose refs are the person's own.
+	if mf.Mode != rwModeName {
+		var brought, carriers, left []string
+		for _, ref := range kept {
+			if strings.HasPrefix(ref, broughtPrefix) {
+				brought = append(brought, ref)
+			} else {
+				carriers = append(carriers, ref)
+			}
+		}
+		for _, carrier := range carriers {
+			if len(brought) == 0 {
+				break
+			}
+			past, err := m.beyond(ctx, ex, mr.Path, []string{current[carrier]}, brought)
+			if err != nil {
+				return failRepo(dir, mf, i, err, true)
+			}
+			for _, ref := range brought {
+				if !slices.Contains(past, ref) {
+					left = append(left, ref+" is not landed on its own: its work is in "+carrier)
+					kept = slices.DeleteFunc(kept, func(k string) bool { return k == ref })
+				}
+			}
+			brought = past
+		}
+		if err := recordRepo(dir, mf, i, func(r *ManifestRepo) { r.LeftOut = left }); err != nil {
+			return err
+		}
+	}
 	if len(kept) == 0 {
 		return recordRepo(dir, mf, i, func(r *ManifestRepo) {
 			r.Landed, r.Bundle, r.Err, r.Retryable = true, "", "", false
@@ -577,6 +611,9 @@ func dropNotes(mf *Manifest) []string {
 	for _, mr := range mf.Repos {
 		for _, name := range mr.DroppedRefs {
 			notes = append(notes, fmt.Sprintf("checkout: a ref %q of %s is not a name a return carries: dropped, and its clone is kept", name, mr.Path))
+		}
+		for _, left := range mr.LeftOut {
+			notes = append(notes, fmt.Sprintf("checkout: %s: %s", mr.Path, left))
 		}
 	}
 	return notes
@@ -1157,8 +1194,8 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 	if mf.DerivedFrom != "" {
 		// The kept quarantine's work is in returned/ now. The directory stays while
 		// work is held, with the pin, the pins in the person's repository (the held
-		// work borrows what they keep) and the manifest, until the work is brought
-		// and freed, landed or dropped.
+		// work borrows what they keep) and the manifest, until the work is brought,
+		// landed or dropped.
 		errs = append(errs, removeTree(filepath.Join(dir, quarantineDir)))
 		for _, mr := range mf.Repos {
 			if len(mr.Returned) > 0 {
@@ -1211,7 +1248,8 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 	if err := UpdateManifest(dir, func(d *Manifest) {
 		d.Ended = true
 		if held {
-			d.HeldSince = time.Now().UTC()
+			// A place a sweep returned has waited since it began to rest.
+			d.HeldSince = cmp.Or(d.RestingSince, time.Now().UTC())
 		}
 	}); err != nil {
 		return out, fmt.Errorf("checkout: return %s: %w", id, err)

@@ -36,7 +36,7 @@ interface.
   mode), returns them (`Return`, `Abandon`, `Sweep`) and, as optional
   interfaces of the root (`Deriver`, `PlanRunner`, `Bringer`, `TreeNamer`, `PinReader`, `PeerPlaces`, `ServiceRunner`), derives a
   place from a snapshot of a running one, runs a plan over such a snapshot
-  brings a derived place's returned work into a running place or lands it in the person's repository (`HeldLander`), runs a request's services beside a place (an internal network of its own, images by content id from the program's list, none pulled; `docs/services.md`) and names a
+  brings a derived place's returned work into a running place, as branches, which ends the derived place, or lands it in the person's repository (`HeldLander`), runs a request's services beside a place (an internal network of its own, images by content id from the program's list, none pulled; `docs/services.md`) and names a
   running place's tree by ignore rules recorded at make; the design
   is `docs/checkout.md` and `docs/derive.md`. Host git over a tree an agent
   wrote (a resume branch, a snapshot, a derived clone, a baseline's checkout)

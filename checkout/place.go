@@ -748,11 +748,7 @@ func (m *DockerMaker) abandonPlace(ctx context.Context, id, dir string, lp *live
 	}
 	// A derived place is over from here: its tombstone goes before its directory.
 	if mf.DerivedFrom != "" {
-		kind := endAbandoned
-		if !mf.RestingSince.IsZero() {
-			kind = endRestingBound // only a sweep past the bound abandons a resting place
-		}
-		m.writeTombstone(tombstone{ID: id, Parent: mf.DerivedFrom, Kind: kind})
+		m.writeTombstone(tombstone{ID: id, Parent: mf.DerivedFrom, Kind: endAbandoned})
 	}
 	if !kept {
 		if err := removeTree(dir); err != nil {

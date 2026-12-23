@@ -3,6 +3,7 @@ package checkout
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -159,7 +160,7 @@ func TestBringPutsTheWorkInARunningPlace(t *testing.T) {
 		t.Fatalf("brought = %+v", brought)
 	}
 	ref := brought.Repos[0].Refs[0]
-	if want := "refs/remotes/derived/" + id + "/derived"; ref.Name != want || ref.OID != head {
+	if want := "refs/heads/brought/" + id + "/derived"; ref.Name != want || ref.OID != head {
 		t.Errorf("brought ref = %+v, want %s at %s", ref, want, head)
 	}
 	if oid := gitRun(t, f.g, a.Clone, "rev-parse", ref.Name); oid != ref.OID {
@@ -172,10 +173,12 @@ func TestBringPutsTheWorkInARunningPlace(t *testing.T) {
 	if entries, _ := os.ReadDir(filepath.Join(a.Clone, ".git", "workspace-in")); len(entries) != 0 {
 		t.Errorf("the bundle file is still in the place: %d entries", len(entries))
 	}
-	// A second bring of the same place updates the same refs.
-	again, err := f.m.Bring(ctx, f.srcID, id)
-	if err != nil || !reflect.DeepEqual(again, brought) {
-		t.Errorf("second bring = %+v, %v; want %+v", again, err, brought)
+	// The place is over: its directory is gone, and a second bring is refused.
+	if _, err := os.Stat(f.childDir(id)); err == nil {
+		t.Error("the brought place's directory is still there")
+	}
+	if _, err := f.m.Bring(ctx, f.srcID, id); !errors.Is(err, agentworkspace.ErrPlaceGone) || !strings.Contains(err.Error(), "its work was brought") {
+		t.Errorf("second bring: %v", err)
 	}
 	// Brought round-trips through JSON.
 	data, err := json.Marshal(brought)
@@ -408,10 +411,6 @@ func TestSweepKeepsAReturnedDerivedPlaceWhateverBecameOfItsSource(t *testing.T) 
 	if s := find(swept); s == nil || s.Action != sweepKept {
 		t.Fatalf("source alive: sweep listed %+v, want the place kept", s)
 	}
-	if _, err := f.m.Bring(ctx, f.srcID, id); err != nil {
-		t.Errorf("Bring after the sweep: %v", err)
-	}
-
 	// The source ends and its directory is gone.
 	if err := os.RemoveAll(f.srcDir); err != nil {
 		t.Fatal(err)

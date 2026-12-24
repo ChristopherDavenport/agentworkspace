@@ -5,6 +5,11 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added: `checkout.DockerOptions.LooksSecret` says which of a repository's ignored files and directories stay out of a
+  clone-mode place, each with a note. Unset, all go in, as before.
+
 ## v0.0.28 - 2026-12-23
 
 - Changed: `DockerMaker.Reopen` opens a derived place left working by a process that died, with no `Sweep` first: it rests it,

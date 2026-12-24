@@ -17,6 +17,7 @@ import (
 	"maps"
 	"math"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -182,6 +183,15 @@ type DockerOptions struct {
 	TombstoneMaxAge time.Duration
 	// TreeTimeout bounds one naming of a place's tree (Tree). Default: 30 seconds.
 	TreeTimeout time.Duration
+	// LooksSecret, when set, says which of a repository's ignored files and
+	// directories clone mode leaves out of a place, each with a note. path is
+	// relative to the repository, with no trailing slash. A directory left out
+	// takes what git lists in it along; one in which git lists an entry left out
+	// is not overlaid, and what else it lists there is copied or overlaid one by
+	// one. It is asked only of what git lists as ignored: not of files inside a
+	// directory that is ignored itself, untracked or tracked files, repositories
+	// or what lies outside them. Default: nil, which leaves out nothing.
+	LooksSecret func(path string) bool
 	// MaxKeptRuns is how many runs' output a place keeps: when a run keeps its output,
 	// the place's oldest kept runs beyond this many are removed. Default: 8.
 	MaxKeptRuns int
@@ -949,15 +959,22 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 			continue
 		}
 		w := works[i]
+		out, holds := m.secretEntries(w.entries, func(rel string) bool { return repoPaths[filepath.Join(w.abs, rel)] })
 		for j, e := range w.entries {
 			rel := strings.TrimSuffix(e, "/")
 			src := filepath.Join(w.abs, rel)
+			if noted, left := out[rel]; left {
+				if noted {
+					notes = append(notes, fmt.Sprintf("%s is not in the place: it looks like a secret", relTo(location, src)))
+				}
+				continue
+			}
 			fi := w.infos[j]
 			switch {
 			case strings.HasSuffix(e, "/") && fi.IsDir():
 				// A repository is mounted at its own path, not overlaid. One
 				// deeper inside is a clone mounted over this overlay.
-				if repoPaths[src] {
+				if repoPaths[src] || holds[rel] {
 					continue
 				}
 				if ignored == maxOverlays {
@@ -1450,6 +1467,32 @@ type repoWork struct {
 	clone   string        // the clone's directory
 	entries []string      // its ignored entries in path order; a directory ends in "/"
 	infos   []fs.FileInfo // each entry's Lstat, parallel to entries
+}
+
+// secretEntries is what LooksSecret leaves out of entries, a repository's
+// ignored entries in path order: true for one with a note of its own, false for
+// what is listed in a directory left out; and the directories that hold one.
+// repo says which entries are repositories, which are not asked about.
+func (m *DockerMaker) secretEntries(entries []string, repo func(rel string) bool) (out, holds map[string]bool) {
+	if m.o.LooksSecret == nil {
+		return nil, nil
+	}
+	out, holds = map[string]bool{}, map[string]bool{}
+	for _, e := range entries {
+		rel := strings.TrimSuffix(e, "/")
+		if repo(rel) {
+			continue
+		}
+		if _, under := out[path.Dir(rel)]; under {
+			out[rel] = false
+		} else if m.o.LooksSecret(rel) {
+			out[rel] = true
+			for d := path.Dir(rel); d != "."; d = path.Dir(d) {
+				holds[d] = true
+			}
+		}
+	}
+	return out, holds
 }
 
 // refreshStartTrees recomputes the start tree of each clone that holds nested

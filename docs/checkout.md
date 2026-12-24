@@ -171,9 +171,12 @@ request stays serialisable and a caller cannot widen them.
 - Each clonable repository is cloned on the host before the place starts
   (#283 `clone.go`), carrying the person's dirty and untracked files, and
   small ignored files (`.env` included) under #283's limits and overlay cap
-  (`prepare.go:39-43`), and
+  (`prepare.go:39-43`), less those `DockerOptions.LooksSecret` leaves out, and
   pinned in the person's repository (`refs/workspace-pin/<id>/...`) until its
   return lands.
+- `LooksSecret` does not reach files inside a directory that is ignored itself
+  (`node_modules/p/.env`), a repository that cannot be cloned, which is bound
+  whole, or a persistent place made before it was set.
 - The place's state directory also holds `pin/<clone>.git` for each clone: a
   bare repository, written by the host before the place starts and never
   after, that keeps the clone's start tree as `refs/pin/start`, so the

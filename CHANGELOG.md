@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.29 - 2026-12-24
 
 - Added: `checkout.DockerOptions.LooksSecret` says which of a repository's ignored files and directories stay out of a
   clone-mode place, each with a note. Unset, all go in, as before.

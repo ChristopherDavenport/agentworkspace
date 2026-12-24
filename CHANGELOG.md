@@ -5,6 +5,15 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Changed: go in a place runs on the Go version the project names (`GOTOOLCHAIN=auto`, not `local`) when the shared
+  module cache holds it, offline as before. The go ecosystem no longer sets `GOSUMDB=off`, with which go refuses even a
+  cached toolchain; `GONOSUMDB=*` keeps modules from asking the checksum database. `GOPATH` is in the place's home, where
+  go keeps what it checked a toolchain against, and not where the image had it. A `toolchain` line newer than the
+  image's Go, which was passed over, now fails where the cache lacks that toolchain; `GOTOOLCHAIN=local` on the command
+  goes on without it.
+
 ## v0.0.29 - 2026-12-24
 
 - Added: `checkout.DockerOptions.LooksSecret` says which of a repository's ignored files and directories stay out of a

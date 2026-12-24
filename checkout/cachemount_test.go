@@ -87,7 +87,7 @@ func TestMakeMountsEachKindOfGoCache(t *testing.T) {
 	if argvAt(run, "--mount", "type=bind,src="+gobuild.Dir+",dst="+build) < 0 {
 		t.Errorf("the container lacks the build cache's directory at %s: %s", build, run)
 	}
-	for _, v := range []string{"GOMODCACHE=" + mod, "GOCACHE=" + build, "GOPROXY=off", "GOSUMDB=off", "GOTOOLCHAIN=local"} {
+	for _, v := range []string{"GOMODCACHE=" + mod, "GOCACHE=" + build, "GOPROXY=off", "GONOSUMDB=*", "GOTOOLCHAIN=auto", "GOPATH=" + placeHome + "/go"} {
 		if argvAt(run, "-e", v) < 0 {
 			t.Errorf("the container lacks -e %s: %s", v, run)
 		}

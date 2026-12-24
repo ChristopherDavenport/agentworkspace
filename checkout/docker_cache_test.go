@@ -11,10 +11,12 @@ package checkout
 
 import (
 	"context"
+	goversion "go/version"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -110,6 +112,40 @@ func (p *realPlace) goBuild() {
 	o, e, code, err := p.c.Exec(p.ctx, []string{"go", "build", "./..."}, nil, p.evalRepo, nil)
 	if err != nil || code != 0 {
 		p.t.Fatalf("go build ./...: exit %d, error %v, output %q, stderr %q", code, err, o, e)
+	}
+}
+
+// TestDockerGoRunsTheVersionTheProjectNames builds a module whose go line names a
+// newer Go than the image's in a place without a network, over this machine's own
+// module cache. It is skipped when that cache holds no such toolchain.
+func TestDockerGoRunsTheVersionTheProjectNames(t *testing.T) {
+	out, err := exec.Command("go", "env", "GOMODCACHE").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod := strings.TrimSpace(string(out))
+	p := goCachePlace(t, mod, hostCacheDir(t))
+	out, err = exec.CommandContext(p.ctx, "docker", "run", "--rm", "--network", "none", "-e", "GOTOOLCHAIN=local", p.image, "go", "env", "GOVERSION").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, suffix := "", "."+runtime.GOOS+"-"+runtime.GOARCH+".ziphash"
+	held, _ := filepath.Glob(filepath.Join(mod, "cache/download/golang.org/toolchain/@v/v0.0.1-go*"+suffix))
+	for _, h := range held {
+		v := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(h), "v0.0.1-"), suffix)
+		if goversion.Compare(v, strings.TrimSpace(string(out))) > 0 {
+			want = v
+		}
+	}
+	if want == "" {
+		t.Skipf("%s holds no go newer than the image's %s", mod, out)
+	}
+	commit(t, p.g, p.repo, "go.mod", "module example.test/app\n\ngo "+strings.TrimPrefix(want, "go")+"\n")
+	commit(t, p.g, p.repo, "main.go", "package main\n\nfunc main() {}\n")
+	p.make(agentworkspace.MakeRequest{Ecosystems: []string{"go"}})
+	p.goBuild()
+	if o, e, code, err := p.c.Exec(p.ctx, []string{"go", "env", "GOVERSION"}, nil, p.evalRepo, nil); err != nil || code != 0 || strings.TrimSpace(string(o)) != want {
+		t.Errorf("go in the place is %q (exit %d, %v, %s), want %s", o, code, err, e, want)
 	}
 }
 

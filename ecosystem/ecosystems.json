@@ -5,11 +5,12 @@
       { "name": "mod", "dir": ["go", "env", "GOMODCACHE"], "env": "GOMODCACHE", "access": "shared", "overlay": true, "read_root": true },
       { "name": "build", "dir": ["go", "env", "GOCACHE"], "env": "GOCACHE", "access": "place" }
     ],
-    "env": { "GOPROXY": "off", "GOSUMDB": "off", "GOTOOLCHAIN": "local" },
+    "env": { "GOPROXY": "off", "GONOSUMDB": "*", "GOTOOLCHAIN": "auto", "GOPATH": "{home}/go" },
     "version": ["go", "env", "GOVERSION"],
     "pins": [{ "file": "go.mod", "match": "(?m)^toolchain\\s+go(\\S+)" }],
     "notes": [
       "Modules are not downloaded in the place (GOPROXY=off); the module cache is shared: the place writes its own overlay layer over the host's copy, which is never written.",
+      "A go.mod or go.work that names a newer Go than the image's runs on that one when the module cache holds it, and fails when it does not. GOTOOLCHAIN=local keeps to the image's Go.",
       "A new dependency comes through the fetch step, not through go get in the place."
     ],
     "fetch": {

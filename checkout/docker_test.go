@@ -771,6 +771,73 @@ func TestMakeSkipsWhatTheStartTracks(t *testing.T) {
 	}
 }
 
+// TestMakeLeavesOutWhatLooksSecret makes a place over a repository that ignores
+// secret-looking files at its root, beside an untracked file, alone in a
+// directory, in a directory of that kind, and in one that is ignored itself.
+// With LooksSecret the first are left out, each with one note, and what lies
+// beside them stays; without it all are in the place.
+func TestMakeLeavesOutWhatLooksSecret(t *testing.T) {
+	files := []string{".env", "u/.env", "u/new.txt", "config/.env", "config/settings.local", "config/deep/.env",
+		"keys/a.local", "secrets/k", "node_modules/p/.env"}
+	for _, tc := range []struct {
+		name                  string
+		looks                 func(string) bool
+		copied, gone, mounted []string
+		notes                 []string
+	}{
+		{"nil", nil, []string{".env", "u/.env", "u/new.txt"}, nil, []string{"config", "keys", "node_modules", "secrets"}, nil},
+		{"set", func(p string) bool { return slices.Contains([]string{".env", "secrets", "keys"}, filepath.Base(p)) },
+			[]string{"u/new.txt", "config/settings.local"}, []string{".env", "u/.env", "config/.env", "config/deep/.env", "keys/a.local", "secrets"},
+			[]string{"node_modules"}, []string{".env", "config/.env", "config/deep/.env", "keys", "secrets", "u/.env"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDockerFixtureOver(t, "a")
+			f.m.o.LooksSecret = tc.looks
+			a := filepath.Join(f.ws, "a")
+			commit(t, f.g, a, ".gitignore", ".env\n*.local\nsecrets/\nnode_modules/\n")
+			for _, p := range files {
+				writeFile(t, filepath.Join(a, p), "x\n")
+			}
+			made, err := f.m.Make(context.Background(), makeRequest(a))
+			if err != nil {
+				t.Fatal(err)
+			}
+			clone := cloneOf(t, f.state, "a")
+			for _, p := range tc.copied {
+				if _, err := os.Stat(filepath.Join(clone, p)); err != nil {
+					t.Errorf("%s: %v; want it in the clone", p, err)
+				}
+			}
+			for _, p := range tc.gone {
+				if _, err := os.Lstat(filepath.Join(clone, p)); !os.IsNotExist(err) {
+					t.Errorf("%s in the clone: %v; want it left out", p, err)
+				}
+			}
+			loc, err := filepath.EvalSymlinks(a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var mounted, notes []string
+			for _, m := range made.Place.Files.Mounts {
+				if rel, ok := strings.CutPrefix(m.Path, loc+"/"); ok && !strings.Contains(rel, "/") {
+					mounted = append(mounted, rel)
+				} else if ok && tc.looks != nil {
+					t.Errorf("%s is mounted", rel)
+				}
+			}
+			for _, n := range made.Notes {
+				if p, ok := strings.CutSuffix(n, " is not in the place: it looks like a secret"); ok {
+					notes = append(notes, p)
+				}
+			}
+			slices.Sort(mounted)
+			if slices.Sort(notes); !slices.Equal(mounted, tc.mounted) || !slices.Equal(notes, tc.notes) {
+				t.Errorf("mounted %v, want %v; notes %v, want %v", mounted, tc.mounted, notes, tc.notes)
+			}
+		})
+	}
+}
+
 // TestMakePlaceTellsOverlaysFromClones makes a place over a folder with an
 // outside overlay, and an ignored directory build/ in repository a, and checks
 // the place statement's mounts: the outside overlay and build/ are overlays,

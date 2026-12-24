@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.30 - 2026-12-24
 
 - Changed: go in a place runs on the Go version the project names (`GOTOOLCHAIN=auto`, not `local`) when the shared
   module cache holds it, offline as before. The go ecosystem no longer sets `GOSUMDB=off`, with which go refuses even a

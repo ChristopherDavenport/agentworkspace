@@ -53,7 +53,8 @@
         "npm_config_ignore_scripts": "true",
         "npm_config_update_notifier": "false",
         "npm_config_fund": "false",
-        "npm_config_audit": "false"
+        "npm_config_audit": "false",
+        "COREPACK_ENABLE_PROJECT_SPEC": "0"
       },
       "run": [
         ["npm", "install", "--package-lock-only", "--ignore-scripts", "--", "{add?}"],
@@ -70,32 +71,46 @@
   "pnpm": {
     "detect": ["pnpm-lock.yaml", "pnpm-workspace.yaml"],
     "caches": [
-      { "name": "store", "dir": ["sh", "-c", "dirname \"$(pnpm store path)\""], "env": "npm_config_store_dir", "access": "shared", "overlay": true }
+      { "name": "store", "dir": ["sh", "-c", "dirname \"$(pnpm store path)\""], "env": "npm_config_store_dir", "access": "shared", "overlay": true },
+      {
+        "name": "metadata",
+        "dir": ["sh", "-c", "d=$(pnpm config get cache-dir) || exit; case $d in ''|undefined) if [ \"$XDG_CACHE_HOME\" ]; then d=$XDG_CACHE_HOME/pnpm; elif [ \"$(uname)\" = Darwin ]; then d=$HOME/Library/Caches/pnpm; else d=$HOME/.cache/pnpm; fi;; '~/'*) d=$HOME/${d#??};; esac; printf '%s\\n' \"$d\""],
+        "env": "npm_config_cache_dir",
+        "access": "shared",
+        "overlay": true,
+        "replace": ["metadata*/**", "v*/metadata*/**"]
+      }
     ],
-    "env": { "npm_config_offline": "true", "COREPACK_ENABLE_NETWORK": "0" },
+    "env": { "npm_config_offline": "true", "pnpm_config_offline": "true", "COREPACK_ENABLE_NETWORK": "0" },
     "version": ["pnpm", "--version"],
     "pins": [
       { "file": "package.json", "match": "\"packageManager\"\\s*:\\s*\"pnpm@([^\"+]+)" }
     ],
-    "after_fetch": [["pnpm", "install", "--offline", "--ignore-scripts", "--ignore-pnpmfile"]],
+    "after_fetch": [["pnpm", "install", "--offline", "--ignore-scripts", "--ignore-pnpmfile", "--config.manage-package-manager-versions=false", "--config.pm-on-fail=ignore"]],
     "notes": [
-      "Packages come from the shared store offline (npm_config_offline), which pnpm writes into through an overlay; a new package comes through the fetch step.",
-      "Install scripts and pnpmfiles do not run in a fetch (--ignore-scripts, and npm_config_ignore_scripts for every command)."
+      "pnpm is offline in the place. pnpm 10 and earlier take packages from the shared store and resolve versions from the shared metadata cache, writing into both through an overlay; pnpm 11 and later do not find either there. A new package comes through the fetch step.",
+      "Install scripts and pnpmfiles do not run in a fetch (--ignore-scripts and --ignore-pnpmfile on every command)."
     ],
     "fetch": {
       "hosts": ["registry.npmjs.org"],
       "manifests": ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "**/package.json"],
       "env": {
         "npm_config_store_dir": "{staging}/store",
+        "npm_config_cache_dir": "{staging}/metadata",
         "npm_config_ignore_scripts": "true",
-        "npm_config_update_notifier": "false"
+        "npm_config_update_notifier": "false",
+        "pnpm_config_store_dir": "{staging}/store",
+        "pnpm_config_cache_dir": "{staging}/metadata",
+        "pnpm_config_ignore_scripts": "true",
+        "pnpm_config_update_notifier": "false",
+        "COREPACK_ENABLE_PROJECT_SPEC": "0"
       },
       "run": [
         [
-          ["pnpm", "add", "--ignore-scripts", "--ignore-pnpmfile", "--", "{add}"],
-          ["pnpm", "install", "--lockfile-only", "--ignore-scripts", "--ignore-pnpmfile"]
+          ["pnpm", "add", "--ignore-scripts", "--ignore-pnpmfile", "--config.manage-package-manager-versions=false", "--config.pm-on-fail=ignore", "--", "{add}"],
+          ["pnpm", "install", "--lockfile-only", "--ignore-scripts", "--ignore-pnpmfile", "--config.manage-package-manager-versions=false", "--config.pm-on-fail=ignore"]
         ],
-        ["pnpm", "fetch", "--ignore-pnpmfile"]
+        ["pnpm", "fetch", "--ignore-scripts", "--ignore-pnpmfile", "--config.manage-package-manager-versions=false", "--config.pm-on-fail=ignore"]
       ],
       "back": {
         "whole": ["pnpm-lock.yaml"],
@@ -106,8 +121,8 @@
       "refuse": {
         "exists": ["**/.pnpmfile.cjs"],
         "contains": {
-          "pnpm-workspace.yaml": ["pnpmfile", "configDependencies"],
-          "**/package.json": ["pnpmfile", "configDependencies"]
+          "pnpm-workspace.yaml": ["pnpmfile", "globalPnpmfile", "configDependencies"],
+          "**/package.json": ["pnpmfile", "globalPnpmfile", "configDependencies"]
         }
       }
     }

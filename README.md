@@ -420,7 +420,9 @@ container, and know no kind of place. They need no tag beyond the root's.
   shipped languages (Go, npm, pnpm, cargo, uv) are JSON config
   (`ecosystems.json`), and `FromConfig` builds one from any config.
   Credentials go to the fetch side only, and nothing a fetch runs
-  executes package code.
+  executes package code. A language's `refuse` names files and strings
+  that stop a fetch with a clear message; it is a courtesy, and the flags
+  of the fetch's commands are the defence.
 
 `ecosystemtest` is the conformance table every ecosystem holds to, in a
 place with no network: a warm cache builds, a cold one fails fast, a

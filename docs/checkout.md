@@ -240,7 +240,11 @@ request stays serialisable and a caller cannot widen them.
   different values, or that the maker's environment sets to another value, fails
   the Make before any container is made, and names both sources.
 - The place can read whatever the shared caches hold (private modules, URLs with
-  tokens), read-only.
+  tokens), read-only. For pnpm the place can read the whole of the host's pnpm
+  cache directory too (names of private packages, and what `pnpm dlx`
+  installed), as it already reads the store. With pnpm 11 and later the place
+  does not find the shared store and metadata, so the offline install after a
+  fetch cannot succeed there yet.
 - What a fetch brought into a staged cache is planned on the host
   (`planIngest`, in `ingest.go`) and packed as one tar stream
   (`writeIngestTar`). The planner takes only the caches the place mounts
@@ -266,9 +270,11 @@ request stays serialisable and a caller cannot widen them.
   - `replace` patterns name the paths an ingest overwrites rather than merges.
     `**` matches zero or more path elements, so `index/**` names `index` too,
     and any other element matches one element by `path.Match`. Cargo's
-    `index/**`, uv's `simple-v*/**` and npm's `_cacache/index-v5/**` are the
-    shipped ones. Every other entry is kept, and written only when absent in
-    the place.
+    `index/**`, uv's `simple-v*/**`, npm's `_cacache/index-v5/**` and pnpm's
+    `metadata*/**` and `v*/metadata*/**` (its `metadata` cache, the whole of
+    pnpm's cache directory, from which an offline install resolves versions)
+    are the shipped ones. Every other entry is kept, and written only when
+    absent in the place.
   - one tar per cache (`writeIngestCacheTar`): `entries`, one line `k <path>`
     (keep) or `r <path>` (replace) per entry in walk order (parents first, each
     subtree contiguous at every depth), and `data/<path>` for each entry. The
@@ -492,7 +498,9 @@ the top of the repository that holds it.
   fresh token, within `IngestTimeout` (10 minutes by default). A cache the place
   does not mount writable (read-only, removed or skipped) is refused with its
   reason when the fetch staged something for it; with nothing staged it gets a
-  note and no error, and the other caches are still brought. A failed step, or a refused cache, sets
+  note and no error, and the other caches are still brought. A cache the place
+  records none of, one its ecosystem came to have after the place was made, gets
+  a note and no error too, whatever was staged for it. A failed step, or a refused cache, sets
   `Failed` to `bringing caches in: ...` (`the image has no tar` for exit 3),
   keeps the files brought back, runs no after-fetch step, and the caches
   brought before it stay. The cache's tar ends with an empty `end` entry after

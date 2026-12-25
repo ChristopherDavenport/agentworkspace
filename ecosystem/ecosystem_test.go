@@ -90,7 +90,7 @@ func TestShippedEntriesAreValidAndNamed(t *testing.T) {
 }
 
 // TestShippedRecipesRunNoPackageCode holds each shipped recipe to the rule: a
-// fetch runs no package's code. An npm or pnpm install runs with
+// fetch runs no package's code. Every npm and pnpm command runs with
 // --ignore-scripts; uv builds no source distribution; nothing is an ingest.
 func TestShippedRecipesRunNoPackageCode(t *testing.T) {
 	for name, e := range shipped(t) {
@@ -107,9 +107,9 @@ func TestShippedRecipesRunNoPackageCode(t *testing.T) {
 				switch {
 				case prog == "npm" || prog == "pnpm":
 					// Every npm and pnpm command of a fetch, fetch included, runs no
-					// install script: by its flag, or by the fetch's environment.
-					if !scriptsOff(cmd, req.Env) {
-						t.Errorf("%v may run install scripts; want --ignore-scripts or npm_config_ignore_scripts=true in the fetch", cmd)
+					// install script, by its flag.
+					if !scriptsOff(cmd) {
+						t.Errorf("%v may run install scripts; want --ignore-scripts", cmd)
 					}
 				case prog == "uv":
 					if sub == "sync" || sub == "lock" || sub == "add" {
@@ -517,7 +517,7 @@ func TestDependencies(t *testing.T) {
 		{"npm resolves with no add", "npm", ".", nil,
 			[][]string{{"npm", "install", "--package-lock-only", "--ignore-scripts", "--"}, {"npm", "ci", "--ignore-scripts"}}},
 		{"pnpm adds a package", "pnpm", ".", []string{"left-pad"},
-			[][]string{{"pnpm", "add", "--ignore-scripts", "--ignore-pnpmfile", "--", "left-pad"}, {"pnpm", "fetch", "--ignore-pnpmfile"}}},
+			[][]string{{"pnpm", "add", "--ignore-scripts", "--ignore-pnpmfile", "--config.manage-package-manager-versions=false", "--config.pm-on-fail=ignore", "--", "left-pad"}, {"pnpm", "fetch", "--ignore-scripts", "--ignore-pnpmfile", "--config.manage-package-manager-versions=false", "--config.pm-on-fail=ignore"}}},
 		{"uv adds a package", "uv", "svc", []string{"requests"},
 			[][]string{{"uv", "add", "--no-sync", "--no-build", "--", "requests"}, {"uv", "sync", "--frozen", "--no-build", "--no-install-workspace", "--all-packages", "--all-extras", "--all-groups"}}},
 		{"uv resolves with no add", "uv", ".", nil,
@@ -661,36 +661,17 @@ func TestEcosystemReturnsCopies(t *testing.T) {
 }
 
 // scriptsOff is the test's own reading of the rule: an npm or pnpm command runs
-// no install script when it names --ignore-scripts, or the fetch sets
-// npm_config_ignore_scripts to true. The shipped recipes are held to it above.
-func scriptsOff(cmd []string, env map[string]string) bool {
-	return slices.Contains(cmd, "--ignore-scripts") || env["npm_config_ignore_scripts"] == "true"
-}
-
-func TestScriptsOffCountsTheFlagOrTheEnv(t *testing.T) {
-	tests := []struct {
-		name string
-		cmd  []string
-		env  map[string]string
-		want bool
-	}{
-		{"the flag alone", []string{"npm", "ci", "--ignore-scripts"}, nil, true},
-		{"the env alone", []string{"pnpm", "fetch", "--ignore-pnpmfile"}, map[string]string{"npm_config_ignore_scripts": "true"}, true},
-		{"neither", []string{"pnpm", "fetch", "--ignore-pnpmfile"}, nil, false},
-		{"the env set to false", []string{"npm", "ci"}, map[string]string{"npm_config_ignore_scripts": "false"}, false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := scriptsOff(tt.cmd, tt.env); got != tt.want {
-				t.Errorf("scriptsOff(%v, %v) = %v, want %v", tt.cmd, tt.env, got, tt.want)
-			}
-		})
-	}
+// no install script when it names --ignore-scripts. A variable is not enough: the
+// project's own files can override it (pnpm-workspace.yaml's ignoreScripts), and
+// a version of the tool may not read that name. The shipped recipes are held to
+// the rule above.
+func scriptsOff(cmd []string) bool {
+	return slices.Contains(cmd, "--ignore-scripts")
 }
 
 // TestNpmAndPnpmFetchesTurnScriptsOff holds every npm and pnpm command of each
 // shipped fetch, fetch included, to scriptsOff, and the fetch's environment to
-// npm_config_ignore_scripts, so pnpm fetch, which takes no such flag, is covered.
+// npm_config_ignore_scripts too, for what a command starts itself.
 func TestNpmAndPnpmFetchesTurnScriptsOff(t *testing.T) {
 	for _, name := range []string{"npm", "pnpm"} {
 		t.Run(name, func(t *testing.T) {
@@ -706,7 +687,7 @@ func TestNpmAndPnpmFetchesTurnScriptsOff(t *testing.T) {
 				if cmd[0] == name {
 					saw = true
 				}
-				if (cmd[0] == "npm" || cmd[0] == "pnpm") && !scriptsOff(cmd, req.Env) {
+				if (cmd[0] == "npm" || cmd[0] == "pnpm") && !scriptsOff(cmd) {
 					t.Errorf("%v may run install scripts", cmd)
 				}
 			}

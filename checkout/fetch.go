@@ -464,7 +464,10 @@ var errIngestDone = errors.New("the in-place step has ended")
 // an overlay that is not a fallback) is planned by planIngest and brought by
 // IngestScript. A cache the place does not mount writable (read-only, removed or not
 // mounted) has an Err only when the fetch staged something for it; with nothing
-// staged it has a Note and no Err, and the others are still brought. A planning
+// staged it has a Note and no Err, and the others are still brought. A cache the
+// place's record does not name, one the ecosystem came to have after the place was
+// made, has a Note and no Err whatever was staged, so the rest is brought as it
+// was before that cache was known. A planning
 // failure, or any Err, sets res.Failed and brings nothing. A step that fails sets
 // res.Failed and stops the rest: the caches brought before it stay. The files
 // brought back into the clone are kept either way. A host error, such as no token
@@ -479,7 +482,7 @@ func (m *DockerMaker) bringCaches(ctx context.Context, lp *livePlace, mf Manifes
 		var why string // why the place does not mount the cache writable
 		switch {
 		case !ok:
-			caches[k].Err = "the place records no cache " + name
+			caches[k].Notes = []string{"the place was made before this cache was known; nothing of it was brought"}
 			continue
 		case mc.Removed:
 			why = "the cache is removed from the place"

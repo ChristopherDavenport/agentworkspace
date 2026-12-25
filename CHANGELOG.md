@@ -7,6 +7,25 @@ versions may break the API.
 
 ## Unreleased
 
+- Fixed: a pnpm fetch could be made by the project's own files to run code the image did not choose.
+  - A dependency's build scripts ran in `pnpm fetch`: on pnpm 11 and 12, which read no `npm_config_*` variable, under
+    `allowBuilds` or `dangerouslyAllowAllBuilds` in `pnpm-workspace.yaml`, and on pnpm 10 when that file also said
+    `ignoreScripts: false`. `pnpm fetch` now takes `--ignore-scripts`, as the other commands do, and every setting of
+    the pnpm ecosystem is given as `pnpm_config_*` too.
+  - On pnpm 10 and later, `packageManager` (on 11 and 12, `devEngines.packageManager` too) had pnpm download that
+    version and run it. Every command of the fetch and after it now takes
+    `--config.manage-package-manager-versions=false` and `--config.pm-on-fail=ignore`, and the pnpm and npm fetches set
+    `COREPACK_ENABLE_PROJECT_SPEC=0`.
+  - A fetch now refuses a `pnpm-workspace.yaml` or `package.json` that holds `globalPnpmfile`, with a clear message,
+    beside `pnpmfile`.
+
+  On pnpm 12 a fetch of a project with a build script it does not allow no longer fails with `ERR_PNPM_IGNORED_BUILDS`.
+- Fixed: an offline `pnpm install` in a place that has to resolve a version no longer fails with
+  `ERR_PNPM_NO_OFFLINE_META` (#81). The pnpm ecosystem has a second cache, `metadata`, pnpm's whole cache directory,
+  shared and an overlay as the store is; a fetch brings the metadata it resolved into the place, over older copies. A
+  fetch into a place made before this release brings the rest as before and notes that it brought none of this cache. With pnpm 11
+  and later the place does not find the shared store and metadata, so the offline install after a fetch cannot succeed
+  there yet.
 - Fixed: a package fetched into a place now reaches that place's plan runs and the places derived from it (#80).
   `checkout` keeps what each fetch brought into a shared cache under the place's state directory, never what the place
   wrote, and lays it over the host's. The disk holds that second copy, bounded for each fetch as the fetch is.

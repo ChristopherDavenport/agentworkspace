@@ -269,6 +269,42 @@ func TestDockerFetchBringsAWritableCacheAndNotesAReadOnlyOne(t *testing.T) {
 	}
 }
 
+// TestDockerFetchNotesACacheThePlaceDoesNotRecord: a place made before its
+// ecosystem had the build cache records none. A fetch that stages something for it
+// all the same brings the other caches and runs the after-fetch step, and notes
+// the cache nothing of was brought.
+func TestDockerFetchNotesACacheThePlaceDoesNotRecord(t *testing.T) {
+	runner := fetch.RunnerFunc(func(ctx context.Context, job fetch.Job) (fetch.Result, error) {
+		writeFile(t, filepath.Join(job.Staging, "mod", "pkg", "f.txt"), "fetched")
+		writeFile(t, filepath.Join(job.Staging, "build", "f.txt"), "fetched")
+		return fetch.Result{Ran: len(job.Commands)}, nil
+	})
+	f := stagedCacheFixture(t, runner, func(c *ecosystem.Config) {
+		c.Caches = slices.DeleteFunc(slices.Clone(c.Caches), func(c ecosystem.Cache) bool { return c.Name == "build" })
+	})
+	id := makeWithEcosystem(t, f, "go")
+	// The program is upgraded: its go ecosystem has the build cache.
+	f.m.o.Ecosystems = []ecosystem.Ecosystem{goEcosystem(t, func(c *ecosystem.Config) {
+		c.AfterFetch = [][]string{{"echo", afterFetchMarker}}
+	})}
+
+	res, err := f.m.Fetch(context.Background(), id, agentworkspace.FetchRequest{Ecosystem: "go", Dir: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Ran || res.Failed != "" {
+		t.Fatalf("Fetch = %+v, want ran and nothing failed", res)
+	}
+	if mod := fetchedCache(t, res.Caches, "mod"); mod.Err != "" || mod.Brought != 2 {
+		t.Errorf("mod cache = %+v, want two entries brought", mod)
+	}
+	build := fetchedCache(t, res.Caches, "build")
+	if build.Err != "" || build.Brought != 0 || !slices.Equal(build.Notes, []string{"the place was made before this cache was known; nothing of it was brought"}) {
+		t.Errorf("build cache = %+v, want no error, nothing brought and the note", build)
+	}
+	requireCalls(t, f.docker, afterFetchMarker, true)
+}
+
 // TestDockerFetchSucceedsWithASkippedCacheNothingStaged: the build cache is not
 // mounted (its resolver gives no directory), and the fetch stages nothing in it. The
 // fetch succeeds: mod is brought, and build has a note and no error.

@@ -207,7 +207,7 @@ func (rp *runPlace) newStep(ctx context.Context, m *DockerMaker, k int, build bo
 	if err != nil {
 		return container.Config{}, "", err
 	}
-	setup := cacheSetup{docker: m.o.Docker, lockDir: lockDir, id: rp.id, name: name, dir: stepDir, overlays: overlays, next: &n, mounts: mounts}
+	setup := cacheSetup{docker: m.o.Docker, lockDir: lockDir, id: rp.id, name: name, dir: stepDir, overlays: overlays, next: &n, mounts: mounts, fetched: filepath.Join(rp.dir, fetchedDir)}
 	if build {
 		setup.baseline = rp.baselineDir
 	}

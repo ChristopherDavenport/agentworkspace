@@ -39,6 +39,9 @@ type cacheSetup struct {
 	// directory baseline/caches/<stem> exists is an overlay over it instead of a
 	// directory of its own, made without metacopy, so the baseline is never written.
 	baseline string
+	// fetched is a directory of kept layers (fetched.go), or "": a shared overlay
+	// cache that has one there, <ecosystem>-<name>, lies over it and the host's.
+	fetched string
 	// hostErr is why overlays are not available on this host, or nil when they are.
 	hostErr error
 	// mounts are the place's other mounts: a cache's place and the directory an
@@ -140,7 +143,14 @@ func (m *DockerMaker) makeCaches(ctx context.Context, s cacheSetup, caches []Man
 				}
 				c.Dir = lower
 			}
-			ov, err := makeOverlay(ctx, s.docker, s.lockDir, s.id, s.name, lower, s.overlays, *s.next, false)
+			var above []string
+			if s.fetched != "" {
+				layer := filepath.Join(s.fetched, stem)
+				if fi, err := os.Stat(layer); err == nil && fi.IsDir() {
+					above = []string{layer}
+				}
+			}
+			ov, err := makeOverlay(ctx, s.docker, s.lockDir, s.id, s.name, lower, s.overlays, *s.next, false, above...)
 			if err != nil {
 				return cacheMade{}, err
 			}

@@ -370,6 +370,12 @@ func (m *DockerMaker) snapshotSource(ctx context.Context, from, id, stateDir str
 	if tmp, err = makeDeriveTmp(stateDir); err != nil {
 		return
 	}
+	// What was fetched into the source, taken under its turn, which a fetch holds
+	// too: a later fetch does not change what this run or place mounts.
+	if err = linkTree(filepath.Join(srcDir, fetchedDir), filepath.Join(tmp.dir, fetchedDir)); err != nil {
+		err = fmt.Errorf("checkout: copy what was fetched into place %s: %w", from, err)
+		return
+	}
 	if id != "" {
 		rec := pinRecord{ID: id}
 		for _, rc := range src.Repos {
@@ -416,6 +422,8 @@ func (m *DockerMaker) snapshotSource(ctx context.Context, from, id, stateDir str
 // crosses to the host into a kept quarantine, and the derived clone is made from
 // that, with none of the person's git configuration over its tree. The place's
 // per-place caches start empty: a request with a Baseline is refused for now.
+// Its shared caches also have what was fetched into the source (fetched.go),
+// never what the source wrote.
 // Ignored files and files outside the repositories are not carried. A source with
 // nested repositories is refused.
 func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspace.DeriveRequest) (made agentworkspace.Made, err error) {
@@ -615,7 +623,16 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 		return agentworkspace.Made{}, err
 	}
 	st.caches = caches
-	cm, err := m.makeCaches(ctx, cacheSetup{docker: m.o.Docker, lockDir: lockDir, id: id, name: name, dir: dir, overlays: st.overlays, next: &overlayNo, mounts: mounts, baseline: blDir}, caches)
+	// The place mounts the copy as it was taken, and its own fetches add to a
+	// second one, which its runs and the places derived from it get.
+	layers := filepath.Join(dir, fetchedMountedDir)
+	if err = moveLayers(filepath.Join(tmp.dir, fetchedDir), layers); err != nil {
+		return agentworkspace.Made{}, err
+	}
+	if err = linkTree(layers, filepath.Join(dir, fetchedDir)); err != nil {
+		return agentworkspace.Made{}, err
+	}
+	cm, err := m.makeCaches(ctx, cacheSetup{docker: m.o.Docker, lockDir: lockDir, id: id, name: name, dir: dir, overlays: st.overlays, next: &overlayNo, mounts: mounts, baseline: blDir, fetched: layers}, caches)
 	if err != nil {
 		return agentworkspace.Made{}, err
 	}

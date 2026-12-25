@@ -31,7 +31,7 @@ func TestCheckOverlayHost(t *testing.T) {
 }
 
 func TestCheckOverlayPath(t *testing.T) {
-	for _, p := range []string{"relative", "/a:b", "/a,b"} {
+	for _, p := range []string{"relative", "/a:b", "/a,b", `/a\b`} {
 		if err := CheckOverlayPath(p); err == nil {
 			t.Errorf("CheckOverlayPath(%q) = nil, want a refusal", p)
 		}

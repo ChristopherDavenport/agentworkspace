@@ -492,6 +492,11 @@ network whatever the source's is.
    has them with a fresh upper layer, and each per-place cache as a
    fresh empty directory. The build step's cache overlay is not
    mounted. Each command's output goes to a file of its own.
+   In both steps a shared cache also has, above the host's directory,
+   what was fetched into the source before the run's snapshot
+   (`docs/checkout.md`, Fetch), so a package the host lacks resolves
+   offline. What the source itself wrote into a cache is never seen, and
+   a derived place gets the same layer, as `Derive` takes it.
    A command of either step runs as `container.JoinOutput` has it, so
    its standard output and standard error are one pipe inside the
    container and the file holds them in the order written. A program

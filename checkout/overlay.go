@@ -17,6 +17,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -89,13 +90,13 @@ func CheckOverlayHost(ctx context.Context, d container.Docker) error {
 
 // CheckOverlayPath refuses a path an overlay cannot name: one that is not
 // absolute, or that holds ':' or ',', which neither docker's -v nor overlay's
-// options can carry.
+// options can carry, or '\', which overlay's options read as an escape.
 func CheckOverlayPath(p string) error {
 	if !filepath.IsAbs(p) {
 		return fmt.Errorf("checkout: overlay path %q is not absolute", p)
 	}
-	if strings.ContainsAny(p, ":,") {
-		return fmt.Errorf("checkout: overlay path %q holds ':' or ','; neither docker's -v nor overlay's options can carry it", p)
+	if strings.ContainsAny(p, `:,\`) {
+		return fmt.Errorf(`checkout: overlay path %q holds ':', ',' or '\'; neither docker's -v nor overlay's options can carry it`, p)
 	}
 	return nil
 }
@@ -125,21 +126,25 @@ func MakeOverlay(ctx context.Context, d container.Docker, lockDir, id, name, low
 
 // makeOverlay is MakeOverlay with its metacopy option given: a cache's overlay is
 // made without it, the place's own are made with it where the kernel has it.
-func makeOverlay(ctx context.Context, d container.Docker, lockDir, id, name, lower, dir string, n int, withMetacopy bool) (Overlay, error) {
-	for _, p := range []string{lower, dir} {
+// above are further lower directories over lower, the first on top.
+func makeOverlay(ctx context.Context, d container.Docker, lockDir, id, name, lower, dir string, n int, withMetacopy bool, above ...string) (Overlay, error) {
+	lowers := append(slices.Clone(above), lower)
+	for _, p := range append(slices.Clone(lowers), dir) {
 		if err := CheckOverlayPath(p); err != nil {
 			return Overlay{}, err
 		}
 	}
-	if err := container.CheckSource(ctx, lower, lockDir); err != nil {
-		return Overlay{}, fmt.Errorf("checkout: overlay lower %s: %w", lower, err)
-	}
-	fi, err := os.Stat(lower)
-	if err != nil {
-		return Overlay{}, fmt.Errorf("checkout: overlay lower directory %s: %w", lower, err)
-	}
-	if !fi.IsDir() {
-		return Overlay{}, fmt.Errorf("checkout: overlay lower %s is not a directory", lower)
+	for _, p := range lowers {
+		if err := container.CheckSource(ctx, p, lockDir); err != nil {
+			return Overlay{}, fmt.Errorf("checkout: overlay lower %s: %w", p, err)
+		}
+		fi, err := os.Stat(p)
+		if err != nil {
+			return Overlay{}, fmt.Errorf("checkout: overlay lower directory %s: %w", p, err)
+		}
+		if !fi.IsDir() {
+			return Overlay{}, fmt.Errorf("checkout: overlay lower %s is not a directory", p)
+		}
 	}
 	sub := filepath.Join(dir, strconv.Itoa(n))
 	ov := Overlay{
@@ -153,7 +158,9 @@ func makeOverlay(ctx context.Context, d container.Docker, lockDir, id, name, low
 			return Overlay{}, fmt.Errorf("checkout: overlay directory: %w", err)
 		}
 	}
-	opts := "lowerdir=" + ov.Lower + ",upperdir=" + ov.Upper + ",workdir=" + ov.Work
+	// Overlay takes several lower directories as one lowerdir, ':' between them,
+	// which is why no path of one may hold it (CheckOverlayPath).
+	opts := "lowerdir=" + strings.Join(lowers, ":") + ",upperdir=" + ov.Upper + ",workdir=" + ov.Work
 	if withMetacopy {
 		opts += ",metacopy=on"
 	}

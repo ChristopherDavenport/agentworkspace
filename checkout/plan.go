@@ -340,6 +340,9 @@ func (m *DockerMaker) prepareRun(ctx context.Context, from string, plan agentwor
 	if err = stateLock.Unlock(); err != nil {
 		return nil, err
 	}
+	if err = moveLayers(filepath.Join(tmp.dir, fetchedDir), filepath.Join(rp.dir, fetchedDir)); err != nil {
+		return nil, err
+	}
 
 	var forbidden []string
 	for _, s := range snaps {

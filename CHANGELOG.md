@@ -7,6 +7,10 @@ versions may break the API.
 
 ## Unreleased
 
+- Fixed: a package fetched into a place now reaches that place's plan runs and the places derived from it (#80).
+  `checkout` keeps what each fetch brought into a shared cache under the place's state directory, never what the place
+  wrote, and lays it over the host's. The disk holds that second copy, bounded for each fetch as the fetch is.
+  `CheckOverlayPath` now refuses a backslash too.
 - Changed: `Plan.Build` may run project code (#82). After it, `checkout`'s `Run` writes a restored file that differs
   again, and takes out a file or link at a literal path of `Remove`, with a note; the other `Remove` patterns say
   nothing then. A literal path of `Remove` is looked up through links in the tree, before the build too, and one that

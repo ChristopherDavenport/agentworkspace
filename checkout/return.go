@@ -1225,6 +1225,8 @@ func (m *DockerMaker) finishReturn(ctx context.Context, id, dir string, mf Manif
 		errs = append(errs, removeTree(mr.Clone))
 	}
 	errs = append(errs, removeTree(filepath.Join(dir, scratchDir)), removeTree(filepath.Join(dir, runsDir)))
+	// What was fetched goes too, the container that mounted a copy being gone.
+	errs = append(errs, removeTree(filepath.Join(dir, fetchedDir)), removeTree(filepath.Join(dir, fetchedMountedDir)))
 	// The bundles directory goes only when every bundle in it was landed.
 	os.Remove(filepath.Join(dir, bundlesDir))
 	// The place ends only when its cleanup had no error. With one, the manifest

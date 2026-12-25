@@ -32,7 +32,7 @@ func (e execer) Reach() agentworkspace.Reach { return e.c.Reach }
 func TestExecConformance(t *testing.T) {
 	// The Local each execer runs its commands in, for CloseServed.
 	var served sync.Map // execer -> *agentworkspace.Local
-	workspacetest.RunExec(t, workspacetest.ExecBackend{Name: "mcpworkspace", Wire: true, CloseServed: func(t *testing.T, ws workspacetest.Execer) {
+	workspacetest.RunExec(t, workspacetest.ExecBackend{Name: "mcpworkspace", Wire: true, Unordered: "Exec is a start and its pipes: the two outputs cross apart, and only each one's own order is kept", CloseServed: func(t *testing.T, ws workspacetest.Execer) {
 		l, ok := served.Load(ws)
 		if !ok {
 			t.Fatal("no served workspace kept for this execer")

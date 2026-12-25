@@ -36,9 +36,11 @@ const outputDelay = lifetime.Grace
 // Without a Stream, the Output holds standard output and standard error
 // in full, in this process's memory, as Local's does. With one, both go
 // to it as they arrive and the Output holds neither; the two travel
-// apart, so the order between them is the order they arrive in, while
-// each keeps its own. A Stream whose write fails ends the command, and
-// Exec returns that error. The output is read for at most two seconds
+// apart, so the order between them is the order they arrive in, not
+// always the one written, while each keeps its own, and that is so
+// even where the served workspace's own Exec keeps the written order.
+// A Stream whose write fails ends the command, and Exec returns that
+// error. The output is read for at most two seconds
 // past the command's exit, as Local reads it, while something the
 // command left holds it open; past that, Exec returns what came and the
 // command's status beside agentworkspace.ErrCutShort. A background job

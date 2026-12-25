@@ -5,6 +5,16 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Fixed: a `container.Starter`'s `Exec` with a `Stream`, both steps of a `checkout` plan, and a baseline's build give
+  standard output and standard error in the order written, not as docker's two pipes happen to deliver them, which could split a line (#79).
+  The command runs behind `/bin/sh` (`container.JoinOutput`, added): it has `PWD` set, a program that cannot run is
+  reported in the shell's words with status 127 or 126. A plan's build command is now looked up by that shell, and one
+  that is a script with no `#!` line runs, as in the run step. In an image with no `/bin/sh`, a starter runs the command as before.
+- Added: `workspacetest`'s Exec table checks that a `Stream` keeps the written order; `Backend.Unordered` and
+  `ExecBackend.Unordered` skip it, with a reason, for a backend that cannot.
+
 ## v0.0.30 - 2026-12-24
 
 - Changed: go in a place runs on the Go version the project names (`GOTOOLCHAIN=auto`, not `local`) when the shared

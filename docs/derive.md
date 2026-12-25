@@ -475,6 +475,10 @@ network whatever the source's is.
    has them with a fresh upper layer, and each per-place cache as a
    fresh empty directory. The build step's cache overlay is not
    mounted. Each command's output goes to a file of its own.
+   A command of either step runs as `container.JoinOutput` has it, so
+   its standard output and standard error are one pipe inside the
+   container and the file holds them in the order written. A program
+   whose name begins with `-` is the exception: it runs unjoined.
 5. Removes the derived clones, overlays and quarantine, and keeps the
    output files at `StateDir/<from>/runs/<n>/`, which live as long as
    the source place. What a container wrote may not be the host user's

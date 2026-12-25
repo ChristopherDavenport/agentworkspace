@@ -778,7 +778,10 @@ func (c *Container) Exec(ctx context.Context, argv, env []string, dir string, st
 
 // ExecStream is Exec with the command's standard output and standard error
 // written to stdout and stderr as it prints them, nothing kept, so a caller
-// may stream a large output. The exit code and the error are Exec's.
+// may stream a large output. The exit code and the error are Exec's. The two
+// are two writers with no order between them, and one writer given as both
+// gets them as docker reads them, apart, not in the order written: pass
+// JoinOutput(argv) for that.
 func (c *Container) ExecStream(ctx context.Context, argv, env []string, dir string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 	if err := c.checkOpen(); err != nil {
 		return -1, err
@@ -901,9 +904,11 @@ func Run(ctx context.Context, cfg Config, argv []string, stdin io.Reader, opts .
 }
 
 // RunStream is Run with the command's standard output and standard error
-// written to stdout and stderr as it prints them, nothing kept. The run's name
-// is locked in the lock directory for the run's duration. A run that ends on
-// its own with exit code 0 removes its lock file, since --rm has removed its
+// written to stdout and stderr as it prints them, nothing kept. There is no
+// order between the two, even where one writer is given as both: pass
+// JoinOutput(argv), in an image with a /bin/sh, for the order written. The
+// run's name is locked in the lock directory for the run's duration. A run
+// that ends on its own with exit code 0 removes its lock file, since --rm has removed its
 // container. Any other end (a non-zero exit code, a docker run that failed,
 // or a cancelled context) removes the container by its name with docker rm
 // -f -v, on a context of its own (removeWait): the docker run alone may leave

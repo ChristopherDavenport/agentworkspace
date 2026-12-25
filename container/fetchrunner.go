@@ -231,9 +231,10 @@ func fetchEnv(template, job []string) []string {
 
 // runFetchCommands runs commands in c, in order, and stops at the first that
 // exits non-zero. Its output is the last fetch.MaxOutput bytes the commands
-// wrote, each command's standard output and standard error in the order they
-// were written. An error is a command that did not run to an exit (docker
-// failed or the context ended).
+// wrote, each command's standard output and standard error as docker reads
+// them, apart, so not always in the order they were written: the runner needs
+// no shell in its image, so they are not joined (JoinOutput). An error is a
+// command that did not run to an exit (docker failed or the context ended).
 func runFetchCommands(ctx context.Context, c *Container, commands [][]string) (fetch.Result, error) {
 	out := newTail(fetch.MaxOutput)
 	for i, argv := range commands {

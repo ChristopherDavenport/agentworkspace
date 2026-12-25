@@ -345,7 +345,9 @@ func (m *DockerMaker) buildBaseline(ctx context.Context, src Manifest, pins, sta
 	defer cancel()
 	sink := &bundleSink{w: out, max: m.o.MaxPlanOutput, cancel: cancel}
 	locked := &lockedWriter{w: sink}
-	_, rerr := container.RunStream(bctx, cfg, []string{"/bin/sh", "-c", commandScript(b.Build, baselinePATH(src, m.o.Env)), "sh"}, nil, locked, locked,
+	// One output file gets both outputs, so they are one pipe in the container.
+	argv := container.JoinOutput([]string{"/bin/sh", "-c", commandScript(b.Build, baselinePATH(src, m.o.Env)), "sh"})
+	_, rerr := container.RunStream(bctx, cfg, argv, nil, locked, locked,
 		container.WithDocker(m.o.Docker), container.WithLockDir(lockDir))
 	out.Close()
 	res.Overflow = sink.over

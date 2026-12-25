@@ -538,6 +538,22 @@ func (m *DockerMaker) bringCaches(ctx context.Context, lp *livePlace, mf Manifes
 			res.Output = tailBytes(out)
 			return nil
 		}
+		// What a shared overlay cache got is kept on the host too, for plan runs
+		// and derived places. A per-place cache starts empty in those.
+		if mc, _ := manifestCache(mf, eco.Name(), pc.Name); mc.Access == "shared" && mc.Overlay {
+			dir, err := m.placeDir(mf.ID)
+			if err != nil {
+				return err
+			}
+			host := mc.HostDir
+			if mc.HostMissing {
+				host = ""
+			}
+			if err := keepFetched(filepath.Join(dir, fetchedDir, eco.Name()+"-"+pc.Name), host, pc); err != nil {
+				c := &caches[at[pc.Name]]
+				c.Notes = append(c.Notes, "not all of it is kept for this place's plan runs and derived places: "+hostFault(err))
+			}
+		}
 	}
 	return nil
 }

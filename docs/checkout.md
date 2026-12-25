@@ -219,7 +219,11 @@ request stays serialisable and a caller cannot widen them.
     the host directory is missing, the overlay's lower is an empty directory
     under `caches/<ecosystem>-<name>-lower`, which `Dir` names. The volume's upper
     and work directories are under the place's overlays directory, so removing the
-    overlays removes them;
+    overlays removes them. In a derived place and in a plan's containers the
+    overlay may have a second lower directory above the host's, what was fetched
+    (see Fetch, "Kept for runs and derived places"):
+    `lowerdir=<kept>:<host>`, which is why neither path may hold `:`, nor
+    `\`, which overlay reads as an escape (`CheckOverlayPath`);
   - a shared cache without `overlay` is a read-only bind of its host directory,
     and is skipped (`Skipped`) when that directory is missing.
 - Overlays need dockerd running as root on this machine. Where they are not
@@ -508,6 +512,41 @@ the top of the repository that holds it.
   that lacks it, so a cut-off stream brings no entries. A retry is a new fetch, which stages and brings its
   caches again; nothing a failed fetch staged is kept, since its scratch
   directory is removed on every path.
+- **Kept for runs and derived places.** A plan's containers and a derived
+  place lay their shared caches over the host's directory, and never over
+  what the place itself wrote, which the agent can write. So what
+  `IngestScript` brought into a shared overlay cache is also written, on the
+  host, to `fetched/<ecosystem>-<cache>/` in the place's state directory, by
+  the same rule: a file or link is written where there is none, or a
+  `Replace` pattern names it; one the host's cache holds is left out unless
+  replaced, and a lookup there that fails counts as not held. A file is
+  written apart and renamed into place, never written over. Per-place caches
+  are not kept, since a run's start empty.
+  - **What the layer is trusted as.** It holds what the fetch's commands
+    staged from the agent's manifests, not what the place's processes wrote.
+    A `Replace` entry in it stands before the host's index for the runs and
+    derived places, for as long as the place lives.
+  - A run and a `Derive` copy `fetched/` while they hold the source's turn,
+    which a fetch holds too: directories made, files hard linked (copied
+    where a link fails), links made again. A later fetch does not change what
+    they mount.
+  - A run lays its copy over the host's cache in the build step and every run
+    command. A derived place mounts its copy, `fetched-mounted/`, and adds its
+    own fetches to a second, `fetched/`, which starts as links of the first
+    and is what its runs and the places derived from it get.
+  - A baseline gets none, and a cache that is read-only for want of overlays
+    has none.
+  - It goes when the place ends, with its scratch and runs, once its
+    container is gone, also where the state directory stays for held or
+    unreturned work. A rested derived place keeps it, and reopening it mounts
+    the same `fetched-mounted/`. A persistent place found again keeps what its
+    earlier sessions fetched. A place made before this has none and works as
+    it did.
+  - The disk holds a second copy of what was fetched: bounded for each fetch
+    by `ingestBounds`, not across fetches. A failure to write it does not
+    fail the fetch: the cache's `Notes` say the place's runs lack some of it.
+  - Each run links the copy and removes it, which costs about 2 s for 50,000
+    files (ext4, measured once), and the linking holds the source's turn.
 
 ## Reaching a place
 

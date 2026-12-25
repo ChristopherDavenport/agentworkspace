@@ -110,6 +110,8 @@ func (m *DockerMaker) Status(ctx context.Context, id string) (agentworkspace.Pla
 // manifest says a return has begun on it, has been abandoned or has ended, and
 // an ecosystem the place was not made with. A directory no clone holds, or one in
 // an overlay, is a result with Failed set. The work is in fetch.go's fetchInto.
+// What it brings into a shared cache, a later Run over the place and a place
+// later derived from it have too (fetched.go).
 func (m *DockerMaker) Fetch(ctx context.Context, id string, req agentworkspace.FetchRequest) (agentworkspace.FetchResult, error) {
 	if err := req.Check(); err != nil {
 		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: the fetch request is refused: %w", err)
@@ -740,6 +742,8 @@ func (m *DockerMaker) abandonPlace(ctx context.Context, id, dir string, lp *live
 		}
 	}
 	errs = append(errs, removeTree(filepath.Join(dir, scratchDir)), removeTree(filepath.Join(dir, runsDir)))
+	// What was fetched goes too, the container that mounted a copy being gone.
+	errs = append(errs, removeTree(filepath.Join(dir, fetchedDir)), removeTree(filepath.Join(dir, fetchedMountedDir)))
 	// The bundles directory goes only when every bundle in it was removed.
 	os.Remove(filepath.Join(dir, bundlesDir))
 	// As Return does, the place ends only when its cleanup had no error.

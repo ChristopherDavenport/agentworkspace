@@ -6,8 +6,12 @@ package checkout
 
 import (
 	"context"
+	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -199,6 +203,10 @@ type runPlace struct {
 	// baselineDir is the baseline the per-place caches of the build lie over, or "".
 	baselineDir, baselineKey string
 	baselineRes              baselineResult
+	// pats is the plan's patterns, and pins, by clone, the entries of the pin that
+	// Restore names: what the tree is held to, before the build step and after it.
+	pats planPatterns
+	pins map[string][]treeEntry
 	// svc is the services of the run, reserved against MaxHeld by prepareRun and given back
 	// by discard; its network and containers are the execute's, ended when it returns.
 	svc *servicePlan
@@ -332,6 +340,9 @@ func (m *DockerMaker) prepareRun(ctx context.Context, from string, plan agentwor
 	if err = stateLock.Unlock(); err != nil {
 		return nil, err
 	}
+	if err = moveLayers(filepath.Join(tmp.dir, fetchedDir), filepath.Join(rp.dir, fetchedDir)); err != nil {
+		return nil, err
+	}
 
 	var forbidden []string
 	for _, s := range snaps {
@@ -346,7 +357,8 @@ func (m *DockerMaker) prepareRun(ctx context.Context, from string, plan agentwor
 		}
 		rp.repos = append(rp.repos, rc)
 	}
-	if err = rp.layOut(ctx, m, pats); err != nil {
+	rp.pats, rp.pins = pats, map[string][]treeEntry{}
+	if err = rp.layOut(ctx, m); err != nil {
 		return nil, err
 	}
 	return rp, nil
@@ -371,7 +383,8 @@ func (m *DockerMaker) nextRun(ctx context.Context, from, srcDir string) (int, er
 // restores the paths it restores from the pin, and records what differs from the
 // pin. All writes go through an os.Root on the clone. The patterns are relative to
 // the location.
-func (rp *runPlace) layOut(ctx context.Context, m *DockerMaker, pats planPatterns) error {
+func (rp *runPlace) layOut(ctx context.Context, m *DockerMaker) error {
+	pats := rp.pats
 	for _, rc := range rp.repos {
 		rel := relTo(rp.src.Location, rc.Path)
 		at := func(p string) string { // a path of the repository, relative to the location
@@ -396,29 +409,26 @@ func (rp *runPlace) layOut(ctx context.Context, m *DockerMaker, pats planPattern
 				removed = append(removed, e.path)
 			}
 		}
-		err = removePaths(root, removed)
+		if len(pats.restore) > 0 {
+			var pinned []treeEntry
+			pinned, err = listTree(ctx, m.o.Git, pin, pinRef)
+			rp.pins[rc.Clone] = slices.DeleteFunc(pinned, func(e treeEntry) bool {
+				return !matchAny(pats.restore, at(e.path)) || (e.mode != "100644" && e.mode != "100755" && e.mode != modeSymlink)
+			})
+		}
+		if err == nil {
+			err = removePaths(root, removed)
+		}
 		for _, p := range removed {
 			rp.res.Removed = append(rp.res.Removed, at(p))
 		}
-		if err == nil && len(pats.restore) > 0 {
-			var pinned []treeEntry
-			if pinned, err = listTree(ctx, m.o.Git, pin, pinRef); err == nil {
-				for _, e := range pinned {
-					if !matchAny(pats.restore, at(e.path)) || (e.mode != "100644" && e.mode != "100755" && e.mode != modeSymlink) {
-						continue
-					}
-					var content []byte
-					if content, _, _, err = pinPath(ctx, m.o.Git, pin, e.path); err != nil {
-						break
-					}
-					if err = restoreFile(root, e.path, e.mode, content); err != nil {
-						err = fmt.Errorf("checkout: restore %s: %w", at(e.path), err)
-						break
-					}
-					rp.res.Restored = append(rp.res.Restored, at(e.path))
-				}
+		var gone, written []string
+		if err == nil {
+			if gone, written, err = rp.hold(ctx, m, rc, root, false); err != nil {
+				err = fmt.Errorf("checkout: %w", err)
 			}
 		}
+		rp.res.Removed, rp.res.Restored = append(rp.res.Removed, gone...), append(rp.res.Restored, written...)
 		root.Close()
 		if err != nil {
 			return err
@@ -449,6 +459,135 @@ func (rp *runPlace) layOut(ctx context.Context, m *DockerMaker, pats planPattern
 	slices.Sort(rp.res.Restored)
 	slices.Sort(rp.res.Removed)
 	return nil
+}
+
+// layOutAgain holds the tree to the plan again after the build step, which may
+// run project code, and returns the paths it changed, relative to the location.
+func (rp *runPlace) layOutAgain(ctx context.Context, m *DockerMaker) ([]string, error) {
+	var changed []string
+	for _, rc := range rp.repos {
+		root, err := os.OpenRoot(rc.Clone)
+		if err != nil {
+			return nil, err
+		}
+		gone, written, err := rp.hold(ctx, m, rc, root, true)
+		root.Close()
+		if err != nil {
+			return nil, fmt.Errorf("checkout: after the build step: %w", err)
+		}
+		changed = append(append(changed, gone...), written...)
+	}
+	slices.Sort(changed)
+	return changed, nil
+}
+
+// hold takes out the file or link at each literal path of Remove in rc's clone,
+// a directory there staying, and then writes the files Restore names as the pin
+// has them. A literal path is looked up as a program would, through the links in
+// the tree. A path Restore writes is not taken out. With differing, a file that is
+// as the pin has it is not touched, so that a build tool does not take it for a new
+// one. It returns the paths taken out and written, relative to the location.
+func (rp *runPlace) hold(ctx context.Context, m *DockerMaker, rc ManifestRepo, root *os.Root, differing bool) (gone, written []string, err error) {
+	rel, pins := filepath.ToSlash(relTo(rp.src.Location, rc.Path)), rp.pins[rc.Clone]
+	for _, r := range rp.pats.remove {
+		full := r.String()
+		if anchor, ok := r.Anchor(); !ok || anchor != full {
+			continue
+		}
+		p, inside := full, rel == "."
+		if !inside {
+			p, inside = strings.CutPrefix(full, rel+"/")
+		}
+		if !inside || slices.ContainsFunc(pins, func(e treeEntry) bool { return e.path == p }) {
+			continue
+		}
+		fi, err := root.Lstat(p)
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || (err == nil && fi.IsDir()) {
+			continue
+		}
+		if err == nil {
+			err = root.Remove(p)
+		}
+		if err != nil {
+			return gone, nil, fmt.Errorf("remove %s: %w", full, err)
+		}
+		gone = append(gone, full)
+	}
+	for _, e := range pins {
+		full := path.Join(rel, e.path)
+		if differing {
+			same, err := asPinned(ctx, root, e)
+			if err != nil {
+				return gone, written, fmt.Errorf("restore %s: %w", full, err)
+			}
+			if same {
+				continue
+			}
+		}
+		content, err := m.o.Git.Run(ctx, pinPathOf(rp.dir, rc.Clone), "cat-file", "blob", e.oid)
+		if err == nil {
+			err = restoreFile(root, e.path, e.mode, content)
+		}
+		if err != nil {
+			return gone, written, fmt.Errorf("restore %s: %w", full, err)
+		}
+		written = append(written, full)
+	}
+	return gone, written, nil
+}
+
+// asPinned reports whether the tree holds e as restoreFile writes it, under real
+// directories: the same kind, executable bit and content, by its git object id. ctx
+// bounds the reading: a build can leave a file of any size.
+func asPinned(ctx context.Context, root *os.Root, e treeEntry) (bool, error) {
+	var fi fs.FileInfo
+	for i, c := range e.path + "/" {
+		if c != '/' {
+			continue
+		}
+		var err error
+		if fi, err = root.Lstat(e.path[:i]); errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		} else if err != nil {
+			return false, err
+		}
+		if i < len(e.path) && !fi.IsDir() {
+			return false, nil
+		}
+	}
+	h := sha1.New()
+	if len(e.oid) == 2*sha256.Size {
+		h = sha256.New()
+	}
+	switch {
+	case e.mode == modeSymlink && fi.Mode()&fs.ModeSymlink != 0:
+		target, err := root.Readlink(e.path)
+		if err != nil {
+			return false, err
+		}
+		fmt.Fprintf(h, "blob %d\x00%s", len(target), target)
+	case e.mode != modeSymlink && fi.Mode().IsRegular() && (fi.Mode()&0o100 != 0) == (e.mode == "100755"):
+		f, err := root.OpenFile(e.path, os.O_RDONLY|syscallNonblock, 0)
+		if errors.Is(err, fs.ErrPermission) {
+			return false, nil // made unreadable: written again
+		}
+		if err != nil {
+			return false, err
+		}
+		defer f.Close()
+		fmt.Fprintf(h, "blob %d\x00", fi.Size())
+		for err == nil {
+			if err = ctx.Err(); err == nil {
+				_, err = io.CopyN(h, f, 1<<24)
+			}
+		}
+		if err != io.EOF {
+			return false, err
+		}
+	default:
+		return false, nil
+	}
+	return hex.EncodeToString(h.Sum(nil)) == e.oid, nil
 }
 
 // discard ends the run: its containers and volumes are removed by the run's label,

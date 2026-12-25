@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -50,9 +52,9 @@ type ResolveOptions struct {
 	// as the project's own directory.
 	Forbidden []string
 	// Environ is the maker's environment, as KEY=VALUE strings. A cache's command
-	// gets from it only the variables a cache may name: its own Env variable, and
-	// the caches' homes a host's toolchain reads (passedVariables). Nothing else
-	// reaches the command, and the resolver's own fixed values win over any of them.
+	// gets from it only its own Env variable, those its DirPass names, and
+	// XDG_CACHE_HOME and XDG_DATA_HOME. Nothing else reaches the command, and
+	// HOME, PATH and the cache's DirEnv win over any of them.
 	Environ []string
 	// Timeout bounds the command. Zero means DefaultResolveTimeout.
 	Timeout time.Duration
@@ -76,16 +78,16 @@ type CacheLocation struct {
 // cache in a place. A literal Dir is cleaned and has its symlinks resolved when it
 // exists. A command Dir is run with os/exec (or opts.Run) under these rules: in a
 // fresh empty temporary directory, removed after, never the caller's working
-// directory; with a minimal environment of HOME and PATH from opts, plus
-// GOTOOLCHAIN=local, GOWORK=off, an empty GOFLAGS, the COREPACK_ENABLE_* switches
-// that keep corepack offline, and npm_config_offline=true, and of the variables
-// resolveEnv names from opts.Environ; with its PATH filtered as
-// ResolveOptions.Path says; in a process group of its own, which is killed whole
-// at the timeout, with its stderr discarded and its stdout bounded. Its output
-// must be exactly one absolute line, which is cleaned and has its symlinks
-// resolved. Either way the directory is refused if it is a credential or a whole
-// home (credentialDir), by its name and by where it resolves to, with
-// ErrCacheRefused. A command that fails gives ErrCacheCommand.
+// directory; with a minimal environment of HOME and PATH from opts, c.DirEnv,
+// and of the variables of opts.Environ only those c.Env, c.DirPass and
+// passedVariables name; with its PATH filtered as ResolveOptions.Path says; in a
+// process group of its own, which is killed whole at the timeout, with its stderr
+// discarded and its stdout bounded. Its output must be exactly one absolute line,
+// which is cleaned and has its symlinks resolved. Either way the directory is
+// refused if it is a credential or a whole home (credentialDir), by its name and
+// by where it resolves to, with ErrCacheRefused. A command that fails gives
+// ErrCacheCommand. A DirEnv or DirPass the fields' comments do not allow, and
+// either on a literal Dir, is an error, and nothing runs.
 func ResolveCacheDir(ctx context.Context, c Cache, opts ResolveOptions) (CacheLocation, error) {
 	forbidden, err := checkResolveOptions(opts)
 	if err != nil {
@@ -96,8 +98,14 @@ func ResolveCacheDir(ctx context.Context, c Cache, opts ResolveOptions) (CacheLo
 	case c.Dir.Path != "" && c.Dir.Command != nil:
 		return CacheLocation{}, fmt.Errorf("cache %q: give a path or a command, not both", c.Name)
 	case c.Dir.Command != nil:
+		if err := checkDirVariables(c); err != nil {
+			return CacheLocation{}, err
+		}
 		return resolveCommand(ctx, c, opts)
 	case c.Dir.Path != "":
+		if len(c.DirEnv) > 0 || len(c.DirPass) > 0 {
+			return CacheLocation{}, fmt.Errorf("cache %q: dir_env and dir_pass are for a command dir, and %q is a path", c.Name, c.Dir.Path)
+		}
 		return resolveLiteral(c)
 	}
 	return CacheLocation{}, fmt.Errorf("cache %q: give a path or a command", c.Name)
@@ -211,34 +219,56 @@ func checkResolveOptions(opts ResolveOptions) ([]string, error) {
 	return out, nil
 }
 
-// passedVariables are the host variables a cache's command may see, beside the
-// cache's own Env variable: the homes a host's toolchains keep their caches under.
-var passedVariables = []string{
-	"XDG_CACHE_HOME", "XDG_DATA_HOME", "GOPATH", "GOMODCACHE", "CARGO_HOME",
-	"UV_CACHE_DIR", "npm_config_cache", "PNPM_HOME",
+// passedVariables are the host variables every cache's command may see, beside
+// those the cache names: the XDG homes, which are no one language's.
+var passedVariables = []string{"XDG_CACHE_HOME", "XDG_DATA_HOME"}
+
+// variableName is the form of a name DirEnv and DirPass may hold.
+var variableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// checkDirVariables refuses a DirEnv or a DirPass that names something that is
+// not a variable, or HOME or PATH, which the maker gives, and a value that holds
+// a NUL.
+func checkDirVariables(c Cache) error {
+	check := func(field, name string) error {
+		switch {
+		case !variableName.MatchString(name):
+			return fmt.Errorf("cache %q %s %q: want a variable name", c.Name, field, name)
+		case name == "HOME" || name == "PATH":
+			return fmt.Errorf("cache %q %s %q: HOME and PATH are the maker's", c.Name, field, name)
+		}
+		return nil
+	}
+	for _, name := range slices.Sorted(maps.Keys(c.DirEnv)) {
+		if err := check("dir_env", name); err != nil {
+			return err
+		}
+		if strings.ContainsRune(c.DirEnv[name], 0) {
+			return fmt.Errorf("cache %q dir_env %q: its value holds a NUL", c.Name, name)
+		}
+	}
+	for _, name := range c.DirPass {
+		if err := check("dir_pass", name); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // resolveEnv is the whole environment a cache's command runs with: the fixed
-// values, HOME and the kept PATH, then each of c.Env and passedVariables that
-// opts.Environ sets, unless a fixed value already names it.
+// values, which are c.DirEnv, HOME and the kept PATH, then each of c.Env,
+// c.DirPass and passedVariables that opts.Environ sets, unless a value already
+// names it.
 func resolveEnv(c Cache, opts ResolveOptions) []string {
-	env := []string{
-		"GOTOOLCHAIN=local",
-		"GOWORK=off",
-		"GOFLAGS=",
-		"COREPACK_ENABLE_PROJECT_SPEC=0",
-		"COREPACK_ENABLE_NETWORK=0",
-		"COREPACK_ENABLE_DOWNLOAD_PROMPT=0",
-		"npm_config_offline=true",
+	var env []string
+	for _, name := range slices.Sorted(maps.Keys(c.DirEnv)) {
+		env = append(env, name+"="+c.DirEnv[name])
 	}
 	if opts.Home != "" {
 		env = append(env, "HOME="+opts.Home)
 	}
 	env = append(env, "PATH="+keptPath(opts.Path, opts.Forbidden))
-	names := passedVariables
-	if c.Env != "" {
-		names = append([]string{c.Env}, passedVariables...)
-	}
+	names := slices.Concat([]string{c.Env}, c.DirPass, passedVariables)
 	for _, name := range names {
 		if name == "" || strings.Contains(name, "=") || slices.ContainsFunc(env, func(kv string) bool { return strings.HasPrefix(kv, name+"=") }) {
 			continue
@@ -316,6 +346,10 @@ func within(p, dir string) bool {
 // credential file, a credential directory, or a whole tool home that holds them
 // (the cargo home is ~/.cargo, which holds credentials.toml). A cache is one
 // directory under such a home, mounted with Under.
+//
+// Some of these belong to one language, and they stay here all the same: this is
+// a refusal, and an implementation must not be able to switch it off by leaving a
+// name out.
 var credentialHomes = []string{"credentials.toml", "credentials", ".ssh", ".gnupg", ".docker", ".aws", ".npmrc", ".cargo"}
 
 // credentialDir reports whether a literal host directory is a credential, or a

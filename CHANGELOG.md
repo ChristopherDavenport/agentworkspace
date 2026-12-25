@@ -18,6 +18,18 @@ versions may break the API.
 - Removed: `container`'s docker test `TestDockerEcosystem`. agentecosystem has it, and its variables
   `AGENTWORKSPACE_ECOSYSTEM_IMAGE` and `AGENTWORKSPACE_ECOSYSTEM_RUNTIME` are `AGENTECOSYSTEM_IMAGE` and
   `AGENTECOSYSTEM_RUNTIME` there.
+- Changed: a cache's command gets no language's variables of its own accord. `ecosystem.Cache` has `DirEnv`
+  (`dir_env`), the variables to set for it, and `DirPass` (`dir_pass`), the host variables it may see. It runs with
+  HOME, the filtered PATH, `DirEnv`, and of the host's variables the cache's `Env`, those `DirPass` names,
+  `XDG_CACHE_HOME` and `XDG_DATA_HOME`. `GOTOOLCHAIN`, `GOWORK`, `GOFLAGS`, `COREPACK_*` and `npm_config_offline`
+  are no longer set, and `GOPATH`, `GOMODCACHE`, `CARGO_HOME`, `UV_CACHE_DIR`, `npm_config_cache` and `PNPM_HOME` are
+  no longer passed. An implementation of your own whose cache is a command must supply those it needs, or a host with
+  its own `GOPATH`, say, gives another cache.
+- Changed: `ecosystem.Ecosystem` has the method `Dirs`, the directory names the language's tools fill, and
+  `fetch.DefaultNever` and `fetch.DefaultOnlyTracked` are removed. A fetch now skips only `.git` unless
+  `fetch.Options` names more. The docker maker passes it the names of all its ecosystems, and `NewDocker` refuses a
+  name that is not one path element. A maker that holds only some ecosystems skips only the names those give. This
+  breaks the Go API: agentecosystem v0.0.8 and earlier do not compile against this version.
 
 ## v0.0.31 - 2026-12-25
 

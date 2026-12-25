@@ -366,7 +366,11 @@ func (m *DockerMaker) fetchInto(ctx context.Context, id string, lp *livePlace, m
 		return agentworkspace.FetchResult{}, fmt.Errorf("checkout: fetch in place %s: the clone: %w", id, err)
 	}
 	defer root.Close()
-	p, err := fetch.Prepare(root, fr, fetchHead(ctx, m.o.Git, repo), work, fetch.Options{Tracked: fetchTracked(ctx, m.o.Git, repo)})
+	p, err := fetch.Prepare(root, fr, fetchHead(ctx, m.o.Git, repo), work, fetch.Options{
+		Never:       m.dirs.Never,
+		OnlyTracked: m.dirs.OnlyTracked,
+		Tracked:     fetchTracked(ctx, m.o.Git, repo),
+	})
 	if err != nil {
 		return agentworkspace.FetchResult{Failed: "the fetch is refused: " + err.Error()}, nil
 	}

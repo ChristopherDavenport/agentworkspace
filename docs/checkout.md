@@ -474,7 +474,10 @@ the top of the repository that holds it.
   has them now, through an `os.Root` on the clone, so a link does not lead out.
   Each file's content at HEAD is read from the person's repository at the
   repository's start head, with host git (`ls-tree` and `cat-file`); host git
-  never runs in the clone. The request is prepared in a fresh directory under
+  never runs in the clone. The walk skips `.git` and the directories the
+  ecosystems name (`Ecosystem.Dirs`), those of all of `DockerOptions.Ecosystems`
+  and not only of the one that fetches: `never` at any depth, `only_tracked`
+  unless HEAD tracks a file under it. The request is prepared in a fresh directory under
   the place's scratch directory, which is removed when the fetch ends, unless the
   request named caches (see below).
 - **The run.** `DockerOptions.FetchRunner` runs the commands. By default it is a

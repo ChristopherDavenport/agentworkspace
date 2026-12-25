@@ -22,6 +22,8 @@
 //   - AfterFetch: the commands that take the fetched files in, run inside,
 //     offline.
 //   - Context: notes for the model.
+//   - Dirs: the directory names the language's tools fill, which a fetch does
+//     not walk as the project's own.
 //
 // Two homes are in play, and each use of {home} says which. The place's home
 // directory is the maker's to give, so an implementation names none. An offline
@@ -52,11 +54,13 @@
 // Resolving a cache's host directory. A literal Dir is cleaned. A command Dir
 // is run by the maker, never by a language, under ResolveCacheDir's rules: in a
 // fresh empty temporary directory, with a minimal environment (HOME and PATH from
-// the maker, plus the offline variables above) and a PATH without the project's
-// own directory, killed at a timeout, and it must print one absolute line. The
-// result is refused when it is a credential or a whole home, whatever the
-// command says it is. A command's output is checked, not trusted, and it runs
-// on the host, so it is the only host code a cache entry runs.
+// the maker, the variables the cache's DirEnv sets, and of the maker's own only
+// the cache's Env, those its DirPass names and the XDG cache and data homes) and
+// a PATH without the project's own directory, killed at a timeout, and it must
+// print one absolute line. The result is refused when it is a credential or a
+// whole home, whatever the command says it is, and no implementation can switch
+// that off. A command's output is checked, not trusted, and it runs on the
+// host, so it is the only host code a cache entry runs.
 //
 // The package is the contract alone: it holds no language. The languages, their
 // config and the conformance table every Ecosystem holds to are in the module
@@ -106,6 +110,23 @@ type Ecosystem interface {
 	AfterFetch() [][]string
 	// Context are notes for the model about how the language is worked on here.
 	Context() []string
+	// Dirs are the directory names the language's tools fill, which a fetch does
+	// not walk as the project's own.
+	Dirs() Dirs
+}
+
+// Dirs are directory names the language's tools fill. Each is one path element,
+// such as a name, never a path, and is matched at any depth of the project. A
+// maker joins the names of all its ecosystems, not only of the one that fetches,
+// since a project holds what each of them filled. They are what fetch.Options
+// takes as Never and OnlyTracked, so a name in both is never entered.
+type Dirs struct {
+	// Never are the names a fetch's walk never enters. .git is never entered
+	// anyway, so it need not be named.
+	Never []string `json:"never,omitempty"`
+	// OnlyTracked are the names the walk enters only when HEAD tracks a file
+	// under them, since a project may keep its own files under such a name.
+	OnlyTracked []string `json:"only_tracked,omitempty"`
 }
 
 // Access is how a place may use a cache.
@@ -148,6 +169,20 @@ type Cache struct {
 	// names the place's home and the host's cache is not in it. The maker resolves
 	// it.
 	Dir CacheDir `json:"dir"`
+	// DirEnv are variables set for a command Dir, such as those that keep the
+	// program it runs offline. They are set on the host, for that command alone,
+	// and win over a passed variable of the same name. Each name is a variable
+	// name other than HOME and PATH, which are the maker's, and no value holds a
+	// NUL. On a literal Dir, ResolveCacheDir refuses them.
+	DirEnv map[string]string `json:"dir_env,omitempty"`
+	// DirPass names the host's variables a command Dir may see, beside Env and
+	// the XDG cache and data homes: ResolveCacheDir takes their values from
+	// ResolveOptions.Environ. Each name is a variable name other than HOME and
+	// PATH. On a literal Dir, ResolveCacheDir refuses them. The refusals keep the
+	// maker's own values and are no boundary: a command Dir runs on the host and
+	// is trusted as the maker's config is, so what it may see is for the
+	// implementation to keep free of credentials.
+	DirPass []string `json:"dir_pass,omitempty"`
 	// Under, when given, mounts the cache inside the place at Under below the home
 	// directory Env names, so the cache is one directory under the home and not
 	// the home itself. Relative, clean, with no .. element, and not ".".

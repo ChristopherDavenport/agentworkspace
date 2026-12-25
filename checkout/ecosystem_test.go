@@ -20,6 +20,7 @@ type testEcosystem struct {
 	caches     []ecosystem.Cache
 	offline    map[string]string
 	afterFetch [][]string
+	dirs       ecosystem.Dirs
 	// fetch is the request Dependencies gives. Its Commands run on every fetch,
 	// after add with the packages, or resolve when there are none.
 	fetch        fetch.Request
@@ -33,6 +34,10 @@ func (e *testEcosystem) Caches() []ecosystem.Cache      { return slices.Clone(e.
 func (e *testEcosystem) Offline() map[string]string     { return maps.Clone(e.offline) }
 func (e *testEcosystem) AfterFetch() [][]string         { return slices.Clone(e.afterFetch) }
 func (e *testEcosystem) Context() []string              { return nil }
+
+func (e *testEcosystem) Dirs() ecosystem.Dirs {
+	return ecosystem.Dirs{Never: slices.Clone(e.dirs.Never), OnlyTracked: slices.Clone(e.dirs.OnlyTracked)}
+}
 
 func (e *testEcosystem) Dependencies(dir string, add []string) (fetch.Request, error) {
 	req := e.fetch
@@ -81,6 +86,7 @@ func commandDir(argv ...string) ecosystem.CacheDir { return ecosystem.CacheDir{C
 func goEcosystem(change func(*testEcosystem)) *testEcosystem {
 	e := &testEcosystem{
 		name: "go",
+		dirs: ecosystem.Dirs{OnlyTracked: []string{"vendor"}},
 		caches: []ecosystem.Cache{
 			{Name: "mod", Dir: commandDir("go", "env", "GOMODCACHE"), Env: "GOMODCACHE", Access: ecosystem.Shared, Overlay: true, ReadRoot: true},
 			{Name: "build", Dir: commandDir("go", "env", "GOCACHE"), Env: "GOCACHE", Access: ecosystem.PerPlace},
@@ -108,6 +114,7 @@ func goEcosystem(change func(*testEcosystem)) *testEcosystem {
 func npmEcosystem() *testEcosystem {
 	return &testEcosystem{
 		name: "npm",
+		dirs: ecosystem.Dirs{Never: []string{"node_modules"}},
 		caches: []ecosystem.Cache{
 			{Name: "cache", Dir: commandDir("npm", "config", "get", "cache"), Env: "npm_config_cache", Access: ecosystem.Shared, Overlay: true, Replace: []string{"_cacache/index-v5/**"}},
 		},
@@ -133,6 +140,7 @@ func pnpmEcosystem() *testEcosystem {
 	pnpm := func(sub ...string) []string { return append(append([]string{"pnpm"}, sub...), held...) }
 	return &testEcosystem{
 		name: "pnpm",
+		dirs: ecosystem.Dirs{Never: []string{"node_modules"}},
 		caches: []ecosystem.Cache{
 			{Name: "store", Dir: commandDir("pnpm", "store", "path"), Env: "npm_config_store_dir", Access: ecosystem.Shared, Overlay: true},
 			{Name: "metadata", Dir: commandDir("pnpm", "config", "get", "cache-dir"), Env: "npm_config_cache_dir", Access: ecosystem.Shared, Overlay: true,

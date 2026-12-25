@@ -29,12 +29,15 @@ type Options struct {
 	// MaxDepth is how many directories deep the walk goes. The default is 6.
 	MaxDepth int
 	// Never are the directory names the walk never enters, at any depth,
-	// whatever HEAD tracks under them. nil takes DefaultNever; an empty slice
-	// names none. The name .git is never entered in any case.
+	// whatever HEAD tracks under them: those package managers fill with other
+	// projects' files. The name .git is never entered in any case, and with none
+	// named here it is the only one. Which names a language fills is the
+	// caller's to say (ecosystem.Dirs).
 	Never []string
 	// OnlyTracked are the directory names the walk enters only when Tracked
-	// reports that HEAD tracks a file under them. nil takes DefaultOnlyTracked;
-	// an empty slice names none.
+	// reports that HEAD tracks a file under them: those package managers and
+	// builds put other projects' files in, but a project may keep its own under.
+	// None is named by default.
 	OnlyTracked []string
 	// Tracked reports whether HEAD tracks a file under dir, a slash-separated
 	// directory relative to the project's root. nil reports none. The walk
@@ -59,21 +62,6 @@ type Options struct {
 	// Prepared.SkippedMore. Entries whose Holds name a Mark file are kept before
 	// the rest. The default is 200.
 	MaxSkipped int
-}
-
-// DefaultNever are the directory names a walk never enters: a node_modules
-// holds every installed package's package.json, which is never the project's
-// own. The list is the one the box's snapshot uses.
-var DefaultNever = []string{".git", "node_modules"}
-
-// DefaultOnlyTracked are the directory names a walk enters only when HEAD
-// tracks a file under them: package managers and builds put other projects'
-// manifests in them, but a project may keep its own under one of these names
-// (packages/build, or a local path dependency under vendor/). The list is the
-// one the box's snapshot uses.
-var DefaultOnlyTracked = []string{
-	"target", ".venv", "venv", "__pycache__", ".tox", ".pnpm-store", "vendor",
-	"dist", "build", ".next", ".cache",
 }
 
 const (
@@ -126,12 +114,6 @@ func (o Options) withDefaults() Options {
 	}
 	if o.MaxDepth == 0 {
 		o.MaxDepth = defaultMaxDepth
-	}
-	if o.Never == nil {
-		o.Never = DefaultNever
-	}
-	if o.OnlyTracked == nil {
-		o.OnlyTracked = DefaultOnlyTracked
 	}
 	return o
 }

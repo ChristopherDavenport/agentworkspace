@@ -25,8 +25,9 @@ func TestPrepareNamesMarkedFilesOneLevelDown(t *testing.T) {
 		"node_modules/lodash/package.json": "{}\n",
 	})
 	p, err := fetch.Prepare(fsys, goRequest(), nil, mkWork(t), fetch.Options{
-		Skip: []string{"gen"},
-		Mark: []string{"package.json", "go.mod"},
+		Never: []string{"node_modules"},
+		Skip:  []string{"gen"},
+		Mark:  []string{"package.json", "go.mod"},
 	})
 	if err != nil {
 		t.Fatal(err)

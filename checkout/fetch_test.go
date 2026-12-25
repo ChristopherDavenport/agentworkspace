@@ -125,6 +125,58 @@ func TestDockerFetchInsideAVendorDirThatHeadTracks(t *testing.T) {
 	}
 }
 
+// TestDockerFetchSkipsWhatEveryEcosystemFills has a go fetch in a project that
+// also holds what npm filled: the walk skips npm's node_modules, which go does
+// not name, and go's vendor, which HEAD tracks nothing under.
+func TestDockerFetchSkipsWhatEveryEcosystemFills(t *testing.T) {
+	var prepared *fetch.Prepared
+	old := fetchPrepared
+	fetchPrepared = func(p *fetch.Prepared) { prepared = p }
+	t.Cleanup(func() { fetchPrepared = old })
+
+	var calls int
+	f := fetchFixture(t, noFetch(&calls), "go", "npm")
+	commit(t, f.g, filepath.Join(f.ws, "a"), "go.sum", "start\n")
+	id := makeWithEcosystem(t, f, "go")
+	clone := cloneOf(t, f.state, "a")
+	for _, dir := range []string{"node_modules/x", "vendor/y"} {
+		mkdir(t, filepath.Join(clone, filepath.FromSlash(dir)))
+		writeFile(t, filepath.Join(clone, filepath.FromSlash(dir), "go.mod"), "module other\n")
+	}
+
+	if _, err := f.m.Fetch(context.Background(), id, agentworkspace.FetchRequest{Ecosystem: "go", Dir: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	if prepared == nil {
+		t.Fatal("the fetch was not prepared")
+	}
+	for dir, why := range map[string]string{"node_modules": "never entered", "vendor": "tracks no file"} {
+		if !slices.ContainsFunc(prepared.Skipped, func(s fetch.Skip) bool { return s.Path == dir && strings.Contains(s.Why, why) }) {
+			t.Errorf("Skipped = %+v, want %s with a reason holding %q", prepared.Skipped, dir, why)
+		}
+	}
+	for path := range prepared.Files {
+		if strings.HasPrefix(path, "node_modules/") || strings.HasPrefix(path, "vendor/") {
+			t.Errorf("the fetch copied %s", path)
+		}
+	}
+}
+
+// TestNewDockerRefusesADirNameThatIsNotOne: each name an ecosystem gives for a
+// fetch's walk is one path element.
+func TestNewDockerRefusesADirNameThatIsNotOne(t *testing.T) {
+	g := newDockerFixture(t).g
+	for _, bad := range []string{"", ".", "..", "a/b", "/a", "a/", "a\x00"} {
+		for _, dirs := range []ecosystem.Dirs{{Never: []string{"ok", bad}}, {OnlyTracked: []string{"ok", bad}}} {
+			eco := goEcosystem(func(e *testEcosystem) { e.dirs = dirs })
+			_, err := NewDocker(DockerOptions{StateDir: t.TempDir(), LockDir: t.TempDir(), User: currentUser(), Docker: newFakeDocker(), Git: g, Ecosystems: []ecosystem.Ecosystem{eco}, FetchRunner: noFetch(new(int))})
+			if err == nil || !strings.Contains(err.Error(), "is not the name of one directory") {
+				t.Errorf("NewDocker with %+v = %v, want it refused", dirs, err)
+			}
+		}
+	}
+}
+
 // TestDockerFetchRefusesADirOutsideAClone asks for directories no clone holds: the
 // location itself, a directory of a repository that the repository ignores (an
 // overlay), and one under it. Each is a result that did not land, with no error,

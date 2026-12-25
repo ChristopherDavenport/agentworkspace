@@ -29,6 +29,7 @@ func (l lang) Caches() []ecosystem.Cache      { return slices.Clone(l.caches) }
 func (l lang) Offline() map[string]string     { return l.offline }
 func (l lang) AfterFetch() [][]string         { return l.afterFetch }
 func (l lang) Context() []string              { return nil }
+func (l lang) Dirs() ecosystem.Dirs           { return ecosystem.Dirs{} }
 func (l lang) Dependencies(string, []string) (fetch.Request, error) {
 	return fetch.Request{}, errors.New("lang does not fetch")
 }
@@ -193,6 +194,9 @@ func TestCacheInConfig(t *testing.T) {
 			ecosystem.Cache{Name: "c", Env: "H", Access: ecosystem.Shared, Dir: ecosystem.CacheDir{Path: "/c"}, Under: "u", Overlay: true, Replace: []string{"x/**"}, ReadRoot: true}},
 		{`{"name":"c","access":"place","dir":["tool","dir"]}`,
 			ecosystem.Cache{Name: "c", Access: ecosystem.PerPlace, Dir: ecosystem.CacheDir{Command: []string{"tool", "dir"}}}},
+		{`{"name":"c","access":"place","dir":["tool","dir"],"dir_env":{"TOOL_OFFLINE":"1"},"dir_pass":["TOOL_ROOT"]}`,
+			ecosystem.Cache{Name: "c", Access: ecosystem.PerPlace, Dir: ecosystem.CacheDir{Command: []string{"tool", "dir"}},
+				DirEnv: map[string]string{"TOOL_OFFLINE": "1"}, DirPass: []string{"TOOL_ROOT"}}},
 	} {
 		var got ecosystem.Cache
 		if err := json.Unmarshal([]byte(tt.json), &got); err != nil || !reflect.DeepEqual(got, tt.want) {

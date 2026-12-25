@@ -55,8 +55,9 @@ func TestPrepareWalkRules(t *testing.T) {
 		skipped map[string]string // a path the walk must name, and a word its reason holds
 	}{
 		{
-			name:    "a never-entered directory is not walked (the default list)",
+			name:    "a never-entered directory is not walked",
 			files:   pkgs,
+			opt:     fetch.Options{Never: []string{"node_modules"}},
 			copied:  []string{"package.json"},
 			skipped: map[string]string{"node_modules": "never entered"},
 		},
@@ -67,16 +68,21 @@ func TestPrepareWalkRules(t *testing.T) {
 			copied: []string{"package.json", "node_modules/left/package.json"},
 		},
 		{
+			name:   "no options name no directory but .git",
+			files:  map[string]string{"package.json": "{}", ".git/package.json": "{}", "node_modules/left/package.json": "{}", "vendor/lib/package.json": "{}"},
+			copied: []string{"package.json", "node_modules/left/package.json", "vendor/lib/package.json"},
+		},
+		{
 			name:    "an OnlyTracked directory HEAD tracks nothing under is not walked",
 			files:   map[string]string{"package.json": "{}", "vendor/lib/package.json": "{}"},
-			opt:     fetch.Options{Tracked: func(string) (bool, error) { return false, nil }},
+			opt:     fetch.Options{OnlyTracked: []string{"vendor"}, Tracked: func(string) (bool, error) { return false, nil }},
 			copied:  []string{"package.json"},
 			skipped: map[string]string{"vendor": "tracks no file"},
 		},
 		{
 			name:  "an OnlyTracked directory HEAD tracks is walked, and Tracked is asked about it",
 			files: map[string]string{"package.json": "{}", "vendor/lib/package.json": "{}"},
-			opt: fetch.Options{Tracked: func(dir string) (bool, error) {
+			opt: fetch.Options{OnlyTracked: []string{"vendor"}, Tracked: func(dir string) (bool, error) {
 				return dir == "vendor", nil
 			}},
 			copied: []string{"package.json", "vendor/lib/package.json"},
@@ -177,7 +183,7 @@ func TestPrepareChecksTheRunDirectory(t *testing.T) {
 			makeLinks(t, dir, tt.links)
 			req := pkgRequest()
 			req.Dir = tt.dir
-			p, err := fetch.Prepare(root, req, nil, mkWork(t), fetch.Options{})
+			p, err := fetch.Prepare(root, req, nil, mkWork(t), fetch.Options{Never: []string{"node_modules"}})
 			if tt.refused {
 				if err == nil {
 					t.Fatal("Prepare accepted the run directory; want a refusal")

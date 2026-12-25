@@ -408,17 +408,21 @@ container, and know no kind of place. They need no tag beyond the root's.
   `fetch.Request` names argv commands (no shell), their variables, the
   hosts they may reach, the project files they start from, the caches
   they fill and what comes back. `fetch.Prepare` copies the start files
-  out of an `*os.Root`, leaving out what a snapshot of the project would,
-  refuses links, FIFOs, oversized files and refused content, and diffs
-  each against HEAD. A `fetch.Runner` runs the commands in a
+  out of an `*os.Root`, leaving out `.git`, the directories
+  `Options.Never` names and those `Options.OnlyTracked` names that HEAD
+  tracks nothing under, refuses links, FIFOs, oversized files and refused
+  content, and diffs each against HEAD. A `fetch.Runner` runs the commands in a
   place that reaches only those hosts. `fetch.Fetch` brings the changed
   files back into the project through an `os.Root`, all or nothing.
 - `ecosystem` is the contract for what a language needs in such a place:
   its toolchain, its caches (shared read-only or as an overlay, or kept
   to the place), the variables that keep it offline, its dependencies as
-  a `fetch` request, the commands that run after a fetch, and notes for
-  the model. It holds no language. Credentials go to the fetch side
-  only.
+  a `fetch` request, the commands that run after a fetch, notes for the
+  model, and the directory names its tools fill (`Dirs`), which a maker
+  joins over all its ecosystems for every fetch. A cache's command says
+  what it needs of the host: the variables to set for it (`DirEnv`) and
+  the host's it may see (`DirPass`). The package holds no language.
+  Credentials go to the fetch side only.
 
 The languages, the JSON config they are built from and the conformance
 table every `ecosystem.Ecosystem` holds to are in

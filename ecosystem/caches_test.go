@@ -3,6 +3,7 @@ package ecosystem_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -189,6 +190,14 @@ func TestResolveCacheDirCommandFailure(t *testing.T) {
 	}
 }
 
+// offlineDirEnv is what a cache of the tests sets for its command.
+func offlineDirEnv() map[string]string {
+	return map[string]string{
+		"GOTOOLCHAIN": "local", "GOWORK": "off", "GOFLAGS": "", "COREPACK_ENABLE_PROJECT_SPEC": "0",
+		"COREPACK_ENABLE_NETWORK": "0", "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0", "npm_config_offline": "true",
+	}
+}
+
 // TestResolveCacheDirEnvironment holds the environment and working directory a
 // command runs in to the rule: a fresh empty directory that is not the caller's,
 // and only the variables the resolver gives, with the PATH's forbidden and
@@ -212,7 +221,9 @@ func TestResolveCacheDirEnvironment(t *testing.T) {
 		Forbidden: []string{project},
 		Run:       run,
 	}
-	if _, err := ecosystem.ResolveCacheDir(context.Background(), cacheWith(ecosystem.CacheDir{Command: []string{"tool", "dir"}}), opts); err != nil {
+	c := cacheWith(ecosystem.CacheDir{Command: []string{"tool", "dir"}})
+	c.DirEnv = offlineDirEnv()
+	if _, err := ecosystem.ResolveCacheDir(context.Background(), c, opts); err != nil {
 		// The printed directory is in the project, which is forbidden to the place
 		// but not to the resolver; it is missing, so it resolves.
 		t.Fatal(err)
@@ -265,7 +276,9 @@ echo '@CACHE@'`
 	body = strings.NewReplacer("@RECORD@", record, "@CACHE@", cache).Replace(body)
 	prog := script(t, scripts, "probe", body)
 
-	loc, err := ecosystem.ResolveCacheDir(context.Background(), cacheWith(ecosystem.CacheDir{Command: []string{prog}}), ecosystem.ResolveOptions{Home: "/home/box", Path: "/usr/bin:/bin"})
+	c := cacheWith(ecosystem.CacheDir{Command: []string{prog}})
+	c.DirEnv = offlineDirEnv()
+	loc, err := ecosystem.ResolveCacheDir(context.Background(), c, ecosystem.ResolveOptions{Home: "/home/box", Path: "/usr/bin:/bin"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -416,20 +429,25 @@ func TestResolveCacheDirOptionsRefused(t *testing.T) {
 }
 
 // TestResolveCacheDirPassesOnlyTheNamedVariables holds a command's environment to
-// the variables it may have: the cache's own Env variable and the toolchain cache
-// homes, when the maker's environment sets them. An unlisted variable does not
-// reach it, and the resolver's fixed values win over a passed one of the same name.
+// the variables it may have: the cache's own Env variable, those its DirPass
+// names and the XDG homes, when the maker's environment sets them. An unlisted
+// variable does not reach it, and the fixed values, the cache's DirEnv among
+// them, win over a passed one of the same name.
 func TestResolveCacheDirPassesOnlyTheNamedVariables(t *testing.T) {
 	var gotEnv []string
 	run := func(_ context.Context, _ string, env, _ []string) ([]byte, error) {
 		gotEnv = env
 		return []byte(t.TempDir() + "\n"), nil
 	}
-	c := ecosystem.Cache{Name: "tool", Access: ecosystem.Shared, Env: "TOOL_HOME", Dir: ecosystem.CacheDir{Command: []string{"tool"}}}
+	c := ecosystem.Cache{Name: "tool", Access: ecosystem.Shared, Env: "TOOL_HOME", Dir: ecosystem.CacheDir{Command: []string{"tool"}},
+		DirEnv:  map[string]string{"GOFLAGS": "", "GOTOOLCHAIN": "local"},
+		DirPass: []string{"GOMODCACHE", "TOOL_HOME", "GOFLAGS", "GOTOOLCHAIN", "UNSET"},
+	}
 	opts := ecosystem.ResolveOptions{
 		Environ: []string{
 			"GOMODCACHE=/host/mod", "TOOL_HOME=/host/tool", "UNLISTED=secret",
 			"GOFLAGS=-mod=mod", "GOTOOLCHAIN=go1.25.0", "PATH=/evil",
+			"XDG_CACHE_HOME=/host/cache", "XDG_DATA_HOME=/host/data",
 		},
 		Path: "/usr/bin:/bin",
 		Run:  run,
@@ -437,7 +455,8 @@ func TestResolveCacheDirPassesOnlyTheNamedVariables(t *testing.T) {
 	if _, err := ecosystem.ResolveCacheDir(context.Background(), c, opts); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"GOMODCACHE=/host/mod", "TOOL_HOME=/host/tool", "GOTOOLCHAIN=local", "GOFLAGS=", "PATH=/usr/bin:/bin"} {
+	for _, want := range []string{"GOMODCACHE=/host/mod", "TOOL_HOME=/host/tool", "GOTOOLCHAIN=local", "GOFLAGS=", "PATH=/usr/bin:/bin",
+		"XDG_CACHE_HOME=/host/cache", "XDG_DATA_HOME=/host/data"} {
 		if !slices.Contains(gotEnv, want) {
 			t.Errorf("environment lacks %q: %v", want, gotEnv)
 		}
@@ -457,6 +476,65 @@ func TestResolveCacheDirPassesOnlyTheNamedVariables(t *testing.T) {
 		if n != 1 {
 			t.Errorf("%s is set %d times, want once: %v", name, n, gotEnv)
 		}
+	}
+}
+
+// TestResolveCacheDirAddsNoVariableOfItsOwn holds a cache that names none to
+// HOME, PATH and its Env: what a language needs, its entry says.
+func TestResolveCacheDirAddsNoVariableOfItsOwn(t *testing.T) {
+	var gotEnv []string
+	run := func(_ context.Context, _ string, env, _ []string) ([]byte, error) {
+		gotEnv = env
+		return []byte(t.TempDir() + "\n"), nil
+	}
+	c := cacheWith(ecosystem.CacheDir{Command: []string{"tool"}})
+	c.Env = "TOOL_HOME"
+	var environ []string
+	for _, name := range []string{"GOPATH", "GOMODCACHE", "CARGO_HOME", "UV_CACHE_DIR", "npm_config_cache", "PNPM_HOME", "TOOL_HOME"} {
+		environ = append(environ, name+"=/host/"+name)
+	}
+	if _, err := ecosystem.ResolveCacheDir(context.Background(), c, ecosystem.ResolveOptions{Home: "/home/box", Path: "/bin", Environ: environ, Run: run}); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"HOME=/home/box", "PATH=/bin", "TOOL_HOME=/host/TOOL_HOME"}; !slices.Equal(gotEnv, want) {
+		t.Errorf("environment = %v, want %v", gotEnv, want)
+	}
+}
+
+// TestResolveCacheDirVariablesRefused holds DirEnv and DirPass to variable names
+// other than HOME and PATH, and values with no NUL, on a command dir alone. A
+// refused cache runs nothing.
+func TestResolveCacheDirVariablesRefused(t *testing.T) {
+	command := ecosystem.CacheDir{Command: []string{"tool"}}
+	literal := ecosystem.CacheDir{Path: t.TempDir() + "/x"}
+	type test struct {
+		name string
+		dir  ecosystem.CacheDir
+		env  map[string]string
+		pass []string
+	}
+	tests := []test{
+		{"a NUL in a value", command, map[string]string{"A": "x\x00y"}, nil},
+		{"dir_env on a path", literal, map[string]string{"A": "x"}, nil},
+		{"dir_pass on a path", literal, nil, []string{"A"}},
+	}
+	for _, name := range []string{"", "A=B", "A B", "1A", "A-B", "A\x00", "HOME", "PATH"} {
+		tests = append(tests,
+			test{fmt.Sprintf("dir_env names %q", name), command, map[string]string{name: "x"}, nil},
+			test{fmt.Sprintf("dir_pass names %q", name), command, nil, []string{"OK", name}})
+	}
+	run := func(context.Context, string, []string, []string) ([]byte, error) {
+		t.Error("the command ran")
+		return nil, errors.New("must not run")
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := cacheWith(tt.dir)
+			c.DirEnv, c.DirPass = tt.env, tt.pass
+			if loc, err := ecosystem.ResolveCacheDir(context.Background(), c, ecosystem.ResolveOptions{Run: run}); err == nil {
+				t.Errorf("got %+v, want an error", loc)
+			}
+		})
 	}
 }
 

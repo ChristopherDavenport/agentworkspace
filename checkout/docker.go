@@ -214,8 +214,10 @@ type DockerOptions struct {
 	Git *Git
 	// Ecosystems are the languages the maker's config names. A request names
 	// some of them by Name; Make records each one with the hosts its fetch may
-	// reach, and Fetch brings files for it. Default: none, so a request that
-	// names an ecosystem is refused.
+	// reach, and Fetch brings files for it. Each fetch's walk skips the
+	// directories that all of them name (ecosystem.Dirs); a name that is not one
+	// path element is refused. Default: none, so a request that names an
+	// ecosystem is refused.
 	Ecosystems []ecosystem.Ecosystem
 	// FetchRunner runs a fetch's commands. Default: a container.FetchRunner over
 	// Docker, in the place's image, runtime, user and limits, reaching only the
@@ -242,6 +244,9 @@ type DockerOptions struct {
 // container, until Return or Abandon ends it.
 type DockerMaker struct {
 	o DockerOptions
+	// dirs are the directory names of all of o.Ecosystems (ecosystemDirs), which
+	// every fetch's walk takes.
+	dirs ecosystem.Dirs
 
 	// mu guards live and turns.
 	mu sync.Mutex
@@ -542,10 +547,37 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 		}
 		seen[e.Name()] = true
 	}
+	dirs, err := ecosystemDirs(opts.Ecosystems)
+	if err != nil {
+		return nil, err
+	}
 	opts.Ecosystems = slices.Clone(opts.Ecosystems)
 	opts.Env = slices.Clone(opts.Env)
 	opts.Networks = slices.Clone(opts.Networks)
-	return &DockerMaker{o: opts}, nil
+	return &DockerMaker{o: opts, dirs: dirs}, nil
+}
+
+// ecosystemDirs joins the directory names of all the ecosystems, each once and
+// sorted. A fetch of one language walks a project that may hold what another's
+// tools filled, so every fetch takes them all. A name that is not one path
+// element is refused: the walk compares names, so it would skip nothing.
+func ecosystemDirs(ecos []ecosystem.Ecosystem) (ecosystem.Dirs, error) {
+	var out ecosystem.Dirs
+	for _, e := range ecos {
+		d := e.Dirs()
+		for _, name := range slices.Concat(d.Never, d.OnlyTracked) {
+			if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
+				return ecosystem.Dirs{}, fmt.Errorf("checkout: ecosystem %q: directory %q is not the name of one directory", e.Name(), name)
+			}
+		}
+		out.Never = append(out.Never, d.Never...)
+		out.OnlyTracked = append(out.OnlyTracked, d.OnlyTracked...)
+	}
+	slices.Sort(out.Never)
+	slices.Sort(out.OnlyTracked)
+	out.Never = slices.Compact(out.Never)
+	out.OnlyTracked = slices.Compact(out.OnlyTracked)
+	return out, nil
 }
 
 // checkUser refuses a user that is not uid:gid in decimal, or whose uid or gid

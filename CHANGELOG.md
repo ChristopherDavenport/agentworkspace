@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.31 - 2026-12-25
 
 - Fixed: a pnpm fetch could be made by the project's own files to run code the image did not choose.
   - A dependency's build scripts ran in `pnpm fetch`: on pnpm 11 and 12, which read no `npm_config_*` variable, under

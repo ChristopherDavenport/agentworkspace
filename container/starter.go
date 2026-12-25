@@ -66,6 +66,10 @@ type Starter struct {
 	readOnly bool              // the bind mount of the files is read-only
 	binds    []bindSource      // each bind source as NewStarter saw it, checked again before every create
 
+	// shell is whether the image has a /bin/sh for JoinOutput, once a launch has
+	// looked in a container it made: the image and the mounts are fixed.
+	shell atomic.Int32 // shellUnknown, shellThere or shellMissing
+
 	// mu guards closed and procs. It is never held across a docker call.
 	mu     sync.Mutex
 	closed bool
@@ -83,6 +87,13 @@ type Starter struct {
 	// shutErr is the first Close's result.
 	shutErr error
 }
+
+// What a Starter knows of its image's /bin/sh.
+const (
+	shellUnknown int32 = iota
+	shellThere
+	shellMissing
+)
 
 var (
 	_ workspace.Workspace = (*Starter)(nil)
@@ -473,6 +484,15 @@ func (s *Starter) Start(ctx context.Context, cmd workspace.Command) (workspace.P
 // with ExitCode -1 and neither flag beside an error that is fs.ErrClosed. Of
 // two causes the first is the one.
 //
+// A Stream gets the two outputs in the order the command wrote them: the
+// command runs as JoinOutput has it, one pipe for both made inside the
+// container, once its program has been looked up as Start looks it up, so one
+// that is not found is the same error. JoinOutput says what a shell in front
+// can change. In an image with no /bin/sh the command runs without it, and the
+// Stream gets the two outputs as docker reads them, apart, in an order that may
+// not be the one written, inside a line too. A program named with a leading "-"
+// is run by the path found.
+//
 // Whatever the command left running ended with its container, so what can cut
 // the output short is a Stream: once the command's end begins, or docker start
 // has returned, the Stream has a few seconds in all to be written in (time it is
@@ -491,12 +511,14 @@ func (s *Starter) Exec(ctx context.Context, cmd workspace.Command) (*workspace.O
 	var so, se bytes.Buffer
 	st := streams{stdout: &so, stderr: &se}
 	if cmd.Stream != nil {
-		// One pipe for both, so the stream gets them in their order.
+		// One pipe for both at this end. Docker fills it from two pipes of the
+		// container's, so launch also joins them inside the container.
 		pm, err := newPump(cmd.Stream)
 		if err != nil {
 			return nil, err
 		}
 		st.stdout, st.stderr, st.pumps = pm.w, pm.w, []*pump{pm}
+		st.join = true
 	}
 	if cmd.Stdin != nil {
 		st.input, st.stdin = true, bytes.NewReader(cmd.Stdin)
@@ -642,6 +664,9 @@ type streams struct {
 	// copies nothing and a Stream whose Write blocks cannot hold docker's
 	// command, and so the process's end, up.
 	pumps []*pump
+	// join asks for one pipe for both outputs inside the container (JoinOutput):
+	// Exec with a Stream, never Start, whose Stream is standard error alone.
+	join bool
 }
 
 // drop closes the pipes of the pumps, when the launch failed before docker
@@ -859,8 +884,9 @@ func (pm *pump) drop() {
 // launch makes the container of cmd, runs the command in it and returns its
 // process once it runs. In order: the refusals of Start; the environment; the
 // name's lock; an allow network's sidecar; docker create (the only command
-// given a secret's value); the program's lookup in the created container, with
-// a second create when its spelling must change; docker start in a goroutine;
+// given a secret's value); the program's lookup in the created container (and
+// /bin/sh's, the first time the outputs are to be joined), with a second create
+// when its spelling or the joining must change; docker start in a goroutine;
 // a wait until the container runs or docker start has returned. Whatever it
 // made is removed again when a step fails, a lock file whose container or
 // sidecar could not be removed kept, free, for Sweep.
@@ -944,7 +970,7 @@ func (s *Starter) launch(ctx context.Context, cmd workspace.Command, st streams)
 	if err != nil {
 		return nil, cleanup(err)
 	}
-	create := func(entry string) error {
+	create := func(entry string, join bool) error {
 		if err := s.checkBindsUnchanged(); err != nil {
 			return err
 		}
@@ -954,9 +980,13 @@ func (s *Starter) launch(ctx context.Context, cmd workspace.Command, st streams)
 		}
 		args = append(args, "--init", "--pull", "never", "--name", name)
 		args = append(args, shared...)
+		argv := append([]string{entry}, cmd.Args[1:]...)
+		if join {
+			argv = JoinOutput(argv)
+		}
 		// docker's init passes a signal to the process's whole group.
-		args = append(args, "-e", "TINI_KILL_PROCESS_GROUP=1", "--entrypoint", entry, s.image)
-		args = append(args, cmd.Args[1:]...)
+		args = append(args, "-e", "TINI_KILL_PROCESS_GROUP=1", "--entrypoint", argv[0], s.image)
+		args = append(args, argv[1:]...)
 		out, err := dockerOutputEnv(lctx, s.docker, denv, args, nil)
 		if err != nil {
 			return err
@@ -966,21 +996,42 @@ func (s *Starter) launch(ctx context.Context, cmd workspace.Command, st streams)
 		}
 		return nil
 	}
-	if err := create(cmd.Args[0]); err != nil {
+	// Every shell hands on a variable of a name checkEnv let through.
+	join := st.join && s.shell.Load() != shellMissing
+	if err := create(cmd.Args[0], join); err != nil {
 		id = ""
 		return nil, cleanup(err)
 	}
+	// The command's own program is looked up, not the shell in front of it, so
+	// one that is not there is the same error with a Stream as without.
 	abs, pin, err := s.findProgram(lctx, id, cmd.Args[0], dir, env)
 	if err != nil {
 		return nil, cleanup(err)
 	}
+	entry, again := cmd.Args[0], false
+	if join {
+		there, err := s.hasShell(lctx, id)
+		if err != nil {
+			return nil, cleanup(err)
+		}
+		switch {
+		case !there:
+			join, again = false, true
+		case strings.HasPrefix(entry, "-"):
+			// JoinOutput leaves a leading "-" alone, which the path has not.
+			pin = true
+		}
+	}
 	if pin {
+		entry, again = abs, true
+	}
+	if again {
 		old := id
 		if err := removeNamed(s.docker, old); err != nil {
 			return nil, cleanup(err)
 		}
 		id = ""
-		if err := create(abs); err != nil {
+		if err := create(entry, join); err != nil {
 			id = ""
 			return nil, cleanup(err)
 		}
@@ -1020,6 +1071,24 @@ func (s *Starter) launch(ctx context.Context, cmd workspace.Command, st streams)
 	}
 	go p.watch(wctx, cancel)
 	return p, nil
+}
+
+// hasShell is whether the image has the /bin/sh JoinOutput runs, looked up in
+// the created container id as a program is, the first time; the answer is kept.
+func (s *Starter) hasShell(ctx context.Context, id string) (bool, error) {
+	if known := s.shell.Load(); known != shellUnknown {
+		return known == shellThere, nil
+	}
+	ok, _, err := s.programAt(ctx, id, joinShell)
+	if err != nil {
+		return false, err
+	}
+	if ok {
+		s.shell.Store(shellThere)
+	} else {
+		s.shell.Store(shellMissing)
+	}
+	return ok, nil
 }
 
 // launchCause is the error a launch that failed with cause returns: the caller's

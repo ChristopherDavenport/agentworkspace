@@ -199,6 +199,42 @@ func starterNothingLeft(t *testing.T, lockDir string) {
 	}
 }
 
+// TestDockerStarterAStreamChangesNoFailure: in a real container, a program that
+// is not there or cannot run is the same error with a Stream as without, and an
+// exit the same status; a script with no #! line runs both ways, as docker's
+// init runs it.
+func TestDockerStarterAStreamChangesNoFailure(t *testing.T) {
+	starterRuntimes(t, func(t *testing.T, rt Runtime) {
+		dir := resolvedTempDir(t)
+		for name, mode := range map[string]os.FileMode{"plain.txt": 0o644, "noshebang": 0o755} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("exit 5\n"), mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		s, lockDir := starterOwned(t, starterDockerConfig(t, rt, dir, []string{starterEnvPath}), CLI{})
+		ctx := context.Background()
+		for _, args := range [][]string{
+			{"agentworkspace-missing"}, {"./agentworkspace-missing"}, {"./plain.txt"},
+			{"sh", "-c", "exit 7"}, {"false"}, {"./noshebang"},
+		} {
+			var said []string
+			for _, stream := range []io.Writer{nil, io.Discard} {
+				out, err := s.Exec(ctx, workspace.Command{Args: args, Stream: stream})
+				if err != nil {
+					said = append(said, err.Error())
+				} else {
+					said = append(said, fmt.Sprintf("status %d", out.ExitCode))
+				}
+			}
+			if said[0] != said[1] {
+				t.Errorf("%q: %q without a stream, %q with", args, said[0], said[1])
+			}
+		}
+		s.Close()
+		starterNothingLeft(t, lockDir)
+	})
+}
+
 // TestDockerStarterConformance runs the tables every Starter keeps, and the ones
 // every Workspace keeps, over real containers, the temporary directory
 // bind-mounted at its own path and as the work directory.

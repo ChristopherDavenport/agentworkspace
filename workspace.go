@@ -144,6 +144,20 @@ type Command struct {
 	// standard error, interleaved, and Output holds neither. For Start
 	// it is standard error, standard output being Process.Stdout; nil
 	// discards it.
+	//
+	// The order an Exec's two outputs come in is the backend's:
+	//
+	//   - Local hands the process one pipe for both, so the Stream gets
+	//     them in the order written.
+	//   - container.Starter does the same inside the container, through
+	//     its /bin/sh (container.JoinOutput says what that changes), so
+	//     the order written is kept. In an image with no /bin/sh docker
+	//     reads the two apart, and they can be reordered, inside a line
+	//     too.
+	//   - remote, and tunnel over it, send what the served workspace
+	//     writes to its Stream, in that order: the served workspace's.
+	//   - mcpworkspace's Exec carries the two apart, whatever it serves,
+	//     so only each one's own order is kept.
 	Stream io.Writer
 	// Terminal, when set, runs the command, Start's alone, with a
 	// pseudo-terminal of this size as its controlling terminal, in a

@@ -48,6 +48,7 @@ type hostKnobs struct {
 	failCreate   string // create fails with this on standard error
 	createLeaves bool   // a failing create leaves its container
 	cpFail       string // cp fails with this on standard error
+	noShell      bool   // cp finds no /bin/sh: the image has none
 	startFail    string // start fails with this: the program never runs
 	rmFail       string // rm fails with this: the container stays
 	killFail     string // kill fails with this
@@ -356,6 +357,9 @@ func (h *hostDocker) cp(k hostKnobs, args []string, stdout, stderr io.Writer) (i
 		return 1, nil
 	}
 	fi, err := os.Stat(p)
+	if k.noShell && p == "/bin/sh" {
+		err = os.ErrNotExist
+	}
 	switch {
 	case errors.Is(err, syscall.ENOTDIR):
 		io.WriteString(stderr, "Error response from daemon: "+p+": not a directory\n")

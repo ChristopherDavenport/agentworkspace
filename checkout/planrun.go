@@ -352,7 +352,10 @@ func (rp *runPlace) execute(ctx context.Context, m *DockerMaker, plan agentworks
 			cctx, ccancel := context.WithCancel(tctx)
 			sink := &cmdSink{b: budget, w: f, cancel: ccancel}
 			dir := filepath.Join(rp.src.Location, cmd.Dir)
-			exit, rerr := c.ExecStream(cctx, commandArgv(cmd), commandEnv(cmd), dir, nil, sink, sink)
+			// One output file gets both outputs, so they are one pipe in the
+			// container (every place's image has /bin/sh: a make probes for it).
+			argv := container.JoinOutput(commandArgv(cmd))
+			exit, rerr := c.ExecStream(cctx, argv, commandEnv(cmd), dir, nil, sink, sink)
 			ccancel()
 			cr := agentworkspace.CommandResult{Output: f.Name()}
 			ended := false
@@ -445,7 +448,7 @@ func (rp *runPlace) execute(ctx context.Context, m *DockerMaker, plan agentworks
 		}
 		cctx, ccancel := context.WithCancel(tctx)
 		sink := &cmdSink{b: budget, w: f, cancel: ccancel}
-		argv := commandArgv(cmd)
+		argv := container.JoinOutput(commandArgv(cmd))
 		exit, rerr := container.RunStream(cctx, cfg, argv, nil, sink, sink, opts...)
 		ccancel()
 		cr := agentworkspace.CommandResult{Output: f.Name()}

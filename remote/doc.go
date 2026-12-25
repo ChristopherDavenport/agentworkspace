@@ -81,6 +81,8 @@
 // type (415). Exec's reply is NDJSON (application/x-ndjson), one frame
 // a line: {"data": base64} for Command.Stream's output as it arrives,
 // at most 32 KiB of it a frame, when the request asked for a stream,
+// in the order the served workspace wrote it to its own Stream, so the
+// order between standard output and standard error is that workspace's,
 // then one {"output": {...}} or one {"error": {...}}, which is the
 // last; an output its command's leftovers held past the wait for it
 // carries {"error": {"code": "cut_short"}} beside it, in the same frame,

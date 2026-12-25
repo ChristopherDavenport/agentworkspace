@@ -53,6 +53,10 @@ type Backend struct {
 	// Close leaves the served workspace open, as remote's and the
 	// tunnel's do, the served one. Nil is ws.Close.
 	CloseServed func(t *testing.T, ws agentworkspace.Workspace)
+	// Unordered, when set, says why this backend's Exec does not give a
+	// Stream the two outputs in the order they were written; the case
+	// that checks the order is skipped with it.
+	Unordered string
 }
 
 // Run runs every table a Workspace keeps (confinement, a FIFO, Env,
@@ -355,6 +359,8 @@ type ExecBackend struct {
 	// runs its commands in; nil is ws's Close, when it has one, and
 	// otherwise the table that needs it is skipped.
 	CloseServed func(t *testing.T, ws Execer)
+	// Unordered is Backend's.
+	Unordered string
 }
 
 // RunExec runs the Exec table Run runs (status, streams, Dir, Env,
@@ -368,7 +374,7 @@ func RunExec(t *testing.T, backends ...ExecBackend) {
 			dir := t.TempDir()
 			env := []string{"PATH=" + os.Getenv("PATH")}
 			ws := b.Open(t, dir, env)
-			execTable(t, dir, ws, env)
+			execTable(t, dir, ws, env, b.Unordered)
 			if b.Wire {
 				t.Run("refusals name no served path", func(t *testing.T) {
 					noServedPath(t, dir, execRefusals(t, dir, ws))
@@ -447,7 +453,7 @@ func leftoversEndAtClose(t *testing.T, dir string, ws Execer, closeWS func()) {
 func execRuns(t *testing.T, b Backend) {
 	dir := t.TempDir()
 	ws := b.Open(t, dir)
-	execTable(t, dir, ws, ws.Env())
+	execTable(t, dir, ws, ws.Env(), b.Unordered)
 }
 
 // rootOf is ws's Root, or, for an Execer with none, the directory its
@@ -474,8 +480,8 @@ func reachOf(ws Execer) agentworkspace.Reach {
 }
 
 // execTable is the Exec table on ws, a workspace on dir whose
-// environment is env.
-func execTable(t *testing.T, dir string, ws Execer, env []string) {
+// environment is env. unordered is the backend's.
+func execTable(t *testing.T, dir string, ws Execer, env []string, unordered string) {
 	os.Mkdir(filepath.Join(dir, "sub"), 0o755)
 	hello(t, dir)
 	root := rootOf(t, ws)
@@ -524,6 +530,12 @@ func execTable(t *testing.T, dir string, ws Execer, env []string) {
 	if err != nil || stream.String() != "a\nb\n" || len(out.Stdout)+len(out.Stderr) != 0 {
 		t.Errorf("a stream got %q and the output kept %q %q (%v)", stream.String(), out.Stdout, out.Stderr, err)
 	}
+	t.Run("a stream holds both in the order written", func(t *testing.T) {
+		if unordered != "" {
+			t.Skip(unordered)
+		}
+		streamKeepsOrder(t, ws)
+	})
 	if _, err := ws.Exec(ctx, agentworkspace.Command{Args: []string{"pwd"}, Dir: "../"}); !errors.Is(err, agentworkspace.ErrOutside) {
 		t.Errorf("a Dir out of the root: err = %v", err)
 	}
@@ -550,6 +562,33 @@ func execTable(t *testing.T, dir string, ws Execer, env []string) {
 	}
 	execInterrupted(t, dir, ws)
 	execEndsWhatLeftItsGroup(t, dir, ws)
+}
+
+// A command that writes standard output and standard error in turn, with no
+// pause, in short writes, some of them ending no line, gives a Stream the
+// bytes in the order it wrote them.
+func streamKeepsOrder(t *testing.T, ws Execer) {
+	const rounds = 1000
+	script := fmt.Sprintf(`i=0; while [ $i -lt %d ]; do `+
+		`printf 'out%%d ' $i; printf 'err%%d\n' $i >&2; printf 'more%%d\n' $i; printf 'last%%d ' $i >&2; `+
+		`i=$((i+1)); done`, rounds)
+	var want strings.Builder
+	for i := range rounds {
+		fmt.Fprintf(&want, "out%d err%d\nmore%d\nlast%d ", i, i, i, i)
+	}
+	var stream bytes.Buffer
+	out, err := ws.Exec(context.Background(), agentworkspace.Command{Args: []string{"sh", "-c", script}, Stream: &stream})
+	if err != nil || out.ExitCode != 0 {
+		t.Fatalf("Exec = %+v, %v", out, err)
+	}
+	if got, want := stream.String(), want.String(); got != want {
+		at := 0
+		for at < len(got) && at < len(want) && got[at] == want[at] {
+			at++
+		}
+		near := func(s string) string { return s[max(0, at-40):min(len(s), at+40)] }
+		t.Errorf("the stream left the order at byte %d of %d (it has %d): got %q, want %q", at, len(want), len(got), near(got), near(want))
+	}
 }
 
 // A command that exits while what it left running holds its output

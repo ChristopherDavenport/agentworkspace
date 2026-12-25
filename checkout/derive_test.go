@@ -88,6 +88,10 @@ func (d *localDocker) runStep(ctx context.Context, args, cmd []string, stdout io
 	d.steps = append(d.steps, strings.Join(args, " "))
 	step := d.step
 	d.bmu.Unlock()
+	// step is given the plan's command, without the shell that joins its outputs.
+	if join := container.JoinOutput([]string{"x"}); len(cmd) >= len(join) && slices.Equal(cmd[:len(join)-1], join[:len(join)-1]) {
+		cmd = cmd[len(join)-1:]
+	}
 	exit, out := 0, ""
 	if step != nil {
 		var err error

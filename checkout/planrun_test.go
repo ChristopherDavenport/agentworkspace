@@ -102,13 +102,16 @@ func TestRunContainersHaveNoNetworkAndTheMountsTheNoteGives(t *testing.T) {
 	if want := "-w " + filepath.Join(mustManifest(t, f.srcDir).Location, "svc") + " "; !strings.Contains(runs[0], want) {
 		t.Errorf("the first run command lacks %q: %s", want, runs[0])
 	}
-	for _, want := range []string{"-e OUT=" + outTarget + "/x", "-e A=b", "--entrypoint " + outTarget + "/bin "} {
+	// Each command's one output file gets both outputs, so they are joined in the
+	// container, in the build step and the run step alike.
+	const join = ` -c exec "$@" 2>&1 sh `
+	for _, want := range []string{"-e OUT=" + outTarget + "/x", "-e A=b", "--entrypoint /bin/sh ", join + outTarget + "/bin"} {
 		if !strings.Contains(runs[0], want) {
 			t.Errorf("the first run command lacks %q: %s", want, runs[0])
 		}
 	}
-	if !strings.Contains(exec[0], outTarget+"/bin") {
-		t.Errorf("the build command is %q, want {out} replaced", exec[0])
+	if !strings.Contains(exec[0], " /bin/sh"+join+"go test -c -o "+outTarget+"/bin") {
+		t.Errorf("the build command is %q, want it joined and {out} replaced", exec[0])
 	}
 	made := 0
 	for _, c := range f.docker.find("volume create") {

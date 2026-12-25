@@ -25,25 +25,6 @@ func argvAt(run, flag, value string) int {
 	return -1
 }
 
-// shippedEcosystem is the shipped ecosystem name, with its config changed by change.
-// change must copy any slice it alters: the shipped config is not to be changed.
-func shippedEcosystem(t *testing.T, name string, change func(*ecosystem.Config)) ecosystem.Ecosystem {
-	t.Helper()
-	shipped, err := ecosystem.Shipped()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg := shipped[name]
-	if change != nil {
-		change(&cfg)
-	}
-	e, err := ecosystem.FromConfig(name, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return e
-}
-
 // cacheMakerWith is cacheMakerIn over the ecosystems ecos, with env as the maker's
 // environment.
 func cacheMakerWith(t *testing.T, g *Git, state, lock string, d container.Docker, resolve cacheResolver, ecos []ecosystem.Ecosystem, env []string) *DockerMaker {
@@ -132,11 +113,10 @@ func TestMakeMakesAnEmptyLowerForAMissingSharedCache(t *testing.T) {
 // is a read-only bind of its host directory when that exists, and skipped when it
 // does not.
 func TestMakeMountsASharedCacheWithoutOverlayReadOnly(t *testing.T) {
-	noOverlay := func(c *ecosystem.Config) {
-		c.Caches = slices.Clone(c.Caches)
-		for i := range c.Caches {
-			if c.Caches[i].Name == "mod" {
-				c.Caches[i].Overlay = false
+	noOverlay := func(e *testEcosystem) {
+		for i := range e.caches {
+			if e.caches[i].Name == "mod" {
+				e.caches[i].Overlay = false
 			}
 		}
 	}
@@ -152,7 +132,7 @@ func TestMakeMountsASharedCacheWithoutOverlayReadOnly(t *testing.T) {
 				}
 			}
 			f := newDockerFixture(t)
-			eco := shippedEcosystem(t, "go", noOverlay)
+			eco := goEcosystem(noOverlay)
 			f.m = cacheMakerWith(t, f.g, f.state, filepath.Join(filepath.Dir(f.state), "lock"), f.docker,
 				resolveTo(map[string]string{"mod": mod, "build": filepath.Join(keptDir(t), "gocache")}),
 				[]ecosystem.Ecosystem{eco}, nil)
@@ -260,11 +240,10 @@ func TestMakeInRWModeFallsBackToAReadOnlyBindWithoutOverlays(t *testing.T) {
 // module cache is not an overlay and its host directory is missing, so it is skipped;
 // the build cache is mounted and is not noted.
 func TestMakeNotesASkippedCacheInBothModes(t *testing.T) {
-	noOverlay := func(c *ecosystem.Config) {
-		c.Caches = slices.Clone(c.Caches)
-		for i := range c.Caches {
-			if c.Caches[i].Name == "mod" {
-				c.Caches[i].Overlay = false
+	noOverlay := func(e *testEcosystem) {
+		for i := range e.caches {
+			if e.caches[i].Name == "mod" {
+				e.caches[i].Overlay = false
 			}
 		}
 	}
@@ -284,7 +263,7 @@ func TestMakeNotesASkippedCacheInBothModes(t *testing.T) {
 	t.Run("clone", func(t *testing.T) {
 		f := newDockerFixture(t)
 		f.m = cacheMakerWith(t, f.g, f.state, filepath.Join(filepath.Dir(f.state), "lock"), f.docker,
-			resolve(), []ecosystem.Ecosystem{shippedEcosystem(t, "go", noOverlay)}, nil)
+			resolve(), []ecosystem.Ecosystem{goEcosystem(noOverlay)}, nil)
 		made, err := f.m.Make(context.Background(), goRequest(f.ws))
 		if err != nil {
 			t.Fatal(err)
@@ -296,7 +275,7 @@ func TestMakeNotesASkippedCacheInBothModes(t *testing.T) {
 		root := t.TempDir()
 		app, _ := rwFixtureRepo(t, g, root)
 		m := cacheMakerWith(t, g, filepath.Join(root, "state"), filepath.Join(root, "lock"), newFakeDocker(),
-			resolve(), []ecosystem.Ecosystem{shippedEcosystem(t, "go", noOverlay)}, nil)
+			resolve(), []ecosystem.Ecosystem{goEcosystem(noOverlay)}, nil)
 		req := goRequest(app)
 		req.Mode = agentworkspace.ModeRW
 		made, err := m.Make(context.Background(), req)
@@ -315,7 +294,7 @@ func TestMakeMountsACargoCacheUnderATmpfsAtItsHome(t *testing.T) {
 	f := newDockerFixture(t)
 	f.m = cacheMakerWith(t, f.g, f.state, filepath.Join(filepath.Dir(f.state), "lock"), f.docker,
 		resolveTo(map[string]string{"registry": registry, "git": gitDir}),
-		[]ecosystem.Ecosystem{shippedEcosystem(t, "cargo", nil)}, nil)
+		[]ecosystem.Ecosystem{cargoEcosystem()}, nil)
 	req := makeRequest(f.ws)
 	req.Ecosystems = []string{"cargo"}
 	if _, err := f.m.Make(context.Background(), req); err != nil {
@@ -352,7 +331,7 @@ func TestMakeFailsBeforeAnyContainerWhenAVariableConflicts(t *testing.T) {
 	f := newDockerFixture(t)
 	f.m = cacheMakerWith(t, f.g, f.state, filepath.Join(filepath.Dir(f.state), "lock"), f.docker,
 		resolveTo(map[string]string{"mod": mod, "build": build}),
-		[]ecosystem.Ecosystem{goEcosystem(t, nil)}, []string{"GOPROXY=https://proxy.golang.org"})
+		[]ecosystem.Ecosystem{goEcosystem(nil)}, []string{"GOPROXY=https://proxy.golang.org"})
 	_, err := f.m.Make(context.Background(), goRequest(f.ws))
 	if err == nil {
 		t.Fatal("Make succeeded over a conflicting GOPROXY")
@@ -373,7 +352,7 @@ func TestEnvNamesAgreeWithTheMakersEnvironment(t *testing.T) {
 	f := newDockerFixture(t)
 	f.m = cacheMakerWith(t, f.g, f.state, filepath.Join(filepath.Dir(f.state), "lock"), f.docker,
 		resolveTo(map[string]string{"mod": mod, "build": build}),
-		[]ecosystem.Ecosystem{goEcosystem(t, nil)}, []string{"GOPROXY=off"})
+		[]ecosystem.Ecosystem{goEcosystem(nil)}, []string{"GOPROXY=off"})
 	if _, err := f.m.Make(context.Background(), goRequest(f.ws)); err != nil {
 		t.Fatal(err)
 	}

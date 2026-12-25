@@ -16,7 +16,7 @@ const modulePath = "github.com/ChristopherDavenport/agentworkspace"
 // lines, checkout, the walk of a location and the host's git runner, with
 // internal/lifetime, what Local and the tables share. A nested module
 // (mcpworkspace, tunnel) is not one of them.
-var rootPackages = []string{modulePath, modulePath + "/remote", modulePath + "/workspacetest", modulePath + "/fetch", modulePath + "/ecosystem", modulePath + "/ecosystemtest", modulePath + "/container", modulePath + "/checkout", modulePath + "/internal/lifetime", modulePath + "/internal/wireerr", modulePath + "/internal/portproc"}
+var rootPackages = []string{modulePath, modulePath + "/remote", modulePath + "/workspacetest", modulePath + "/fetch", modulePath + "/ecosystem", modulePath + "/container", modulePath + "/checkout", modulePath + "/internal/lifetime", modulePath + "/internal/wireerr", modulePath + "/internal/portproc"}
 
 // TestImportBoundary enforces the module's one dependency rule: every
 // package in it, and every test of one, imports the standard library
@@ -24,7 +24,7 @@ var rootPackages = []string{modulePath, modulePath + "/remote", modulePath + "/w
 // interface, Local, remote or the tables pays for nothing else. A package
 // that needs a dependency is a nested module.
 func TestImportBoundary(t *testing.T) {
-	for _, dir := range []string{".", "remote", "workspacetest", "fetch", "ecosystem", "ecosystemtest", "container", "checkout", "internal/lifetime", "internal/wireerr", "internal/portproc"} {
+	for _, dir := range []string{".", "remote", "workspacetest", "fetch", "ecosystem", "container", "checkout", "internal/lifetime", "internal/wireerr", "internal/portproc"} {
 		pkg, err := build.Default.ImportDir(dir, 0)
 		if err != nil {
 			t.Fatal(err)

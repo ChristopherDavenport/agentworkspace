@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	workspace "github.com/ChristopherDavenport/agentworkspace"
 	"github.com/ChristopherDavenport/agentworkspace/ecosystem"
 )
 
@@ -496,51 +495,5 @@ func TestResolveCacheDirLiteralSymlinkIsResolved(t *testing.T) {
 	}
 	if _, err := ecosystem.ResolveCacheDir(context.Background(), cacheWith(ecosystem.CacheDir{Path: via}), ecosystem.ResolveOptions{}); !errors.Is(err, ecosystem.ErrCacheRefused) {
 		t.Errorf("a link to a credential directory: error = %v, want ErrCacheRefused", err)
-	}
-}
-
-// TestShippedGoModuleCacheIsAnOverlay holds Go's module cache to the overlay the
-// place writes into over the host's copy, which stays read-only and is a read root.
-func TestShippedGoModuleCacheIsAnOverlay(t *testing.T) {
-	e := shipped(t)["go"]
-	var found bool
-	for _, c := range e.Caches() {
-		if c.Name != "mod" {
-			continue
-		}
-		found = true
-		if c.Access != ecosystem.Shared || !c.Overlay || !c.ReadRoot {
-			t.Errorf("go mod cache: access %v overlay %v read_root %v, want shared, an overlay and a read root", c.Access, c.Overlay, c.ReadRoot)
-		}
-	}
-	if !found {
-		t.Fatal("no mod cache")
-	}
-	for _, note := range e.Context() {
-		if strings.Contains(note, "read-only") {
-			t.Errorf("go note still says read-only: %q", note)
-		}
-	}
-	m := ecosystem.Member(e, map[string]string{"mod": "/place/mod", "build": "/place/build"})
-	if want := (workspace.Cache{Path: "/place/mod", Access: workspace.AccessOverlay}); !slices.Contains(m.Caches, want) {
-		t.Errorf("Member(go) caches = %+v, want %+v", m.Caches, want)
-	}
-}
-
-// TestShippedNpmCacheReplacesItsIndex holds npm's cache to the index it replaces
-// rather than merges, so a brought-back index is not mixed with the old one.
-func TestShippedNpmCacheReplacesItsIndex(t *testing.T) {
-	var found bool
-	for _, c := range shipped(t)["npm"].Caches() {
-		if c.Name != "cache" {
-			continue
-		}
-		found = true
-		if want := []string{"_cacache/index-v5/**"}; !slices.Equal(c.Replace, want) {
-			t.Errorf("npm cache replace = %v, want %v", c.Replace, want)
-		}
-	}
-	if !found {
-		t.Fatal("no npm cache")
 	}
 }

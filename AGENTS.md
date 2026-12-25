@@ -49,17 +49,16 @@ interface.
   brings files from outside into a place with no network. A request's
   commands run in a runner that reaches only its hosts, and the changed
   files come back through an `os.Root`, all or nothing.
-- `ecosystem`: what a language needs in an isolated place (its toolchain
-  check, caches, offline variables, dependencies through `fetch`,
-  after-fetch steps and context), with `FromConfig`, `Detect` and
-  `Shipped`.
-- `ecosystemtest`: the conformance table every `ecosystem.Ecosystem`
-  holds to, run with a place and a fetch runner the caller gives, as
-  `workspacetest` is for a `Workspace`.
-- `ecosystem` imports `fetch`, never the reverse. None of `fetch`,
-  `ecosystem` or `ecosystemtest` imports a container package: a
-  container is a place or a runner a caller supplies, and these packages
-  name no kind of place.
+- `ecosystem`: the contract for what a language needs in an isolated
+  place (its toolchain check, caches, offline variables, dependencies
+  through `fetch`, after-fetch steps and context), and what a maker does
+  with it (`Member`, `ResolveCacheDir`, `ExpandHome`). It holds no
+  language: the languages, their config, `Detect` and the conformance
+  table (`ecosystemtest`) are in `../agentecosystem`, so a language is
+  added or changed there.
+- `ecosystem` imports `fetch`, never the reverse. Neither `fetch` nor
+  `ecosystem` imports a container package: a container is a place or a
+  runner a caller supplies, and these packages name no kind of place.
 - The root module imports the standard library alone. `make deps` and
   a test (`TestImportBoundary`, which names the root's packages)
   enforce it. Anything with a dependency is a nested module, and none

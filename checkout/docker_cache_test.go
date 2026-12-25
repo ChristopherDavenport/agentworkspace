@@ -69,24 +69,6 @@ func removeCacheDir(t *testing.T, dir string) {
 	}
 }
 
-// shippedNamed is the shipped ecosystem named name, as the maker's config holds it.
-func shippedNamed(t *testing.T, name string) ecosystem.Ecosystem {
-	t.Helper()
-	shipped, err := ecosystem.Shipped()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg, ok := shipped[name]
-	if !ok {
-		t.Fatalf("no shipped ecosystem %q", name)
-	}
-	e, err := ecosystem.FromConfig(name, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return e
-}
-
 // goCachePlace is a real place over a small Go module. Its mod cache is the host
 // directory mod, which the place overlays (the host copy is never written), and its
 // build cache is the host directory build, a per-place cache. The module names no
@@ -95,7 +77,7 @@ func shippedNamed(t *testing.T, name string) ecosystem.Ecosystem {
 func goCachePlace(t *testing.T, mod, build string) *realPlace {
 	t.Helper()
 	p := newRealPlace(t, func(o *DockerOptions) {
-		o.Ecosystems = []ecosystem.Ecosystem{goEcosystem(t, nil)}
+		o.Ecosystems = []ecosystem.Ecosystem{goEcosystem(nil)}
 		o.FetchProxy = &container.ProxySidecar{Binary: egressProxy(t)}
 		o.ResolveCache = resolveTo(map[string]string{"mod": mod, "build": build})
 	})
@@ -301,7 +283,7 @@ func TestDockerCargoHomeIsWritable(t *testing.T) {
 	}
 	reg, git := hostCacheDir(t), hostCacheDir(t)
 	p := newRealPlace(t, func(o *DockerOptions) {
-		o.Ecosystems = []ecosystem.Ecosystem{shippedNamed(t, "cargo")}
+		o.Ecosystems = []ecosystem.Ecosystem{cargoEcosystem()}
 		o.FetchProxy = &container.ProxySidecar{Binary: egressProxy(t)}
 		o.ResolveCache = resolveTo(map[string]string{"registry": reg, "git": git})
 	})

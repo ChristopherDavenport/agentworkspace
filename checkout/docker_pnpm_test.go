@@ -49,7 +49,7 @@ func needPnpm(t *testing.T) {
 func pnpmPlace(t *testing.T, store, metadata string, files map[string]string) *realPlace {
 	t.Helper()
 	p := newRealPlace(t, func(o *DockerOptions) {
-		o.Ecosystems = []ecosystem.Ecosystem{shippedNamed(t, "pnpm")}
+		o.Ecosystems = []ecosystem.Ecosystem{pnpmEcosystem()}
 		o.FetchProxy = &container.ProxySidecar{Binary: egressProxy(t)}
 		o.ResolveCache = resolveTo(map[string]string{"store": store, "metadata": metadata})
 	})

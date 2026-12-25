@@ -242,7 +242,7 @@ func TestAKeptLayerIsCopiedWhereItCannotBeLinked(t *testing.T) {
 // fetches do not change.
 func TestAKeptLayerLiesOverTheHostsCacheInRunsAndDerivedPlaces(t *testing.T) {
 	f := newPlanFixture(t)
-	f.m.o.Ecosystems = []ecosystem.Ecosystem{goEcosystem(t, nil)}
+	f.m.o.Ecosystems = []ecosystem.Ecosystem{goEcosystem(nil)}
 	mod := keptDir(t)
 	f.m.o.ResolveCache = resolveTo(map[string]string{"mod": mod, "build": keptDir(t)})
 	mustUpdate(t, f.srcDir, func(m *Manifest) { m.Ecosystems = []string{"go"} })

@@ -220,26 +220,14 @@ func TestDockerFetchRunsAfterFetchWithTheImagesPATH(t *testing.T) {
 }
 
 // fetchFixture is a dockerFixture over the repositories a and b, whose maker
-// holds the shipped ecosystems named, and whose fetch runs through runner (nil
+// holds the stand-in ecosystems named, and whose fetch runs through runner (nil
 // takes one that must never run). The fake docker answers the place's commands.
 func fetchFixture(t *testing.T, runner fetch.Runner, names ...string) *dockerFixture {
 	t.Helper()
 	f := newDockerFixture(t)
-	shipped, err := ecosystem.Shipped()
-	if err != nil {
-		t.Fatal(err)
-	}
 	var ecos []ecosystem.Ecosystem
 	for _, n := range names {
-		cfg, ok := shipped[n]
-		if !ok {
-			t.Fatalf("no shipped ecosystem %q", n)
-		}
-		e, err := ecosystem.FromConfig(n, cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ecos = append(ecos, e)
+		ecos = append(ecos, standIn(t, n))
 	}
 	if runner == nil {
 		runner = fetch.RunnerFunc(func(context.Context, fetch.Job) (fetch.Result, error) {
@@ -283,28 +271,6 @@ func makerOver(t *testing.T, f *dockerFixture, ecos []ecosystem.Ecosystem, runne
 	return m
 }
 
-// goEcosystem is the shipped go ecosystem, with its config changed by change.
-func goEcosystem(t *testing.T, change func(*ecosystem.Config)) ecosystem.Ecosystem {
-	t.Helper()
-	shipped, err := ecosystem.Shipped()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg := shipped["go"]
-	if cfg.Fetch != nil {
-		f := *cfg.Fetch // a copy, so the change does not reach the shipped config
-		cfg.Fetch = &f
-	}
-	if change != nil {
-		change(&cfg)
-	}
-	e, err := ecosystem.FromConfig("go", cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return e
-}
-
 // TestFetchReachesOnlyTheHostsRecordedAtMake widens the go ecosystem's hosts in
 // the config after Make, with a new maker over the same state. The request built
 // from the wider config names the new host, but the fetch's job reaches only the
@@ -321,7 +287,7 @@ func TestFetchReachesOnlyTheHostsRecordedAtMake(t *testing.T) {
 	id := makeWithEcosystem(t, f, "go")
 	crashed(t, f, id) // the process that made the place has exited: its locks are free
 
-	wider := goEcosystem(t, func(c *ecosystem.Config) { c.Fetch.Hosts = append(c.Fetch.Hosts, "evil.example.com") })
+	wider := goEcosystem(func(e *testEcosystem) { e.fetch.Hosts = append(e.fetch.Hosts, "evil.example.com") })
 	req, err := wider.Dependencies(".", nil)
 	if err != nil || !slices.Contains(req.Hosts, "evil.example.com") {
 		t.Fatalf("the wider config's request = %+v, %v; want evil.example.com named", req.Hosts, err)
@@ -403,14 +369,7 @@ func TestMakeRefusesAnEcosystemTheConfigLacks(t *testing.T) {
 	}
 	requireCalls(t, f.docker, "run", false)
 
-	shipped, err := ecosystem.Shipped()
-	if err != nil {
-		t.Fatal(err)
-	}
-	goEco, err := ecosystem.FromConfig("go", shipped["go"])
-	if err != nil {
-		t.Fatal(err)
-	}
+	goEco := goEcosystem(nil)
 	if _, err := NewDocker(DockerOptions{StateDir: t.TempDir(), LockDir: t.TempDir(), Docker: newFakeDocker(), Git: f.g, Ecosystems: []ecosystem.Ecosystem{goEco, goEco}, FetchRunner: noFetch(new(int))}); err == nil {
 		t.Error("NewDocker with one ecosystem listed twice did not fail")
 	}

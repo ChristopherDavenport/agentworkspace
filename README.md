@@ -413,22 +413,16 @@ container, and know no kind of place. They need no tag beyond the root's.
   each against HEAD. A `fetch.Runner` runs the commands in a
   place that reaches only those hosts. `fetch.Fetch` brings the changed
   files back into the project through an `os.Root`, all or nothing.
-- `ecosystem` says what a language needs in such a place: its
-  toolchain, its caches (shared read-only, or kept to the place), the
-  variables that keep it offline, its dependencies as a `fetch` request,
-  the commands that run after a fetch, and notes for the model. The
-  shipped languages (Go, npm, pnpm, cargo, uv) are JSON config
-  (`ecosystems.json`), and `FromConfig` builds one from any config.
-  Credentials go to the fetch side only, and nothing a fetch runs
-  executes package code. A language's `refuse` names files and strings
-  that stop a fetch with a clear message; it is a courtesy, and the flags
-  of the fetch's commands are the defence.
+- `ecosystem` is the contract for what a language needs in such a place:
+  its toolchain, its caches (shared read-only or as an overlay, or kept
+  to the place), the variables that keep it offline, its dependencies as
+  a `fetch` request, the commands that run after a fetch, and notes for
+  the model. It holds no language. Credentials go to the fetch side
+  only.
 
-`ecosystemtest` is the conformance table every ecosystem holds to, in a
-place with no network: a warm cache builds, a cold one fails fast, a
-fetch and its after-fetch step build, and nothing writes a shared cache.
-It takes the place and the fetch runner as parameters; the fakes in it
-run offline.
+The languages, the JSON config they are built from and the conformance
+table every `ecosystem.Ecosystem` holds to are in
+[agentecosystem](https://github.com/ChristopherDavenport/agentecosystem).
 
 ## Containers: container
 
@@ -724,17 +718,6 @@ container could not be removed releases its lock and keeps the file, and
 prefixes). A template that sets mounts, a name, a work directory or a network
 is refused.
 `TestDockerFetchNoHosts` and `TestDockerFetchHosts` run it on runc.
-`TestDockerEcosystem` runs the ecosystem conformance table on real containers
-for the four shipped languages, go, npm, cargo and uv, with `container` as the
-place and `FetchRunner` as the fetch runner: `AGENTWORKSPACE_ECOSYSTEM_IMAGE=<image>
-go test -tags docker ./container/ -run DockerEcosystem -timeout 60m`. It skips
-when the variable is unset. The image must already be on the docker host and
-hold go, node and npm, cargo and rustup, uv, and a uv-managed python under
-`UV_PYTHON_INSTALL_DIR`, which the test copies out as uv's warm interpreters;
-`AGENTWORKSPACE_ECOSYSTEM_RUNTIME` names the runtime (runsc when docker lists
-it, else runc). Each language's project is in `testdata/ecosystems`; its warm
-caches are what a fetch of one dependency brings, from a fetch run first, so
-the fetch needs that language's hosts reachable from this machine.
 
 ## Planned
 

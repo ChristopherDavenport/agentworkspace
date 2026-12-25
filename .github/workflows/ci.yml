@@ -87,8 +87,7 @@ jobs:
 
   # The tests behind the docker build tag, on real docker: package
   # container's, under runc, the one runtime the runner has (gVisor's and
-  # Kata's subtests skip). The ecosystem table skips too, as it needs an
-  # image with every toolchain. A test skips when docker or its image is
+  # Kata's subtests skip). A test skips when docker or its image is
   # missing, so the first step fails the job there instead.
   docker:
     name: Docker (runc)

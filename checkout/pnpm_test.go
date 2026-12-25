@@ -2,12 +2,12 @@ package checkout
 
 import "testing"
 
-// TestPnpmMetadataIsReplaced holds the shipped pnpm metadata cache's replace
+// TestPnpmMetadataIsReplaced holds the pnpm metadata cache's replace
 // patterns to the names pnpm gives: its metadata files, which change when a
 // package gets a new version, are taken from the fetch, and everything else it
 // keeps in its cache directory is left as the place has it.
 func TestPnpmMetadataIsReplaced(t *testing.T) {
-	patterns := cacheReplace(shippedEcosystem(t, "pnpm", nil), "metadata")
+	patterns := cacheReplace(pnpmEcosystem(), "metadata")
 	for rel, want := range map[string]bool{
 		"metadata/registry.npmjs.org/vitest.json":                  true, // pnpm 8 and 9
 		"metadata-v1.2/registry.npmjs.org/vitest.json":             true,

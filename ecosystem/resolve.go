@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -309,6 +310,33 @@ func within(p, dir string) bool {
 		return true
 	}
 	return p == dir || strings.HasPrefix(p, dir+string(filepath.Separator))
+}
+
+// credentialHomes are the names a literal cache directory must not have: a
+// credential file, a credential directory, or a whole tool home that holds them
+// (the cargo home is ~/.cargo, which holds credentials.toml). A cache is one
+// directory under such a home, mounted with Under.
+var credentialHomes = []string{"credentials.toml", "credentials", ".ssh", ".gnupg", ".docker", ".aws", ".npmrc", ".cargo"}
+
+// credentialDir reports whether a literal host directory is a credential, or a
+// whole home directory a place never mounts: one of credentialHomes by its last
+// element; the root, /home, /root, /Users; or a path exactly one element under
+// /home or /Users, which is a user's home. A command's directory is checked when
+// the maker resolves it, since its output is not known here.
+func credentialDir(p string) bool {
+	if slices.Contains(credentialHomes, path.Base(p)) {
+		return true
+	}
+	switch p {
+	case "/", "/home", "/root", "/Users":
+		return true
+	}
+	for _, parent := range []string{"/home/", "/Users/"} {
+		if rest, ok := strings.CutPrefix(p, parent); ok && rest != "" && !strings.Contains(rest, "/") {
+			return true
+		}
+	}
+	return false
 }
 
 // refuseCacheDir is ErrCacheRefused when p is a credential or a whole home.

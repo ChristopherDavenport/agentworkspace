@@ -24,7 +24,7 @@
 //   - Context: notes for the model.
 //
 // Two homes are in play, and each use of {home} says which. The place's home
-// directory is the maker's to give, so no shipped value names one. An offline
+// directory is the maker's to give, so an implementation names none. An offline
 // variable's value may start with the placeholder {home}, which stands for the
 // place's home; the maker expands it with ExpandHome before it sets the
 // variable. A cache's Dir is a host location, an absolute path on the machine
@@ -45,10 +45,9 @@
 // The package imports fetch and never the reverse, and nothing here opens a
 // place or names a kind of place. The plan a part returns is data a maker
 // applies: a dax box turns the caches into mounts and the variables into its
-// environment; local work uses it only to state what it found. Member and
-// ObservedWarm turn an ecosystem into the place statement's members (package
-// agentworkspace's Ecosystem), and import the root package, which imports
-// nothing of this one.
+// environment; local work uses it only to state what it found. Member turns an
+// ecosystem into the place statement's member (package agentworkspace's
+// Ecosystem), and imports the root package, which imports nothing of this one.
 //
 // Resolving a cache's host directory. A literal Dir is cleaned. A command Dir
 // is run by the maker, never by a language, under ResolveCacheDir's rules: in a
@@ -59,11 +58,14 @@
 // command says it is. A command's output is checked, not trusted, and it runs
 // on the host, so it is the only host code a cache entry runs.
 //
-// FromConfig is the generic implementation, from JSON. Detect and Shipped
-// give the shipped languages, which are config, not code.
+// The package is the contract alone: it holds no language. The languages, their
+// config and the conformance table every Ecosystem holds to are in the module
+// github.com/ChristopherDavenport/agentecosystem.
 package ecosystem
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -80,10 +82,10 @@ import (
 // copies: a caller may change what a method returns without changing the
 // implementation.
 type Ecosystem interface {
-	// Name is the language's name, such as "go" or "npm".
+	// Name is the language's name.
 	Name() string
 	// Recognise reports whether the project under root is this language's, from
-	// its files: one of its detect names is a regular file at the project's root.
+	// its files, which it reads through root alone.
 	Recognise(root *os.Root) bool
 	// Toolchain is the version the language wants, its pins and the command
 	// that prints the version the place has.
@@ -151,8 +153,8 @@ type Cache struct {
 	// the home itself. Relative, clean, with no .. element, and not ".".
 	Under string `json:"under,omitempty"`
 	// Overlay, on a shared cache, says the language writes into it inside the
-	// place (uv and npm do): the place sees an overlay on the host copy, so the
-	// writes stay in the place. Only a shared cache may be an overlay.
+	// place: the place sees an overlay on the host copy, so the writes stay in the
+	// place. Only a shared cache may be an overlay.
 	Overlay bool `json:"overlay,omitempty"`
 	// Replace lists paths within the cache that an ingest overwrites rather than
 	// keeps: the brought-back cache replaces the old one there instead of
@@ -174,6 +176,62 @@ type Cache struct {
 type CacheDir struct {
 	Path    string
 	Command []string
+}
+
+// MarshalJSON writes an access as its config name.
+func (a Access) MarshalJSON() ([]byte, error) {
+	if a != Shared && a != PerPlace {
+		return nil, fmt.Errorf("access: %s is not shared or place", a)
+	}
+	return json.Marshal(a.String())
+}
+
+// UnmarshalJSON reads an access from "shared" or "place".
+func (a *Access) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return fmt.Errorf("access: want a string, shared or place: %w", err)
+	}
+	switch s {
+	case "shared":
+		*a = Shared
+	case "place":
+		*a = PerPlace
+	default:
+		return fmt.Errorf("access %q: want shared or place", s)
+	}
+	return nil
+}
+
+// MarshalJSON writes Command as an array when it is set, else Path as a string.
+func (d CacheDir) MarshalJSON() ([]byte, error) {
+	if d.Command != nil {
+		return json.Marshal(d.Command)
+	}
+	return json.Marshal(d.Path)
+}
+
+// UnmarshalJSON reads a string as Path and an array of strings as Command. Any
+// other value is an error.
+func (d *CacheDir) UnmarshalJSON(b []byte) error {
+	b = bytes.TrimSpace(b)
+	switch {
+	case len(b) > 0 && b[0] == '"':
+		var p string
+		if err := json.Unmarshal(b, &p); err != nil {
+			return err
+		}
+		*d = CacheDir{Path: p}
+	case len(b) > 0 && b[0] == '[':
+		var c []string
+		if err := json.Unmarshal(b, &c); err != nil {
+			return err
+		}
+		*d = CacheDir{Command: c}
+	default:
+		return fmt.Errorf("dir: want a path (a JSON string) or a command (an array of strings), not %s", b)
+	}
+	return nil
 }
 
 // Toolchain is a language's toolchain: the command that prints the version the
@@ -289,26 +347,4 @@ func ExpandHome(value, home string) (string, error) {
 // only form in which the placeholder may stand in a value.
 func leadingHome(p string) bool {
 	return p == homePlaceholder || strings.HasPrefix(p, homePlaceholder+"/")
-}
-
-// credentialName reports whether a variable name holds a credential: a token,
-// a password, a secret, an auth setting, a key or an access key. A variable the
-// place holds must not be one. KEY counts as a word of the name, so NPM_KEY is
-// one and KEYBOARD is not.
-func credentialName(name string) bool {
-	n := strings.ToLower(name)
-	for _, word := range []string{"token", "password", "passwd", "secret", "credential", "auth", "apikey", "api_key", "access_key", "netrc", "username"} {
-		if strings.Contains(n, word) {
-			return true
-		}
-	}
-	words := strings.FieldsFunc(n, func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
-	})
-	for _, w := range words {
-		if w == "key" {
-			return true
-		}
-	}
-	return false
 }

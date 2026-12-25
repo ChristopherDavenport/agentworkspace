@@ -35,14 +35,14 @@ func stagesGoCache(t *testing.T) fetch.Runner {
 // afterFetchMarker. Its mod cache resolves to a kept directory and its build cache
 // to a directory that does not exist yet; its fetch runs through runner. The go.sum
 // of a is committed, so the fetch's bring-back of it is a change.
-func stagedCacheFixture(t *testing.T, runner fetch.Runner, change func(*ecosystem.Config)) *dockerFixture {
+func stagedCacheFixture(t *testing.T, runner fetch.Runner, change func(*testEcosystem)) *dockerFixture {
 	t.Helper()
 	f := newDockerFixture(t)
 	mod, build := keptDir(t), filepath.Join(keptDir(t), "gocache")
-	eco := goEcosystem(t, func(c *ecosystem.Config) {
-		c.AfterFetch = [][]string{{"echo", afterFetchMarker}}
+	eco := goEcosystem(func(e *testEcosystem) {
+		e.afterFetch = [][]string{{"echo", afterFetchMarker}}
 		if change != nil {
-			change(c)
+			change(e)
 		}
 	})
 	m, err := NewDocker(DockerOptions{
@@ -209,11 +209,10 @@ func TestDockerFetchStopsWhenTheImageHasNoTar(t *testing.T) {
 // after-fetch step, and leaves no work directory. (A Fallback overlay cannot reach a
 // fetch: Make refuses overlays on a rootless docker in a clone-mode place.)
 func TestDockerFetchRefusesAReadOnlyStagedCache(t *testing.T) {
-	f := stagedCacheFixture(t, stagesGoCache(t), func(c *ecosystem.Config) {
-		c.Caches = slices.Clone(c.Caches)
-		for i := range c.Caches {
-			if c.Caches[i].Name == "mod" {
-				c.Caches[i].Overlay = false
+	f := stagedCacheFixture(t, stagesGoCache(t), func(e *testEcosystem) {
+		for i := range e.caches {
+			if e.caches[i].Name == "mod" {
+				e.caches[i].Overlay = false
 			}
 		}
 	})
@@ -279,13 +278,13 @@ func TestDockerFetchNotesACacheThePlaceDoesNotRecord(t *testing.T) {
 		writeFile(t, filepath.Join(job.Staging, "build", "f.txt"), "fetched")
 		return fetch.Result{Ran: len(job.Commands)}, nil
 	})
-	f := stagedCacheFixture(t, runner, func(c *ecosystem.Config) {
-		c.Caches = slices.DeleteFunc(slices.Clone(c.Caches), func(c ecosystem.Cache) bool { return c.Name == "build" })
+	f := stagedCacheFixture(t, runner, func(e *testEcosystem) {
+		e.caches = slices.DeleteFunc(e.caches, func(c ecosystem.Cache) bool { return c.Name == "build" })
 	})
 	id := makeWithEcosystem(t, f, "go")
 	// The program is upgraded: its go ecosystem has the build cache.
-	f.m.o.Ecosystems = []ecosystem.Ecosystem{goEcosystem(t, func(c *ecosystem.Config) {
-		c.AfterFetch = [][]string{{"echo", afterFetchMarker}}
+	f.m.o.Ecosystems = []ecosystem.Ecosystem{goEcosystem(func(e *testEcosystem) {
+		e.afterFetch = [][]string{{"echo", afterFetchMarker}}
 	})}
 
 	res, err := f.m.Fetch(context.Background(), id, agentworkspace.FetchRequest{Ecosystem: "go", Dir: "a"})

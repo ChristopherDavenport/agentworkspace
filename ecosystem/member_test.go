@@ -18,88 +18,88 @@ func placed(e ecosystem.Ecosystem) map[string]string {
 	return out
 }
 
-// TestMembersValidate holds each shipped language's made member and its observed
-// warm member to workspace.Place's rules, with the caches the maker resolves and
-// without: each validates alone, and so does the merge of the two.
+// underHome is a hand-made language whose two caches are overlays under the home
+// the maker gives.
+func underHome() lang {
+	cache := func(name string) ecosystem.Cache {
+		return ecosystem.Cache{Name: name, Env: "TOOL_HOME", Under: name, Access: ecosystem.Shared, Overlay: true,
+			Dir: ecosystem.CacheDir{Command: []string{"tool", "dir", name}}}
+	}
+	return lang{
+		name:       "tool",
+		caches:     []ecosystem.Cache{cache("registry"), cache("git")},
+		offline:    map[string]string{"TOOL_HOME": "{home}/.tool", "TOOL_OFFLINE": "true"},
+		afterFetch: [][]string{{"tool", "fetch", "--offline"}, {"tool", "check"}},
+	}
+}
+
+// TestMembersValidate holds each made member to workspace.Place's rules, with the
+// caches the maker resolves and without.
 func TestMembersValidate(t *testing.T) {
-	for name, e := range shipped(t) {
+	for name, e := range map[string]ecosystem.Ecosystem{"under a home": underHome(), "each way": memberLang(), "no cache": lang{name: "bare"}} {
 		t.Run(name, func(t *testing.T) {
 			for label, resolved := range map[string]map[string]string{"resolved": placed(e), "unresolved": nil} {
-				made := ecosystem.Member(e, resolved)
-				observed := ecosystem.ObservedWarm(e, resolved, map[string]bool{"registry": true, "cache": true, "store": true, "mod": true})
-				mp := workspace.Place{Ecosystems: []workspace.Ecosystem{made}}
-				op := workspace.Place{Ecosystems: []workspace.Ecosystem{observed}}
-				for part, p := range map[string]workspace.Place{
-					"made":     mp,
-					"observed": op,
-					"merged":   workspace.MergePlace(mp, op),
-				} {
-					if err := p.Validate(); err != nil {
-						t.Errorf("%s %s: Validate: %v", label, part, err)
-					}
+				p := workspace.Place{Ecosystems: []workspace.Ecosystem{ecosystem.Member(e, resolved)}}
+				if err := p.Validate(); err != nil {
+					t.Errorf("%s: Validate: %v", label, err)
 				}
 			}
 		})
 	}
 }
 
-// TestMemberOfCargo holds the cargo member to what the entry states and the maker
-// resolves: its two caches in the place under the CARGO_HOME the maker gives, both
-// overlays, the variables it sets, its offline flag and its after-fetch step, and
-// no warm flag, which is observed. Without the resolved places it states no cache,
-// since its home is the maker's.
-func TestMemberOfCargo(t *testing.T) {
-	e := shipped(t)["cargo"]
-	resolved := map[string]string{"registry": "/home/dax/.cargo/registry", "git": "/home/dax/.cargo/git"}
+// TestMemberStatesTheWholeMadeMember holds a made member to what the language
+// states and the maker resolves: its caches under the home the maker gives, the
+// variables it sets, its offline flag and its after-fetch step, and no warm flag,
+// which is observed. Without the resolved places it states no cache, since its
+// home is the maker's.
+func TestMemberStatesTheWholeMadeMember(t *testing.T) {
+	e := underHome()
+	resolved := map[string]string{"registry": "/home/dax/.tool/registry", "git": "/home/dax/.tool/git"}
 	got := ecosystem.Member(e, resolved)
 	want := workspace.Ecosystem{
-		Name:       "cargo",
+		Name:       "tool",
 		Source:     workspace.SourceMade,
-		Env:        []string{"CARGO_HOME", "CARGO_NET_OFFLINE"},
+		Env:        []string{"TOOL_HOME", "TOOL_OFFLINE"},
 		Offline:    true,
-		AfterFetch: "cargo fetch --offline",
+		AfterFetch: "tool fetch --offline; tool check",
 		Caches: []workspace.Cache{
-			{Path: "/home/dax/.cargo/registry", Access: workspace.AccessOverlay},
-			{Path: "/home/dax/.cargo/git", Access: workspace.AccessOverlay},
+			{Path: "/home/dax/.tool/registry", Access: workspace.AccessOverlay},
+			{Path: "/home/dax/.tool/git", Access: workspace.AccessOverlay},
 		},
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Errorf("Member(cargo) =\n %+v\nwant\n %+v", got, want)
+		t.Errorf("Member =\n %+v\nwant\n %+v", got, want)
 	}
 	if bare := ecosystem.Member(e, nil); len(bare.Caches) != 0 {
-		t.Errorf("Member(cargo, nil) states caches %+v; its home is the maker's", bare.Caches)
+		t.Errorf("Member(e, nil) states caches %+v; its home is the maker's", bare.Caches)
 	}
 }
 
-// memberConfig is a config whose caches cover each way a cache is placed and
+// memberLang is a language whose caches cover each way a cache is placed and
 // accessed: shared read-only, shared overlay, a place's own, a cache under a home,
 // and one whose directory is a command, which the member states only when the
 // maker resolves its place.
-func memberConfig(t *testing.T) ecosystem.Ecosystem {
-	t.Helper()
-	c := base()
-	c.Env["TOOL_HOME"] = "/home/tool"
-	c.Caches = []ecosystem.Cache{
-		{Name: "ro", Access: ecosystem.Shared, Dir: ecosystem.CacheDir{Path: "/var/cache/ro"}},
-		{Name: "ov", Access: ecosystem.Shared, Overlay: true, Dir: ecosystem.CacheDir{Path: "/var/cache/ov"}},
-		{Name: "rw", Access: ecosystem.PerPlace, Dir: ecosystem.CacheDir{Path: "/var/cache/rw"}},
-		{Name: "under", Env: "TOOL_HOME", Under: "t", Access: ecosystem.Shared, Dir: ecosystem.CacheDir{Path: "/var/cache/under"}},
-		{Name: "cmd", Access: ecosystem.Shared, Dir: ecosystem.CacheDir{Command: []string{"tool", "dir"}}},
+func memberLang() lang {
+	return lang{
+		name:    "tool",
+		offline: map[string]string{"TOOL_HOME": "/home/tool", "TOOL_OFFLINE": "1"},
+		caches: []ecosystem.Cache{
+			{Name: "ro", Access: ecosystem.Shared, Dir: ecosystem.CacheDir{Path: "/var/cache/ro"}},
+			{Name: "ov", Access: ecosystem.Shared, Overlay: true, Dir: ecosystem.CacheDir{Path: "/var/cache/ov"}},
+			{Name: "rw", Access: ecosystem.PerPlace, Dir: ecosystem.CacheDir{Path: "/var/cache/rw"}},
+			{Name: "under", Env: "TOOL_HOME", Under: "t", Access: ecosystem.Shared, Dir: ecosystem.CacheDir{Path: "/var/cache/under"}},
+			{Name: "cmd", Access: ecosystem.Shared, Dir: ecosystem.CacheDir{Command: []string{"tool", "dir"}}},
+		},
 	}
-	e, err := ecosystem.FromConfig("tool", c)
-	if err != nil {
-		t.Fatalf("FromConfig: %v", err)
-	}
-	return e
 }
 
 // TestMemberPlacesAndAccess holds a member's caches to their places and accesses:
 // a literal directory is at that path, a cache under a home is at the home joined
 // with its Under, and a command's directory is at the place the maker resolved
-// for it. The observed member carries the warm flags of the caches named, and
-// only those.
+// for it.
 func TestMemberPlacesAndAccess(t *testing.T) {
-	e := memberConfig(t)
+	e := memberLang()
 	resolved := map[string]string{"cmd": "/var/cache/cmd"}
 	made := ecosystem.Member(e, resolved)
 	wantMade := []workspace.Cache{
@@ -117,53 +117,6 @@ func TestMemberPlacesAndAccess(t *testing.T) {
 	}
 	if want := []string{"TOOL_HOME", "TOOL_OFFLINE"}; !reflect.DeepEqual(made.Env, want) {
 		t.Errorf("made env = %v, want %v", made.Env, want)
-	}
-
-	observed := ecosystem.ObservedWarm(e, resolved, map[string]bool{"ro": true, "under": true, "cmd": true})
-	wantObserved := []workspace.Cache{
-		{Path: "/var/cache/ro", Access: workspace.AccessRO, Warm: true},
-		{Path: "/var/cache/ov", Access: workspace.AccessOverlay},
-		{Path: "/var/cache/rw", Access: workspace.AccessRW},
-		{Path: "/home/tool/t", Access: workspace.AccessRO, Warm: true},
-		{Path: "/var/cache/cmd", Access: workspace.AccessRO, Warm: true},
-	}
-	if observed.Source != workspace.SourceObserved || !reflect.DeepEqual(observed.Caches, wantObserved) {
-		t.Errorf("observed member = %+v\nwant caches %+v", observed, wantObserved)
-	}
-
-	// The warm flags are observed: they stay on the observed member's caches
-	// through a merge with the made statement, and the made part of the merge
-	// carries none.
-	merged := workspace.MergePlace(
-		workspace.Place{Ecosystems: []workspace.Ecosystem{made}},
-		workspace.Place{Ecosystems: []workspace.Ecosystem{observed}},
-	)
-	if err := merged.Validate(); err != nil {
-		t.Errorf("merged: Validate: %v", err)
-	}
-	var warm []string
-	for _, e := range merged.Ecosystems {
-		for _, c := range e.Caches {
-			if c.Warm {
-				if e.Source != workspace.SourceObserved {
-					t.Errorf("warm cache %s is in a %s member", c.Path, e.Source)
-				}
-				warm = append(warm, c.Path)
-			}
-		}
-	}
-	if want := []string{"/var/cache/ro", "/home/tool/t", "/var/cache/cmd"}; !reflect.DeepEqual(warm, want) {
-		t.Errorf("warm caches in the merge = %v, want %v", warm, want)
-	}
-	for _, e := range merged.Made().Ecosystems {
-		for _, c := range e.Caches {
-			if c.Warm {
-				t.Errorf("the made part of the merge holds warm cache %s", c.Path)
-			}
-		}
-	}
-	if got := (workspace.Place{Ecosystems: []workspace.Ecosystem{observed}}).Made().Ecosystems; len(got) != 0 {
-		t.Errorf("an observed member reached Made(): %+v", got)
 	}
 }
 
@@ -193,14 +146,9 @@ func TestMemberPlacesOneCache(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c := base()
-			c.Caches = []ecosystem.Cache{tt.cache}
+			e := lang{name: "tool", caches: []ecosystem.Cache{tt.cache}}
 			if tt.home != "" {
-				c.Env[tt.cache.Env] = tt.home
-			}
-			e, err := ecosystem.FromConfig("tool", c)
-			if err != nil {
-				t.Fatalf("FromConfig: %v", err)
+				e.offline = map[string]string{tt.cache.Env: tt.home}
 			}
 			m := ecosystem.Member(e, tt.resolved)
 			if tt.want == "" {
@@ -213,21 +161,5 @@ func TestMemberPlacesOneCache(t *testing.T) {
 				t.Errorf("caches = %+v, want one at %q", m.Caches, tt.want)
 			}
 		})
-	}
-}
-
-// TestMemberNotesAreMade holds the notes of a language to made notes, in the
-// order of its context, with the empty ones left out.
-func TestMemberNotesAreMade(t *testing.T) {
-	e := shipped(t)["cargo"]
-	notes := ecosystem.MemberNotes(e)
-	ctx := e.Context()
-	if len(notes) != len(ctx) {
-		t.Fatalf("notes = %d, want %d", len(notes), len(ctx))
-	}
-	for i, n := range notes {
-		if n.Source != workspace.SourceMade || n.Text != ctx[i] {
-			t.Errorf("note %d = %+v, want made %q", i, n, ctx[i])
-		}
 	}
 }

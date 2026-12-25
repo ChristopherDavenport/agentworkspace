@@ -18,6 +18,7 @@ import (
 	"github.com/ChristopherDavenport/agentworkspace"
 	"github.com/ChristopherDavenport/agentworkspace/container"
 	"github.com/ChristopherDavenport/agentworkspace/ecosystem"
+	"github.com/ChristopherDavenport/agentworkspace/fetch"
 )
 
 // TestDockerMake makes a place on real docker over a folder of two repositories,
@@ -721,18 +722,14 @@ func egressProxy(t *testing.T) string {
 // no failure. The host is reached through the egress proxy sidecar, which the
 // test builds; the fetch's command never uses it.
 func TestDockerFetchRunsAfterFetch(t *testing.T) {
-	eco, err := ecosystem.FromConfig("tiny", ecosystem.Config{
-		Detect:  []string{"fetch.lock"},
-		Version: []string{"true"},
-		Fetch: &ecosystem.FetchConfig{
-			Hosts:     []string{"packages.example.com"},
-			Manifests: []string{"fetch.lock"},
-			Run:       []ecosystem.Step{{Alternatives: [][]string{{"true"}}}},
+	eco := &testEcosystem{
+		name: "tiny",
+		fetch: fetch.Request{
+			Commands: [][]string{{"true"}},
+			Hosts:    []string{"packages.example.com"},
+			Start:    []string{"fetch.lock"},
 		},
-		AfterFetch: [][]string{{"true"}},
-	})
-	if err != nil {
-		t.Fatal(err)
+		afterFetch: [][]string{{"true"}},
 	}
 	p := newRealPlace(t, func(o *DockerOptions) {
 		o.Ecosystems = []ecosystem.Ecosystem{eco}

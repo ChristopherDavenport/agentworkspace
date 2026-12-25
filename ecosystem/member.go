@@ -1,7 +1,9 @@
 package ecosystem
 
 import (
+	"maps"
 	"path"
+	"slices"
 	"strings"
 
 	workspace "github.com/ChristopherDavenport/agentworkspace"
@@ -10,7 +12,7 @@ import (
 // Member is e as a made member of a place statement: its name, its caches with
 // their places in the place and their access, the variables it sets, offline
 // true, and its after-fetch step. A made member carries no warm flag, since warm
-// is observed, so every cache is cold here; ObservedWarm states the warm ones.
+// is observed, so every cache is cold here.
 //
 // resolved maps a cache's name to its directory in the place, as the maker
 // resolved it: for a cache whose Dir is a command, the command's output; for one
@@ -23,35 +25,7 @@ import (
 // is not absolute and clean is left out too, so Member's result validates
 // against workspace.Place.Validate.
 func Member(e Ecosystem, resolved map[string]string) workspace.Ecosystem {
-	return build(e, resolved, workspace.SourceMade, nil)
-}
-
-// ObservedWarm is e as an observed member of a place statement, carrying the warm
-// flag of each cache, keyed by cache name, that the place was seen to hold. It
-// names the caches Member does, with the same places, resolved as Member takes
-// them. It stands beside the made member of the same name: MergePlace keeps both,
-// since a member is kept by its name and source, and the warm flags stay on this
-// observed member, never on the made one.
-func ObservedWarm(e Ecosystem, resolved map[string]string, warm map[string]bool) workspace.Ecosystem {
-	return build(e, resolved, workspace.SourceObserved, warm)
-}
-
-// MemberNotes is e's notes for the model as made notes of a place statement, in
-// the order of Context. Empty notes are left out, since a note needs text.
-func MemberNotes(e Ecosystem) []workspace.Note {
-	var out []workspace.Note
-	for _, text := range e.Context() {
-		if text != "" {
-			out = append(out, workspace.Note{Source: workspace.SourceMade, Text: text})
-		}
-	}
-	return out
-}
-
-// build is e as a member of source src. Made members state the variables, offline
-// and the after-fetch step; observed ones state only their caches, with warm.
-func build(e Ecosystem, resolved map[string]string, src workspace.Source, warm map[string]bool) workspace.Ecosystem {
-	out := workspace.Ecosystem{Name: e.Name(), Source: src}
+	out := workspace.Ecosystem{Name: e.Name(), Source: workspace.SourceMade}
 	off := e.Offline()
 	caches := e.Caches()
 	for _, c := range caches {
@@ -59,14 +33,7 @@ func build(e Ecosystem, resolved map[string]string, src workspace.Source, warm m
 		if !ok {
 			continue
 		}
-		out.Caches = append(out.Caches, workspace.Cache{
-			Path:   p,
-			Access: mountAccess(c),
-			Warm:   src == workspace.SourceObserved && warm[c.Name],
-		})
-	}
-	if src != workspace.SourceMade {
-		return out
+		out.Caches = append(out.Caches, workspace.Cache{Path: p, Access: mountAccess(c)})
 	}
 	names := map[string]bool{}
 	for k := range off {
@@ -125,4 +92,9 @@ func mountAccess(c Cache) workspace.MountAccess {
 		return workspace.AccessRW
 	}
 	return ""
+}
+
+// sortedKeys is a map's keys in order.
+func sortedKeys[V any](m map[string]V) []string {
+	return slices.Sorted(maps.Keys(m))
 }

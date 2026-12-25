@@ -33,7 +33,7 @@ func within(t *testing.T, what string, f func()) {
 
 // TestAFIFOInTheProjectNeverBlocks holds the project reads to the rule that
 // nothing blocks on a FIFO: a go.mod that is a FIFO is refused by Lstat and never
-// opened, so Pin.Want and Detect answer at once.
+// opened, so Pin.Want answers at once.
 func TestAFIFOInTheProjectNeverBlocks(t *testing.T) {
 	dir := t.TempDir()
 	if err := syscall.Mkfifo(filepath.Join(dir, "go.mod"), 0o600); err != nil {
@@ -52,21 +52,11 @@ func TestAFIFOInTheProjectNeverBlocks(t *testing.T) {
 	if wantErr == nil {
 		t.Error("Pin.Want read a FIFO; want an error")
 	}
-
-	var detected []string
-	within(t, "Detect", func() {
-		for _, e := range ecosystem.Detect(root) {
-			detected = append(detected, e.Name())
-		}
-	})
-	if len(detected) != 0 {
-		t.Errorf("Detect counted a FIFO as the project's language: %v", detected)
-	}
 }
 
 // TestAProjectFileOutsideTheRootIsRefused holds the project reads to the root: a
 // go.mod that links out of the project, and a file reached through a directory
-// that links out, are refused, and do not count as the project's language.
+// that links out, are refused.
 func TestAProjectFileOutsideTheRootIsRefused(t *testing.T) {
 	outside := t.TempDir()
 	if err := os.WriteFile(filepath.Join(outside, "go.mod"), []byte("toolchain go1.0\n"), 0o600); err != nil {
@@ -90,8 +80,5 @@ func TestAProjectFileOutsideTheRootIsRefused(t *testing.T) {
 	}
 	if _, _, err := (ecosystem.Pin{File: "linked/go.mod", Match: `(?m)^toolchain\s+go(\S+)`}).Want(root); err == nil {
 		t.Error("Pin.Want followed a directory link out of the project")
-	}
-	if got := ecosystem.Detect(root); len(got) != 0 {
-		t.Errorf("Detect counted a link as the project's language: %v", got)
 	}
 }

@@ -61,7 +61,7 @@ func cacheMakerIn(t *testing.T, g *Git, state, lock string, d container.Docker, 
 	t.Helper()
 	m, err := NewDocker(DockerOptions{
 		StateDir: state, LockDir: lock, User: currentUser(), Docker: d, Git: g,
-		Ecosystems:   []ecosystem.Ecosystem{goEcosystem(t, nil)},
+		Ecosystems:   []ecosystem.Ecosystem{goEcosystem(nil)},
 		FetchRunner:  noFetch(new(int)),
 		ResolveCache: resolve,
 	})

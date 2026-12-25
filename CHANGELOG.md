@@ -5,6 +5,20 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Removed: from `ecosystem`, `FromConfig`, `Config`, `FetchConfig`, `BackConfig`, `RefuseConfig`, `Step`,
+  `ParseConfig`, `Shipped`, `Defaults`, `Detect` and `ecosystems.json`. They are in
+  `github.com/ChristopherDavenport/agentecosystem`, where `Detect` also looks below the project's root and takes the
+  ecosystems to ask. `ecosystem` keeps the contract: `Ecosystem` and its types, `Member`, `ResolveCacheDir` and
+  `ExpandHome`. This breaks the Go API.
+- Removed: `ecosystem.ObservedWarm` and `ecosystem.MemberNotes`, which nothing used. This breaks the Go API.
+- Removed: the package `ecosystemtest`. It is `github.com/ChristopherDavenport/agentecosystem/ecosystemtest`. This
+  breaks the Go API.
+- Removed: `container`'s docker test `TestDockerEcosystem`. agentecosystem has it, and its variables
+  `AGENTWORKSPACE_ECOSYSTEM_IMAGE` and `AGENTWORKSPACE_ECOSYSTEM_RUNTIME` are `AGENTECOSYSTEM_IMAGE` and
+  `AGENTECOSYSTEM_RUNTIME` there.
+
 ## v0.0.31 - 2026-12-25
 
 - Fixed: a pnpm fetch could be made by the project's own files to run code the image did not choose.

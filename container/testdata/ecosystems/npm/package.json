@@ -1,8 +1,0 @@
-{
-  "name": "ecosystemtest-npm",
-  "version": "0.0.0",
-  "private": true,
-  "dependencies": {
-    "ms": "2.1.3"
-  }
-}

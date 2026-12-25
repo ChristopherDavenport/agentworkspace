@@ -389,10 +389,24 @@ func (rp *runPlace) execute(ctx context.Context, m *DockerMaker, plan agentworks
 		k++
 	}
 
+	// The build step may have run project code: the person's files are put back
+	// before anything of the run step, its services included, also when the build
+	// failed. This is within the plan's time.
+	spent := timedOut()
+	if !res.Unsplit && !spent {
+		changed, err := rp.layOutAgain(tctx, m)
+		if spent = timedOut(); err != nil && !spent {
+			return err
+		}
+		if n := len(changed); n > 0 {
+			res.Notes = append(res.Notes, fmt.Sprintf("the build step changed what the plan restores or removes: %d put back or removed again before the run step: %s",
+				n, strings.Join(changed[:min(n, 5)], ", ")))
+		}
+	}
 	// The run step runs whatever the build exited with: a build that fails for one
 	// package is the ordinary case, and the commands decide what to do with what
 	// was built. It does not run when the time is gone.
-	if timedOut() {
+	if spent {
 		res.Notes = append(res.Notes, "the plan's time was spent in the build step, so the run step did not run")
 		res.Run.Commands = padCommands(nil, len(plan.Run))
 		return rp.keepOut(ctx, m, res, maxOut)

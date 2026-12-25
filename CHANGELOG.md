@@ -7,6 +7,10 @@ versions may break the API.
 
 ## Unreleased
 
+- Changed: `Plan.Build` may run project code (#82). After it, `checkout`'s `Run` writes a restored file that differs
+  again, and takes out a file or link at a literal path of `Remove`, with a note; the other `Remove` patterns say
+  nothing then. A literal path of `Remove` is looked up through links in the tree, before the build too, and one that
+  leads out of its repository ends the run. The rest is as the build left it, so a hostile build can still forge a pass.
 - Fixed: a `container.Starter`'s `Exec` with a `Stream`, both steps of a `checkout` plan, and a baseline's build give
   standard output and standard error in the order written, not as docker's two pipes happen to deliver them, which could split a line (#79).
   The command runs behind `/bin/sh` (`container.JoinOutput`, added): it has `PWD` set, a program that cannot run is

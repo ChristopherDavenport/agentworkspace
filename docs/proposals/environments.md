@@ -96,8 +96,9 @@ work included, since that is what a test run and a peer both need.
   ecosystem with no build step it can name) it starts cold.
 - **A plan is run in two steps.** The maker runs a plan (a command, its
   directory and environment, in a derived place) as a build step and
-  then a run step. Project code first executes in the run step, and
-  there the build cache is a fresh, empty, writable one that no build
+  then a run step. The tests execute in the run step (the build step
+  may already run project code: `docs/derive.md`, "What this gives"),
+  and there the build cache is a fresh, empty, writable one that no build
   reads afterwards (tests that call the compiler themselves need one).
   Otherwise a test
   process could write the cache while other packages were still being

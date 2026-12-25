@@ -710,10 +710,19 @@ type Plan struct {
 	// Nil means they start empty.
 	Baseline *Baseline `json:"baseline,omitempty"`
 	// Build is step one, run in order in one container, and stopped at the first
-	// command that exits non-zero: no project code is meant to run in it. The step is
-	// one trust unit: a command that leaves a process running can change the tree and
-	// the caches that later build commands see, though not their output files or
-	// their exit statuses, and the process ends with the step, before the run step.
+	// command that exits non-zero. It may run project code (Rust's build.rs and
+	// procedural macros, Node's build scripts), with no network. The step is one
+	// trust unit with the tree and the caches writable: its code, or a process a
+	// command leaves running, can change what later build commands see, though not
+	// their output files or their exit statuses, and every process ends with the
+	// step, before the run step.
+	//
+	// When the run step starts, also after a build that failed, the files Restore
+	// named are the person's, and no file or link is at a literal path of Remove but
+	// one of those files; what cannot be put so fails the run. Remove's other
+	// patterns say only what the build starts without. All else is as the build left
+	// it, dependencies, build output, the location outside every repository and each
+	// clone's .git included, so a hostile build can still forge a pass.
 	Build []PlanCommand `json:"build,omitempty"`
 	// Run is step two, where project code runs, each command in a container of
 	// its own. It holds at least one command.

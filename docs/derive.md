@@ -63,8 +63,8 @@ type PlanCommand struct {
 
 type Plan struct {
     Baseline       *Baseline     `json:"baseline,omitempty"`
-    Build          []PlanCommand `json:"build,omitempty"` // step one, in one container: no project code is meant to run
-    Run            []PlanCommand `json:"run"`             // step two: project code runs, each command in a container of its own
+    Build          []PlanCommand `json:"build,omitempty"` // step one, in one container: may run project code (build scripts, macros)
+    Run            []PlanCommand `json:"run"`             // step two: the tests, each command in a container of its own
     Restore        []string      `json:"restore,omitempty"` // paths laid over the tree from the pin
     Remove         []string      `json:"remove,omitempty"`  // paths removed from the tree
     TimeoutSeconds int           `json:"timeout_seconds,omitempty"`  // both steps together; zero is the maker's
@@ -454,7 +454,9 @@ network whatever the source's is.
    baseline if it must, counts against the cap, and makes the derived
    clones.
 2. **Lays the tree out**, on the host, in the derived clones: removes
-   every path matching `Remove`, then for every path matching `Restore`
+   every path matching `Remove` (a literal one is looked up through
+   links in the tree, and one that leads out of the repository ends the
+   run), then for every path matching `Restore`
    in the pin's tree writes the pin's content over it, read from the
    pin repository. A path whose parent in the tree is a symbolic link
    has that link replaced by a directory first. Writes go through an
@@ -467,6 +469,21 @@ network whatever the source's is.
    tree read-write, `{out}` read-write, shared caches as a place has
    them, and each per-place cache as a fresh overlay over the baseline.
    Output goes to a file.
+   **Then the tree is held to the plan again**, on the host, once the
+   build container is gone and before the run step or its services
+   start, since a build may run project code. A file or link at a
+   literal path of `Remove` is taken out; a directory there stays. The
+   path is looked up as a program would, through links in the tree, and
+   one that leads out of the repository ends the run. The other
+   patterns say only what the build starts without, since installs and
+   builds write there. Then each restored file is written again if it
+   differs from the pin's: missing, another kind, another executable
+   bit, other content, or under anything but real directories (a link to
+   the same content differs). A file that does not differ is not
+   touched, so cargo and others do not take it for changed. A note gives
+   how many paths that was and the first five. A path that cannot be put
+   back ends the run with an error that names it. This counts against
+   the plan's time.
 4. **Run step:** each command of `plan.Run` runs in a container of its
    own, whatever the others exited with. It has the tree as a private
    overlay over the built tree (it may write; what it writes is its
@@ -557,12 +574,28 @@ As built (`checkout/plan.go`, `checkout/planrun.go`):
   `MaxPlanOutput` bounds is the output kept, not what a command writes while it
   runs: one run can fill the state disk.
 
-What this gives: project code first runs in the run step, and there
-each command sees the built tree and `{out}` as the build left them and
-can change neither for another command, nor any cache a build reads. A
-caller chooses the grain: one command for all the tests costs one
-container start and lets one test disturb another; a command for each
-package costs a start each (about half a second on runc) and does not.
+What this gives: the build step may run project code (Rust's
+`build.rs` and procedural macros, Node's build scripts), with no
+network, as one trust unit with the tree and the caches writable. When
+the run step starts, the files `Restore` named are the person's, and no
+file or link is at a literal path of `Remove`, unless `Restore` writes
+it or a link in the tree leads from there to a restored file. This also
+holds when the build failed. It does not give more:
+
+- The other `Remove` patterns say nothing once the build has run.
+- A new file that matches a `Restore` pattern and that the pin does not
+  hold stays.
+- The build can write the location outside every repository, and each
+  clone's `.git`. Both stay as it left them.
+- Everything else, installed dependencies and build output included, is
+  what the build left, so a hostile build can still forge a pass.
+
+In the run step each command sees the tree and `{out}` as they were
+when it started and can change neither for another command, nor any
+cache a build reads. A caller chooses the grain: one command for all
+the tests costs one container start and lets one test disturb another;
+a command for each package costs a start each (about half a second on
+runc) and does not.
 
 ## Bringing work in
 

@@ -233,3 +233,57 @@ func TestWithFollowLinksRefusesABadDir(t *testing.T) {
 		}
 	}
 }
+
+// A walk enters a link of the workspace proper into a followed dir, and
+// no other: not one met past such a link, one to a directory of the
+// workspace's own, a file, or the workspace itself or above it.
+func TestFollowsDir(t *testing.T) {
+	l, base := followed(t)
+	for _, d := range []string{"work/real/deep", "allowed/other"} {
+		if err := os.MkdirAll(filepath.Join(base, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for link, target := range map[string]string{
+		"work/real/link": "../../allowed/sub",
+		"work/within":    "real",
+		"work/gone":      filepath.Join(base, "allowed/missing"),
+		"work/round":     filepath.Join(base, "allowed/back"),
+		"allowed/sib":    "other",
+	} {
+		if err := os.Symlink(target, filepath.Join(base, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, want := range map[string]bool{
+		"vendor": true, "rel": true, "alias": true, "real/link": true,
+		".": false, "": false, "../allowed": false, "real": false, "real/deep": false,
+		"file": false, "inside.txt": false, "gone": false, "missing": false,
+		"out": false, "dotdot": false, "round": false, "within": false,
+		"vendor/sub": false, "vendor/sib": false, "vendor/sub/self": false, "vendor/back": false,
+		"within/link": false,
+	} {
+		if got := FollowsDir(l.FS(), name); got != want {
+			t.Errorf("FollowsDir(%q) = %v, want %v", name, got, want)
+		}
+	}
+	if FollowsDir(os.DirFS(l.Root()), "vendor") {
+		t.Error("an FS that is no DirFollower follows a link")
+	}
+
+	// A followed dir that holds the workspace: a link to it, or to what is
+	// between the two, is not entered, and one beside the workspace is.
+	above, err := NewLocal(l.Root(), nil, WithFollowLinks(base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer above.Close()
+	if err := os.Symlink(base, filepath.Join(base, "work/all")); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]bool{"all": false, "vendor": true, "within": false} {
+		if got := FollowsDir(above.FS(), name); got != want {
+			t.Errorf("with the parent followed, FollowsDir(%q) = %v, want %v", name, got, want)
+		}
+	}
+}

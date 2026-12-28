@@ -55,9 +55,13 @@ func ReadRootsOf(ws Workspace) []string {
 // resolves its links, drops a second spelling of the same directory,
 // and refuses, by its given and its resolved path alike, a dir that is
 // "/", the user's home ($HOME) or a directory above it; the workspace's
-// root, a directory above it or one inside it; a WithFollowLinks dir,
-// one above it or one inside it (those are written through); and a
-// path with a ".ssh", ".aws" or ".gnupg" element.
+// root, a directory above it or one inside it; and a path with a
+// ".ssh", ".aws" or ".gnupg" element.
+//
+// A read root may be a WithFollowLinks dir, above one or inside one:
+// ReadRootFS reads it by its own path and writes nothing, and the
+// workspace writes what is in it only by a name that goes through a
+// link in the workspace, as without the read root.
 //
 // A read root is not part of the workspace: FS, WriteFile, Remove and a
 // command's Dir treat a name that reaches one, through a link or
@@ -72,9 +76,8 @@ func WithReadRoots(dirs ...string) LocalOption {
 var secretDirs = []string{".ssh", ".aws", ".gnupg"}
 
 // openReadRoots opens each dir WithReadRoots named, refusing the ones
-// WithReadRoots says, against ws (the workspace's space) and follow
-// (WithFollowLinks's).
-func openReadRoots(dirs []string, ws space, follow []space) ([]space, error) {
+// WithReadRoots says, against ws (the workspace's space).
+func openReadRoots(dirs []string, ws space) ([]space, error) {
 	var out []space
 	fail := func(err error) ([]space, error) {
 		closeSpaces(out)
@@ -104,7 +107,7 @@ func openReadRoots(dirs []string, ws space, follow []space) ([]space, error) {
 		if !fi.IsDir() {
 			return fail(fmt.Errorf("agentworkspace: WithReadRoots: %s is not a directory", d))
 		}
-		if why := refusedRoot([]string{d, real}, homes, ws, follow); why != "" {
+		if why := refusedRoot([]string{d, real}, homes, ws); why != "" {
 			return fail(fmt.Errorf("agentworkspace: WithReadRoots: %s %s", d, why))
 		}
 		if slices.ContainsFunc(out, func(s space) bool { return s.real == real }) {
@@ -121,7 +124,7 @@ func openReadRoots(dirs []string, ws space, follow []space) ([]space, error) {
 
 // refusedRoot says why a read root spelled as each of ps may not be
 // one, or "" when it may.
-func refusedRoot(ps, homes []string, ws space, follow []space) string {
+func refusedRoot(ps, homes []string, ws space) string {
 	for _, p := range ps {
 		if p == "/" {
 			return "is the file system's root"
@@ -138,11 +141,6 @@ func refusedRoot(ps, homes []string, ws space, follow []space) string {
 		}
 		if overlaps(p, ws) {
 			return "is the workspace, above it or inside it"
-		}
-		for _, f := range follow {
-			if overlaps(p, f) {
-				return "is a WithFollowLinks dir, above one or inside one"
-			}
 		}
 	}
 	return ""

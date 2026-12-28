@@ -5,6 +5,15 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added: `FollowsDir(fsys, name)` and the interface `DirFollower`, which `Local`'s `FS` is: whether a walk may enter a
+  symbolic link as a directory. It may enter a link of the workspace proper that leads into a `WithFollowLinks`
+  directory, and none past it, so a walk that asks this needs no guard against cycles.
+- Changed: `WithReadRoots` takes a directory that `WithFollowLinks` names, one above it or one inside it, which
+  `NewLocal` refused. By its own path a file there is read and never written; by the name of a link in the workspace it
+  is written as before.
+
 ## v0.0.32 - 2026-12-25
 
 - Removed: from `ecosystem`, `FromConfig`, `Config`, `FetchConfig`, `BackConfig`, `RefuseConfig`, `Step`,

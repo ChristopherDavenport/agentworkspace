@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.33 - 2026-12-28
 
 - Added: `FollowsDir(fsys, name)` and the interface `DirFollower`, which `Local`'s `FS` is: whether a walk may enter a
   symbolic link as a directory. It may enter a link of the workspace proper that leads into a `WithFollowLinks`

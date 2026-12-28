@@ -44,10 +44,11 @@ import (
 // tunnel and mcpworkspace serve whatever the workspace they carry
 // does, and have no option of their own.
 //
-// WithReadRoots's dirs are another matter: they are not followed, and
-// a name that reaches one through the workspace is ErrOutside as any
-// other way out. They are read through ReadRootFS alone, each through
-// an os.Root of its own, and never written (see ReadRooted).
+// WithReadRoots's dirs are another matter: they are not followed for
+// being read roots, and a name that reaches one through the workspace is
+// ErrOutside as any other way out, unless a followed dir holds what it
+// reaches. They are read through ReadRootFS alone, each through an
+// os.Root of its own, and never written (see ReadRooted).
 //
 // Local runs on Unix: its processes run in process groups of their
 // own, and its files are opened without blocking. Ending a process
@@ -110,7 +111,7 @@ func NewLocal(dir string, env []string, opts ...LocalOption) (*Local, error) {
 		return nil, err
 	}
 	spaces := append([]space{{root: root, dir: abs, real: real}}, follow...)
-	read, err := openReadRoots(cfg.read, spaces[0], follow)
+	read, err := openReadRoots(cfg.read, spaces[0])
 	if err != nil {
 		closeSpaces(spaces)
 		return nil, err

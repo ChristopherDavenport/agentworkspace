@@ -78,6 +78,56 @@ func (l *Local) FollowLinks() []string {
 	return out
 }
 
+// DirFollower is an FS that follows some symbolic links to directories
+// outside its root, and says which of them a walk of it may enter.
+// Local's FS is one.
+type DirFollower interface {
+	fs.FS
+	// FollowsDir reports whether name is a symbolic link that a walk from
+	// the root enters as the directory it leads to: one that leads to a
+	// directory the FS follows links into, met with no link above it on
+	// name's path. A link to a directory of the FS's own is not one, since
+	// a walk meets that directory by its own name, and nor is one that
+	// leads to the root or above it. As a link inside a directory entered
+	// this way is not one either, a walk that enters only these ends.
+	FollowsDir(name string) bool
+}
+
+// FollowsDir is fsys's FollowsDir when it is a DirFollower, and false
+// otherwise, so a walk that asks it follows no link of any other FS.
+func FollowsDir(fsys fs.FS, name string) bool {
+	f, ok := fsys.(DirFollower)
+	return ok && f.FollowsDir(name)
+}
+
+var _ DirFollower = localFS{}
+
+// FollowsDir reports whether name is a link, with none above it, into a
+// WithFollowLinks dir, and what it leads to is a directory apart from the
+// workspace: not its root, above it or inside it.
+func (f localFS) FollowsDir(name string) bool {
+	l := f.l
+	if len(l.spaces) == 1 || !fs.ValidPath(name) || name == "." {
+		return false
+	}
+	for i := range name {
+		if name[i] == '/' {
+			if fi, err := l.root.Lstat(name[:i]); err != nil || !fi.IsDir() {
+				return false
+			}
+		}
+	}
+	if fi, err := l.root.Lstat(name); err != nil || fi.Mode()&fs.ModeSymlink == 0 {
+		return false
+	}
+	sp, rel, err := l.resolve(name, true)
+	if err != nil || sp == &l.spaces[0] || overlaps(filepath.Join(sp.real, rel), l.spaces[0]) {
+		return false
+	}
+	fi, err := sp.root.Stat(rel)
+	return err == nil && fi.IsDir()
+}
+
 // maxHops is how many links one name may go through, as Linux's
 // MAXSYMLINKS.
 const maxHops = 40

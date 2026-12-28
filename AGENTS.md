@@ -178,6 +178,7 @@ keeps its rule; one about Local alone stays in the root's tests.
   command's `Dir`. The one exception is `Local`'s `WithFollowLinks`: a
   link into a directory it names is followed, through a root opened on
   that directory, and its tests (`follow_test.go`) are Local's own.
+  A walk enters the links `FollowsDir` names and no other.
   Read roots (`ReadRooted`, Local's `WithReadRoots`) are not one: the
   workspace's methods do not reach them, `ReadRootFS` reads one alone,
   never writes, and keeps the same rule inside it

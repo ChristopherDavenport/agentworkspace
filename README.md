@@ -51,7 +51,13 @@ directory a link or a `..` is followed only back into the workspace or
 into another followed directory; anywhere else is `ErrOutside` still,
 and every act goes through one of the roots, never the plain path.
 `Local.FollowLinks` reports the directories, for a policy that reasons
-about where a link leads. The option is `Local`'s alone; `remote`,
+about where a link leads. `FollowsDir(fsys, name)` says whether a walk of
+the workspace's files may enter a link as a directory: one of the
+workspace proper into a followed directory, never one met past such a
+link, so the walk ends. A command whose `Dir` goes through a followed link
+starts in what the link leads to, and is told no name for it (RFC 0001
+§4 adds nothing to an environment): a caller that wants `go` to find a
+`go.work` above the link gives the command a `PWD`. The option is `Local`'s alone; `remote`,
 `tunnel` and `mcpworkspace` carry whatever the workspace they serve
 does.
 
@@ -65,8 +71,11 @@ the workspace included, is `ErrOutside`). `ReadRootsOf(ws)` asks any
 workspace. `Local` offers the dirs `WithReadRoots(dirs...)` names,
 each opened as an `os.Root` at `NewLocal`, which refuses one that is
 relative, missing or not a directory, `/`, `$HOME` or above it, the
-workspace, above it or inside it, a `WithFollowLinks` dir or one
-overlapping it, or a path with a `.ssh`, `.aws` or `.gnupg` element. A
+workspace, above it or inside it, or a path with a `.ssh`, `.aws` or
+`.gnupg` element. One may be a `WithFollowLinks` directory or overlap it:
+by its own path a file there is read and never written, and by a link in
+the workspace it is written as before. That makes a workspace of links to
+some of a tree of clones, with the rest of the tree readable. A
 read root is not part of the workspace: `FS`, `WriteFile`, `Remove`
 and a command's `Dir` treat a name that reaches one, through a link
 or not, as any other way out. Whether a model may read a root is the

@@ -46,9 +46,9 @@ type Manifest struct {
 	// ImageID is the content id of the image the place runs.
 	ImageID string `json:"image_id,omitempty"`
 	// ImagePath is the PATH the image sets for its processes, read at Make. The
-	// after-fetch steps run with it, so a tool the image installs off the fixed
-	// PATH (a rust image's cargo, say) is found. It is fixedPATH when the image
-	// sets none.
+	// after-fetch steps, a plan's baseline and ExecArgv's commands run with it,
+	// so a tool the image installs off the fixed PATH (a rust image's cargo, say)
+	// is found. It is fixedPATH when the image sets none.
 	ImagePath string `json:"image_path,omitempty"`
 	// Runtime is the isolation runtime the place runs with.
 	Runtime agentworkspace.Runtime `json:"runtime,omitempty"`

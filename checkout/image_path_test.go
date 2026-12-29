@@ -3,6 +3,7 @@ package checkout
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -12,8 +13,7 @@ import (
 // fakeImageID is the content id the fake docker gives the test image.
 var fakeImageID = "sha256:" + strings.Repeat("a", 64)
 
-// TestMakeReadsTheImagePATHByItsContentID: a place with ecosystems reads the
-// image's environment by the image's content id, not by the reference the request
+// TestMakeReadsTheImagePATHByItsContentID: Make reads the image's environment by the image's content id, not by the reference the request
 // names, so a tag moved meanwhile does not change what the place is told.
 func TestMakeReadsTheImagePATHByItsContentID(t *testing.T) {
 	var calls int
@@ -29,15 +29,21 @@ func TestMakeReadsTheImagePATHByItsContentID(t *testing.T) {
 	}
 }
 
-// TestMakeReadsNoImageEnvWithoutEcosystems: a place with no ecosystems has no
-// after-fetch step to take a PATH for, so Make does not read the image's
-// environment at all.
-func TestMakeReadsNoImageEnvWithoutEcosystems(t *testing.T) {
-	f := fetchFixture(t, nil, "go")
-	if _, err := f.m.Make(context.Background(), makeRequest(f.ws)); err != nil {
+// TestExecArgvHasTheImagePATHWithoutEcosystems: a command in a place with no
+// ecosystem runs with the image's PATH, so the image's tools are found in a
+// repository that no ecosystem is detected in.
+func TestExecArgvHasTheImagePATHWithoutEcosystems(t *testing.T) {
+	const imagePath = "/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin"
+	f := newDockerFixture(t)
+	f.docker.rules = append([]fakeRule{{has: "{{json .Config.Env}}", out: `["PATH=` + imagePath + `"]` + "\n"}}, f.docker.rules...)
+	id, _ := makeExecPlace(t, f, "")
+	argv, err := f.m.ExecArgv(context.Background(), id, ExecRequest{Argv: []string{"go", "version"}})
+	if err != nil {
 		t.Fatal(err)
 	}
-	requireCalls(t, f.docker, "{{json .Config.Env}}", false)
+	if !slices.Contains(argv, "PATH="+imagePath) {
+		t.Errorf("ExecArgv = %q, want the image's PATH %s", argv, imagePath)
+	}
 }
 
 // TestMakeIgnoresTheImagesOtherEnvironmentEntries: an image whose environment holds

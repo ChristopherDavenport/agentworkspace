@@ -395,10 +395,11 @@ func (g *group) descendIn(ps map[int]procInfo, sig syscall.Signal, leader bool) 
 	signalled := map[int]uint64{}
 	for pid := range in {
 		p, ok := ps[pid]
-		if !ok || pid == g.pgid || ours[pid] || g.mark != "" && p.pgrp == syscall.Getpgrp() {
+		if !ok || pid == g.pgid || ours[pid] {
 			continue
 		}
-		if p.pgrp != g.pgid && !p.zombie && !mine(pid, p.start) {
+		joined := g.mark != "" && p.pgrp == syscall.Getpgrp()
+		if p.pgrp != g.pgid && !p.zombie && (joined || !mine(pid, p.start)) {
 			if g.alone == nil {
 				g.alone = map[int]uint64{}
 			}

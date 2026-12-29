@@ -26,8 +26,8 @@ versions may break the API.
   before this has no mark and ends nothing. The mark is believed wherever it came from: whoever sets the environment a
   program starts with, as a project's `.envrc` does, can plant one there.
 - Fixed: the end of a process never signals this program, an ancestor of it, or a group one of them is in. `EndRef`
-  refuses a ref of them, and signals no member of this program's own group. A descendant of a process `Local` started
-  that joined such a group is ended as before, by its own ID alone.
+  refuses a ref of them, and signals no member of this program's own group, which it counts among those that run
+  on. A descendant of a process `Local` started that joined such a group is ended as before, by its own ID alone.
 - Changed: `EndRef` ends nothing while the program that started the process runs, this one included, and says so. A
   session resumed or forked beside the one that still runs could have ended the other's processes.
 - Changed: `Process.Close` counts the moment it gives a process to leave at the end of its input, two seconds, from when

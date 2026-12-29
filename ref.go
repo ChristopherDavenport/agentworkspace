@@ -173,9 +173,9 @@ func (p *localProcess) Ref() (json.RawMessage, bool) {
 // environment a process was started with is believed wherever it came from, so
 // whoever sets the environment of a program (a project's .envrc, say) can plant
 // one there, and a ref with it, and that process's ID, start time and boot,
-// ends it. A descendant that left the group is held to
-// the same mark, which it inherits, right before it is signalled; what says
-// how many have none and may run on.
+// ends it. A descendant that left the group is held to the same mark, which it
+// inherits, right before it is signalled, and one that joined this program's
+// own group is not signalled; what says how many of either run on.
 //
 // What is not that work ends nothing, with no error, and what says
 // why: another host; another boot, after which nothing of it runs; a
@@ -289,7 +289,7 @@ func (l *Local) EndRef(ctx context.Context, raw json.RawMessage) (string, error)
 		}
 	}
 	if alone > 0 {
-		what += fmt.Sprintf("; %d that it started run on, as nothing shows that they are its own", alone)
+		what += fmt.Sprintf("; %d that it started run on: nothing shows that they are its own, or they joined this program's group", alone)
 	}
 	return fmt.Sprintf("process group %d (%d running) %s", ref.PGID, n, what), nil
 }

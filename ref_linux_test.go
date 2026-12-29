@@ -265,6 +265,40 @@ func TestTheWalkSparesThisProgramsLineage(t *testing.T) {
 	}
 }
 
+// A ref's descendant that joined this program's group is left running, mark or
+// none, and what EndRef says counts it.
+func TestEndRefCountsWhatJoinedThisProgramsGroup(t *testing.T) {
+	boot, ok := bootID()
+	if !ok {
+		t.Skip("no boot ID")
+	}
+	const leader, joined, away = 1<<25 + 1, 1<<25 + 2, 1<<25 + 3
+	f := &fakeOS{table: map[int]procInfo{
+		os.Getpid(): {ppid: 1, pgrp: syscall.Getpgrp(), start: 9},
+		leader:      {ppid: 1, pgrp: leader, start: 1},
+		joined:      {ppid: leader, pgrp: syscall.Getpgrp(), start: 2},
+		away:        {ppid: leader, pgrp: away, start: 3},
+	}}
+	l := freshLocal(t, t.TempDir())
+	l.sys = f.sys()
+	l.sys.marked = func(int, string) bool { return true }
+	send := l.sys.send
+	l.sys.send = func(pid int, sig syscall.Signal) error {
+		delete(f.table, max(pid, -pid))
+		return send(pid, sig)
+	}
+	raw, _ := json.Marshal(localRef{Kind: RefKindLocalGroup, Host: l.host, Boot: boot, PGID: leader, Start: 1, Mark: "2-00000000000000000000000000000000"})
+	what, err := l.EndRef(context.Background(), raw)
+	l.sys = procOS{}
+	if err != nil || !strings.Contains(what, "was ended; 1 that it started run on") {
+		t.Errorf("EndRef: %q, %v", what, err)
+	}
+	slices.Sort(f.sent)
+	if want := []string{fmt.Sprint("INT -", leader), fmt.Sprint("INT -", away)}; !slices.Equal(f.sent, want) {
+		t.Errorf("signals = %q, want %q", f.sent, want)
+	}
+}
+
 // What a command started is ended with it, though it joined the group of the
 // program that runs the workspace.
 func TestADescendantInThisProgramsGroupIsEnded(t *testing.T) {

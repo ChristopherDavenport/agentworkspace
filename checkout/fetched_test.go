@@ -210,7 +210,7 @@ func TestAnEndedPlaceKeepsNothingFetched(t *testing.T) {
 	gone(f.childDir(id), fetchedDir, fetchedMountedDir)
 
 	a := f.repo(t, "a")
-	inHost(t, a, func() { commit(t, f.g, a.Clone, "mine.txt", "not returned\n") })
+	commit(t, f.g, a.Clone, "mine.txt", "not returned\n")
 	if _, err := f.m.Abandon(context.Background(), f.srcID); err != nil {
 		t.Fatal(err)
 	}

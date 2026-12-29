@@ -177,7 +177,9 @@ const (
 //   - unmade: its Make did not finish. Its container, overlays and pins are
 //     removed, then its clones and its state directory.
 //   - kept: it ended, or was abandoned, with work kept in its state directory.
-//     Nothing is done, so the bundles and clones stay for the person.
+//     Nothing is done, so the bundles and clones stay for the person, with the
+//     pins in their repository that a bundle needs. Once they have what they want of
+//     it they remove the place's directory, and the next sweep removes the pins.
 //   - returned: its container runs. Its return runs as the place's own call
 //     would; a return that fails leaves the place held by this maker.
 //   - returned, for a place whose container is gone (a stopped container is
@@ -233,10 +235,13 @@ func (m *DockerMaker) Sweep(ctx context.Context) ([]agentworkspace.Swept, error)
 		}
 		out = append(out, s)
 	}
+	if err := sweepPins(ctx, m.o.Git, stateDir); err != nil {
+		errs = append(errs, fmt.Errorf("checkout: sweep: remove the pins of kept places that are gone: %w", err))
+	}
 	// After the places are finished, so a baseline a place named is judged by the
 	// manifests that remain.
 	m.pruneTombstones()
-	if err := m.sweepBaselines(stateDir); err != nil {
+	if err := m.sweepBaselines(ctx, stateDir); err != nil {
 		errs = append(errs, fmt.Errorf("checkout: sweep: remove baselines: %w", err))
 	}
 	if err := m.sweepGroups(ctx); err != nil {
@@ -353,7 +358,12 @@ func (m *DockerMaker) sweepPlace(ctx context.Context, id string) (out sweepOutco
 	case restable(mf):
 		return m.sweepDerived(ctx, id, dir, lock, mf), true
 	case mf.Ended || mf.Abandoned:
-		o := sweepDone(lock, sweepKept, nil)
+		// Again, for a place that ended before there were records.
+		var noted error
+		if _, err := os.Lstat(pinNote(dir)); errors.Is(err, os.ErrNotExist) {
+			noted = notePins(dir, mf)
+		}
+		o := sweepDone(lock, sweepKept, noted)
 		if mf.DerivedFrom != "" {
 			o.why = strings.Join(keptNotes(mf), "; ")
 		}
@@ -628,7 +638,8 @@ func (m *DockerMaker) unmakeRecorded(ctx context.Context, id, dir string, mf Man
 // and loses its clone unless its commit failed. A repository with no bundle, or
 // whose commit failed, keeps its clone and its pins. The container is closed and
 // the overlays removed; the state directory is removed when nothing is kept,
-// and otherwise stays with its manifest, marked Abandoned and Ended. Every
+// and otherwise stays with its manifest, marked Abandoned and Ended, until the
+// person removes it; a Sweep then removes the pins. Every
 // repository is reported with the error "abandoned", since nothing landed.
 func (m *DockerMaker) Abandon(ctx context.Context, id string) (agentworkspace.Returned, error) {
 	// The runs on the place end first (the lock order is in runTurnKey). The place is

@@ -27,7 +27,7 @@ func (f *deriveFixture) deriveWork(t *testing.T) (string, agentworkspace.Returne
 		t.Fatal(err)
 	}
 	da := repoNamed(t, mustManifest(t, filepath.Join(filepath.Dir(f.srcDir), made.ID)), "a")
-	inHost(t, da, func() { commit(t, f.g, da.Clone, "agent.txt", "the agent's work\n") })
+	commit(t, f.g, da.Clone, "agent.txt", "the agent's work\n")
 	out, err := f.m.Return(ctx, made.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -348,13 +348,11 @@ func TestAReturnWhoseBundleIsRefusedHoldsNothing(t *testing.T) {
 	}
 	dir := filepath.Join(filepath.Dir(f.srcDir), made.ID)
 	da := repoNamed(t, mustManifest(t, dir), "a")
-	inHost(t, da, func() {
-		blob := gitInput(t, f.g, da.Clone, "x", "hash-object", "-w", "--stdin")
-		inner := gitInput(t, f.g, da.Clone, "100644 blob "+blob+"\tconfig\n", "mktree")
-		outer := gitInput(t, f.g, da.Clone, "040000 tree "+inner+"\t.git\n", "mktree")
-		hostile := gitInput(t, f.g, da.Clone, "", "commit-tree", outer, "-p", "HEAD", "-m", "hostile")
-		gitRun(t, f.g, da.Clone, "update-ref", "refs/heads/derived", hostile)
-	})
+	blob := gitInput(t, f.g, da.Clone, "x", "hash-object", "-w", "--stdin")
+	inner := gitInput(t, f.g, da.Clone, "100644 blob "+blob+"\tconfig\n", "mktree")
+	outer := gitInput(t, f.g, da.Clone, "040000 tree "+inner+"\t.git\n", "mktree")
+	hostile := gitInput(t, f.g, da.Clone, "", "commit-tree", outer, "-p", "HEAD", "-m", "hostile")
+	gitRun(t, f.g, da.Clone, "update-ref", "refs/heads/derived", hostile)
 	out, err := f.m.Return(ctx, made.ID)
 	if err != nil {
 		t.Fatalf("Return: %v", err)

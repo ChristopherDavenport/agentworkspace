@@ -35,9 +35,6 @@ func newBaselineFixture(t *testing.T, prep func(ws string)) *deriveFixture {
 		t.Fatal(err)
 	}
 	df := &deriveFixture{dockerFixture: f, ld: ld, srcID: made.ID, srcDir: filepath.Join(state, made.ID)}
-	for _, r := range mustManifest(t, df.srcDir).Repos {
-		hostAlternates(t, r)
-	}
 	// The build writes a file into each per-place cache it is given.
 	ld.build = func(_ context.Context, mounts map[string]buildMount) ([]int, string, error) {
 		for _, m := range mounts {
@@ -562,5 +559,86 @@ func TestSweepNeverRemovesABaselineTakenInTheLastMinute(t *testing.T) {
 	}
 	if _, err := os.Stat(stale); err == nil {
 		t.Error("a baseline last taken two minutes ago, with no wait, was kept")
+	}
+}
+
+// A build whose maker was killed left its container running, its volume and overlay
+// directories that are root's. The sweep removes the container before the volume it
+// uses, and empties the directories through a container; what docker does not remove
+// keeps the directory, which names it, for the next sweep.
+func TestSweepLeavesWhatABaselinesRecordDoesNotOwn(t *testing.T) {
+	f := newBaselineFixture(t, nil)
+	dir := filepath.Join(filepath.Dir(f.srcDir), baselinesDir, strings.Repeat("6", 64))
+	mkdir(t, dir)
+	if err := writeBuilding(dir, baselineBuild{ID: f.srcID, Image: "img"}); err != nil {
+		t.Fatal(err)
+	}
+	f.docker.mu.Lock()
+	f.docker.calls = nil
+	f.docker.mu.Unlock()
+	if _, err := f.m.Sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the directory is still there: %v", err)
+	}
+	for _, c := range f.docker.calls {
+		if strings.Contains(c, "label="+checkoutLabel+"="+f.srcID) {
+			t.Errorf("the sweep went for the containers of a place: %s", c)
+		}
+	}
+}
+
+func TestSweepRemovesWhatAKilledBaselineBuildLeft(t *testing.T) {
+	ctx := context.Background()
+	f := newBaselineFixture(t, nil)
+	dir := filepath.Join(filepath.Dir(f.srcDir), baselinesDir, strings.Repeat("6", 64))
+	overlays := filepath.Join(dir, "overlays")
+	mkdir(t, filepath.Join(overlays, "0", "work", "work"))
+	const id = "baseline-666666666666-x"
+	if err := writeBuilding(dir, baselineBuild{ID: id, Image: "img"}); err != nil {
+		t.Fatal(err)
+	}
+	label := "--filter label=" + checkoutLabel + "=" + id
+	f.docker.mu.Lock()
+	f.docker.calls = nil
+	f.docker.rules = append([]fakeRule{
+		{has: "ps -aq --no-trunc " + label, out: "leftbox\n"},
+		{has: "volume rm -f " + id, exit: 1},
+		{has: "volume ls -q " + label, out: id + "-ov-0\n"},
+	}, f.docker.rules...)
+	f.docker.mu.Unlock()
+	box := func() {
+		f.ld.mu.Lock()
+		defer f.ld.mu.Unlock()
+		f.ld.boxes["leftbox"] = &sweepBox{name: "leftbox", id: "leftbox", running: true}
+	}
+	box()
+
+	if _, err := f.m.Sweep(ctx); err == nil {
+		t.Error("a sweep that could not remove the build's volume gave no error")
+	}
+	if _, err := os.Stat(filepath.Join(dir, buildingFile)); err != nil {
+		t.Fatalf("what names the build went before its volume did: %v", err)
+	}
+
+	f.docker.mu.Lock()
+	f.docker.calls = nil
+	f.docker.rules = slices.Delete(f.docker.rules, 1, 2)
+	f.docker.mu.Unlock()
+	box()
+	if _, err := f.m.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	at := -1
+	for _, want := range []string{"rm -f -v leftbox", "volume rm -f " + id + "-ov-0", "-v " + overlays + ":/s img"} {
+		i := slices.IndexFunc(f.docker.calls, func(c string) bool { return strings.Contains(c, want) })
+		if i <= at {
+			t.Errorf("docker command %q is number %d, after number %d is wanted; calls:\n%s", want, i, at, strings.Join(f.docker.calls, "\n"))
+		}
+		at = i
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the killed build's directory is still there: %v", err)
 	}
 }

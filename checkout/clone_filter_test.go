@@ -73,7 +73,7 @@ func TestAResumeRunsNoFilterDriverOfThePerson(t *testing.T) {
 	gitRun(t, g, person, "checkout", "--quiet", "main")
 	smudge, clean, process := filterDrivers(t)
 
-	rc, err := Clone(context.Background(), g, landID, person, filepath.Join(t.TempDir(), "app"), &ObjectSlots{}, "workspace/x/main")
+	rc, err := Clone(context.Background(), g, landID, person, filepath.Join(t.TempDir(), "app"), "workspace/x/main")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestACloneOfThePersonsOwnTreeRunsTheirFilters(t *testing.T) {
 	filterFiles(t, g, person)
 	smudge, _, _ := filterDrivers(t)
 
-	if _, err := Clone(context.Background(), g, landID, person, filepath.Join(t.TempDir(), "app"), &ObjectSlots{}, ""); err != nil {
+	if _, err := Clone(context.Background(), g, landID, person, filepath.Join(t.TempDir(), "app"), ""); err != nil {
 		t.Fatal(err)
 	}
 	if ran := markers(t, smudge); len(ran) == 0 {

@@ -30,7 +30,7 @@ func (f *deriveFixture) derive(t *testing.T, from string) string {
 func (f *deriveFixture) commitIn(t *testing.T, id, name, file, content string) {
 	t.Helper()
 	r := repoNamed(t, mustManifest(t, f.childDir(id)), name)
-	inHost(t, r, func() { commit(t, f.g, r.Clone, file, content) })
+	commit(t, f.g, r.Clone, file, content)
 }
 
 // pins are the refs that pin what the place id borrows from the repository repo.
@@ -81,12 +81,10 @@ func TestDeriveFromADerivedPlaceCarriesWhatItHad(t *testing.T) {
 	mid := f.derive(t, f.srcID)
 	ma := repoNamed(t, mustManifest(t, f.childDir(mid)), "a")
 	var midCommit string
-	inHost(t, ma, func() {
-		commit(t, f.g, ma.Clone, "mid.txt", "the middle's commit\n")
-		midCommit = gitRun(t, f.g, ma.Clone, "rev-parse", "HEAD")
-		writeFile(t, filepath.Join(ma.Clone, "README"), "the middle's edit\n")
-		writeFile(t, filepath.Join(ma.Clone, "mid-untracked.txt"), "untracked in the middle\n")
-	})
+	commit(t, f.g, ma.Clone, "mid.txt", "the middle's commit\n")
+	midCommit = gitRun(t, f.g, ma.Clone, "rev-parse", "HEAD")
+	writeFile(t, filepath.Join(ma.Clone, "README"), "the middle's edit\n")
+	writeFile(t, filepath.Join(ma.Clone, "mid-untracked.txt"), "untracked in the middle\n")
 
 	leaf := f.derive(t, mid)
 	lmf := mustManifest(t, f.childDir(leaf))
@@ -102,12 +100,10 @@ func TestDeriveFromADerivedPlaceCarriesWhatItHad(t *testing.T) {
 			t.Errorf("%s in the leaf = %q, %v; want %q", file, got, err, want)
 		}
 	}
-	inHost(t, la, func() {
-		// The middle's commit and the snapshot it began from are under the leaf's.
-		for _, c := range []string{midCommit, ma.Snapshot} {
-			gitRun(t, f.g, la.Clone, "merge-base", "--is-ancestor", c, la.Snapshot)
-		}
-	})
+	// The middle's commit and the snapshot it began from are under the leaf's.
+	for _, c := range []string{midCommit, ma.Snapshot} {
+		gitRun(t, f.g, la.Clone, "merge-base", "--is-ancestor", c, la.Snapshot)
+	}
 
 	// The middle ends; the leaf's work goes to the top place.
 	if _, err := f.m.Drop(ctx, mid); err != nil {
@@ -147,11 +143,9 @@ func TestBringIntoADerivedPlaceWhoseSourceIsGone(t *testing.T) {
 				t.Fatalf("Bring = %+v, %v", got, err)
 			}
 			r := repoNamed(t, mustManifest(t, f.childDir(into)), "a")
-			inHost(t, r, func() {
-				if out := gitRun(t, f.g, r.Clone, "show", got.Repos[0].Refs[0].Name+":agent.txt"); out != "the agent's work" {
-					t.Errorf("agent.txt = %q", out)
-				}
-			})
+			if out := gitRun(t, f.g, r.Clone, "show", got.Repos[0].Refs[0].Name+":agent.txt"); out != "the agent's work" {
+				t.Errorf("agent.txt = %q", out)
+			}
 		})
 	}
 }
@@ -211,7 +205,7 @@ func TestADerivedPlaceGoesOnHoweverItsSourceEnds(t *testing.T) {
 			gitRun(t, f.g, repo, "gc", "--prune=now", "--quiet")
 			for _, id := range []string{working, resting} {
 				r := repoNamed(t, mustManifest(t, f.childDir(id)), "a")
-				inHost(t, r, func() { gitRun(t, f.g, r.Clone, "fsck", "--connectivity-only") })
+				gitRun(t, f.g, r.Clone, "fsck", "--connectivity-only")
 			}
 			gitRun(t, f.g, filepath.Join(f.childDir(held), returnedDir, "a.git"), "fsck", "--connectivity-only")
 			if _, err := f.m.ExecArgv(ctx, working, ExecRequest{Argv: []string{"true"}}); err != nil {
@@ -285,7 +279,7 @@ func TestASourceThatEndsAfterTheSnapshotDoesNotFailTheDerive(t *testing.T) {
 			if f.pins(t, repo, made.ID) == "" {
 				t.Error("the derived place has no pin")
 			}
-			inHost(t, da, func() { gitRun(t, f.g, da.Clone, "fsck", "--connectivity-only") })
+			gitRun(t, f.g, da.Clone, "fsck", "--connectivity-only")
 		})
 	}
 }
@@ -813,10 +807,8 @@ func TestABringWhoseNamesAReturnWouldNotCarryIsRefused(t *testing.T) {
 	// A branch git takes, and too long once under brought/<as>/.
 	long := strings.Repeat("x", 100) + "/" + strings.Repeat("y", 130)
 	r := repoNamed(t, mustManifest(t, f.childDir(id)), "a")
-	inHost(t, r, func() {
-		gitRun(t, f.g, r.Clone, "checkout", "--quiet", "-b", long)
-		commit(t, f.g, r.Clone, "long.txt", "work\n")
-	})
+	gitRun(t, f.g, r.Clone, "checkout", "--quiet", "-b", long)
+	commit(t, f.g, r.Clone, "long.txt", "work\n")
 	if _, err := f.m.Return(ctx, id); err != nil {
 		t.Fatal(err)
 	}
@@ -1051,13 +1043,11 @@ func (f *deriveFixture) refuse(t *testing.T) (id, bundle string) {
 	t.Helper()
 	id = f.derive(t, f.srcID)
 	a := repoNamed(t, mustManifest(t, f.childDir(id)), "a")
-	inHost(t, a, func() {
-		blob := gitInput(t, f.g, a.Clone, "x", "hash-object", "-w", "--stdin")
-		inner := gitInput(t, f.g, a.Clone, "100644 blob "+blob+"\tconfig\n", "mktree")
-		outer := gitInput(t, f.g, a.Clone, "040000 tree "+inner+"\t.git\n", "mktree")
-		hostile := gitInput(t, f.g, a.Clone, "", "commit-tree", outer, "-p", "HEAD", "-m", "hostile")
-		gitRun(t, f.g, a.Clone, "update-ref", "refs/heads/derived", hostile)
-	})
+	blob := gitInput(t, f.g, a.Clone, "x", "hash-object", "-w", "--stdin")
+	inner := gitInput(t, f.g, a.Clone, "100644 blob "+blob+"\tconfig\n", "mktree")
+	outer := gitInput(t, f.g, a.Clone, "040000 tree "+inner+"\t.git\n", "mktree")
+	hostile := gitInput(t, f.g, a.Clone, "", "commit-tree", outer, "-p", "HEAD", "-m", "hostile")
+	gitRun(t, f.g, a.Clone, "update-ref", "refs/heads/derived", hostile)
 	f.commitIn(t, id, "b", "in-b.txt", "b's work\n")
 	out, err := f.m.Return(context.Background(), id)
 	if err != nil {
@@ -1319,13 +1309,11 @@ func TestAPartialLandingNamesTheReviewOfTheHeadThatLanded(t *testing.T) {
 	repo := f.repo(t, "a").Path
 	id := f.derive(t, f.srcID)
 	a := repoNamed(t, mustManifest(t, f.childDir(id)), "a")
-	inHost(t, a, func() {
-		gitRun(t, f.g, a.Clone, "branch", "zzz") // before the hook config
-		commit(t, f.g, a.Clone, "lefthook.yml", "pre-commit: {}\n")
-		gitRun(t, f.g, a.Clone, "checkout", "--quiet", "zzz")
-		commit(t, f.g, a.Clone, "zzz.txt", "another head\n")
-		gitRun(t, f.g, a.Clone, "checkout", "--quiet", derivedBranch)
-	})
+	gitRun(t, f.g, a.Clone, "branch", "zzz") // before the hook config
+	commit(t, f.g, a.Clone, "lefthook.yml", "pre-commit: {}\n")
+	gitRun(t, f.g, a.Clone, "checkout", "--quiet", "zzz")
+	commit(t, f.g, a.Clone, "zzz.txt", "another head\n")
+	gitRun(t, f.g, a.Clone, "checkout", "--quiet", derivedBranch)
 	if _, err := f.m.Return(ctx, id); err != nil {
 		t.Fatal(err)
 	}

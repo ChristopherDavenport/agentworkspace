@@ -200,9 +200,6 @@ func (rp *runPlace) newStep(ctx context.Context, m *DockerMaker, k int, build bo
 		return container.Config{}, "", err
 	}
 	mounts = append(mounts, container.Mount{Source: out, Target: outTarget, ReadOnly: !build})
-	for i, d := range rp.slots.Dirs() {
-		mounts = append(mounts, container.Mount{Source: d, Target: ObjectsMount + "/" + strconv.Itoa(i), ReadOnly: true})
-	}
 	caches, err := m.placeCaches(ctx, rp.src.Ecosystems, cachePlan{location: rp.src.Location, stateDir: stateDir, lockDir: lockDir, mounts: mounts})
 	if err != nil {
 		return container.Config{}, "", err

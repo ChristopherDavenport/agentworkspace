@@ -36,6 +36,32 @@ versions may break the API.
   SIGINT and SIGTERM keep theirs. What is lost: a filter whose input was closed two seconds or more before the `Close`,
   and which is still at work on it, had two more seconds to finish and now has a SIGINT; `Wait` for it before `Close`. The
   same for a process in a container of its own, and for one behind `remote`, `mcpworkspace` and `tunnel`.
+- Security: a clone-mode place holds the history of the commit it starts at and the start tree, and nothing else of the
+  repository's objects. Its clone borrowed the whole object store read-only, so `git cat-file --batch-all-objects` in the
+  place read other branches, dropped commits, stashes and files staged once. The same holds for a derived place and a
+  run. The clone has a pack of its own now: about 1 to 3 seconds and the size of that history for each repository
+  (4 to 6 MB for one of 3,000 commits, 140 MB for one of 146,000 objects). An rw place still mounts the object
+  directories, since its working tree is yours.
+- Security: `Derive`, and the `Return` of a derived place, refuse work that names an object which neither the work nor
+  the history the place started from holds. An agent that knew the ID of such a commit could make it a parent, and the
+  host, whose repositories borrow yours, put its history in the next place.
+- Changed: a branch, remote branch or tag whose commit the start's history does not hold is not in the place. So where
+  `origin/main` is ahead of the start, `git diff origin/main` and a rebase onto it do not work there any more: update
+  your branch first, or start from one that has it. `Made.Notes` names the first few left out of each repository, and
+  `ManifestRepo` has them all as `RefsLeftOut` (`refs_left_out`). A repository
+  that has such a ref to a missing commit can be cloned now.
+- Changed: `Clone` refuses a partial repository, as `Walk` does, takes no `ObjectSlots`, and a clone-mode or derived place has no mounts under `ObjectsMount`. This
+  breaks the Go API.
+- Fixed: the pins of a place that ended with work kept (`refs/workspace-pin/<id>/`) stayed in your repository for good.
+  The kept bundle needs them, so they stay while it does: fetch what you want of it, remove the place's directory, and
+  the next `Sweep` that can read the repository removes them. That holds too for a place kept by an earlier version, once a `Sweep` has seen it.
+- Fixed: after a kill during a baseline's build (a check's first run), `Sweep` failed on a directory of root's under
+  `baselines/<key>/overlays` ("operation not permitted") until the same check ran again, and left the build's container
+  running and its volume. It removes all three now. What an earlier version's killed build left goes too where root
+  wrote nothing in it, except its container and volume, which nothing names.
+- Fixed: a `Derive` from a place of an earlier version works though a branch it started with was since deleted and
+  pruned in your repository.
+- Removed: `WithHostObjects`: a clone needs no objects of the host. This breaks the Go API.
 
 ## v0.0.34 - 2026-12-29
 

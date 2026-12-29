@@ -861,15 +861,13 @@ func TestRefusesWorkClassifiesGitsStderr(t *testing.T) {
 }
 
 // landCloneOf makes the clone a place starts from, with Clone itself, at the
-// branch from ("" for HEAD), and points its alternates back at the host so git
-// in the clone can read the objects. It returns the clone's manifest record.
+// branch from ("" for HEAD). It returns the clone's manifest record.
 func landCloneOf(t *testing.T, g *Git, person, dir, from string) ManifestRepo {
 	t.Helper()
-	rc, err := Clone(context.Background(), g, landID, person, filepath.Join(dir, "place", "work"), &ObjectSlots{}, from)
+	rc, err := Clone(context.Background(), g, landID, person, filepath.Join(dir, "place", "work"), from)
 	if err != nil {
 		t.Fatal(err)
 	}
-	hostAlternates(t, rc)
 	gitRun(t, g, rc.Clone, "config", "commit.gpgsign", "false")
 	return rc
 }

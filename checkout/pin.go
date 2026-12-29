@@ -36,7 +36,7 @@ func pinPathOf(placeDir, cloneDir string) string {
 
 // makePin makes the pin repository at dest for the clone rc describes: a bare
 // repository with an empty template whose alternates name the person's object
-// directories, as the clone's did before it started, and whose refs/pin/start
+// directories, and whose refs/pin/start
 // is a commit of rc.StartTree with no parent. The commit is made in the clone,
 // which holds the objects of the untracked files, and fetched from it with the
 // objects checked as they cross. Afterwards the pin repository holds every
@@ -45,8 +45,7 @@ func pinPathOf(placeDir, cloneDir string) string {
 //
 // Host git runs in the clone here. That is allowed because the place has not
 // started: its container is made after this call, and nothing else writes the
-// clone yet. The clone's alternates are put at the host's object directories
-// for the call and back afterwards.
+// clone yet.
 func makePin(ctx context.Context, g *Git, dest string, rc ManifestRepo) error {
 	if rc.Clone == "" || rc.StartTree == "" {
 		return fmt.Errorf("checkout: pin of %s: the repository has no clone and start tree", rc.Path)
@@ -61,28 +60,24 @@ func makePin(ctx context.Context, g *Git, dest string, rc ManifestRepo) error {
 	if err := os.WriteFile(alt, []byte(strings.Join(rc.Objects, "\n")+"\n"), 0o600); err != nil {
 		return fmt.Errorf("checkout: pin of %s: %w", rc.Path, err)
 	}
-	err := WithHostObjects(rc.Clone, rc.Objects, func() error {
-		out, err := g.RunWith(ctx, rc.Clone, pinIdentity, "-c", "commit.gpgsign=false", "commit-tree", rc.StartTree, "-m", "start")
-		if err != nil {
-			return err
-		}
-		commit := strings.TrimSpace(string(out))
-		if !oidPattern.MatchString(commit) {
-			return fmt.Errorf("commit-tree gave %q, not an oid", commit)
-		}
-		// The commit has no ref in the clone, so the clone's upload-pack is told to
-		// serve it by its id; the setting reaches it through the environment of
-		// this call alone.
-		_, err = g.Run(ctx, dest,
-			"-c", "fetch.fsckObjects=true",
-			"-c", "transfer.fsckObjects=true",
-			"-c", "gc.auto=0", "-c", "maintenance.auto=false",
-			"-c", "uploadpack.allowAnySHA1InWant=true",
-			"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no",
-			rc.Clone, "+"+commit+":"+pinRef)
-		return err
-	})
+	out, err := g.RunWith(ctx, rc.Clone, pinIdentity, "-c", "commit.gpgsign=false", "commit-tree", rc.StartTree, "-m", "start")
 	if err != nil {
+		return fmt.Errorf("checkout: pin of %s: %w", rc.Path, err)
+	}
+	commit := strings.TrimSpace(string(out))
+	if !oidPattern.MatchString(commit) {
+		return fmt.Errorf("checkout: pin of %s: commit-tree gave %q, not an oid", rc.Path, commit)
+	}
+	// The commit has no ref in the clone, so the clone's upload-pack is told to
+	// serve it by its id; the setting reaches it through the environment of
+	// this call alone.
+	if _, err := g.Run(ctx, dest,
+		"-c", "fetch.fsckObjects=true",
+		"-c", "transfer.fsckObjects=true",
+		"-c", "gc.auto=0", "-c", "maintenance.auto=false",
+		"-c", "uploadpack.allowAnySHA1InWant=true",
+		"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no",
+		rc.Clone, "+"+commit+":"+pinRef); err != nil {
 		return fmt.Errorf("checkout: pin of %s: %w", rc.Path, err)
 	}
 	return nil

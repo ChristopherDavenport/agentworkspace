@@ -1440,3 +1440,67 @@ func TestDockerRunOverADerivedPlace(t *testing.T) {
 		t.Errorf("Derived(parent) = %+v, %v; want exactly the one child", kids, err)
 	}
 }
+
+// TestDockerSweepAfterAKillInABaselineBuild leaves what a maker killed in a baseline's
+// build leaves: the container over the build's overlay volume, still running, and the
+// overlay's work directory, which is root's and nobody else may change. The build is
+// cut off by hand, so nothing of the maker's own end runs.
+func TestDockerSweepAfterAKillInABaselineBuild(t *testing.T) {
+	p := newRealPlace(t, nil)
+	state, err := resolvedDir(p.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mkdir(t, p.lock)
+	nonce, err := newPlaceID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, named := range []bool{true, false} {
+		t.Run(map[bool]string{true: "a build that names itself", false: "one of an earlier version, unmounted"}[named], func(t *testing.T) {
+			dir := filepath.Join(state, baselinesDir, strings.Repeat("7", 64))
+			lower := filepath.Join(filepath.Dir(p.repo), "lower")
+			mkdir(t, lower)
+			mkdir(t, dir)
+			id := "baseline-777777777777-" + nonce
+			ov, err := makeOverlay(p.ctx, container.CLI{}, p.lock, id, id, lower, filepath.Join(dir, "overlays"), 0, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A directory of root's in the overlay is out of reach without a container.
+			script := "mkdir -m 700 /cache/d && echo x >/cache/d/f; sleep 600"
+			if !named {
+				script = "sleep 600"
+			}
+			box := "agentworkspace-test-" + nonce
+			t.Cleanup(func() { dockerOut(t, "rm", "-f", box); dockerOut(t, "volume", "rm", "-f", ov.Volume) })
+			if out, code := dockerOut(t, "run", "-d", "--name", box, "--label", checkoutLabel+"="+id, "--network", "none", "-v", ov.Volume+":/cache",
+				"--entrypoint", "sh", p.image, "-c", script); code != 0 {
+				t.Fatalf("the build's container: %s", out)
+			}
+			if named {
+				if err := writeBuilding(dir, baselineBuild{ID: id, Image: p.image}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				dockerOut(t, "rm", "-f", box)
+				dockerOut(t, "volume", "rm", "-f", ov.Volume)
+			}
+			if err := removeTree(ov.Work); err == nil {
+				t.Fatal("the overlay's work directory is not root's: the test shows nothing")
+			}
+			if _, err := p.m.Sweep(p.ctx); err != nil {
+				t.Errorf("Sweep: %v", err)
+			}
+			if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the build's directory is still there: %v", err)
+			}
+			if out, _ := dockerOut(t, "ps", "-aq", "--filter", "label="+checkoutLabel+"="+id); out != "" {
+				t.Errorf("the build's container is still there: %s", out)
+			}
+			if out, _ := dockerOut(t, "volume", "ls", "-q", "--filter", "label="+checkoutLabel+"="+id); out != "" {
+				t.Errorf("the build's volume is still there: %s", out)
+			}
+		})
+	}
+}

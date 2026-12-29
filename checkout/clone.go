@@ -1,12 +1,12 @@
 package checkout
 
 // The clone of each repository a place works in. It is made on the host
-// before the place starts, from the person's repository, borrowing that
-// repository's objects through alternates. It records the clone's start state,
-// pins what the clone borrows in the repository, and leaves the clone's
-// alternates at paths only the place sees. The clone carries the person's
-// dirty and untracked files. It is a port of dax's internal/box clone.go
-// (#283). The design is docs/checkout.md.
+// before the place starts, from the person's repository. The clone carries the
+// person's dirty and untracked files, and holds its own copy of the history it
+// starts from and nothing else of the repository's objects. It records the
+// clone's start state, and pins in the repository what the maker's own
+// repositories borrow. It is a port of dax's internal/box clone.go (#283). The
+// design is docs/checkout.md.
 
 import (
 	"context"
@@ -23,11 +23,12 @@ import (
 	"sync"
 )
 
-// ObjectsMount is where a place's borrowed object directories are mounted
-// read-only in the place, one per directory: ObjectsMount/0, /1, ...
+// ObjectsMount is where the object directories an rw place's repositories
+// borrow are mounted read-only in the place, one per directory:
+// ObjectsMount/0, /1, ... A clone borrows none.
 const ObjectsMount = "/checkout/objects"
 
-// ObjectSlots numbers the host object directories a place's clones borrow:
+// ObjectSlots numbers the host object directories an rw place borrows:
 // each directory is mounted once, at ObjectsMount/<its slot>. Worktrees of one
 // repository share its object directory, and repositories may borrow the same
 // alternate, so a directory taken again keeps its slot. The zero value is ready
@@ -64,10 +65,14 @@ func (s *ObjectSlots) Dirs() []string {
 }
 
 // Clone makes the clone of the repository at repo in cloneDir, which must not
-// exist yet, for the place id. It borrows objects from the host through
-// alternates, and returns the clone's start state as the manifest records it.
-// Each of the repository's object directories takes the ObjectsMount slot slots
-// gives it, so repositories that share a directory mount it once.
+// exist yet, for the place id, and returns the clone's start state as the
+// manifest records it. The clone holds the history of the commit it starts at
+// and the start tree, as a pack of its own, and borrows nothing: what else the
+// repository's object store has (other branches, dropped commits, stashes, a
+// file staged once) is not in the place. So a branch, remote branch or tag is
+// in the clone only when that history holds the commit it names. RefsLeftOut
+// names the rest. Where the repository is shallow, the clone lacks what it does; a
+// partial one is refused, since git's gc and log -p fail in a clone of it.
 //
 // from is a branch to start from. When the repository has refs/heads/<from>,
 // the clone's HEAD is that branch and its working tree is the branch's tip:
@@ -76,7 +81,7 @@ func (s *ObjectSlots) Dirs() []string {
 // "", the clone starts from the repository's HEAD as it is, with what its
 // working tree holds. On any error cloneDir is removed and the pins this clone
 // made are deleted.
-func Clone(ctx context.Context, g *Git, id, repo, cloneDir string, slots *ObjectSlots, from string) (rc ManifestRepo, err error) {
+func Clone(ctx context.Context, g *Git, id, repo, cloneDir, from string) (rc ManifestRepo, err error) {
 	defer func() {
 		if err != nil {
 			rc = ManifestRepo{}
@@ -113,6 +118,11 @@ func Clone(ctx context.Context, g *Git, id, repo, cloneDir string, slots *Object
 	if _, err := gitText(ctx, g, top, "rev-parse", "-q", "--verify", "HEAD"); err != nil {
 		return rc, errors.New("checkout: no commit yet: make the first commit")
 	}
+	if partial, err := (&walk{ctx: ctx, g: g}).partial(top); err != nil {
+		return rc, err
+	} else if partial {
+		return rc, errors.New("checkout: " + partialRepo)
+	}
 	if from != "" {
 		if err := checkBranch(ctx, g, top, from); err != nil {
 			return rc, err
@@ -142,7 +152,8 @@ func Clone(ctx context.Context, g *Git, id, repo, cloneDir string, slots *Object
 		return rc, err
 	}
 
-	// Step 1: the clone, its alternates in host paths for now.
+	// Step 1: the clone. While it is made it borrows the host's objects, until
+	// step 7.
 	if err := os.MkdirAll(filepath.Dir(cloneDir), 0o700); err != nil {
 		return rc, err
 	}
@@ -161,15 +172,30 @@ func Clone(ctx context.Context, g *Git, id, repo, cloneDir string, slots *Object
 	if _, err := gitText(ctx, g, filepath.Dir(cloneDir), "init", "-q", cloneDir); err != nil {
 		return rc, err
 	}
-	alt := filepath.Join(cloneDir, ".git", "objects", "info", "alternates")
+	gitDir := filepath.Join(cloneDir, ".git")
+	// Where a shallow repository's history ends.
+	if data, err := os.ReadFile(filepath.Join(common, "shallow")); err == nil {
+		if err := os.WriteFile(filepath.Join(gitDir, "shallow"), data, 0o600); err != nil {
+			return rc, err
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return rc, err
+	}
+	alt := filepath.Join(gitDir, "objects", "info", "alternates")
 	if err := os.WriteFile(alt, []byte(strings.Join(dirs, "\n")+"\n"), 0o600); err != nil {
 		return rc, err
 	}
 
-	// Step 2: the refs, no objects transferred; each remote's URL and fetch
-	// refspecs copied.
-	if _, err := gitText(ctx, g, cloneDir, "fetch", "-q", "--no-tags", "--update-head-ok", top,
-		"+refs/heads/*:refs/heads/*", "+refs/remotes/*:refs/remotes/*", "+refs/tags/*:refs/tags/*"); err != nil {
+	// Step 2: the commit to start at, and the refs its history holds; each
+	// remote's URL and fetch refspecs copied.
+	branch, oid := "refs/heads/"+from, tip
+	if tip == "" {
+		if branch, oid, err = headOf(ctx, g, top); err != nil {
+			return rc, err
+		}
+	}
+	left, err := heldRefs(ctx, g, top, cloneDir, branch, oid)
+	if err != nil {
 		return rc, err
 	}
 	remotes, err := gitText(ctx, g, top, "config", "--get-regexp", `^remote\..*\.(url|pushurl|fetch)$`)
@@ -184,18 +210,9 @@ func Clone(ctx context.Context, g *Git, id, repo, cloneDir string, slots *Object
 
 	// Step 3: HEAD as the repository's, or the branch to start from, then the
 	// index from it.
-	var branch, oid string
-	if tip == "" {
-		if branch, oid, err = headOf(ctx, g, top); err != nil {
-			return rc, err
-		}
-	}
-	switch {
-	case tip != "":
-		_, err = gitText(ctx, g, cloneDir, "symbolic-ref", "HEAD", "refs/heads/"+from)
-	case branch != "":
+	if branch != "" {
 		_, err = gitText(ctx, g, cloneDir, "symbolic-ref", "HEAD", branch)
-	default:
+	} else {
 		_, err = gitText(ctx, g, cloneDir, "update-ref", "--no-deref", "HEAD", oid)
 	}
 	if err != nil {
@@ -261,7 +278,7 @@ func Clone(ctx context.Context, g *Git, id, repo, cloneDir string, slots *Object
 	}
 
 	// Step 6: the start state, from the clone as it now is.
-	rc = ManifestRepo{Path: top, Clone: cloneDir, Objects: dirs, Stash: stash}
+	rc = ManifestRepo{Path: top, Clone: cloneDir, Objects: dirs, Stash: stash, RefsLeftOut: left}
 	if tip != "" {
 		rc.From = from
 	}
@@ -282,21 +299,116 @@ func Clone(ctx context.Context, g *Git, id, repo, cloneDir string, slots *Object
 		}
 	}
 
-	// Step 7: the pins in the repository.
-	if err := pinClone(ctx, g, id, &rc); err != nil {
+	// Step 7: the clone's own objects, after which it borrows none.
+	wants := append(slices.Collect(maps.Values(rc.StartRefs)), rc.StartHead, rc.StartTree)
+	if err := ownObjects(ctx, g, cloneDir, gitDir, wants); err != nil {
+		return rc, err
+	}
+	if err := os.Remove(alt); err != nil {
 		return rc, err
 	}
 
-	// Step 8: the alternates at the place's paths. Host git does not run in
-	// the clone after this.
-	placeDirs := make([]string, len(dirs))
-	for i, dir := range dirs {
-		placeDirs[i] = ObjectsMount + "/" + strconv.Itoa(slots.Slot(dir))
-	}
-	if err := os.WriteFile(alt, []byte(strings.Join(placeDirs, "\n")+"\n"), 0o600); err != nil {
+	// Step 8: the pins in the repository.
+	if err := pinClone(ctx, g, id, &rc); err != nil {
 		return rc, err
 	}
 	return rc, nil
+}
+
+// heldRefs makes in cloneDir, which reads the objects of the repository at top,
+// the branches, remote branches and tags of that repository whose commit the
+// history of oid holds, and returns the names of the rest. branch, the one the
+// clone starts on or "", is made at oid whatever the repository now has it at.
+func heldRefs(ctx context.Context, g *Git, top, cloneDir, branch, oid string) (left []string, err error) {
+	kinds := []string{"refs/heads/", "refs/remotes/", "refs/tags/"}
+	list := func(args ...string) ([]string, error) {
+		out, err := gitText(ctx, g, top, append(append([]string{"for-each-ref", "--format=%(refname) %(objectname)"}, args...), kinds...)...)
+		if err != nil || out == "" {
+			return nil, err
+		}
+		return slices.DeleteFunc(strings.Split(out, "\n"), func(line string) bool {
+			return branch != "" && strings.HasPrefix(line, branch+" ")
+		}), nil
+	}
+	all, err := list()
+	if err != nil {
+		return nil, err
+	}
+	held, err := list("--merged=" + oid)
+	if err != nil {
+		return nil, err
+	}
+	var in strings.Builder
+	if branch != "" {
+		fmt.Fprintf(&in, "create %s %s\n", branch, oid)
+	}
+	for _, line := range held {
+		fmt.Fprintf(&in, "create %s\n", line)
+	}
+	if _, err := g.RunInput(ctx, cloneDir, strings.NewReader(in.String()), "update-ref", "--stdin"); err != nil {
+		return nil, err
+	}
+	isHeld := map[string]bool{}
+	for _, line := range held {
+		isHeld[line] = true
+	}
+	for _, line := range all {
+		if !isHeld[line] {
+			name, _, _ := strings.Cut(line, " ")
+			left = append(left, name)
+		}
+	}
+	return left, nil
+}
+
+// leftOutNote is the note of the refs a clone left out, "" for none. It names a few,
+// a remote's branch of the name the place starts on first: that is the one git there
+// is most often asked to compare with or rebase onto.
+func leftOutNote(rc ManifestRepo) string {
+	if len(rc.RefsLeftOut) == 0 {
+		return ""
+	}
+	const most = 3
+	var first, rest []string
+	for _, ref := range rc.RefsLeftOut {
+		if b := strings.TrimPrefix(rc.StartBranch, "refs/heads/"); b != "" && strings.HasPrefix(ref, "refs/remotes/") && strings.HasSuffix(ref, "/"+b) {
+			first = append(first, ref)
+		} else {
+			rest = append(rest, ref)
+		}
+	}
+	named := append(first, rest...)
+	named = named[:min(most, len(named))]
+	for i, ref := range named {
+		_, named[i], _ = strings.Cut(strings.TrimPrefix(ref, "refs/"), "/")
+	}
+	list := strings.Join(named, ", ")
+	if more := len(rc.RefsLeftOut) - len(named); more > 0 {
+		list += fmt.Sprintf(" and %d more", more)
+	}
+	return "not in the place, since the history it starts from does not hold them, so git there cannot compare with them or rebase onto them: " + list
+}
+
+// ownObjects writes into the repository whose git directory is gitDir a pack of what the objects wants
+// name and reach, read in the repository at from. The pack is kept (.keep), so
+// no gc in the place drops the commits a return and a bring count from, which a
+// place that rewrote its history may have no ref for.
+func ownObjects(ctx context.Context, g *Git, from, gitDir string, wants []string) error {
+	dir := filepath.Join(gitDir, "objects", "pack")
+	// A small window: most objects are in the repository's packs, whose deltas
+	// are taken as they are, and one with many loose objects packs in half the
+	// time.
+	names, err := g.RunInput(ctx, from, strings.NewReader(strings.Join(wants, "\n")+"\n"),
+		"pack-objects", "--quiet", "--revs", "--delta-base-offset", "--window=4", filepath.Join(dir, "pack"))
+	if err != nil {
+		return err
+	}
+	for _, name := range strings.Fields(string(names)) {
+		if err := os.WriteFile(filepath.Join(dir, "pack-"+name+".keep"), nil, 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // placeSettings gives the clone in cloneDir the settings every place's clone
@@ -332,30 +444,6 @@ func placeSettings(ctx context.Context, g *Git, top, common, cloneDir string) er
 		return err
 	}
 	return nil
-}
-
-// WithHostObjects runs fn with cloneDir's alternates naming the host object
-// directories objects (the Objects a Clone returned), and then puts back the
-// place's paths, also when fn fails. After Clone the alternates name
-// ObjectsMount paths that exist only inside the place, so a host git that reads
-// an object the clone does not hold fails with "unable to normalize alternate
-// object path", and only on the runs where it needs one. Host git in a clone
-// after Clone runs inside fn. The place must not be running while fn runs.
-func WithHostObjects(cloneDir string, objects []string, fn func() error) (err error) {
-	alt := filepath.Join(cloneDir, ".git", "objects", "info", "alternates")
-	placed, err := os.ReadFile(alt)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if rerr := os.WriteFile(alt, placed, 0o600); rerr != nil {
-			err = errors.Join(err, rerr)
-		}
-	}()
-	if err := os.WriteFile(alt, []byte(strings.Join(objects, "\n")+"\n"), 0o600); err != nil {
-		return err
-	}
-	return fn()
 }
 
 // CloneDirName is the base name of the clone directory for the repository at
@@ -888,8 +976,8 @@ func pinRefs(id, cloneDir string) [2]string {
 	return [2]string{prefix + "start", prefix + "stash"}
 }
 
-// pinClone pins, in the repository of rc, what the place id's clone of it borrows:
-// its start head and, when the person had tracked changes, their stash, so no gc
+// pinClone pins, in the repository of rc, what the pin repository and the
+// repositories that hold the work of the place id's clone borrow: its start head and, when the person had tracked changes, their stash, so no gc
 // prunes them. Worktrees of one repository share its refs, so each clone's pins are
 // under its own directory's name. It records the pins in rc.
 func pinClone(ctx context.Context, g *Git, id string, rc *ManifestRepo) error {
@@ -919,7 +1007,7 @@ func unpinPlace(ctx context.Context, g *Git, id string, mf Manifest) error {
 }
 
 // Unpin deletes the refs/workspace-pin/<id>/ pins in repo, which keep what a
-// place's clones borrow from being pruned. Worktrees of one repository share
+// place's repositories on the host borrow from being pruned. Worktrees of one repository share
 // these refs, so it must not run for two of them at once. A repository that is
 // gone, or is no longer a git repository, has no pins to delete: it counts as
 // unpinned, so the place that pinned it can still be removed.

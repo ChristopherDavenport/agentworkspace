@@ -376,7 +376,7 @@ func (w *walk) inspect(p string) (agentworkspace.Repo, string, error) {
 		return repo, "", err
 	}
 	if partial {
-		return repo, "partial clone: fetch its missing objects", nil
+		return repo, partialRepo, nil
 	}
 	format, err := w.text(p, "rev-parse", "--show-object-format")
 	if err != nil {
@@ -387,6 +387,9 @@ func (w *walk) inspect(p string) (agentworkspace.Repo, string, error) {
 	}
 	return repo, "", nil
 }
+
+// partialRepo says why a partial repository is not taken.
+const partialRepo = "partial clone: fetch its missing objects"
 
 // partial reports whether the repository at p is a partial clone: an
 // extensions.partialclone is set, or a remote is a promisor.

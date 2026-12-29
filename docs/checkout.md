@@ -174,6 +174,12 @@ request stays serialisable and a caller cannot widen them.
   (`prepare.go:39-43`), less those `DockerOptions.LooksSecret` leaves out, and
   pinned in the person's repository (`refs/workspace-pin/<id>/...`) until its
   return lands.
+- A clone holds the history of the commit it starts at and the start tree, in
+  one pack of its own, and borrows no objects: the person's object store is not
+  in the place, so other branches, stashes and dropped commits cannot be read
+  there. A branch, remote branch or tag whose commit that history does not hold,
+  such as an `origin/main` ahead of the start, is left out; `Made.Notes` names
+  the first few, and the manifest them all as `refs_left_out`.
 - `LooksSecret` does not reach files inside a directory that is ignored itself
   (`node_modules/p/.env`), a repository that cannot be cloned, which is bound
   whole, or a persistent place made before it was set.
@@ -432,7 +438,10 @@ is noted, and the abandon goes on.
    (`.husky/`, `lefthook.yml`, `.pre-commit-config.yaml`) go to `Review`.
 5. Pins and overlays are removed only after every repository has landed or
    ended terminally. A terminal repository with a bundle keeps the bundle and
-   its pins (gc would otherwise drop its prerequisites); one whose commit or
+   its pins (gc would otherwise drop its prerequisites) until the person removes the
+   place's directory: `pins/<id>.json` in the state directory says where they are, and
+   the next `Sweep` deletes them, and keeps the record while git cannot read the
+   repository, which may be on a disk that is not mounted; one whose commit or
    pack failed keeps its clone and overlays too, whether or not a bundle of
    its earlier commits was made (test: a failed commit after agent commits
    keeps the clone). `Abandon`
@@ -677,7 +686,10 @@ bounds how many places a maker holds. The design is `docs/derive.md`.
   baseline is never written; its manifest records `baseline_key`. `Sweep` removes a baseline
   with no `done` that nobody holds, and a finished one that no place's manifest names once it
   is older than `DockerOptions.BaselineMaxAge` (default 24 hours; negative is no wait). A
-  baseline does not count against `MaxPlaces`.
+  build that was killed goes with its container and its volumes, which carry the id that
+  `building.json` in the directory names: the overlay directories are root's, so they are emptied
+  through a container of the same image, as a place's are. When docker cannot remove one of them the
+  directory stays and the next `Sweep` tries again. A baseline does not count against `MaxPlaces`.
 - `Run(from, plan)` runs a plan over a snapshot of a running place. The tree is derived into a
   run directory of its own (locked, counted against `MaxPlaces`), the paths the plan removes
   and restores are laid out through an `os.Root` on each clone (restored from the pin, a
@@ -767,7 +779,7 @@ wants before it uses the place.
   updated before each pin, clone and volume. It records the container name
   before `New` and the id after, the image content id (before the first
   overlay volume is made, so a wipe after a crash can run through it), runtime,
-  user, limits, every mount (object directories included), `Returning` and
+  user, limits, every mount (an rw place's object directories included), `Returning` and
   `Abandoning` once a return or an abandon begins, `Rerun` once a return could
   not stop the place, and per repository its start refs, start tree, stash
   and pins, and whether `Make` finished.
@@ -944,7 +956,7 @@ the new directory only.
   `ref: refs/heads/<branch>` with that branch set to the person's commit in
   `dst`, or the detached commit. An unborn `HEAD` is refused.
 - `objects/info/alternates` names the person's object directories (its own,
-  then each its alternates name, as `Clone` lists them). The place mounts
+  then each its alternates name). The place mounts
   each read-only. `Alternates` returns them.
 - The index is `read-tree HEAD`, run with `--git-dir=dst --work-tree=person`,
   so uncommitted changes show as modifications and the place's `status`
@@ -983,7 +995,7 @@ git directory is mounted.
 *Resolved in RW2b.* The person's object directories sit under their `.git`,
 which the place's git directory covers, so mounting them at their own paths
 would shadow `dst/objects`. Each object directory takes an `ObjectsMount`
-slot, as `Clone`'s step 8 gives them, and `FinishForPlace` names the slots in
+slot, and `FinishForPlace` names the slots in
 each git directory's alternates as the last host step before the place
 starts. Host git runs over a git directory only before that. A submodule's
 objects under `.git/modules` take slots the same way: `Make` reads the

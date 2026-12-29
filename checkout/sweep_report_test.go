@@ -32,7 +32,6 @@ func TestSweepReportsWhatEachReturnCarriedBack(t *testing.T) {
 			mf := mustManifest(t, dir)
 			a, b := mf.Repos[0], mf.Repos[1]
 
-			hostAlternates(t, a)
 			gitRun(t, f.g, a.Clone, "config", "commit.gpgsign", "false")
 			commit(t, f.g, a.Clone, "lefthook.yml", "pre-commit: true\n")
 			commit(t, f.g, a.Clone, "agent.txt", "the agent's work\n")

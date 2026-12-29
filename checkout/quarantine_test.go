@@ -2,6 +2,8 @@ package checkout
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -212,6 +214,40 @@ func TestTakeBundleTwiceAddsRefsAndKeepsAlternates(t *testing.T) {
 	want := []string{"refs/derive-2/heads/other", "refs/derive/heads/main"}
 	if !slices.Equal(refs, want) {
 		t.Errorf("refs = %v, want %v", refs, want)
+	}
+}
+
+// TestTakeBundleRefusesADeltaAgainstWhatThePlaceDoesNotHold: a pack may hold an object
+// as its difference from one it only names. A repository that borrows the person's
+// objects would make it whole from one the place never had.
+func TestTakeBundleRefusesADeltaAgainstWhatThePlaceDoesNotHold(t *testing.T) {
+	ctx := context.Background()
+	f := newIntakeFixture(t)
+	var lines strings.Builder
+	for i := range 500 {
+		fmt.Fprintf(&lines, "%x\n", sha256.Sum256([]byte{byte(i), byte(i >> 8)}))
+	}
+	hidden := filepath.Join(f.dir, "hidden")
+	gitRun(t, f.g, f.dir, "clone", "--quiet", f.person, hidden)
+	commit(t, f.g, hidden, "big.txt", lines.String())
+	base := gitRun(t, f.g, hidden, "rev-parse", "HEAD")
+	gitRun(t, f.g, f.person, "fetch", "--quiet", "--no-write-fetch-head", hidden, "HEAD")
+
+	commit(t, f.g, f.work, "big.txt", lines.String()+"one more\n")
+	head := gitRun(t, f.g, f.work, "rev-parse", "HEAD")
+	gitRun(t, f.g, hidden, "fetch", "--quiet", f.work, "HEAD")
+	// With --shallow the deltas are made against any excluded commit's files.
+	pack, err := f.g.RunInput(ctx, hidden, strings.NewReader(head+"\n^"+f.start+"\n^"+base+"\n"), "pack-objects", "--quiet", "--revs", "--thin", "--shallow", "--stdout")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pack) > 2000 {
+		t.Fatalf("the pack is %d bytes, so it holds the file whole", len(pack))
+	}
+	f.in.Bundle = filepath.Join(f.dir, "thin.bundle")
+	writeFile(t, f.in.Bundle, "# v2 git bundle\n-"+f.start+"\n"+head+" refs/heads/main\n\n"+string(pack))
+	if _, err := takeBundle(ctx, f.g, f.in, nil); !isTerminal(err) || !strings.Contains(err.Error(), "does not hold") {
+		t.Errorf("takeBundle = %v, want the bundle refused", err)
 	}
 }
 

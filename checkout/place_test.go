@@ -3,6 +3,7 @@ package checkout
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -420,5 +421,119 @@ func TestTwoCallsOnOnePlaceTakeTurns(t *testing.T) {
 	}
 	if retErr != nil && abErr != nil {
 		t.Errorf("both calls failed: Return: %v; Abandon: %v", retErr, abErr)
+	}
+}
+
+// TestASweepKeepsTheRecordOfPinsItCannotReach: a repository on a disk that is not
+// mounted is away, not gone, so its pins are removed by a sweep that finds it.
+func TestASweepKeepsTheRecordOfPinsItCannotReach(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		away func(t *testing.T, repo string)
+	}{
+		{name: "a bare mountpoint", away: func(t *testing.T, repo string) { mkdir(t, repo) }},
+		{name: "no path", away: func(*testing.T, string) {}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, pd, dir, _, mf := packFixture(t)
+			a, b := mf.Repos[0], mf.Repos[1]
+			id := filepath.Base(dir)
+			answerScripts(t, pd, a, b, "BUNDLE OF A", nil, b.StartHead)
+			if _, err := f.m.Abandon(t.Context(), id); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.RemoveAll(dir); err != nil {
+				t.Fatal(err)
+			}
+			unmounted := a.Path + ".unmounted"
+			if err := os.Rename(a.Path, unmounted); err != nil {
+				t.Fatal(err)
+			}
+			tc.away(t, a.Path)
+			if _, err := f.m.Sweep(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			record := filepath.Join(filepath.Dir(dir), pinsDir, id+".json")
+			if _, err := os.Lstat(record); err != nil {
+				t.Fatalf("the record went while the repository was away: %v", err)
+			}
+			if err := os.RemoveAll(a.Path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(unmounted, a.Path); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.m.Sweep(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if left := gitRun(t, f.g, a.Path, "for-each-ref", "refs/workspace-pin/"+id+"/"); left != "" {
+				t.Errorf("pins left once the repository is back: %s", left)
+			}
+			if _, err := os.Lstat(record); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the record is left: %v", err)
+			}
+		})
+	}
+}
+
+// TestASweepRefusesAPinRecordOfAnotherPlace: a record that names another place than
+// its file does would remove the pins of one that is still there.
+func TestASweepRefusesAPinRecordOfAnotherPlace(t *testing.T) {
+	f, _, dir, _, mf := packFixture(t)
+	id, state := filepath.Base(dir), filepath.Dir(dir)
+	if err := notePins(dir, mf); err != nil {
+		t.Fatal(err)
+	}
+	forged := filepath.Join(state, pinsDir, "0123456789ab.json")
+	if err := os.Rename(filepath.Join(state, pinsDir, id+".json"), forged); err != nil {
+		t.Fatal(err)
+	}
+	if err := sweepPins(t.Context(), f.g, state); err == nil || !strings.Contains(err.Error(), forged) {
+		t.Errorf("sweepPins = %v, want an error naming %s", err, forged)
+	}
+	if gitRun(t, f.g, mf.Repos[0].Path, "for-each-ref", "refs/workspace-pin/"+id+"/") == "" {
+		t.Error("the pins of the place the record names are gone")
+	}
+}
+
+// TestASweepRemovesThePinsOfAKeptPlaceThatIsGone: the pins of a kept bundle stay
+// through any sweep while its directory is there, and go with the sweep after the
+// person removes it. A place kept by a maker that noted no pins is noted by a sweep.
+func TestASweepRemovesThePinsOfAKeptPlaceThatIsGone(t *testing.T) {
+	for _, noted := range []bool{true, false} {
+		t.Run(fmt.Sprintf("noted=%v", noted), func(t *testing.T) {
+			f, pd, dir, _, mf := packFixture(t)
+			a, b := mf.Repos[0], mf.Repos[1]
+			id := filepath.Base(dir)
+			answerScripts(t, pd, a, b, "BUNDLE OF A", nil, b.StartHead)
+			if _, err := f.m.Abandon(t.Context(), id); err != nil {
+				t.Fatal(err)
+			}
+			record := filepath.Join(filepath.Dir(dir), pinsDir, id+".json")
+			if !noted {
+				if err := os.Remove(record); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pins := func() string { return gitRun(t, f.g, a.Path, "for-each-ref", "refs/workspace-pin/"+id+"/") }
+			if _, err := f.m.Sweep(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if pins() == "" {
+				t.Fatal("the pins are gone while the bundle is kept")
+			}
+			if err := os.RemoveAll(dir); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.m.Sweep(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if left := pins(); left != "" {
+				t.Errorf("pins left after the directory went: %s", left)
+			}
+			if _, err := os.Lstat(record); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the record is left: %v", err)
+			}
+		})
 	}
 }

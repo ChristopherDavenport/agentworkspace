@@ -333,7 +333,6 @@ func TestSweepFinishesUnmakesOrKeepsEachPlace(t *testing.T) {
 	crashed(t, f, ret)
 	mfRet := mustManifest(t, retDir)
 	ra := mfRet.Repos[0]
-	hostAlternates(t, ra)
 	gitRun(t, g, ra.Clone, "config", "commit.gpgsign", "false")
 	commit(t, g, ra.Clone, "agent.txt", "the agent's work\n")
 	newA := gitRun(t, g, ra.Clone, "rev-parse", "HEAD")

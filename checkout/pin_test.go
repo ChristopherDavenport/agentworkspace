@@ -26,7 +26,7 @@ func pinFixture(t *testing.T) (g *Git, person string, rc ManifestRepo) {
 	writeFile(t, filepath.Join(person, "sub", "new.txt"), "untracked\n")
 	symlink(t, "tracked.txt", filepath.Join(person, "link"))
 	clone := filepath.Join(t.TempDir(), "clones", "app")
-	rc, err := Clone(context.Background(), g, landID, person, clone, &ObjectSlots{}, "")
+	rc, err := Clone(context.Background(), g, landID, person, clone, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +83,7 @@ func TestPinReportsAGitlinkAsOne(t *testing.T) {
 	head := gitRun(t, g, person, "rev-parse", "HEAD")
 	gitRun(t, g, person, "update-index", "--add", "--cacheinfo", "160000,"+head+",sub")
 	gitRun(t, g, person, "commit", "--quiet", "-m", "link")
-	rc, err := Clone(ctx, g, landID, person, filepath.Join(t.TempDir(), "app"), &ObjectSlots{}, "")
+	rc, err := Clone(ctx, g, landID, person, filepath.Join(t.TempDir(), "app"), "")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -405,7 +405,7 @@ func (w *walk) partial(p string) (bool, error) {
 		return false, err
 	}
 	for _, line := range strings.Split(string(out), "\n") {
-		if fields := strings.Fields(line); len(fields) == 2 && fields[1] == "true" {
+		if strings.HasSuffix(line, " true") { // a remote's name may hold a space
 			return true, nil
 		}
 	}

@@ -302,6 +302,9 @@ func Clone(ctx context.Context, g *Git, id, repo, cloneDir, from string) (rc Man
 	// Step 7: the clone's own objects, after which it borrows none.
 	wants := append(slices.Collect(maps.Values(rc.StartRefs)), rc.StartHead, rc.StartTree)
 	if err := ownObjects(ctx, g, cloneDir, gitDir, wants); err != nil {
+		if ctx.Err() == nil {
+			err = fmt.Errorf("checkout: packing the history it starts from, of which it may lack objects (git fsck says): %w", err)
+		}
 		return rc, err
 	}
 	if err := os.Remove(alt); err != nil {

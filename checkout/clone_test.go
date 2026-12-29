@@ -87,6 +87,26 @@ func TestCloneOfARepositoryThatLacksObjects(t *testing.T) {
 	}
 }
 
+// A repository whose own store lacks objects of its history, with no mark that
+// says so, is refused in words.
+func TestCloneOfARepositoryThatBorrowsFromAPartialOne(t *testing.T) {
+	g := testGit(t)
+	up := upstream(t, g)
+	commit(t, g, up, "more", "z")
+	gitRun(t, g, up, "config", "uploadpack.allowFilter", "true")
+	root := t.TempDir()
+	partial, repo := filepath.Join(root, "partial"), filepath.Join(root, "app")
+	gitRun(t, g, root, "clone", "--quiet", "--filter=blob:none", "file://"+up, partial)
+	gitRun(t, g, root, "clone", "--quiet", "--shared", partial, repo)
+	clone := filepath.Join(root, "clone")
+	if _, err := Clone(context.Background(), g, "p-borrows", repo, clone, ""); err == nil || !strings.Contains(err.Error(), "it may lack objects (git fsck says)") {
+		t.Fatalf("Clone = %v", err)
+	}
+	if _, err := os.Lstat(clone); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a refused clone left its directory: %v", err)
+	}
+}
+
 func TestTheNoteOfRefsLeftOutNamesTheRemotesBranchFirst(t *testing.T) {
 	refs := []string{"refs/heads/a/b", "refs/heads/c", "refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/tags/v2"}
 	for _, tc := range []struct {

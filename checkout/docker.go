@@ -777,14 +777,11 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 			err = errors.Join(err, lock.Unlock())
 		}
 	}()
-	// Only the PATH is read, by the image's content id, and only for a place with
-	// ecosystems: its after-fetch steps are the one use of it.
-	var imagePath string
-	if len(req.Ecosystems) > 0 {
-		imagePath, err = imagePATH(ctx, m.o.Docker, imageID)
-		if err != nil {
-			return agentworkspace.Made{}, fmt.Errorf("checkout: the image %s: %w", req.Image, err)
-		}
+	// Only the PATH is read, by the image's content id. A place with no ecosystem
+	// needs it too: ExecArgv's commands and a plan's baseline run with it.
+	imagePath, err := imagePATH(ctx, m.o.Docker, imageID)
+	if err != nil {
+		return agentworkspace.Made{}, fmt.Errorf("checkout: the image %s: %w", req.Image, err)
 	}
 	tmpfs := placeTmpfs()
 	if err = WriteManifest(dir, Manifest{

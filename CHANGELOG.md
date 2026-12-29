@@ -5,6 +5,13 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Fixed: in a place made without an ecosystem, as over a repository that none is detected in, `ExecArgv` ran its command
+  with the fixed PATH (`/usr/local/sbin:...:/bin`), and so did a plan's baseline build, so a program the image keeps
+  elsewhere (`/usr/local/go/bin/go`, cargo) was not found. The image's PATH is now read for every place, as rw mode
+  read it. A persistent place made before this keeps the fixed PATH until it is made again.
+
 ## v0.0.33 - 2026-12-28
 
 - Added: `FollowsDir(fsys, name)` and the interface `DirFollower`, which `Local`'s `FS` is: whether a walk may enter a

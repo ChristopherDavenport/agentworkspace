@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.34 - 2026-12-29
 
 - Fixed: in a place made without an ecosystem, as over a repository that none is detected in, `ExecArgv` ran its command
   with the fixed PATH (`/usr/local/sbin:...:/bin`), and so did a plan's baseline build, so a program the image keeps

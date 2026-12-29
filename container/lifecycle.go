@@ -269,6 +269,10 @@ func (c Config) clone() Config {
 	c.Network.Hosts = slices.Clone(c.Network.Hosts)
 	c.ServiceNames = slices.Clone(c.ServiceNames)
 	c.Labels = maps.Clone(c.Labels)
+	if c.Group != nil {
+		g := *c.Group
+		c.Group = &g
+	}
 	return c
 }
 
@@ -284,6 +288,8 @@ type Container struct {
 	egress   *egress // a network allow's sidecar, or nil
 	lockFile string  // the path of the container's lock file
 	owner    string  // the owner id, for the services the place has
+	lockDir  string  // the lock directory, which holds the lock of the groups
+	group    string  // the network of the group the container is in, or ""
 
 	mu     sync.Mutex
 	lock   *os.File // nil once released
@@ -543,7 +549,7 @@ func newContainer(ctx context.Context, cfg Config, opts []Option, allowFetch boo
 		}
 		return nil, fmt.Errorf("container: lock %q: %w", cfg.Name, err)
 	}
-	c := &Container{cfg: cfg.clone(), docker: o.docker, lock: f, host: dockerHostName(endpoint), lockFile: lf, owner: owner}
+	c := &Container{cfg: cfg.clone(), docker: o.docker, lock: f, host: dockerHostName(endpoint), lockFile: lf, owner: owner, lockDir: dir}
 	// The name is checked under its lock and before any sidecar is made, so a
 	// refused name makes no egress call.
 	if err := checkName(ctx, o.docker, cfg.Name, owner); err != nil {
@@ -558,7 +564,7 @@ func newContainer(ctx context.Context, cfg Config, opts []Option, allowFetch boo
 		}
 	}
 	if gone, err := c.start(ctx, owner); err != nil {
-		serr := c.egress.stop()
+		serr := errors.Join(c.egress.stop(), leaveGroup(ctx, c.docker, c.lockDir, c.owner, c.group))
 		// A fetch's lock file goes with its failed start when its container
 		// and egress were removed; otherwise it stays for Sweep.
 		var lerr error
@@ -609,6 +615,9 @@ func (c *Container) start(ctx context.Context, owner string) (gone bool, err err
 	if c.cfg.ServiceNetwork {
 		labels[serviceNetworkLabel] = "1"
 	}
+	if g := c.cfg.Group; g != nil {
+		maps.Copy(labels, g.labels())
+	}
 	run := c.cfg
 	run.Labels = labels
 	var via netip.AddrPort
@@ -619,7 +628,15 @@ func (c *Container) start(ctx context.Context, owner string) (gone bool, err err
 	if err != nil {
 		return true, err
 	}
+	joined := func() {}
+	if g := c.cfg.Group; g != nil {
+		c.group = g.Network
+		if joined, err = joinGroup(ctx, c.docker, c.lockDir, owner, c.cfg); err != nil {
+			return true, err
+		}
+	}
 	out, err := dockerOutputEnv(ctx, c.docker, denv, runArgs, nil)
+	joined()
 	if err != nil {
 		// The failed run may have left a container under the name. Only one
 		// this owner made is removed, and by its id.
@@ -825,6 +842,9 @@ func (c *Container) closeWith(ctx context.Context, forget bool) error {
 			return err
 		}
 	}
+	if err := leaveGroup(ctx, c.docker, c.lockDir, c.owner, c.group); err != nil {
+		return err
+	}
 	c.closed = true
 	if !forget {
 		return c.releaseLocked()
@@ -839,7 +859,8 @@ func (c *Container) closeWith(ctx context.Context, forget bool) error {
 // Stop stops the container with docker stop, by its id, and releases its lock,
 // without removing it: its writable layer, its volumes and its egress sidecar stay.
 // Attach with WithStart takes it back and starts it again, from any process.
-// The container's tmpfs mounts do not survive a stop. Stop of a closed or already
+// The container's tmpfs mounts do not survive a stop, and it leaves its group: started
+// again, it is in none (LeaveGroup). Stop of a closed or already
 // stopped container does nothing; when docker fails, the container keeps its lock
 // and a later Stop or Close can try again.
 func (c *Container) Stop(ctx context.Context) error {
@@ -849,6 +870,9 @@ func (c *Container) Stop(ctx context.Context) error {
 		return nil
 	}
 	if _, err := dockerOutput(ctx, c.docker, []string{"stop", "-t", "10", c.id}, nil); err != nil && !noSuchContainer(err) {
+		return err
+	}
+	if err := detachGroup(ctx, c.docker, c.lockDir, c.owner, c.id, c.group); err != nil {
 		return err
 	}
 	c.closed = true
@@ -922,6 +946,9 @@ func RunStream(ctx context.Context, cfg Config, argv []string, stdin io.Reader, 
 	name, err := randomName(runPrefix)
 	if err != nil {
 		return -1, err
+	}
+	if cfg.Group != nil {
+		return -1, errors.New("container: a one-shot run joins no group")
 	}
 	o := newOptions(opts)
 	// A secret needs a Docker that carries it: refused before any docker call,
@@ -1147,11 +1174,11 @@ func Remove(ctx context.Context, name string, opts ...Option) error {
 		return fmt.Errorf("container: lock %q: %w", name, err)
 	}
 	defer unlock(f)
-	// Whether the place has services is read from its labels before it is removed.
-	hasServices := false
+	// Whether the place has services, and its group, are read from its labels before it is removed.
+	hasServices, group := false, ""
 	if have != nil {
 		if info, ierr := inspect(ctx, o.docker, have.id); ierr == nil {
-			hasServices = info.Labels[serviceNetworkLabel] == "1"
+			hasServices, group = info.Labels[serviceNetworkLabel] == "1", info.Labels[groupLabel]
 		}
 	}
 	if have != nil {
@@ -1168,6 +1195,9 @@ func Remove(ctx context.Context, name string, opts ...Option) error {
 		if err := removeServicesOf(ctx, o.docker, name, owner); err != nil {
 			return err
 		}
+	}
+	if err := leaveGroup(ctx, o.docker, dir, owner, group); err != nil {
+		return err
 	}
 	// A one-shot's lock file goes with its container and egress, under the
 	// lock, as Sweep removes it; a named box's stays.
@@ -1240,7 +1270,7 @@ func Sweep(ctx context.Context, labels map[string]string, recover func(ctx conte
 	if ctx.Err() == nil {
 		errs = append(errs, sweepEgress(ctx, o.docker, dir, owner, labels, removed)...)
 		_, serr := sweepServices(ctx, labels, opts)
-		errs = append(errs, serr)
+		errs = append(errs, serr, sweepGroups(ctx, o.docker, dir, owner))
 	}
 	return removed, errors.Join(errs...)
 }

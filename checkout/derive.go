@@ -458,6 +458,10 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 		return agentworkspace.Made{}, err
 	}
 	afterSnapshot()
+	group, err := m.placeGroup(req.Group, src.Runtime)
+	if err != nil {
+		return agentworkspace.Made{}, err
+	}
 	// The source's services, as fresh instances for the new place: reserved against the
 	// cap before anything is made, so a refusal leaves nothing.
 	svcPlan, err := m.freshServices(src, req.Labels, req.WithoutServices)
@@ -547,6 +551,7 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 		BaselineKey:   blKey,
 		Unclonable:    slices.Clone(src.Unclonable),
 		Services:      svcPlan.manifest(),
+		Group:         group,
 	}); err != nil {
 		return agentworkspace.Made{}, err
 	}
@@ -657,7 +662,7 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 		image: src.ImageID, imageID: src.ImageID, runtime: src.Runtime, limits: plan.limits, labels: req.Labels,
 		location: src.Location, workdir: plan.workdir, env: slices.Concat(m.o.Env, cacheVars),
 		mounts: mounts, tmpfs: append(containerTmpfs(tmpfs), cm.tmpfs...), netw: plan.netw,
-		services: svcPlan.names(),
+		services: svcPlan.names(), group: group,
 	})
 	if err != nil {
 		return agentworkspace.Made{}, err

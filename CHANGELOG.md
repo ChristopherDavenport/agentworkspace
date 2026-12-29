@@ -5,6 +5,16 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added: groups. `MakeRequest.Group` and `DeriveRequest.Group` (`PlaceGroup`: a group's name and the place's own in it) put
+  places of one `checkout.DockerMaker` on a network they share, where each reaches the others at `<member>.internal` on any port, and
+  neither this machine, the home network, another group nor the internet. What each member has besides (egress,
+  services) stays its own. `DockerOptions.Groups` allows it, off by default. Clone mode and the runtime runc only.
+  The network goes with its last member, and `Sweep` removes what a killed maker left. A member of network none
+  reports the mode `internal`. In `container`: `Config.Group`, `Group`, `GroupNetworkName`, `GroupDomain`,
+  `LeaveGroup` and `SweepGroups`; `Container.Stop` takes a member out of its group. See "Groups" in `docs/checkout.md`.
+
 ## v0.0.34 - 2026-12-29
 
 - Fixed: in a place made without an ecosystem, as over a repository that none is detected in, `ExecArgv` ran its command

@@ -580,6 +580,44 @@ returns the `docker exec` argv, which the harness starts itself.
   process and never offers it over a wire. The caller owns the process it
   starts: `Return` and `Abandon` end it with the container.
 
+## Groups
+
+`MakeRequest.Group` (`PlaceGroup`: the group's `Name`, the place's own `Member` name) puts a place on a network it shares
+with the other places the same maker made for the same group. `DeriveRequest.Group` does it for a derived place, which
+otherwise is in none, whatever its source is in. The maker refuses both unless `DockerOptions.Groups` is set; it is off by
+default, since who may let places talk to each other is the person's to say.
+
+**What a member reaches.** Every other member, on every port, at `<member>.internal`. Nothing else through
+that network: it is made as a place's services' network is (`--internal`, an isolated gateway, no IPv6), so it has no
+address of this machine on it, no route to another network and none out, and docker's resolver forwards no name from it.
+Another group is another network, and another maker's group of the same name is one too: a maker's networks carry a scope of
+its own, random at each `NewDocker`. A server in a member is reached only when it listens on all addresses (`0.0.0.0`).
+
+**What it does not share.** What each member has besides stays its own. The egress sidecar of a member with network allow is
+on that member's own network and never on the group's, so a neighbour has no path to it, and a member forwards no packets
+between its networks (`net.ipv4.ip_forward=0`). Its services are on their own network too: a neighbour reaches the member, not its
+database. The checks of a plan run are in no group. A member with egress has `.internal` in its `NO_PROXY`, so it reaches its
+neighbours past its proxy, those that join later too. No service's name lies in that domain, so a member and a service may share a name.
+
+**What it does not prevent.** A compromised member can attack its group: that is what a group accepts. Two members can also work together:
+a program in one with egress can fetch for one without. That takes a program that chooses to, and a person who wants it
+impossible gives the members of a group one network. A member cannot take another's name or address: a container holds no capability
+(so no raw socket and no change to its interfaces), and a name another member has is refused before anything runs.
+
+**Its life.** No process keeps the network. The first member makes it, and the last to leave removes it; a flock on the lock
+directory's `groups` file is held around a join, until docker has made the container, and around a removal, so a
+member that joins while the last one leaves never finds its network gone. `Sweep` ends the members a dead maker left,
+which takes the network with the last of them, and removes one that no container is on (a maker killed between making
+it and its first member). A place that rests leaves its group, since a stopped container whose network is gone never starts
+again, and after `Reopen` it is in none, as its statement then says.
+
+**Limits.** Clone mode only, and not persistent: an rw place writes the person's own tree, and a persistent one outlives the
+session its group belongs to. Runtime runc only: docker answers a container's name lookups through a rule in the container's
+network namespace, which gVisor's and Kata's network stacks do not see, so names would not resolve there.
+
+**The statement.** A member of network none reports mode `internal`; one of network allow keeps `allow`. Both gain one note:
+the group, the place's own name, how others are found and that a server must listen on `0.0.0.0`. It never names another member.
+
 ## Derived places
 
 `Derive` makes a place from a snapshot of a running one, and `DockerOptions.MaxPlaces`

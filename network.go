@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -24,6 +26,40 @@ type PlaceNetwork struct {
 	Mode string `json:"mode"`
 	// Hosts are the hosts an allow network reaches.
 	Hosts []string `json:"hosts,omitempty"`
+}
+
+// PlaceGroup asks for a place on a network it shares with the other places of a group,
+// made by the same Maker and naming the same group: each reaches the others as
+// <member>.internal, on every port, and nothing else through that network. What the place reaches
+// besides, its PlaceNetwork, stays its own and is not shared.
+type PlaceGroup struct {
+	// Name is the group: a lowercase letter, then lowercase letters, digits and '-', at
+	// most MaxGroupName in all.
+	Name string `json:"name"`
+	// Member is the place's own name in it, by which the others reach it: what a service's
+	// name may be (ServiceNameError), and no other member's.
+	Member string `json:"member"`
+}
+
+// MaxGroupName is the most bytes the name of a group may have.
+const MaxGroupName = 20
+
+// groupNamePattern is the form of a group's name; its length is checked apart.
+var groupNamePattern = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
+
+// Check reports every way g names no group and member, joined.
+func (g PlaceGroup) Check() error {
+	var errs []error
+	if !groupNamePattern.MatchString(g.Name) || len(g.Name) > MaxGroupName {
+		errs = append(errs, fmt.Errorf("agentworkspace: %q is not a group name: a lowercase letter, then lowercase letters, digits and '-', at most %d in all", g.Name, MaxGroupName))
+	}
+	switch {
+	case !serviceNamePattern.MatchString(g.Member):
+		errs = append(errs, fmt.Errorf("agentworkspace: %q is not a member's name: a lowercase letter, then lowercase letters, digits and '-', at most 63 in all", g.Member))
+	case slices.Contains(reservedServiceNames, g.Member):
+		errs = append(errs, fmt.Errorf("agentworkspace: the member's name %q is the environment's own", g.Member))
+	}
+	return errors.Join(errs...)
 }
 
 // check reports every way n is not a network a place may run on, joined.

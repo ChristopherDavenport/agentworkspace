@@ -113,6 +113,10 @@ type MakeRequest struct {
 	// by name on the environment's network. A Maker that cannot run them refuses a
 	// request that names any. They are checked by ValidateServices and its caps.
 	Services []Service `json:"services,omitempty"`
+	// Group, when set, puts the place on a network it shares with the group's other
+	// members. A Maker that does not allow groups refuses it, and so does one asked for it
+	// in rw mode or for a persistent place.
+	Group *PlaceGroup `json:"group,omitempty"`
 }
 
 // MakeLimits are the resource limits a request asks a place for. A zero
@@ -147,7 +151,8 @@ type ResumeFrom struct {
 // must be a finite number. The workdir must be a local, clean path, and so
 // must a resume path, which may also be "."; a resume branch must be named.
 // An ecosystem name must be non-empty and listed once. A network, when given,
-// must be a PlaceNetwork that checks (see PlaceNetwork).
+// must be a PlaceNetwork that checks (see PlaceNetwork), and a group a PlaceGroup that
+// checks, in clone mode and not persistent.
 func (r MakeRequest) Check() error {
 	var errs []error
 	if r.Location == "" || !filepath.IsAbs(r.Location) || filepath.Clean(r.Location) != r.Location {
@@ -197,6 +202,12 @@ func (r MakeRequest) Check() error {
 	}
 	if r.Network != nil {
 		errs = append(errs, r.Network.check())
+	}
+	if r.Group != nil {
+		errs = append(errs, r.Group.Check())
+		if r.Mode == ModeRW || r.Persistent {
+			errs = append(errs, errors.New("agentworkspace: a group is for a clone-mode place of one session: an rw place writes the person's own tree, and a persistent one outlives the group"))
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -668,6 +679,9 @@ type DeriveRequest struct {
 	Network *PlaceNetwork `json:"network,omitempty"`
 	// Labels are labels the derived place's container carries.
 	Labels map[string]string `json:"labels,omitempty"`
+	// Group is the group the derived place joins, as MakeRequest.Group. Nil is none,
+	// whatever the source is in: a group is joined only by asking.
+	Group *PlaceGroup `json:"group,omitempty"`
 	// Baseline names the cache the derived place's per-place caches lie over.
 	// Nil means those caches start empty.
 	Baseline *Baseline `json:"baseline,omitempty"`
@@ -870,6 +884,9 @@ func (r DeriveRequest) Check() error {
 	errs = append(errs, MakeRequest{Location: "/", Limits: r.Limits}.Check())
 	if r.Network != nil {
 		errs = append(errs, r.Network.check())
+	}
+	if r.Group != nil {
+		errs = append(errs, r.Group.Check())
 	}
 	if r.Baseline != nil {
 		errs = append(errs, r.Baseline.Check())

@@ -67,6 +67,11 @@ func (s *sweepDocker) answer(args []string, stdout, stderr io.Writer) (int, bool
 			errOut, exit = "Error: No such container: "+args[len(args)-1]+"\n", 1
 			break
 		}
+		if strings.Contains(argAfter(args, "-f"), ".Config.Labels") {
+			// The row container's own inspect reads.
+			out = fmt.Sprintf("/%s\t%s\t%t\t{%q:%q}\n", b.name, b.id, b.running, container.OwnerLabel, b.owner)
+			break
+		}
 		doc := map[string]any{
 			"Name":   "/" + b.name,
 			"Id":     b.id,

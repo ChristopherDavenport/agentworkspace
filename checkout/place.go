@@ -239,7 +239,20 @@ func (m *DockerMaker) Sweep(ctx context.Context) ([]agentworkspace.Swept, error)
 	if err := m.sweepBaselines(stateDir); err != nil {
 		errs = append(errs, fmt.Errorf("checkout: sweep: remove baselines: %w", err))
 	}
+	if err := m.sweepGroups(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("checkout: sweep: remove the networks of groups: %w", err))
+	}
 	return out, errors.Join(errs...)
+}
+
+// sweepGroups removes the group networks no place is on: a maker killed between making one
+// and its first member leaves it.
+func (m *DockerMaker) sweepGroups(ctx context.Context) error {
+	lockDir, err := resolvedDir(m.o.LockDir)
+	if err != nil {
+		return err
+	}
+	return container.SweepGroups(ctx, container.WithDocker(m.o.Docker), container.WithLockDir(lockDir))
 }
 
 // holds is whether this maker holds the place id.

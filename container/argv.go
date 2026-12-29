@@ -304,7 +304,7 @@ func (c Config) specArgs(via netip.AddrPort) (args, env []string, err error) {
 	flags, env = c.envFlags(c.Env)
 	args = append(args, flags...)
 	if c.Network.Mode == NetworkAllow {
-		for _, e := range proxyEnv(via, c.ServiceNames...) {
+		for _, e := range proxyEnv(via, c.directNames()...) {
 			args = append(args, "-e", e)
 		}
 	}
@@ -315,8 +315,13 @@ func (c Config) specArgs(via netip.AddrPort) (args, env []string, err error) {
 	args = append(args, limitArgs(c.Runtime, c.Limits)...)
 	args = append(args,
 		"--pids-limit", strconv.FormatInt(c.Limits.PIDs, 10),
-		"--network", c.networkArg(),
 	)
+	if n := c.networkArg(); c.Group == nil || n != string(NetworkNone) {
+		args = append(args, "--network", n)
+	}
+	if c.Group != nil {
+		args = append(args, c.Group.args()...)
+	}
 	for _, m := range c.Mounts {
 		mflags, err := m.flags()
 		if err != nil {
@@ -334,6 +339,15 @@ func (c Config) specArgs(via netip.AddrPort) (args, env []string, err error) {
 		args = append(args, "--ulimit", "nproc="+pids+":"+pids)
 	}
 	return args, env, nil
+}
+
+// directNames are what an allow container reaches past its proxy: its services' names, and
+// the domain of its group's members, whose names are not all known when it starts.
+func (c Config) directNames() []string {
+	if c.Group == nil {
+		return c.ServiceNames
+	}
+	return append(slices.Clone(c.ServiceNames), "."+GroupDomain)
 }
 
 // networkArg is the value of docker's --network: none, or for an allow

@@ -34,6 +34,9 @@ type dockerInspect struct {
 		Memory      int64
 		PidsLimit   *int64
 	}
+	NetworkSettings struct {
+		Networks map[string]json.RawMessage
+	}
 	Mounts []struct {
 		Type        string
 		Name        string
@@ -136,6 +139,10 @@ func Attach(ctx context.Context, id string, opts ...Option) (*Container, error) 
 		}
 		cfg.SecretEnv = names
 	}
+	group := in.Config.Labels[groupLabel]
+	if _, on := in.NetworkSettings.Networks[group]; !on {
+		group = "" // it left its group when it was stopped
+	}
 	cfg.ServiceNetwork = in.Config.Labels[serviceNetworkLabel] == "1"
 	c := &Container{
 		owner:    owner,
@@ -146,6 +153,8 @@ func Attach(ctx context.Context, id string, opts ...Option) (*Container, error) 
 		host:     dockerHostName(endpoint),
 		lockFile: lf,
 		lock:     f,
+		lockDir:  dir,
+		group:    group,
 	}
 	if cfg.Network.Mode == NetworkAllow {
 		// The sidecar and its network are the ones New made for this box, found
@@ -206,7 +215,7 @@ func checkAttachOwner(in *dockerInspect, owner string) error {
 // SecretEnvLabel, which this drops from the labels as it does OwnerLabel; the
 // tmpfs mounts, the
 // mounts' roles (each reads as the project role), the proxy of an allow
-// network and the hosts it may reach (both live in the proxy's rules and the
+// network, its group and the hosts it may reach (they live in the proxy's rules and the
 // configuration New was given).
 // So an allow configuration from Attach is not one Validate accepts.
 func attachedConfig(in *dockerInspect, name string) Config {
@@ -226,6 +235,9 @@ func attachedConfig(in *dockerInspect, name string) Config {
 	}
 	switch mode := in.HostConfig.NetworkMode; {
 	case mode == string(NetworkNone):
+		c.Network.Mode = NetworkNone
+	case mode != "" && mode == in.Config.Labels[groupLabel]:
+		// A group's network is the first only of a container that has no other.
 		c.Network.Mode = NetworkNone
 	case mode == c.NetworkName():
 		c.Network.Mode = NetworkAllow

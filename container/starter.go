@@ -125,6 +125,9 @@ func NewStarter(ctx context.Context, cfg Config, opts ...Option) (*Starter, erro
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	if cfg.Group != nil {
+		return nil, errors.New("container: a starter's process joins no group")
+	}
 	o := newOptions(opts)
 	if err := cfg.checkEnvDocker(o.docker, cfg.Env); err != nil {
 		return nil, err

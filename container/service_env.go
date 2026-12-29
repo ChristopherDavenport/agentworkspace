@@ -382,19 +382,8 @@ func (e *ServiceEnv) start(ctx context.Context) error {
 			return fmt.Errorf("container: making the network %s: %w", netName, err)
 		}
 	}
-	out, err := dockerOutput(ctx, e.d, []string{"network", "inspect", "--format", `{{index .Options "com.docker.network.bridge.gateway_mode_ipv4"}}`, netName}, nil)
-	if err != nil {
-		return fmt.Errorf("container: the gateway mode of %s: %w", netName, err)
-	}
-	if got := strings.TrimSpace(string(out)); got != "isolated" {
-		return fmt.Errorf("container: docker did not isolate the network's gateway (its gateway mode is %q)", got)
-	}
-	out, err = dockerOutput(ctx, e.d, []string{"network", "inspect", "--format", `{{.Internal}} {{.EnableIPv6}}`, netName}, nil)
-	if err != nil {
-		return fmt.Errorf("container: the kind of %s: %w", netName, err)
-	}
-	if got := strings.TrimSpace(string(out)); got != "true false" {
-		return fmt.Errorf("container: the network %s is not internal with IPv6 off (docker says internal and IPv6 are %q)", netName, got)
+	if err := checkClosedNetwork(ctx, e.d, netName); err != nil {
+		return err
 	}
 	users := cfg.volumeUsers()
 	for _, v := range slices.Sorted(maps.Keys(users)) {
@@ -429,6 +418,26 @@ func (e *ServiceEnv) start(ctx context.Context) error {
 		if err := e.waitFor(wctx, s.Name, true); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// checkClosedNetwork refuses the network name unless it is one networkCreateArgs makes:
+// internal, its gateway isolated, with no IPv6.
+func checkClosedNetwork(ctx context.Context, d Docker, name string) error {
+	out, err := dockerOutput(ctx, d, []string{"network", "inspect", "--format", `{{index .Options "com.docker.network.bridge.gateway_mode_ipv4"}}`, name}, nil)
+	if err != nil {
+		return fmt.Errorf("container: the gateway mode of %s: %w", name, err)
+	}
+	if got := strings.TrimSpace(string(out)); got != "isolated" {
+		return fmt.Errorf("container: docker did not isolate the network's gateway (its gateway mode is %q)", got)
+	}
+	out, err = dockerOutput(ctx, d, []string{"network", "inspect", "--format", `{{.Internal}} {{.EnableIPv6}}`, name}, nil)
+	if err != nil {
+		return fmt.Errorf("container: the kind of %s: %w", name, err)
+	}
+	if got := strings.TrimSpace(string(out)); got != "true false" {
+		return fmt.Errorf("container: the network %s is not internal with IPv6 off (docker says internal and IPv6 are %q)", name, got)
 	}
 	return nil
 }

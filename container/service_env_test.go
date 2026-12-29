@@ -46,6 +46,7 @@ type engContainer struct {
 	inspects int
 	logs     string
 	hasCheck bool
+	nets     []string // the networks it is on, by name
 }
 
 func newEngine() *engine {
@@ -122,16 +123,33 @@ func (e *engine) RunEnv(ctx context.Context, env, args []string, stdin io.Reader
 		return fail("no command")
 	}
 	switch args[0] {
+	case "context":
+		io.WriteString(stdout, unixEndpoint+"\n")
+	case "stop":
+		c := e.byNameOrID(args[len(args)-1])
+		if c == nil {
+			return fail("Error: No such container: " + args[len(args)-1])
+		}
+		c.running = false
 	case "version":
 		io.WriteString(stdout, "28.1.0\n")
 	case "run":
 		return e.run(args, stdout, stderr)
 	case "ps":
 		nameF, labelF := filters(args)
-		format := args[slices.Index(args, "--format")+1]
+		onNet := ""
+		for _, a := range args {
+			if n, ok := strings.CutPrefix(a, "network="); ok {
+				onNet = n
+			}
+		}
+		format := "{{.ID}}"
+		if i := slices.Index(args, "--format"); i >= 0 {
+			format = args[i+1]
+		}
 		for _, name := range slices.Sorted(maps.Keys(e.containers)) {
 			c := e.containers[name]
-			if !nameMatches(nameF, name) || !hasLabels(c.labels, labelF) {
+			if !nameMatches(nameF, name) || !hasLabels(c.labels, labelF) || onNet != "" && !slices.Contains(c.nets, onNet) {
 				continue
 			}
 			state := "exited"
@@ -141,6 +159,8 @@ func (e *engine) RunEnv(ctx context.Context, env, args []string, stdin io.Reader
 			switch {
 			case strings.Contains(format, "{{.Names}}"):
 				fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\t%s\n", name, c.id, state, c.labels[label], c.labels[OwnerLabel])
+			case strings.Contains(format, groupMemberLabel):
+				fmt.Fprintln(stdout, c.labels[groupMemberLabel])
 			case format == "{{.ID}}":
 				fmt.Fprintln(stdout, c.id)
 			case strings.Contains(format, servicePlaceLabel):
@@ -156,6 +176,14 @@ func (e *engine) RunEnv(ctx context.Context, env, args []string, stdin io.Reader
 		format := args[slices.Index(args, "--format")+1:][0]
 		if i := slices.Index(args, "-f"); i >= 0 {
 			format = args[i+1]
+		}
+		switch format {
+		case "{{.State.Running}} {{.State.Status}}":
+			fmt.Fprintf(stdout, "%v running\n", c.running)
+			return 0, nil
+		case "{{.Image}}":
+			fmt.Fprintln(stdout, "sha256:"+strings.Repeat("a", 64))
+			return 0, nil
 		}
 		if format == "{{json .Created}}" {
 			fmt.Fprintln(stdout, `"2020-01-01T00:00:00Z"`)
@@ -240,13 +268,20 @@ func (e *engine) run(args []string, stdout, stderr io.Writer) (int, error) {
 		io.WriteString(stderr, msg+"\n")
 		return 125, nil
 	}
-	net := args[slices.Index(args, "--network")+1]
-	if _, ok := e.networks[net]; !ok {
-		io.WriteString(stderr, "Error response from daemon: network "+net+" not found\n")
-		return 125, nil
+	var nets []string
+	for i, a := range args {
+		if a != "--network" {
+			continue
+		}
+		net, _, _ := strings.Cut(strings.TrimPrefix(args[i+1], "name="), ",")
+		if _, ok := e.networks[net]; !ok {
+			io.WriteString(stderr, "Error response from daemon: network "+net+" not found\n")
+			return 125, nil
+		}
+		nets = append(nets, net)
 	}
 	e.nextID++
-	c := &engContainer{id: fmt.Sprintf("%064d", e.nextID), name: name, labels: labelsOf(args), running: true, hasCheck: slices.Contains(args, "--health-cmd")}
+	c := &engContainer{id: fmt.Sprintf("%064d", e.nextID), name: name, labels: labelsOf(args), running: true, hasCheck: slices.Contains(args, "--health-cmd"), nets: nets}
 	if c.hasCheck {
 		c.health = "starting"
 	}
@@ -302,6 +337,13 @@ func (e *engine) network(args []string, stdout, stderr io.Writer) (int, error) {
 				}
 			}
 		}
+	case "disconnect":
+		c := e.byNameOrID(args[3])
+		if c == nil || !slices.Contains(c.nets, args[2]) {
+			io.WriteString(stderr, "Error response from daemon: container "+args[3]+" is not connected to network "+args[2]+"\n")
+			return 1, nil
+		}
+		c.nets = slices.DeleteFunc(c.nets, func(n string) bool { return n == args[2] })
 	case "rm":
 		name := strings.TrimPrefix(args[2], "net-")
 		if _, ok := e.networks[name]; !ok {
@@ -309,7 +351,8 @@ func (e *engine) network(args []string, stdout, stderr io.Writer) (int, error) {
 			return 1, nil
 		}
 		for _, c := range e.containers {
-			if c.labels[servicePlaceLabel] != "" && ServiceNetworkName(c.labels[servicePlaceLabel]) == name {
+			if c.running && strings.HasSuffix(name, groupSuffix) && slices.Contains(c.nets, name) ||
+				c.labels[servicePlaceLabel] != "" && ServiceNetworkName(c.labels[servicePlaceLabel]) == name {
 				io.WriteString(stderr, "network "+name+" has active endpoints\n")
 				return 1, nil
 			}

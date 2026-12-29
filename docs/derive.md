@@ -45,6 +45,7 @@ type DeriveRequest struct {
     Limits   MakeLimits        `json:"limits"`            // zero fields keep the source's; never above them
     Network  *PlaceNetwork     `json:"network,omitempty"` // nil keeps the source's; never wider
     Labels   map[string]string `json:"labels,omitempty"`
+    Group    *PlaceGroup       `json:"group,omitempty"`    // nil: in no group, whatever the source is in (docs/checkout.md, Groups)
     Baseline *Baseline         `json:"baseline,omitempty"` // nil: per-place caches start empty
 }
 

@@ -168,6 +168,10 @@ type Config struct {
 	// ServiceNames are the services' names, which the place reaches by name: an allow
 	// network's proxy bypass list takes them. Only with ServiceNetwork.
 	ServiceNames []string
+	// Group, when set, joins the container to the network it shares with the other
+	// members of a group (see Group), beside whatever network it has. Only New makes such
+	// a container: a one-shot run and a Starter's process join none.
+	Group *Group
 	// Proxy is the egress sidecar an allow network goes through. It is
 	// required with NetworkAllow and refused with NetworkNone.
 	Proxy *ProxySidecar
@@ -234,6 +238,10 @@ func (c Config) Validate() error {
 		if !serviceHostName.MatchString(n) {
 			bad("service name %q is not a host name label", n)
 		}
+	}
+
+	if c.Group != nil {
+		errs = append(errs, c.Group.check(c))
 	}
 
 	switch c.Runtime {
@@ -626,6 +634,12 @@ func (c Config) Place() workspace.Place {
 			network.Mode = workspace.NetworkInternal
 			notes = append(notes, workspace.Note{Source: workspace.SourceMade, Text: text})
 		}
+	}
+	if g := c.Group; g != nil {
+		if network.Mode == workspace.NetworkNone {
+			network.Mode = workspace.NetworkInternal
+		}
+		notes = append(notes, workspace.Note{Source: workspace.SourceMade, Text: g.note()})
 	}
 	files := workspace.Files{Source: workspace.SourceMade}
 	for _, m := range c.Mounts {

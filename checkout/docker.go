@@ -142,6 +142,9 @@ type DockerOptions struct {
 	// container.Config.Proxy takes it. It is required when Networks names allow, and
 	// refused otherwise. Default: none.
 	PlaceProxy *container.ProxySidecar
+	// Groups allows a request to put its place in a group (MakeRequest.Group), on a network
+	// it shares with the other places this maker made for the same group. Off by default.
+	Groups bool
 	// User is the uid:gid, in decimal, the place's processes run as. Its uid must
 	// be this process's own uid, since the clones are this process's files, and
 	// neither its uid nor its gid may be 0: NewDocker refuses any other user.
@@ -265,6 +268,8 @@ type DockerMaker struct {
 	// services this maker holds, which MaxHeld bounds. Both are guarded by mu.
 	svc     map[string]*container.ServiceEnv
 	svcHeld int
+	// groupScope tells this maker's groups from another's of the same name.
+	groupScope string
 }
 
 // markEnding marks the place id as being ended, so no run starts on it until the
@@ -554,7 +559,11 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 	opts.Ecosystems = slices.Clone(opts.Ecosystems)
 	opts.Env = slices.Clone(opts.Env)
 	opts.Networks = slices.Clone(opts.Networks)
-	return &DockerMaker{o: opts, dirs: dirs}, nil
+	scope, err := newPlaceID()
+	if err != nil {
+		return nil, err
+	}
+	return &DockerMaker{o: opts, dirs: dirs, groupScope: scope}, nil
 }
 
 // ecosystemDirs joins the directory names of all the ecosystems, each once and
@@ -650,6 +659,10 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	// container carry what the place runs with.
 	if req.Runtime == "" {
 		req.Runtime = m.o.Runtime
+	}
+	group, err := m.placeGroup(req.Group, req.Runtime)
+	if err != nil {
+		return agentworkspace.Made{}, err
 	}
 	if req.Limits.CPUs == 0 {
 		req.Limits.CPUs = m.o.Limits.CPUs
@@ -799,6 +812,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		FetchHosts:    hosts,
 		Network:       placeNetworkRecord(netw),
 		Services:      svcPlan.manifest(),
+		Group:         group,
 	}); err != nil {
 		return agentworkspace.Made{}, err
 	}
@@ -1178,7 +1192,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		image: req.Image, imageID: imageID, runtime: req.Runtime, limits: req.Limits, labels: req.Labels,
 		location: location, workdir: req.Workdir, env: slices.Concat(m.o.Env, cacheVars),
 		mounts: mounts, tmpfs: append(containerTmpfs(tmpfs), cm.tmpfs...), netw: netw,
-		services: svcPlan.names(),
+		services: svcPlan.names(), group: group,
 	})
 	if err != nil {
 		return agentworkspace.Made{}, err
@@ -1228,6 +1242,7 @@ type startSpec struct {
 	tmpfs    []container.Tmpfs
 	netw     container.Network
 	services []string // the names of the place's services, whose network it joins
+	group    *container.Group
 }
 
 // startPlace makes and starts the container of the place st describes, checks
@@ -1260,7 +1275,7 @@ func (m *DockerMaker) startPlace(ctx context.Context, st *makeState, s startSpec
 		Tmpfs:          s.tmpfs,
 		Network:        s.netw,
 		Proxy:          m.placeProxy(s.netw),
-		ServiceNetwork: len(s.services) > 0, ServiceNames: s.services,
+		ServiceNetwork: len(s.services) > 0, ServiceNames: s.services, Group: s.group,
 		Limits: container.Limits{
 			CPUs:        s.limits.CPUs,
 			MemoryBytes: s.limits.MemoryBytes,

@@ -258,6 +258,15 @@ func (m *DockerMaker) restOrphan(ctx context.Context, id, dir string, mf Manifes
 	if _, err := runDocker(ctx, m.o.Docker, nil, "stop", mf.ContainerID); err != nil && !noSuchContainer(err) {
 		return fmt.Errorf("checkout: stop the container of %s: %w", id, err)
 	}
+	if mf.Group != nil {
+		lockDir, err := resolvedDir(m.o.LockDir)
+		if err != nil {
+			return err
+		}
+		if err := container.LeaveGroup(ctx, mf.ContainerID, container.WithDocker(m.o.Docker), container.WithLockDir(lockDir)); err != nil {
+			return fmt.Errorf("checkout: take %s out of its group: %w", id, err)
+		}
+	}
 	return m.restDerived(ctx, id, dir, mf)
 }
 
@@ -325,7 +334,7 @@ func (m *DockerMaker) Rest(ctx context.Context, id string) error {
 
 // Reopen takes the resting derived place id again, or one its holder left working
 // when it died, which it rests first. See PeerPlaces.Reopen. Its
-// container is started with the container package's WithStart, the place's own
+// container is started with the container package's WithStart, in no group, the place's own
 // image, mounts, limits and network are those it was made with, and no host git
 // runs: its work tree is as the place left it.
 func (m *DockerMaker) Reopen(ctx context.Context, id string) (agentworkspace.Made, error) {
@@ -424,6 +433,9 @@ func (m *DockerMaker) Reopen(ctx context.Context, id string) (agentworkspace.Mad
 		return fail(errors.Join(fmt.Errorf("checkout: find the keep-alive process of %s", id), c.Stop(ctx)))
 	}
 	statement := *mf.Recorded
+	if mf.Group != nil {
+		statement.Place = mf.Group.Left(statement.Place)
+	}
 	if mf.Services != nil {
 		statement.Place.Services = placeServices
 	}
@@ -431,6 +443,9 @@ func (m *DockerMaker) Reopen(ctx context.Context, id string) (agentworkspace.Mad
 		d.RestingSince, d.Stopped, d.SleepPID = time.Time{}, false, pid
 		if d.Recorded != nil && mf.Services != nil {
 			d.Recorded.Place.Services = placeServices
+		}
+		if d.Recorded != nil && d.Group != nil {
+			d.Recorded.Place, d.Group = d.Group.Left(d.Recorded.Place), nil
 		}
 	}); err != nil {
 		return fail(errors.Join(err, c.Stop(ctx)))

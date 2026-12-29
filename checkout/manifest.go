@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ChristopherDavenport/agentworkspace"
+	"github.com/ChristopherDavenport/agentworkspace/container"
 )
 
 // manifestVersion is the version of the manifest format this package writes,
@@ -98,6 +99,9 @@ type Manifest struct {
 	// Services are the place's services as Make recorded them: the request's, each image's
 	// content id and declared volumes. A place made without services has none.
 	Services *ManifestServices `json:"services,omitempty"`
+	// Group is the group the place was made in. A place that rests leaves it, and is in
+	// none when it is reopened, which clears this.
+	Group *container.Group `json:"group,omitempty"`
 	// Caches are the ecosystem caches of the place's ecosystems, as Make resolved
 	// them, in the order the request names the ecosystems. They are recorded
 	// before the container is made and are never in Mounts: a cache is mounted

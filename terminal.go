@@ -10,6 +10,8 @@ import (
 	"os/exec"
 	"sync"
 	"syscall"
+
+	"github.com/ChristopherDavenport/agentworkspace/internal/lifetime"
 )
 
 // startTerminal is Start for a command with a terminal: the command
@@ -37,7 +39,8 @@ func (l *Local) startTerminal(ctx context.Context, cancel context.CancelFunc, c 
 	}
 	cmd := exec.Command(prog, c.Args[1:]...)
 	cmd.Args[0] = c.Args[0]
-	cmd.Dir, cmd.Env = dir, env
+	mark := newMark()
+	cmd.Dir, cmd.Env = dir, refEnv(env, mark)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
 	l.mu.Lock()
@@ -57,7 +60,8 @@ func (l *Local) startTerminal(ctx context.Context, cancel context.CancelFunc, c 
 		owner:   l,
 		cmd:     cmd,
 		group:   newGroup(cmd.Process.Pid),
-		stdin:   &terminalIn{f: master},
+		mark:    mark,
+		stdin:   &lifetime.Input{WriteCloser: &terminalIn{f: master}},
 		stdout:  terminalOut{out},
 		term:    out, // open while the output is, past the input's close
 		reaped:  make(chan struct{}),

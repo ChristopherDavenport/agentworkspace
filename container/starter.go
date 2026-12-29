@@ -424,7 +424,7 @@ func (noFiles) Open(name string) (fs.File, error) {
 //
 // The process, and everything it started, is ended by Process.Close, the end of
 // ctx, cmd.Timeout and the starter's Close, each by the ladder: the input is
-// closed, then SIGINT, SIGTERM and SIGKILL a grace apart, each sent with docker
+// closed (one closed a grace ago or more is not waited on again), then SIGINT, SIGTERM and SIGKILL a grace apart, each sent with docker
 // kill, and docker rm -f -v ends it if docker kill does not. The timeout counts
 // from the moment the process runs, not from the start of the call, as making a
 // container takes longer than a short timeout. Wait is -1 when a

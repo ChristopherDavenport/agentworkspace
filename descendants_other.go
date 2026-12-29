@@ -22,3 +22,6 @@ func bootID() (string, bool) { return "", false }
 
 // procIsOurs is false here: there is no /proc to read.
 func procIsOurs() bool { return false }
+
+// envMarked is false here: no environment is read.
+func envMarked(int, string) bool { return false }

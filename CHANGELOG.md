@@ -17,6 +17,25 @@ versions may break the API.
 - Security: a fetch refuses a string of `fetch.Refusal.Contains` also where the file spells it with escapes, as
   `"config\u0044ependencies"` in a `pnpm-workspace.yaml` or a `package.json` does. Such a file passed, and pnpm 10
   downloaded the package it named, though the ecosystem refuses `configDependencies`.
+- Security: a made-up ref can no longer have `EndRef` end a process that no workspace started, this program's harness
+  and shell among them. All that `Local`'s ref said can be read of any process of the machine, and a ref is kept in a
+  record that others may have written. A process `Local` starts on Linux now has a random mark in its environment, in the
+  variable `AGENTWORKSPACE_PROCESS`, and its ref carries it: a process whose environment does not show the ref's mark is
+  not signalled, nor is a descendant that left the group. So a program that clears its environment, or writes its title
+  over it (postgres, nginx, sshd), is never ended by its ref; what `EndRef` answers says that it may still run. A ref made
+  before this has no mark and ends nothing. The mark is believed wherever it came from: whoever sets the environment a
+  program starts with, as a project's `.envrc` does, can plant one there.
+- Fixed: the end of a process never signals this program, an ancestor of it, or a group one of them is in. `EndRef`
+  refuses a ref of them, and signals no member of this program's own group. A descendant of a process `Local` started
+  that joined such a group is ended as before, by its own ID alone.
+- Changed: `EndRef` ends nothing while the program that started the process runs, this one included, and says so. A
+  session resumed or forked beside the one that still runs could have ended the other's processes.
+- Changed: `Process.Close` counts the moment it gives a process to leave at the end of its input, two seconds, from when
+  the input was first closed. A server or watcher whose input was closed as it started is sent SIGINT at once, where
+  every `Close` of one waited two seconds first. An input that `Close` itself closes has the two seconds as before, and
+  SIGINT and SIGTERM keep theirs. What is lost: a filter whose input was closed two seconds or more before the `Close`,
+  and which is still at work on it, had two more seconds to finish and now has a SIGINT; `Wait` for it before `Close`. The
+  same for a process in a container of its own, and for one behind `remote`, `mcpworkspace` and `tunnel`.
 
 ## v0.0.34 - 2026-12-29
 

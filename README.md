@@ -119,7 +119,8 @@ transport := &mcp.IOTransport{Reader: p.Stdout(), Writer: p.Stdin()}
 ```
 
 A process lives no longer than its owner. `Close` closes its input and
-gives it a moment to leave, as the MCP stdio shutdown asks, then sends
+gives it a moment to leave, as the MCP stdio shutdown asks (one whose
+input was closed long before has had it), then sends
 SIGINT, SIGTERM and SIGKILL, a moment apart; the context's end,
 `Command.Timeout` and the workspace's `Close` end it too, with the same
 signals, as an interrupted `Exec` does; each ends everything it

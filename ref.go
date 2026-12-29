@@ -2,12 +2,15 @@ package agentworkspace
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
-	"syscall"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -40,7 +43,10 @@ type Reaper interface {
 	// sentence, what it found and did: a ref of work that has ended,
 	// or that can no longer be told from later work (another host,
 	// another boot, an ID taken since), ends nothing, and what says so,
-	// with no error. err is a ref this workspace cannot read or act on
+	// with no error. So does a ref of work whose program still runs, which
+	// is the one to end it, and one that a workspace did not make, as far as
+	// that can be told: a ref may come from a file somebody else wrote. err
+	// is a ref this workspace cannot read or act on
 	// (errors.ErrUnsupported: another kind, or no way here to tell the
 	// work from later work, when nothing is signalled), a malformed one
 	// (fs.ErrInvalid), or the context's, when it ended before anything
@@ -87,6 +93,43 @@ type localRef struct {
 	// Start is the leader's start time, in clock ticks after the boot
 	// (proc_pid_stat(5), field 22).
 	Start uint64 `json:"start"`
+	// Mark is what the process's environment was marked with as it was started
+	// (newMark). The rest can be read of any process, so it alone says that a
+	// workspace started this one. A ref made before v0.0.35 has none.
+	Mark string `json:"mark,omitempty"`
+}
+
+// markVar is the variable of a started process's environment that holds its
+// mark.
+const markVar = "AGENTWORKSPACE_PROCESS"
+
+// newMark is a new process's mark: this program's process ID, by which a ref is
+// refused while the program lives (starterOf), and 128 random bits. It is ""
+// where no ref could be made.
+func newMark() string {
+	if !procIsOurs() {
+		return ""
+	}
+	var b [16]byte
+	rand.Read(b[:]) // never fails
+	return strconv.Itoa(os.Getpid()) + "-" + hex.EncodeToString(b[:])
+}
+
+// refEnv is env with mark, over a mark this program was itself started with.
+func refEnv(env []string, mark string) []string {
+	if mark == "" {
+		return env
+	}
+	return processEnv(env, []string{markVar + "=" + mark})
+}
+
+// starterOf is the ID of the program that made mark, and false for what is no
+// mark.
+func starterOf(mark string) (int, bool) {
+	pid, random, _ := strings.Cut(mark, "-")
+	n, err := strconv.Atoi(pid)
+	b, herr := hex.DecodeString(random)
+	return n, err == nil && herr == nil && n > 0 && len(b) == 16
 }
 
 var (
@@ -96,15 +139,16 @@ var (
 
 // Ref names the process's group, on Linux while /proc is this
 // process's own: kind RefKindLocalGroup, the workspace's host, the
-// boot, the group's ID and its leader's start time. Elsewhere (macOS,
+// boot, the group's ID, its leader's start time, and the mark its
+// environment has (AGENTWORKSPACE_PROCESS). Elsewhere (macOS,
 // a /proc not its own) it is false: nothing here could tell the group
 // from a later one.
 func (p *localProcess) Ref() (json.RawMessage, bool) {
 	boot, ok := bootID()
-	if !ok || p.group.start == 0 || !procIsOurs() {
+	if !ok || p.group.start == 0 || p.mark == "" || !procIsOurs() {
 		return nil, false
 	}
-	b, err := json.Marshal(localRef{Kind: RefKindLocalGroup, Host: p.owner.host, Boot: boot, PGID: p.group.pgid, Start: p.group.start})
+	b, err := json.Marshal(localRef{Kind: RefKindLocalGroup, Host: p.owner.host, Boot: boot, PGID: p.group.pgid, Start: p.group.start, Mark: p.mark})
 	if err != nil {
 		return nil, false
 	}
@@ -114,15 +158,35 @@ func (p *localProcess) Ref() (json.RawMessage, bool) {
 // EndRef ends the process group a ref of Local's names (kind
 // RefKindLocalGroup), when the ref names this host (Descriptor().Host)
 // and this boot, and the group's leader still runs with the start time
-// the ref recorded: it climbs Local's ladder (SIGINT, SIGTERM,
-// SIGKILL, a grace apart) over the group and, as far as Reach goes,
-// the descendants that left it, as Process.Close does, and returns
-// once they have ended. The ref may come from another Local, in this
-// program or one that has since ended.
+// the ref recorded and the ref's mark in its environment: it climbs
+// Local's ladder (SIGINT, SIGTERM, SIGKILL, a grace apart) over the group
+// and, as far as Reach goes, the descendants that left it, as
+// Process.Close does, and returns once they have ended. The ref comes from
+// a Local of a program that has since ended.
+//
+// What a ref says is not trusted: it is kept in a record that may have
+// been written or changed by others, and everything in it but the mark can be
+// read of any process. The mark is random, so a ref that has the one in a
+// process's environment was made of that process, by the workspace that
+// started it, or by somebody who can read that environment, who can then
+// signal the process without a ref. That is as much as a mark shows: one in the
+// environment a process was started with is believed wherever it came from, so
+// whoever sets the environment of a program (a project's .envrc, say) can plant
+// one there, and a ref with it, and that process's ID, start time and boot,
+// ends it. A descendant that left the group is held to
+// the same mark, which it inherits, right before it is signalled; what says
+// how many have none and may run on.
 //
 // What is not that work ends nothing, with no error, and what says
 // why: another host; another boot, after which nothing of it runs; a
-// leader that has exited, or an ID another process now holds. A
+// program that started it and still runs, this one too, since the work
+// is that program's to end (a session resumed or forked beside the one
+// that runs has the same refs); this program or one it was started by, or
+// a group either is in; a process without the mark, or whose
+// environment cannot be read or no longer shows it, as that of a program
+// that writes its title over its own (postgres, nginx, sshd), which no ref
+// ever ends;
+// a leader that has exited, or an ID another process now holds. A
 // leader that has exited ends nothing even when members of its group
 // still run: once a group's last process exits its ID can be given to
 // another, so with the leader gone nothing tells what is left from a
@@ -163,12 +227,12 @@ func (l *Local) EndRef(ctx context.Context, raw json.RawMessage) (string, error)
 	if boot != ref.Boot {
 		return "the machine has restarted since it ran, so nothing of it runs; nothing was ended", nil
 	}
-	if ref.PGID == os.Getpid() || ref.PGID == syscall.Getpgrp() {
-		return fmt.Sprintf("process group %d is this program's own; nothing was ended", ref.PGID), nil
-	}
 	ps, ok := l.sys.procs()
 	if !ok {
 		return "", fmt.Errorf("agentworkspace: no process table here to tell process group %d from a later one: %w", ref.PGID, errors.ErrUnsupported)
+	}
+	if pids, groups := lineage(ps); pids[ref.PGID] || groups[ref.PGID] {
+		return fmt.Sprintf("process group %d is this program's own, or that of one it was started by; nothing was ended", ref.PGID), nil
 	}
 	leader, ok := ps[ref.PGID]
 	switch {
@@ -184,10 +248,25 @@ func (l *Local) EndRef(ctx context.Context, raw json.RawMessage) (string, error)
 	if n == 0 {
 		return "it had already ended; nothing was ended", nil
 	}
+	if ref.Mark == "" {
+		return fmt.Sprintf("the ref has no mark to tell that a workspace started process %d; nothing was ended, and it may still run", ref.PGID), nil
+	}
+	starter, ok := starterOf(ref.Mark)
+	if !ok {
+		return "", fmt.Errorf("agentworkspace: a %s ref's mark is not one: %w", RefKindLocalGroup, fs.ErrInvalid)
+	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	g := &group{pgid: ref.PGID, start: ref.Start, sys: l.sys}
+	if !l.sys.hasMark(ref.PGID, ref.Start, ref.Mark) {
+		return fmt.Sprintf("the environment of process %d does not show that a workspace started it as the ref says; nothing was ended, and it may still run", ref.PGID), nil
+	}
+	// The kernel gives a process another parent as its own ends, so while this
+	// is still the leader's, the program that started it runs.
+	if leader.ppid == starter {
+		return fmt.Sprintf("the program that started it, process %d, still runs; nothing was ended", starter), nil
+	}
+	g := &group{pgid: ref.PGID, start: ref.Start, sys: l.sys, mark: ref.Mark}
 	g.end(func(d time.Duration) bool {
 		for deadline := time.Now().Add(d); ; time.Sleep(20 * time.Millisecond) {
 			if running, ok := g.running(true); ok && !running {
@@ -198,10 +277,21 @@ func (l *Local) EndRef(ctx context.Context, raw json.RawMessage) (string, error)
 			}
 		}
 	})
-	if running, ok := g.running(true); ok && running {
-		return fmt.Sprintf("process group %d (%d running) was killed, but something of it still runs", ref.PGID, n), nil
+	what := "was ended"
+	ps, ok = l.sys.procs()
+	if ok && g.runningIn(ps, true) {
+		what = "was killed, but something of it still runs"
 	}
-	return fmt.Sprintf("process group %d (%d running) was ended", ref.PGID, n), nil
+	alone := 0
+	for pid, start := range g.alone {
+		if p, ok := ps[pid]; ok && p.start == start && !p.zombie {
+			alone++
+		}
+	}
+	if alone > 0 {
+		what += fmt.Sprintf("; %d that it started run on, as nothing shows that they are its own", alone)
+	}
+	return fmt.Sprintf("process group %d (%d running) %s", ref.PGID, n, what), nil
 }
 
 // members is how many processes of group pgid, in ps, are not zombies.

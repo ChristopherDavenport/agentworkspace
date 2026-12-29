@@ -14,6 +14,9 @@ versions may break the API.
   The network goes with its last member, and `Sweep` removes what a killed maker left. A member of network none
   reports the mode `internal`. In `container`: `Config.Group`, `Group`, `GroupNetworkName`, `GroupDomain`,
   `LeaveGroup` and `SweepGroups`; `Container.Stop` takes a member out of its group. See "Groups" in `docs/checkout.md`.
+- Security: a fetch refuses a string of `fetch.Refusal.Contains` also where the file spells it with escapes, as
+  `"config\u0044ependencies"` in a `pnpm-workspace.yaml` or a `package.json` does. Such a file passed, and pnpm 10
+  downloaded the package it named, though the ecosystem refuses `configDependencies`.
 
 ## v0.0.34 - 2026-12-29
 

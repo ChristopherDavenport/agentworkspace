@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.35 - 2026-12-30
 
 - Added: groups. `MakeRequest.Group` and `DeriveRequest.Group` (`PlaceGroup`: a group's name and the place's own in it) put
   places of one `checkout.DockerMaker` on a network they share, where each reaches the others at `<member>.internal` on any port, and

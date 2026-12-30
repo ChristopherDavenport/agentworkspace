@@ -17,9 +17,9 @@ import (
 )
 
 // grace is how long a process's end waits at each step: for the
-// process to exit after its input closes, after SIGINT and after
-// SIGTERM, before it is killed. workspacetest checks against the same
-// value.
+// process to exit after its input closes, counted from when it first
+// closed, after SIGINT and after SIGTERM, before it is killed.
+// workspacetest checks against the same value.
 const grace = lifetime.Grace
 
 // ladder is how Local ends a process and what it started, the one way
@@ -56,6 +56,12 @@ type group struct {
 	sys    procOS
 	found  map[int]uint64 // descendants found so far, in the group or out of it, by pid, with their start time
 	missed map[int]int    // how many good reads of the table in a row missed each of found
+	// mark, when set, says the group is one a ref names (Local.EndRef), which
+	// another program started: its ID is trusted only while held says so, and a
+	// descendant that left it is signalled only while its environment has the
+	// mark. alone has those that did not, by pid, with their start time.
+	mark  string
+	alone map[int]uint64
 }
 
 // newGroup is the group of the process pid, just started.
@@ -69,9 +75,10 @@ func newGroup(pid int) *group {
 // here, never by replacing what every group uses, since a group of an
 // earlier test may still be ending.
 type procOS struct {
-	table func() (map[int]procInfo, bool)
-	start func(int) (uint64, bool)
-	send  func(int, syscall.Signal) error
+	table  func() (map[int]procInfo, bool)
+	start  func(int) (uint64, bool)
+	marked func(pid int, mark string) bool
+	send   func(int, syscall.Signal) error
 }
 
 func (o procOS) procs() (map[int]procInfo, bool) {
@@ -86,6 +93,21 @@ func (o procOS) startOf(pid int) (uint64, bool) {
 		return o.start(pid)
 	}
 	return startOf(pid)
+}
+
+// hasMark is whether the process pid, started at start, has mark in the
+// environment it was started with (refEnv). The start time is read after the
+// environment, so that it is that process's environment and not a later one's.
+func (o procOS) hasMark(pid int, start uint64, mark string) bool {
+	marked := envMarked
+	if o.marked != nil {
+		marked = o.marked
+	}
+	if mark == "" || !marked(pid, mark) {
+		return false
+	}
+	now, ok := o.startOf(pid)
+	return ok && now == start
 }
 
 func (o procOS) kill(pid int, sig syscall.Signal) error {
@@ -116,7 +138,7 @@ func (g *group) signal(sig syscall.Signal) error {
 		return nil
 	}
 	g.descend(sig, true)
-	return g.sys.kill(-g.pgid, sig)
+	return g.toGroup(sig)
 }
 
 // reap records that the leader has been waited for, killing what is
@@ -140,16 +162,20 @@ func (g *group) reap(kill bool) {
 }
 
 // held reports whether the group's ID is still this group's, as ps
-// shows it: the group was not left, or a process remembered as one of
-// its members, by its start time, still holds the ID. One that does
-// not may have been given to another group since. Without a table (ok
-// false) a left group is not held: nothing can tell.
+// shows it: the group was not left and is no ref's, or a process
+// remembered as one of its members, by its start time, still holds the
+// ID, or a ref's leader does. One that does not may have been given to
+// another group since. Without a table (ok
+// false) a left group, or a ref's, is not held: nothing can tell.
 func (g *group) held(ps map[int]procInfo, ok bool) bool {
-	if !g.left {
+	if !g.left && g.mark == "" {
 		return true
 	}
 	if !ok {
 		return false
+	}
+	if p, read := ps[g.pgid]; g.mark != "" && read && p.start == g.start && p.pgrp == g.pgid {
+		return true
 	}
 	for pid, start := range g.found {
 		if p, read := ps[pid]; read && p.start == start && p.pgrp == g.pgid {
@@ -160,13 +186,27 @@ func (g *group) held(ps map[int]procInfo, ok bool) bool {
 }
 
 // toGroup sends sig to the group's ID while it is held.
-func (g *group) toGroup(sig syscall.Signal) {
-	if g.left {
+func (g *group) toGroup(sig syscall.Signal) error {
+	if g.left || g.mark != "" {
 		if ps, ok := g.sys.procs(); !g.held(ps, ok) {
-			return
+			return os.ErrProcessDone
 		}
 	}
-	g.sys.kill(-g.pgid, sig)
+	return g.sys.kill(-g.pgid, sig)
+}
+
+// lineage is this process and its ancestors, as ps shows them, and the
+// groups they are in. No end of a process reaches any of them: they are what
+// runs this program (a shell, a harness), never what it started.
+func lineage(ps map[int]procInfo) (pids, groups map[int]bool) {
+	pids, groups = map[int]bool{}, map[int]bool{syscall.Getpgrp(): true}
+	for pid := os.Getpid(); pid > 0 && !pids[pid]; pid = ps[pid].ppid {
+		pids[pid] = true
+		if p, ok := ps[pid]; ok {
+			groups[p.pgrp] = true
+		}
+	}
+	return pids, groups
 }
 
 // look reports whether anything the left group's command left still
@@ -304,10 +344,13 @@ func (g *group) runningIn(ps map[int]procInfo, leader bool) bool {
 // exited, and does not take a reused ID for it. A descendant that leads
 // its own group, as one that called setsid or setpgid does, is sent sig
 // by that group, so what it starts there is too; any other alone. It
-// never signals this process or its group. It returns how many
-// descendants it found that earlier walks had not, and what it
-// signalled: each ID, or a group's as its negative, with the start
-// time the walk read for that process or the group's leader.
+// never signals this process or an ancestor, nor a group one is in: a
+// descendant that joined such a group is sent sig alone. For a ref's
+// group it signals no descendant without the ref's mark (see group.mark),
+// and none in this process's own group. It returns how many descendants
+// it found that earlier walks had not, and what it signalled: each ID,
+// or a group's as its negative, with the start time the walk read for
+// that process or the group's leader.
 //
 // A descendant that is not stopped can exit between the walk's read of
 // /proc and the signal, and its ID be given to another process in that
@@ -343,13 +386,24 @@ func (g *group) descendIn(ps map[int]procInfo, sig syscall.Signal, leader bool) 
 			}
 		}
 	}
-	self, selfGroup := os.Getpid(), syscall.Getpgrp()
+	ours, ourGroups := lineage(ps)
+	// mine is whether a process out of the group is the ref's by its mark; any
+	// is of a group Local started.
+	mine := func(pid int, start uint64) bool { return g.mark == "" || g.sys.hasMark(pid, start, g.mark) }
 	found := make(map[int]uint64, len(g.found))
 	added := 0
 	signalled := map[int]uint64{}
 	for pid := range in {
 		p, ok := ps[pid]
-		if !ok || pid == g.pgid || pid == self {
+		if !ok || pid == g.pgid || ours[pid] {
+			continue
+		}
+		joined := g.mark != "" && p.pgrp == syscall.Getpgrp()
+		if p.pgrp != g.pgid && !p.zombie && (joined || !mine(pid, p.start)) {
+			if g.alone == nil {
+				g.alone = map[int]uint64{}
+			}
+			g.alone[pid] = p.start
 			continue
 		}
 		// A member of the group is remembered too: one that leaves
@@ -362,8 +416,8 @@ func (g *group) descendIn(ps map[int]procInfo, sig syscall.Signal, leader bool) 
 			continue // the group's own are sent sig by the group
 		}
 		target, start := pid, p.start
-		if in[p.pgrp] && p.pgrp != selfGroup {
-			target, start = -p.pgrp, ps[p.pgrp].start
+		if lead := ps[p.pgrp]; in[p.pgrp] && !ourGroups[p.pgrp] && (p.pgrp == pid || mine(p.pgrp, lead.start)) {
+			target, start = -p.pgrp, lead.start
 		}
 		if _, ok := signalled[target]; !ok {
 			signalled[target] = start
@@ -421,8 +475,12 @@ func closedWithin(ch <-chan struct{}, d time.Duration) bool {
 // started, is ended by Process.Close, by the end of ctx, by
 // Command.Timeout, or by the workspace's Close, each with Local's
 // ladder (SIGINT, SIGTERM, SIGKILL, a grace apart), which Close
-// begins by closing the process's input; when it exits by itself,
-// anything left in its group is killed.
+// begins by closing the process's input and waiting for what is left of
+// a grace since it was first closed; when it exits by itself, anything
+// left in its group is killed.
+//
+// On Linux its environment has the variable AGENTWORKSPACE_PROCESS, a
+// mark by which its ref (Durable) is known to be its own.
 //
 // With Command.Terminal, on Linux, the process runs in a session of its
 // own on a pseudo-terminal; elsewhere the start is
@@ -480,7 +538,8 @@ func (l *Local) Start(ctx context.Context, c Command) (Process, error) {
 	}
 	cmd := exec.Command(prog, c.Args[1:]...)
 	cmd.Args[0] = c.Args[0]
-	cmd.Dir, cmd.Env = dir, env
+	mark := newMark()
+	cmd.Dir, cmd.Env = dir, refEnv(env, mark)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Stdin, cmd.Stdout = inR, outW
 	if errW != nil {
@@ -512,7 +571,8 @@ func (l *Local) Start(ctx context.Context, c Command) (Process, error) {
 		owner:   l,
 		cmd:     cmd,
 		group:   newGroup(cmd.Process.Pid),
-		stdin:   inW,
+		mark:    mark,
+		stdin:   &lifetime.Input{WriteCloser: inW},
 		stdout:  outR,
 		reaped:  make(chan struct{}),
 		done:    make(chan struct{}),
@@ -542,9 +602,10 @@ type localProcess struct {
 	owner  *Local
 	cmd    *exec.Cmd
 	group  *group
-	stdin  io.WriteCloser // the write end, or the terminal's input
-	stdout io.ReadCloser  // the read end, or the terminal's output
-	term   *os.File       // the terminal's master, nil without one
+	mark   string          // what its environment is marked with (newMark), or ""
+	stdin  *lifetime.Input // the write end, or the terminal's input
+	stdout io.ReadCloser   // the read end, or the terminal's output
+	term   *os.File        // the terminal's master, nil without one
 
 	mu     sync.Mutex
 	exited bool  // the process has been reaped
@@ -648,11 +709,12 @@ func (p *localProcess) watch(ctx context.Context, cancel context.CancelFunc) {
 
 // end ends the process group, unless the process has exited, when
 // wait already has: politely, by closing the process's input and
-// waiting a moment, when Close asked; then with the ladder.
+// waiting a grace from when it was first closed, when Close asked;
+// then with the ladder.
 func (p *localProcess) end(polite bool) {
 	if polite {
 		p.stdin.Close()
-		if p.exitsWithin(grace) {
+		if p.exitsWithin(p.stdin.Left(grace)) {
 			return
 		}
 	}

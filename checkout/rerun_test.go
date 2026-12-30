@@ -15,7 +15,6 @@ import (
 // answers of the pack that carries it back to the person's repository.
 func agentWork(t *testing.T, f *dockerFixture, a, b ManifestRepo) (string, func(string, io.Reader) (int, string, bool)) {
 	t.Helper()
-	hostAlternates(t, a)
 	gitRun(t, f.g, a.Clone, "config", "commit.gpgsign", "false")
 	commit(t, f.g, a.Clone, "agent.txt", "the agent's work\n")
 	newA := gitRun(t, f.g, a.Clone, "rev-parse", "HEAD")

@@ -34,8 +34,10 @@ type intake struct {
 	RefPrefix string
 	// Starts are the commits the bundle's work starts from. When given, the
 	// commits past them are read for a gitlink added where a start had none,
-	// which refuses the bundle, as a return does. Without them that check does
-	// not run: it would have to walk the whole history. An oid that is no commit
+	// which refuses the bundle, as a return does, and a bundle whose work names
+	// an object that neither it nor the starts' history holds is refused
+	// (holdsItsWork). Without them those checks do not run: the first would have
+	// to walk the whole history. An oid that is no commit
 	// in the scratch repository is left out.
 	Starts []string
 }
@@ -106,6 +108,9 @@ func takeBundle(ctx context.Context, g *Git, in intake, forbidden []string) (hea
 		if err := l.checkGitlinks(q, changes, starts); err != nil {
 			return nil, err
 		}
+		if err := l.holdsItsWork(q, listed, starts); err != nil {
+			return nil, err
+		}
 	}
 
 	_, statErr := os.Lstat(in.Dest)
@@ -144,6 +149,37 @@ func takeBundle(ctx context.Context, g *Git, in intake, forbidden []string) (hea
 		heads = append(heads, takenHead{Ref: ref, OID: h.oid, Bundle: h.ref})
 	}
 	return heads, nil
+}
+
+// holdsItsWork refuses a bundle whose work names an object that neither the bundle nor
+// the history of starts holds, such as a parent the place knows only by its id. The
+// scratch repository q would find it in the person's repository, which it borrows, and
+// what is made of the work next, for a place, would show it. So the bundle is taken
+// once more into a repository that has the starts' history alone.
+func (l *lander) holdsItsWork(q string, heads []landHead, starts []string) (err error) {
+	own, err := os.MkdirTemp(l.req.Scratch, "own-*.git")
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, os.RemoveAll(own)) }()
+	if _, err := l.g.Run(l.ctx, l.req.Scratch, "init", "--bare", "--quiet", "--template=", own); err != nil {
+		return err
+	}
+	if err := ownObjects(l.ctx, l.g, q, own, starts); err != nil {
+		return err
+	}
+	const what = "the work names an object that the place does not hold"
+	if _, err := l.g.Run(l.ctx, own, "bundle", "unbundle", l.req.Bundle); err != nil {
+		return bundleFault(l.ctx, err, what)
+	}
+	args := []string{"rev-list", "--objects", "--quiet"}
+	for _, h := range heads {
+		args = append(args, h.oid)
+	}
+	if _, err := l.g.Run(l.ctx, own, append(append(args, "--not"), starts...)...); err != nil {
+		return bundleFault(l.ctx, err, what)
+	}
+	return nil
 }
 
 // makeKept makes the kept repository in.Dest: bare, with an empty template, and

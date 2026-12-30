@@ -9,6 +9,7 @@ import (
 	"time"
 
 	workspace "github.com/ChristopherDavenport/agentworkspace"
+	"github.com/ChristopherDavenport/agentworkspace/internal/lifetime"
 )
 
 // shortGrace shortens the ladder's grace for a test.
@@ -219,4 +220,31 @@ func TestStarterExecSaysWhatEndedIt(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestStarterCloseAfterALongClosedInput: a process whose input closed a grace ago
+// is sent SIGINT at once, and still has its time to shut down at it.
+func TestStarterCloseAfterALongClosedInput(t *testing.T) {
+	h := newHostDocker(t)
+	s, lockDir := openStarter(t, h, starterConfig(resolvedTempDir(t), hostPath()))
+	p, err := s.Start(context.Background(), workspace.Command{Args: []string{"sh", "-c", `trap 'sleep 0.1; exit 3' INT; echo up; while :; do sleep 0.05; done`}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if line, err := readLine(p.Stdout()); err != nil || !strings.HasPrefix(line, "up") {
+		t.Fatalf("first line = %q, %v", line, err)
+	}
+	cp := p.(*containerProcess)
+	cp.stdin = lifetime.ClosedInput(cp.stdin, time.Now().Add(-grace))
+	began := time.Now()
+	if err := p.Close(); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+	if took := time.Since(began); took >= grace {
+		t.Errorf("Close took %v, a grace (%v) for an input closed that long ago", took, grace)
+	}
+	if status, err := waitFor(t, p); status != 3 || err != nil {
+		t.Errorf("Wait = %d, %v; want the program's own 3", status, err)
+	}
+	noTrace(t, h, lockDir)
 }

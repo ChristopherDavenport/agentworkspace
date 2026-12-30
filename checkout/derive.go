@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -267,11 +268,11 @@ type pinRecord struct {
 	Repos []string `json:"repos"`
 }
 
-// unpinRecorded deletes the pins the record in the temporary directory dir names,
-// when the place never got a manifest: one that has a manifest answers for its own.
-func unpinRecorded(ctx context.Context, g *Git, stateDir, dir string) error {
+// unpinRecorded deletes the pins the record in file names, when the place has no
+// manifest: one that has a manifest answers for its own.
+func unpinRecorded(ctx context.Context, g *Git, stateDir, file string) error {
 	var rec pinRecord
-	data, err := os.ReadFile(filepath.Join(dir, pinRecordName))
+	data, err := os.ReadFile(file)
 	if err != nil || json.Unmarshal(data, &rec) != nil || !placeIDPattern.MatchString(rec.ID) {
 		return nil // no record, or one cut short: it is written before any pin
 	}
@@ -306,7 +307,7 @@ func sweepDeriveTmp(ctx context.Context, g *Git, stateDir string) error {
 			errs = append(errs, err)
 			continue
 		}
-		if err := unpinRecorded(ctx, g, stateDir, dir); err != nil {
+		if err := unpinRecorded(ctx, g, stateDir, filepath.Join(dir, pinRecordName)); err != nil {
 			errs = append(errs, err, lock.Unlock()) // a later sweep tries again
 			continue
 		}
@@ -458,6 +459,10 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 		return agentworkspace.Made{}, err
 	}
 	afterSnapshot()
+	group, err := m.placeGroup(req.Group, src.Runtime)
+	if err != nil {
+		return agentworkspace.Made{}, err
+	}
 	// The source's services, as fresh instances for the new place: reserved against the
 	// cap before anything is made, so a refusal leaves nothing.
 	svcPlan, err := m.freshServices(src, req.Labels, req.WithoutServices)
@@ -547,6 +552,7 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 		BaselineKey:   blKey,
 		Unclonable:    slices.Clone(src.Unclonable),
 		Services:      svcPlan.manifest(),
+		Group:         group,
 	}); err != nil {
 		return agentworkspace.Made{}, err
 	}
@@ -560,11 +566,10 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 	for _, s := range snaps {
 		forbidden = append(forbidden, s.rc.Clone, filepath.Join(dir, clonesDir, filepath.Base(s.rc.Clone)))
 	}
-	slots := &ObjectSlots{}
 	rcs := make([]ManifestRepo, len(snaps))
 	for i, s := range snaps {
 		cloneDir := made0[i].Clone
-		if rcs[i], err = m.deriveRepo(ctx, id, dir, tmp.dir, cloneDir, s, forbidden, slots); err != nil {
+		if rcs[i], err = m.deriveRepo(ctx, id, dir, tmp.dir, cloneDir, s, forbidden); err != nil {
 			return agentworkspace.Made{}, err
 		}
 		// The place's own pins, made with the snapshot, so what it borrows from the
@@ -581,9 +586,8 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 		}
 	}
 
-	// The mounts: the outside overlay, each clone at its repository's path, the
-	// repositories bound read-only as the source binds them, and each object
-	// directory read-only.
+	// The mounts: the outside overlay, each clone at its repository's path, and
+	// the repositories bound read-only as the source binds them.
 	var first, binds []container.Mount
 	var recs []Mount
 	overlayNo := 0
@@ -613,11 +617,6 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 	}
 	slices.SortStableFunc(binds, mountsByDepth)
 	mounts := append(first, binds...)
-	for i, d := range slots.Dirs() {
-		target := ObjectsMount + "/" + strconv.Itoa(i)
-		mounts = append(mounts, container.Mount{Source: d, Target: target, ReadOnly: true})
-		recs = append(recs, Mount{Source: d, Target: target, ReadOnly: true, Kind: "objects"})
-	}
 	caches, err := m.placeCaches(ctx, src.Ecosystems, cachePlan{location: src.Location, stateDir: stateDir, lockDir: lockDir, mounts: mounts})
 	if err != nil {
 		return agentworkspace.Made{}, err
@@ -657,7 +656,7 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 		image: src.ImageID, imageID: src.ImageID, runtime: src.Runtime, limits: plan.limits, labels: req.Labels,
 		location: src.Location, workdir: plan.workdir, env: slices.Concat(m.o.Env, cacheVars),
 		mounts: mounts, tmpfs: append(containerTmpfs(tmpfs), cm.tmpfs...), netw: plan.netw,
-		services: svcPlan.names(),
+		services: svcPlan.names(), group: group,
 	})
 	if err != nil {
 		return agentworkspace.Made{}, err
@@ -708,7 +707,7 @@ func (m *DockerMaker) Derive(ctx context.Context, from string, req agentworkspac
 // of the source's repository: the pin moved from the copy of the source's under
 // pins, the quarantine that holds the snapshot, and the clone. It returns the
 // clone's manifest record.
-func (m *DockerMaker) deriveRepo(ctx context.Context, id, dir, pins, cloneDir string, s snapped, forbidden []string, slots *ObjectSlots) (ManifestRepo, error) {
+func (m *DockerMaker) deriveRepo(ctx context.Context, id, dir, pins, cloneDir string, s snapped, forbidden []string) (ManifestRepo, error) {
 	rc := s.rc
 	g := m.o.Git
 	pin := pinPathOf(dir, cloneDir)
@@ -757,7 +756,11 @@ func (m *DockerMaker) deriveRepo(ctx context.Context, id, dir, pins, cloneDir st
 			return ManifestRepo{}, err
 		}
 	}
-	commit, err := deriveClone(ctx, g, id, cloneDir, quar, ref, rc, s.snap, slots)
+	var err error
+	if rc.StartRefs, err = heldStarts(ctx, g, quar, rc.StartRefs); err != nil {
+		return ManifestRepo{}, fmt.Errorf("checkout: start refs of %s: %w", rc.Path, err)
+	}
+	commit, err := deriveClone(ctx, g, id, cloneDir, quar, ref, rc, s.snap)
 	if err != nil {
 		return ManifestRepo{}, fmt.Errorf("checkout: derive the clone of %s: %w", rc.Path, err)
 	}
@@ -773,6 +776,26 @@ func (m *DockerMaker) deriveRepo(ctx context.Context, id, dir, pins, cloneDir st
 		StartBranch: rc.StartBranch, StartHead: rc.StartHead, StartRefs: rc.StartRefs, StartTree: rc.StartTree,
 		Pin: true, PinFrom: rc.PinFrom, Snapshot: commit, Stash: rc.Stash,
 	}, nil
+}
+
+// heldStarts is refs without those whose object the repository at repo lacks. A place
+// an earlier version made recorded every ref of the person's repository, and one that
+// its history does not hold may have been deleted and pruned since.
+func heldStarts(ctx context.Context, g *Git, repo string, refs map[string]string) (map[string]string, error) {
+	oids := slices.Collect(maps.Values(refs))
+	out, err := g.RunInput(ctx, repo, strings.NewReader(strings.Join(oids, "\n")+"\n"), "cat-file", "--batch-check")
+	if err != nil {
+		return nil, err
+	}
+	lost := map[string]bool{}
+	for _, line := range strings.Split(string(out), "\n") {
+		if oid, ok := strings.CutSuffix(line, " missing"); ok {
+			lost[oid] = true
+		}
+	}
+	held := maps.Clone(refs)
+	maps.DeleteFunc(held, func(_, oid string) bool { return lost[oid] })
+	return held, nil
 }
 
 // fetchPin makes the pin repository dest of a derived clone by fetching
@@ -832,11 +855,12 @@ func fsckFetch(refspec, repo string) []string {
 // deriveClone makes the derived clone in cloneDir and returns the commit it
 // starts at, on the branch derived. The tree is one an agent wrote, so every
 // host git call that reads or writes its index or work tree has none of the
-// person's configuration (Git.NoPersonConfig). The snapshot's objects are copied
-// into the clone from the kept quarantine, so the clone borrows the person's
-// objects alone. A snapshot with nothing to carry starts at a commit of the start
+// person's configuration (Git.NoPersonConfig). The clone gets
+// its own copy of the snapshot's history from the kept quarantine, with the
+// commits the source place started from, which a return counts from, and
+// borrows nothing. A snapshot with nothing to carry starts at a commit of the start
 // tree, from the pin, on the start head.
-func deriveClone(ctx context.Context, g *Git, id, cloneDir, quar, quarRef string, rc ManifestRepo, snap snapshot, slots *ObjectSlots) (commit string, err error) {
+func deriveClone(ctx context.Context, g *Git, id, cloneDir, quar, quarRef string, rc ManifestRepo, snap snapshot) (commit string, err error) {
 	plain := g.NoPersonConfig()
 	branch := "refs/heads/" + derivedBranch
 	if err := os.MkdirAll(filepath.Dir(cloneDir), 0o700); err != nil {
@@ -850,16 +874,15 @@ func deriveClone(ctx context.Context, g *Git, id, cloneDir, quar, quarRef string
 	if _, err := plain.Run(ctx, filepath.Dir(cloneDir), "init", "--quiet", cloneDir); err != nil {
 		return "", err
 	}
-	alt := filepath.Join(cloneDir, ".git", "objects", "info", "alternates")
-	if err := writeAltFile(alt, rc.Objects); err != nil {
-		return "", err
-	}
-	if _, err := plain.Run(ctx, cloneDir, fsckFetch("+"+quarRef+":"+branch, quar)...); err != nil {
-		return "", err
-	}
 	commit = snap.Commit
-	if got, err := gitText(ctx, plain, cloneDir, "rev-parse", "--verify", branch+"^{commit}"); err != nil || got != commit {
-		return "", fmt.Errorf("the clone's %s is %q, not the snapshot %s (%v)", branch, got, commit, err)
+	if got, err := gitText(ctx, plain, quar, "rev-parse", "--verify", quarRef+"^{commit}"); err != nil || got != commit {
+		return "", fmt.Errorf("the quarantine's %s is %q, not the snapshot %s (%v)", quarRef, got, commit, err)
+	}
+	if err := ownObjects(ctx, plain, quar, filepath.Join(cloneDir, ".git"), append(startOIDs(rc.StartRefs, rc.StartHead), commit)); err != nil {
+		return "", err
+	}
+	if _, err := gitText(ctx, plain, cloneDir, "update-ref", branch, commit); err != nil {
+		return "", err
 	}
 	if _, err := gitText(ctx, plain, cloneDir, "symbolic-ref", "HEAD", branch); err != nil {
 		return "", err
@@ -883,15 +906,6 @@ func deriveClone(ctx context.Context, g *Git, id, cloneDir, quar, quarRef string
 		return "", err
 	}
 	if err := placeSettings(ctx, g, rc.Path, common, cloneDir); err != nil {
-		return "", err
-	}
-	// The alternates at the place's paths. Host git does not run in the clone
-	// after this.
-	placeDirs := make([]string, len(rc.Objects))
-	for i, d := range rc.Objects {
-		placeDirs[i] = ObjectsMount + "/" + strconv.Itoa(slots.Slot(d))
-	}
-	if err := writeAltFile(alt, placeDirs); err != nil {
 		return "", err
 	}
 	return commit, nil

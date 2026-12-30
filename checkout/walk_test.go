@@ -444,7 +444,7 @@ func TestAShallowCloneInAnIgnoredDirectoryIsReadOnly(t *testing.T) {
 // clone: a promisor remote, and an extensions.partialclone setting.
 func TestAPartialCloneNotIgnoredFailsTheWalk(t *testing.T) {
 	g := testGit(t)
-	for _, key := range []string{"remote.origin.promisor", "extensions.partialclone"} {
+	for _, key := range []string{"remote.origin.promisor", "remote.my origin.promisor", "extensions.partialclone"} {
 		t.Run(key, func(t *testing.T) {
 			root := resolvedTemp(t)
 			newRepo(t, g, filepath.Join(root, "p"))

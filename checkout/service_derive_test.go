@@ -37,9 +37,6 @@ func newSvcDeriveFixture(t *testing.T, maxHeld int) (*deriveFixture, *svcEngine)
 		t.Fatal(err)
 	}
 	df := &deriveFixture{dockerFixture: f, ld: ld, srcID: made.ID, srcDir: filepath.Join(state, made.ID)}
-	for _, r := range mustManifest(t, df.srcDir).Repos {
-		hostAlternates(t, r)
-	}
 	return df, e
 }
 

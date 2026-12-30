@@ -9,8 +9,11 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Options bound a preparation. A zero value takes the defaults.
@@ -583,8 +586,26 @@ func (s *scan) create(rel string, b []byte) error {
 	return nil
 }
 
+// escaped are the escapes of a JSON string or a YAML double-quoted scalar that
+// can spell a word another way: a character by its number, and in YAML a line
+// break that joins what is before it to the next line's text.
+var escaped = regexp.MustCompile(`\\(?:x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[\r\n]\s*)`)
+
+// unescape is b with those escapes read, wherever they stand, so in text where
+// a backslash is no escape too: refuse then refuses too much, never too little.
+func unescape(b []byte) []byte {
+	return escaped.ReplaceAllFunc(b, func(m []byte) []byte {
+		n, err := strconv.ParseUint(string(m[2:]), 16, 32)
+		if err != nil {
+			return nil // a line break
+		}
+		return utf8.AppendRune(nil, rune(n))
+	})
+}
+
 // refuse checks the request's refusals: a file whose presence refuses, and a
-// copied file whose content holds a refusing string.
+// copied file whose content holds a refusing string, as it stands or once its
+// escapes are read.
 func (s *scan) refuse() error {
 	r := s.p.Request.Refuse
 	for _, p := range r.Exists {
@@ -603,8 +624,9 @@ func (s *scan) refuse() error {
 			if err != nil {
 				return err
 			}
+			plain := unescape(b)
 			for _, str := range r.Contains[p] {
-				if bytes.Contains(b, []byte(str)) {
+				if bytes.Contains(b, []byte(str)) || bytes.Contains(plain, []byte(str)) {
 					return fmt.Errorf("%s contains %q, which this fetch refuses", ShowWord(rel), str)
 				}
 			}

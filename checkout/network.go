@@ -7,6 +7,7 @@ package checkout
 // and a fetch reaches its hosts through its own runner (fetch.go).
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -44,4 +45,21 @@ func (m *DockerMaker) placeProxy(n container.Network) *container.ProxySidecar {
 // it: the mode, and the hosts an allow network reaches.
 func placeNetworkRecord(n container.Network) *agentworkspace.PlaceNetwork {
 	return &agentworkspace.PlaceNetwork{Mode: string(n.Mode), Hosts: slices.Clone(n.Hosts)}
+}
+
+// placeGroup is the group a request's place joins, or nil when it names none. The network
+// is named by this maker's scope, so two makers that use one name share nothing. It is
+// refused, before anything is made, when the maker allows no groups, or the runtime is one
+// whose places cannot find each other by name.
+func (m *DockerMaker) placeGroup(g *agentworkspace.PlaceGroup, rt agentworkspace.Runtime) (*container.Group, error) {
+	if g == nil {
+		return nil, nil
+	}
+	if !m.o.Groups {
+		return nil, errors.New("checkout: the request is refused: this maker allows no groups")
+	}
+	if f := agentworkspace.RuntimeFamily(string(rt)); f != agentworkspace.RuntimeRunc {
+		return nil, fmt.Errorf("checkout: the request is refused: a group needs the runtime runc, and the place's is %s, under which the members' names do not resolve", rt)
+	}
+	return &container.Group{Network: container.GroupNetworkName(m.groupScope, g.Name), Name: g.Name, Member: g.Member}, nil
 }

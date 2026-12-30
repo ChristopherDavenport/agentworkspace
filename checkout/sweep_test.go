@@ -67,6 +67,11 @@ func (s *sweepDocker) answer(args []string, stdout, stderr io.Writer) (int, bool
 			errOut, exit = "Error: No such container: "+args[len(args)-1]+"\n", 1
 			break
 		}
+		if strings.Contains(argAfter(args, "-f"), ".Config.Labels") {
+			// The row container's own inspect reads.
+			out = fmt.Sprintf("/%s\t%s\t%t\t{%q:%q}\n", b.name, b.id, b.running, container.OwnerLabel, b.owner)
+			break
+		}
 		doc := map[string]any{
 			"Name":   "/" + b.name,
 			"Id":     b.id,
@@ -328,7 +333,6 @@ func TestSweepFinishesUnmakesOrKeepsEachPlace(t *testing.T) {
 	crashed(t, f, ret)
 	mfRet := mustManifest(t, retDir)
 	ra := mfRet.Repos[0]
-	hostAlternates(t, ra)
 	gitRun(t, g, ra.Clone, "config", "commit.gpgsign", "false")
 	commit(t, g, ra.Clone, "agent.txt", "the agent's work\n")
 	newA := gitRun(t, g, ra.Clone, "rev-parse", "HEAD")

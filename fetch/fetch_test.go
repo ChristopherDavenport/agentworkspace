@@ -194,6 +194,46 @@ func TestPrepareCopiesStartFilesAndStubsOnly(t *testing.T) {
 	}
 }
 
+// A refusing string is found however a JSON or YAML string can spell it, and a
+// file that only has backslashes, anchors or escapes of its own passes.
+func TestPrepareRefusesASpelledString(t *testing.T) {
+	const yaml, json = "pnpm-workspace.yaml", "package.json"
+	for _, tt := range []struct {
+		name, file, content string
+		refused             bool
+	}{
+		{"as it stands", yaml, "configDependencies: {a: 1.0.0}\n", true},
+		{"a value by its anchor", yaml, "x: &k configDependencies\n*k : {a: 1.0.0}\n", true},
+		{"yaml \\u", yaml, `"config\u0044ependencies": {a: 1.0.0}`, true},
+		{"yaml \\x", yaml, `"\x63onfig\x44ependencies": {a: 1.0.0}`, true},
+		{"yaml \\U", yaml, `"config\U00000044ependencies": {a: 1.0.0}`, true},
+		{"yaml every letter", yaml, `"\x63\x6f\x6e\x66\x69\x67\u0044\u0065\u0070\u0065\u006e\u0064\u0065\u006e\u0063\u0069\u0065\u0073": {a: 1.0.0}`, true},
+		{"yaml joined lines", yaml, "? \"config\\\n  Dependencies\"\n: {a: 1.0.0}\n", true},
+		{"yaml joined lines, CRLF", yaml, "? \"config\\\r\n\r\n\tDependencies\"\n: {a: 1.0.0}\n", true},
+		{"yaml after an escaped quote", yaml, `{"\"": 1, "config\u0044ependencies": {a: 1.0.0}}`, true},
+		{"json \\u", json, `{"pnpm": {"config\u0044ependencies": {"a": "1.0.0"}}}`, true},
+
+		{"yaml, ordinary", yaml, "packages:\n  - 'packages/*'\n  - \"!**/test/**\"\n  - 'win\\apps\\*'\ncatalog: &c\n  react: ^19\ncatalogs: {next: *c}\n", false},
+		{"yaml, escapes of its own", yaml, `description: "caf\u00e9 \x41 \U0001F600 \t \u12"`, false},
+		{"json, ordinary", json, `{"name": "x", "description": "caf\u00e9 \ud83d\ude00", "scripts": {"t": "a \\\"b\\\" C:\\\\users"}}`, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, root := project(t, map[string]string{tt.file: tt.content})
+			req := goRequest()
+			req.Start = []string{tt.file}
+			req.Back = fetch.Back{Whole: []string{tt.file}}
+			req.Refuse.Contains = map[string][]string{tt.file: {"pnpmfile", "configDependencies"}}
+			_, err := fetch.Prepare(root, req, nil, mkWork(t), fetch.Options{})
+			if tt.refused && (err == nil || !strings.Contains(err.Error(), "configDependencies")) {
+				t.Errorf("Prepare: %v; want a refusal that names the string", err)
+			}
+			if !tt.refused && err != nil {
+				t.Errorf("Prepare refused it: %v", err)
+			}
+		})
+	}
+}
+
 func TestPrepareRefusals(t *testing.T) {
 	tests := []struct {
 		name  string

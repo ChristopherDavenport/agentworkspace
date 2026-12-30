@@ -20,7 +20,6 @@ func TestAReturnThatFailsInSweepIsFailedAndTriedAgain(t *testing.T) {
 	a, b := mf.Repos[0], mf.Repos[1]
 
 	// The agent commits in a's clone, so the second return has work to land.
-	hostAlternates(t, a)
 	gitRun(t, f.g, a.Clone, "config", "commit.gpgsign", "false")
 	commit(t, f.g, a.Clone, "agent.txt", "the agent's work\n")
 	newA := gitRun(t, f.g, a.Clone, "rev-parse", "HEAD")

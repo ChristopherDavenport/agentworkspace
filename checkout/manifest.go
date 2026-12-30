@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ChristopherDavenport/agentworkspace"
+	"github.com/ChristopherDavenport/agentworkspace/container"
 )
 
 // manifestVersion is the version of the manifest format this package writes,
@@ -98,6 +99,9 @@ type Manifest struct {
 	// Services are the place's services as Make recorded them: the request's, each image's
 	// content id and declared volumes. A place made without services has none.
 	Services *ManifestServices `json:"services,omitempty"`
+	// Group is the group the place was made in. A place that rests leaves it, and is in
+	// none when it is reopened, which clears this.
+	Group *container.Group `json:"group,omitempty"`
 	// Caches are the ecosystem caches of the place's ecosystems, as Make resolved
 	// them, in the order the request names the ecosystems. They are recorded
 	// before the container is made and are never in Mounts: a cache is mounted
@@ -295,8 +299,9 @@ type ManifestRepo struct {
 	// git directory. A return reads what the place's HEAD names from it as data.
 	// "" when the place built no git directory for the repository.
 	GitHead string `json:"git_head,omitempty"`
-	// Objects are the host object directories the clone borrows. Each is
-	// mounted in the place where the clone's alternates name it.
+	// Objects are the person's object directories for the repository. The host's
+	// own repositories of it (the pin, a quarantine, what a return holds) borrow
+	// them. An rw place mounts each; a clone has its own objects.
 	Objects []string `json:"objects,omitempty"`
 	// StartBranch is the full ref HEAD named at the start, such as
 	// refs/heads/main. It is "" when the start was detached.
@@ -306,6 +311,10 @@ type ManifestRepo struct {
 	// StartRefs is every ref in the clone when it was made, by name, with the
 	// object each names.
 	StartRefs map[string]string `json:"start_refs,omitempty"`
+	// RefsLeftOut are the repository's branches, remote branches and tags that are
+	// not in the clone, since the history it starts from does not hold their
+	// commits.
+	RefsLeftOut []string `json:"refs_left_out,omitempty"`
 	// StartStashes are the commits of the stash list when an rw place was made,
 	// newest first: the person's own stashes. A return does not carry them back,
 	// since they are in the person's repository already. Empty for clone mode.
@@ -316,7 +325,7 @@ type ManifestRepo struct {
 	// changes, or "" on a clean tree.
 	Stash string `json:"stash,omitempty"`
 	// Pins are the refs the clone pinned in the person's repository, so gc
-	// keeps the objects the clone borrows.
+	// keeps the objects the host's repositories of the clone borrow.
 	Pins []string `json:"pins,omitempty"`
 	// From is the branch the clone started from, when a resume branch was
 	// used, and "" otherwise.
@@ -504,12 +513,19 @@ func ReadManifest(dir string) (Manifest, error) {
 
 // UpdateManifest reads dir's manifest, applies update to it and writes it
 // back. It does not take the state directory's lock; a caller that needs one
-// holds it through LockDir.
+// holds it through LockDir. For a place it marks as ended, whose directory then
+// stays for the work kept in it, it also records where the pins of that work are,
+// beside the directory, for a Sweep after the directory is removed.
 func UpdateManifest(dir string, update func(*Manifest)) error {
 	m, err := ReadManifest(dir)
 	if err != nil {
 		return err
 	}
 	update(&m)
+	if m.Ended {
+		if err := notePins(dir, m); err != nil {
+			return err
+		}
+	}
 	return WriteManifest(dir, m)
 }

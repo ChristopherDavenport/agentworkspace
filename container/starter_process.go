@@ -83,9 +83,9 @@ type containerProcess struct {
 	s      *Starter
 	id     string // the container's
 	name   string
-	lock   *os.File // the name's lock, held until the container is removed
-	eg     *egress  // an allow network's sidecar, or nil
-	stdin  io.WriteCloser
+	lock   *os.File        // the name's lock, held until the container is removed
+	eg     *egress         // an allow network's sidecar, or nil
+	stdin  *lifetime.Input // nil for an Exec
 	stdout io.ReadCloser
 	prog   string  // the command's program, as it was given
 	pumps  []*pump // the copies into a Stream
@@ -149,9 +149,9 @@ func newProcess(s *Starter, id, name string, lock *os.File, eg *egress, st strea
 		started: make(chan struct{}), copied: make(chan struct{}), read: make(chan struct{}), done: make(chan struct{}),
 		closing: make(chan struct{}), ended: make(chan struct{}),
 	}
-	// A nil interface stays nil: Exec has no pipes.
+	// Exec has no pipes.
 	if st.inW != nil {
-		p.stdin = st.inW
+		p.stdin = &lifetime.Input{WriteCloser: st.inW}
 	}
 	if st.outR != nil {
 		p.stdout = st.outR
@@ -471,7 +471,8 @@ func (p *containerProcess) kill(sig syscall.Signal) error {
 }
 
 // Close ends the process, if it still runs, and everything it started: it
-// closes the input and gives the process a grace to exit, then climbs the ladder
+// closes the input and gives the process a grace to exit, counted from when the
+// input was first closed, then climbs the ladder
 // (SIGINT, SIGTERM, SIGKILL, a grace apart), and docker rm -f -v ends it if
 // docker kill did not. It returns once the container is removed, with the error
 // of a removal that failed, the lock file then kept for Sweep. It may be called
@@ -513,16 +514,18 @@ func (p *containerProcess) watch(ctx context.Context, cancel context.CancelFunc)
 }
 
 // climb ends the process: politely first, by closing its input and waiting a
-// grace, when Close asked; then the ladder; and a removal when the container
+// grace from when it was first closed, when Close asked; then the ladder; and a removal when the container
 // outlives its SIGKILL. When Close asked and docker kill says the program has
 // already ended, the client is held by output nobody reads, and the output is
 // closed.
 func (p *containerProcess) climb(polite bool) {
 	if polite {
+		wait := grace
 		if p.stdin != nil {
 			p.stdin.Close()
+			wait = p.stdin.Left(grace)
 		}
-		if p.exitsWithin(grace) {
+		if p.exitsWithin(wait) {
 			<-p.done
 			return
 		}

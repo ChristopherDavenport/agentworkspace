@@ -5,6 +5,64 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added: groups. `MakeRequest.Group` and `DeriveRequest.Group` (`PlaceGroup`: a group's name and the place's own in it) put
+  places of one `checkout.DockerMaker` on a network they share, where each reaches the others at `<member>.internal` on any port, and
+  neither this machine, the home network, another group nor the internet. What each member has besides (egress,
+  services) stays its own. `DockerOptions.Groups` allows it, off by default. Clone mode and the runtime runc only.
+  The network goes with its last member, and `Sweep` removes what a killed maker left. A member of network none
+  reports the mode `internal`. In `container`: `Config.Group`, `Group`, `GroupNetworkName`, `GroupDomain`,
+  `LeaveGroup` and `SweepGroups`; `Container.Stop` takes a member out of its group. See "Groups" in `docs/checkout.md`.
+- Security: a fetch refuses a string of `fetch.Refusal.Contains` also where the file spells it with escapes, as
+  `"config\u0044ependencies"` in a `pnpm-workspace.yaml` or a `package.json` does. Such a file passed, and pnpm 10
+  downloaded the package it named, though the ecosystem refuses `configDependencies`.
+- Security: a made-up ref can no longer have `EndRef` end a process that no workspace started, this program's harness
+  and shell among them. All that `Local`'s ref said can be read of any process of the machine, and a ref is kept in a
+  record that others may have written. A process `Local` starts on Linux now has a random mark in its environment, in the
+  variable `AGENTWORKSPACE_PROCESS`, and its ref carries it: a process whose environment does not show the ref's mark is
+  not signalled, nor is a descendant that left the group. So a program that clears its environment, or writes its title
+  over it (postgres, nginx, sshd), is never ended by its ref; what `EndRef` answers says that it may still run. A ref made
+  before this has no mark and ends nothing. The mark is believed wherever it came from: whoever sets the environment a
+  program starts with, as a project's `.envrc` does, can plant one there.
+- Fixed: the end of a process never signals this program, an ancestor of it, or a group one of them is in. `EndRef`
+  refuses a ref of them, and signals no member of this program's own group, which it counts among those that run
+  on. A descendant of a process `Local` started that joined such a group is ended as before, by its own ID alone.
+- Changed: `EndRef` ends nothing while the program that started the process runs, this one included, and says so. A
+  session resumed or forked beside the one that still runs could have ended the other's processes.
+- Changed: `Process.Close` counts the moment it gives a process to leave at the end of its input, two seconds, from when
+  the input was first closed. A server or watcher whose input was closed as it started is sent SIGINT at once, where
+  every `Close` of one waited two seconds first. An input that `Close` itself closes has the two seconds as before, and
+  SIGINT and SIGTERM keep theirs. What is lost: a filter whose input was closed two seconds or more before the `Close`,
+  and which is still at work on it, had two more seconds to finish and now has a SIGINT; `Wait` for it before `Close`. The
+  same for a process in a container of its own, and for one behind `remote`, `mcpworkspace` and `tunnel`.
+- Security: a clone-mode place holds the history of the commit it starts at and the start tree, and nothing else of the
+  repository's objects. Its clone borrowed the whole object store read-only, so `git cat-file --batch-all-objects` in the
+  place read other branches, dropped commits, stashes and files staged once. The same holds for a derived place and a
+  run. The clone has a pack of its own now: about 1 to 3 seconds and the size of that history for each repository
+  (4 to 6 MB for one of 3,000 commits, 140 MB for one of 146,000 objects). An rw place still mounts the object
+  directories, since its working tree is yours.
+- Security: `Derive`, and the `Return` of a derived place, refuse work that names an object which neither the work nor
+  the history the place started from holds. An agent that knew the ID of such a commit could make it a parent, and the
+  host, whose repositories borrow yours, put its history in the next place.
+- Changed: a branch, remote branch or tag whose commit the start's history does not hold is not in the place. So where
+  `origin/main` is ahead of the start, `git diff origin/main` and a rebase onto it do not work there any more: update
+  your branch first, or start from one that has it. `Made.Notes` names the first few left out of each repository, and
+  `ManifestRepo` has them all as `RefsLeftOut` (`refs_left_out`). A repository
+  that has such a ref to a missing commit can be cloned now.
+- Changed: `Clone` refuses a partial repository, as `Walk` does, takes no `ObjectSlots`, and a clone-mode or derived place has no mounts under `ObjectsMount`. This
+  breaks the Go API.
+- Fixed: the pins of a place that ended with work kept (`refs/workspace-pin/<id>/`) stayed in your repository for good.
+  The kept bundle needs them, so they stay while it does: fetch what you want of it, remove the place's directory, and
+  the next `Sweep` that can read the repository removes them. That holds too for a place kept by an earlier version, once a `Sweep` has seen it.
+- Fixed: after a kill during a baseline's build (a check's first run), `Sweep` failed on a directory of root's under
+  `baselines/<key>/overlays` ("operation not permitted") until the same check ran again, and left the build's container
+  running and its volume. It removes all three now. What an earlier version's killed build left goes too where root
+  wrote nothing in it, except its container and volume, which nothing names.
+- Fixed: a `Derive` from a place of an earlier version works though a branch it started with was since deleted and
+  pruned in your repository.
+- Removed: `WithHostObjects`: a clone needs no objects of the host. This breaks the Go API.
+
 ## v0.0.34 - 2026-12-29
 
 - Fixed: in a place made without an ecosystem, as over a repository that none is detected in, `ExecArgv` ran its command

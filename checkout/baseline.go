@@ -244,7 +244,7 @@ func readBaseline(dir string) (baselineResult, bool) {
 // caches as the baseline's directories and the shared caches as a place has them.
 // A command that exits non-zero ends the commands but not the baseline.
 func (m *DockerMaker) buildBaseline(ctx context.Context, src Manifest, pins, stateDir, lockDir, dir string, b *agentworkspace.Baseline) (res baselineResult, err error) {
-	if err := os.RemoveAll(dir); err != nil {
+	if err := m.removeBaseline(ctx, dir); err != nil {
 		return res, err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -265,7 +265,16 @@ func (m *DockerMaker) buildBaseline(ctx context.Context, src Manifest, pins, sta
 			return res, err
 		}
 	}
-	id := "baseline-" + filepath.Base(dir)[:12]
+	// The id is this build's own: another state directory may build the same key now,
+	// and what removes this build must not reach that one.
+	nonce, err := newPlaceID()
+	if err != nil {
+		return res, err
+	}
+	id := "baseline-" + filepath.Base(dir)[:12] + "-" + nonce
+	if err := writeBuilding(dir, baselineBuild{ID: id, Image: src.ImageID}); err != nil {
+		return res, err
+	}
 	defer func() {
 		err = errors.Join(err, RemoveOverlays(context.WithoutCancel(ctx), m.o.Docker, id, id, src.ImageID, overlays))
 		err = errors.Join(err, removeTree(tree))
@@ -379,6 +388,54 @@ func (m *DockerMaker) buildBaseline(ctx context.Context, src Manifest, pins, sta
 	return res, os.WriteFile(filepath.Join(dir, "done"), []byte("done\n"), 0o600)
 }
 
+// buildingFile is the file of a baseline's directory that names its build, written
+// before the build makes anything in docker.
+const buildingFile = "building.json"
+
+// baselineBuild is what it takes to remove a build that was killed: the id its
+// container and volumes are labelled with, and the image to empty its overlays with.
+type baselineBuild struct {
+	ID    string `json:"id"`
+	Image string `json:"image"`
+}
+
+func writeBuilding(dir string, b baselineBuild) error {
+	data, err := json.Marshal(b)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, buildingFile), data, 0o600)
+}
+
+// removeBaseline removes the baseline in dir. A build that did not finish may have left
+// its container running, its volumes, and overlay directories that are root's: they go
+// first, and when one stays dir stays too, for a later call.
+func (m *DockerMaker) removeBaseline(ctx context.Context, dir string) error {
+	overlays := filepath.Join(dir, "overlays")
+	if _, err := os.Stat(filepath.Join(dir, "done")); errors.Is(err, os.ErrNotExist) {
+		var b baselineBuild
+		data, err := os.ReadFile(filepath.Join(dir, buildingFile))
+		switch {
+		case err == nil && json.Unmarshal(data, &b) == nil && strings.HasPrefix(b.ID, "baseline-"+filepath.Base(dir)[:12]+"-"):
+			if err := m.endLabelled(ctx, b.ID); err != nil {
+				return err
+			}
+			if err := wipeOverlayDir(ctx, m.o.Docker, b.Image, overlays); err != nil {
+				return err
+			}
+		default:
+			// A build of an earlier version, one killed before it made anything, or a
+			// record that names no build of this baseline, whose containers are not its. An
+			// overlay's work directory is empty when nothing was mounted at the kill, and
+			// then it goes without a container, though its mode cannot be changed.
+			if err := os.RemoveAll(overlays); err != nil {
+				return fmt.Errorf("checkout: remove %s, which a build that was killed left: %w", overlays, err)
+			}
+		}
+	}
+	return removeTree(dir)
+}
+
 // lockedWriter serialises writes, since a container's standard output and
 // standard error may be copied by two goroutines.
 type lockedWriter struct {
@@ -488,10 +545,11 @@ func baselineNote(res baselineResult) string {
 const baselineGrace = time.Minute
 
 // sweepBaselines removes the baselines nothing needs: one with no done file whose
-// lock nobody holds (a build that was interrupted), and one with done that no
+// lock nobody holds (a build that was interrupted, whose container and volumes go
+// too), and one with done that no
 // manifest, of a place or a run, names and that was last taken longer ago than
 // BaselineMaxAge.
-func (m *DockerMaker) sweepBaselines(stateDir string) error {
+func (m *DockerMaker) sweepBaselines(ctx context.Context, stateDir string) error {
 	root := filepath.Join(stateDir, baselinesDir)
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, os.ErrNotExist) {
@@ -553,7 +611,7 @@ func (m *DockerMaker) sweepBaselines(stateDir string) error {
 		}
 		errs = append(errs, lock.Unlock())
 		if remove {
-			errs = append(errs, removeTree(dir))
+			errs = append(errs, m.removeBaseline(ctx, dir))
 		}
 	}
 	return errors.Join(errs...)

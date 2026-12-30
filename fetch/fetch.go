@@ -73,7 +73,9 @@ type Refusal struct {
 	// Exists are patterns whose matching file's presence refuses the fetch.
 	Exists []string
 	// Contains maps a pattern to the strings whose presence in a matching
-	// copied file refuses the fetch.
+	// copied file refuses the fetch, as they stand or spelled with the escapes
+	// of a JSON or YAML string ("\u0044", "\x44"). No file is parsed, so a
+	// string in a comment refuses too.
 	Contains map[string][]string
 }
 

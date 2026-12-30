@@ -69,12 +69,13 @@ func makeRequest(loc string) agentworkspace.MakeRequest {
 }
 
 // stateEntries is the entries of the state directory state except its lock
-// file, which every state directory holds once it has been locked.
+// file, which every state directory holds once it has been locked, and the
+// records of kept places' pins.
 func stateEntries(state string) ([]os.DirEntry, error) {
 	entries, err := os.ReadDir(state)
 	var out []os.DirEntry
 	for _, e := range entries {
-		if e.Name() != lockName {
+		if e.Name() != lockName && e.Name() != pinsDir {
 			out = append(out, e)
 		}
 	}
@@ -155,14 +156,13 @@ func TestMakeOverAFolderOfTwoRepos(t *testing.T) {
 		t.Errorf("repos = %v, want %v", paths, want)
 	}
 
-	// The outside overlay first, then the clones at their host paths, then the
-	// object directories, one per repository.
+	// The outside overlay first, then the clones at their host paths.
 	ws, err := filepath.EvalSymlinks(f.ws)
 	if err != nil {
 		t.Fatal(err)
 	}
 	run := requireCalls(t, f.docker, "run -d --init", true)[0]
-	want := []string{ws, filepath.Join(ws, "a"), filepath.Join(ws, "b"), ObjectsMount + "/0", ObjectsMount + "/1"}
+	want := []string{ws, filepath.Join(ws, "a"), filepath.Join(ws, "b")}
 	if got := mountTargets(run); !slices.Equal(got, want) {
 		t.Errorf("mount targets = %v, want %v", got, want)
 	}
@@ -574,11 +574,10 @@ func TestMakeStoresTheStartTreeWithANestedClonesHead(t *testing.T) {
 		t.Fatal(err)
 	}
 	var clone, stored, libStart string
-	var objects []string
 	for _, r := range mf.Repos {
 		switch filepath.Base(r.Path) {
 		case "a":
-			clone, stored, objects = r.Clone, r.StartTree, r.Objects
+			clone, stored = r.Clone, r.StartTree
 		case "lib":
 			libStart = r.StartHead
 		}
@@ -589,15 +588,11 @@ func TestMakeStoresTheStartTreeWithANestedClonesHead(t *testing.T) {
 	if libStart != libHead {
 		t.Errorf("lib starts at %s, want its checkout's head %s", libStart, libHead)
 	}
-	// Host git in the clone reads the host's objects, not the place's paths.
 	var want, plain string
-	if err := WithHostObjects(clone, objects, func() (err error) {
-		if want, err = TreeOfWith(ctx, f.g, clone, map[string]string{"lib": libHead}); err != nil {
-			return err
-		}
-		plain, err = TreeOf(ctx, f.g, clone)
-		return err
-	}); err != nil {
+	if want, err = TreeOfWith(ctx, f.g, clone, map[string]string{"lib": libHead}); err != nil {
+		t.Fatal(err)
+	}
+	if plain, err = TreeOf(ctx, f.g, clone); err != nil {
 		t.Fatal(err)
 	}
 	if stored != want {
@@ -861,8 +856,6 @@ func TestMakePlaceTellsOverlaysFromClones(t *testing.T) {
 		filepath.Join(ws, "a"):          "rw/project",
 		filepath.Join(ws, "b"):          "rw/project",
 		filepath.Join(ws, "a", "build"): "overlay/project",
-		ObjectsMount + "/0":             "ro/cache",
-		ObjectsMount + "/1":             "ro/cache",
 		"/tmp":                          "rw/tmp",
 		"/home/agent":                   "rw/tmp",
 	}
@@ -969,12 +962,8 @@ func TestMakeMatchesANestedRepoLiterally(t *testing.T) {
 	if ar.Clone == "" {
 		t.Fatalf("manifest repos %+v: want a", mf.Repos)
 	}
-	// Host git in the clone reads the host's objects, not the place's paths.
-	var want string
-	if err := WithHostObjects(ar.Clone, ar.Objects, func() (err error) {
-		want, err = TreeOf(ctx, f.g, ar.Clone)
-		return err
-	}); err != nil {
+	want, err := TreeOf(ctx, f.g, ar.Clone)
+	if err != nil {
 		t.Fatal(err)
 	}
 	for _, r := range mf.Repos {

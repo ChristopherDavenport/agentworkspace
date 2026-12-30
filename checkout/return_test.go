@@ -496,7 +496,6 @@ func TestReturnLandsWhatItCanAndKeepsTheRest(t *testing.T) {
 	a, b := mf.Repos[0], mf.Repos[1]
 	id := filepath.Base(dir)
 	g := f.g
-	hostAlternates(t, a)
 	gitRun(t, g, a.Clone, "config", "commit.gpgsign", "false")
 	commit(t, g, a.Clone, "agent.txt", "the agent's work\n")
 	newA := gitRun(t, g, a.Clone, "rev-parse", "HEAD")
@@ -583,7 +582,6 @@ func TestAnEarlierLandingIsReportedAgain(t *testing.T) {
 	a, b := mf.Repos[0], mf.Repos[1]
 	id := filepath.Base(dir)
 	g := f.g
-	hostAlternates(t, a)
 	gitRun(t, g, a.Clone, "config", "commit.gpgsign", "false")
 	commit(t, g, a.Clone, "agent.txt", "the agent's work\n")
 	commit(t, g, a.Clone, "lefthook.yml", "pre-commit:\n  commands: {}\n")
@@ -653,7 +651,6 @@ func TestALandedReviewIsRelativeToTheLocation(t *testing.T) {
 	}
 	id := filepath.Base(dir)
 	g := f.g
-	hostAlternates(t, sub)
 	gitRun(t, g, sub.Clone, "config", "commit.gpgsign", "false")
 	commit(t, g, sub.Clone, "agent.txt", "the agent's work\n")
 	commit(t, g, sub.Clone, "lefthook.yml", "pre-commit:\n  commands: {}\n")
@@ -1483,7 +1480,6 @@ func TestAReturnWithWorkKeepsTheLandedTreeAndALeftAloneRepoNamesItsStart(t *test
 	f, pd, dir, _, mf := packFixture(t)
 	a, b := mf.Repos[0], mf.Repos[1]
 	g := f.g
-	hostAlternates(t, a)
 	gitRun(t, g, a.Clone, "config", "commit.gpgsign", "false")
 	commit(t, g, a.Clone, "agent.txt", "the agent's work\n")
 	newA := gitRun(t, g, a.Clone, "rev-parse", "HEAD")

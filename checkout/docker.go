@@ -142,6 +142,9 @@ type DockerOptions struct {
 	// container.Config.Proxy takes it. It is required when Networks names allow, and
 	// refused otherwise. Default: none.
 	PlaceProxy *container.ProxySidecar
+	// Groups allows a request to put its place in a group (MakeRequest.Group), on a network
+	// it shares with the other places this maker made for the same group. Off by default.
+	Groups bool
 	// User is the uid:gid, in decimal, the place's processes run as. Its uid must
 	// be this process's own uid, since the clones are this process's files, and
 	// neither its uid nor its gid may be 0: NewDocker refuses any other user.
@@ -265,6 +268,8 @@ type DockerMaker struct {
 	// services this maker holds, which MaxHeld bounds. Both are guarded by mu.
 	svc     map[string]*container.ServiceEnv
 	svcHeld int
+	// groupScope tells this maker's groups from another's of the same name.
+	groupScope string
 }
 
 // markEnding marks the place id as being ended, so no run starts on it until the
@@ -554,7 +559,11 @@ func NewDocker(opts DockerOptions) (*DockerMaker, error) {
 	opts.Ecosystems = slices.Clone(opts.Ecosystems)
 	opts.Env = slices.Clone(opts.Env)
 	opts.Networks = slices.Clone(opts.Networks)
-	return &DockerMaker{o: opts, dirs: dirs}, nil
+	scope, err := newPlaceID()
+	if err != nil {
+		return nil, err
+	}
+	return &DockerMaker{o: opts, dirs: dirs, groupScope: scope}, nil
 }
 
 // ecosystemDirs joins the directory names of all the ecosystems, each once and
@@ -650,6 +659,10 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	// container carry what the place runs with.
 	if req.Runtime == "" {
 		req.Runtime = m.o.Runtime
+	}
+	group, err := m.placeGroup(req.Group, req.Runtime)
+	if err != nil {
+		return agentworkspace.Made{}, err
 	}
 	if req.Limits.CPUs == 0 {
 		req.Limits.CPUs = m.o.Limits.CPUs
@@ -799,6 +812,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		FetchHosts:    hosts,
 		Network:       placeNetworkRecord(netw),
 		Services:      svcPlan.manifest(),
+		Group:         group,
 	}); err != nil {
 		return agentworkspace.Made{}, err
 	}
@@ -835,7 +849,6 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	works := make([]repoWork, len(tree.Repos))
 	rcs := make([]ManifestRepo, len(tree.Repos))
 	taken := map[string]bool{}
-	slots := &ObjectSlots{}
 	repoPaths := map[string]bool{} // every repository's host path, clonable or not
 	for _, r := range tree.Repos {
 		repoPaths[filepath.Join(location, r.Path)] = true
@@ -855,7 +868,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		}
 		beforeClone(clone)
 		from := resume[r.Path]
-		rc, cerr := Clone(ctx, m.o.Git, id, abs, clone, slots, from)
+		rc, cerr := Clone(ctx, m.o.Git, id, abs, clone, from)
 		if cerr != nil {
 			return agentworkspace.Made{}, cerr
 		}
@@ -873,6 +886,9 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		works[i] = repoWork{abs: abs, clone: clone}
 		if from != "" {
 			notes = append(notes, fmt.Sprintf("%s: starts from %s", relTo(location, abs), from))
+		}
+		if note := leftOutNote(rc); note != "" {
+			notes = append(notes, relTo(location, abs)+": "+note)
 		}
 
 		// The repositories inside this one are excluded from its git status,
@@ -1102,7 +1118,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	}
 	// The mounts in order: the outside overlay, then each clone, read-only
 	// repository and overlay sorted by depth then path, so a parent is mounted
-	// before what lies inside it; then each object directory read-only.
+	// before what lies inside it.
 	var recs []Mount
 	for _, b := range binds {
 		if !b.Volume {
@@ -1111,11 +1127,6 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 	}
 	slices.SortStableFunc(binds, mountsByDepth)
 	mounts := append(first, binds...)
-	for i, d := range slots.Dirs() {
-		target := ObjectsMount + "/" + strconv.Itoa(i)
-		mounts = append(mounts, container.Mount{Source: d, Target: target, ReadOnly: true})
-		recs = append(recs, Mount{Source: d, Target: target, ReadOnly: true, Kind: "objects"})
-	}
 	var unclonable []string
 	for _, r := range tree.Repos {
 		if r.Unclonable != "" {
@@ -1178,7 +1189,7 @@ func (m *DockerMaker) Make(ctx context.Context, req agentworkspace.MakeRequest) 
 		image: req.Image, imageID: imageID, runtime: req.Runtime, limits: req.Limits, labels: req.Labels,
 		location: location, workdir: req.Workdir, env: slices.Concat(m.o.Env, cacheVars),
 		mounts: mounts, tmpfs: append(containerTmpfs(tmpfs), cm.tmpfs...), netw: netw,
-		services: svcPlan.names(),
+		services: svcPlan.names(), group: group,
 	})
 	if err != nil {
 		return agentworkspace.Made{}, err
@@ -1228,6 +1239,7 @@ type startSpec struct {
 	tmpfs    []container.Tmpfs
 	netw     container.Network
 	services []string // the names of the place's services, whose network it joins
+	group    *container.Group
 }
 
 // startPlace makes and starts the container of the place st describes, checks
@@ -1260,7 +1272,7 @@ func (m *DockerMaker) startPlace(ctx context.Context, st *makeState, s startSpec
 		Tmpfs:          s.tmpfs,
 		Network:        s.netw,
 		Proxy:          m.placeProxy(s.netw),
-		ServiceNetwork: len(s.services) > 0, ServiceNames: s.services,
+		ServiceNetwork: len(s.services) > 0, ServiceNames: s.services, Group: s.group,
 		Limits: container.Limits{
 			CPUs:        s.limits.CPUs,
 			MemoryBytes: s.limits.MemoryBytes,
@@ -1569,11 +1581,8 @@ func (m *DockerMaker) refreshStartTrees(ctx context.Context, dir, location strin
 		if rcs[i].From != "" {
 			g = g.NoPersonConfig()
 		}
-		var tree string
-		if err := WithHostObjects(works[i].clone, rcs[i].Objects, func() (err error) {
-			tree, err = TreeOfWith(ctx, g, works[i].clone, links)
-			return err
-		}); err != nil {
+		tree, err := TreeOfWith(ctx, g, works[i].clone, links)
+		if err != nil {
 			return err
 		}
 		rcs[i].StartTree = tree
@@ -1613,8 +1622,8 @@ func containerTmpfs(ts []Tmpfs) []container.Tmpfs {
 
 // placeFiles is p with the access and role of its mounts that the container's
 // statement does not know: each volume is an overlay, whose writes are not
-// kept, and each object directory is read-only and a cache, a store the clones
-// borrow. A clone stays read-write, a project. The container's statement gives
+// kept, and each object directory is read-only and a cache, a store an rw
+// place's repositories borrow. A clone stays read-write, a project. The container's statement gives
 // every writable mount the project role, so the place's files say what the
 // overlays are, not that they are the project's own writable clones.
 func placeFiles(p agentworkspace.Place, mounts []container.Mount) agentworkspace.Place {

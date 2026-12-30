@@ -197,7 +197,6 @@ type runPlace struct {
 	n       int    // the run's number
 	keep    string // StateDir/<from>/runs/<n>
 	repos   []ManifestRepo
-	slots   *ObjectSlots
 	plan    derivePlan
 	res     agentworkspace.RunResult
 	// baselineDir is the baseline the per-place caches of the build lie over, or "".
@@ -348,10 +347,9 @@ func (m *DockerMaker) prepareRun(ctx context.Context, from string, plan agentwor
 	for _, s := range snaps {
 		forbidden = append(forbidden, s.rc.Clone, filepath.Join(rp.dir, clonesDir, filepath.Base(s.rc.Clone)))
 	}
-	rp.slots = &ObjectSlots{}
 	for _, s := range snaps {
 		cloneDir := filepath.Join(rp.dir, clonesDir, filepath.Base(s.rc.Clone))
-		rc, derr := m.deriveRepo(ctx, rp.id, rp.dir, tmp.dir, cloneDir, s, forbidden, rp.slots)
+		rc, derr := m.deriveRepo(ctx, rp.id, rp.dir, tmp.dir, cloneDir, s, forbidden)
 		if derr != nil {
 			return nil, derr
 		}
@@ -621,6 +619,22 @@ func (rp *runPlace) discard(ctx context.Context, m *DockerMaker) error {
 // the label every one carries, then each overlay's directory through a container,
 // then the run's directory.
 func (m *DockerMaker) endRun(ctx context.Context, id, dir, image string) error {
+	errs := []error{m.endLabelled(ctx, id)}
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), "step-") {
+			errs = append(errs, wipeOverlayDir(ctx, m.o.Docker, image, filepath.Join(dir, e.Name(), overlaysDir)))
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+	return removeTree(dir)
+}
+
+// endLabelled removes the containers and then the volumes that carry the label of id,
+// a run's or a baseline build's.
+func (m *DockerMaker) endLabelled(ctx context.Context, id string) error {
 	var errs []error
 	if out, err := runDocker(ctx, m.o.Docker, nil, "ps", "-aq", "--no-trunc", "--filter", "label="+checkoutLabel+"="+id); err != nil {
 		errs = append(errs, fmt.Errorf("checkout: list the run's containers: %w", err))
@@ -637,17 +651,6 @@ func (m *DockerMaker) endRun(ctx context.Context, id, dir, image string) error {
 				errs = append(errs, fmt.Errorf("checkout: remove the run's volume %s: %w", v, err))
 			}
 		}
-	}
-	entries, _ := os.ReadDir(dir)
-	for _, e := range entries {
-		if e.IsDir() && strings.HasPrefix(e.Name(), "step-") {
-			if err := wipeOverlayDir(ctx, m.o.Docker, image, filepath.Join(dir, e.Name(), overlaysDir)); err != nil {
-				errs = append(errs, err)
-			}
-		}
-	}
-	if len(errs) == 0 {
-		errs = append(errs, removeTree(dir))
 	}
 	return errors.Join(errs...)
 }

@@ -45,6 +45,7 @@ type DeriveRequest struct {
     Limits   MakeLimits        `json:"limits"`            // zero fields keep the source's; never above them
     Network  *PlaceNetwork     `json:"network,omitempty"` // nil keeps the source's; never wider
     Labels   map[string]string `json:"labels,omitempty"`
+    Group    *PlaceGroup       `json:"group,omitempty"`    // nil: in no group, whatever the source is in (docs/checkout.md, Groups)
     Baseline *Baseline         `json:"baseline,omitempty"` // nil: per-place caches start empty
 }
 
@@ -231,11 +232,12 @@ ignored. Ignored files are not in it. Files outside the repositories
 `Derive` makes a place as `Make` does, with these differences:
 
 - **Its clones** are made as `Make` makes a clone, but from the kept
-  quarantine instead of the person's repository: the snapshot's objects
-  are fetched from the quarantine into the clone, so the clone borrows
-  the person's object directories alone (an alternate that names the
-  quarantine would lead git in the place through the quarantine's own
-  alternates, host paths the place does not have). The work tree is the
+  quarantine instead of the person's repository: the snapshot's history
+  is packed from the quarantine into the clone, with the commits the source
+  started from, and the clone borrows nothing. The quarantine borrows the
+  person's objects, so the bundle is first taken into a repository that has
+  the source's start history alone: work that names an object neither
+  holds is refused. The work tree is the
   snapshot's tree; HEAD is a branch `derived` at the snapshot. A
   snapshot with nothing to carry has no bundle, and the clone starts at a
   commit of the start tree, made on the host from the pin, with the start
@@ -264,7 +266,7 @@ ignored. Ignored files are not in it. Files outside the repositories
   and makes them under the source's turn, while the source's pins hold the
   same objects; every failure unpins, and the temporary directory records
   them so that a `Sweep` unpins for a process that died before the place's
-  manifest. Its clone, its pin repository and the
+  manifest. Its pin repository and the
   repositories that hold its work borrow what those keep, so they stay
   until the place is over.
 - **Its mode** is clone. A source in rw mode is `ErrNotDerivable`. A
@@ -507,9 +509,8 @@ network whatever the source's is.
    to remove, so the removal runs in a one-shot container where the
    host's fails, as a rerun's does, and `Sweep` does the same.
 
-Every one-shot container mounts the person's object directories and the
-kept quarantine read-only at the slots the derived clone's alternates
-name, as a place's container does, so git works in it. The upper layer
+No one-shot container mounts an object directory of the host's: the derived
+clone holds its own objects, so git works in it. The upper layer
 of each overlay and `{out}` are bounded in size by the maker
 (`DockerOptions`), and a step that passes the bound fails as one that
 passes `MaxOutputBytes` does.
@@ -613,7 +614,7 @@ returned:
    is over the person's tree.
 2. For each repository, the host makes a bundle from the returned
    repository of every returned head against the `into` place's start
-   oid, which the place holds through its alternates. (The bundle the
+   oid, which the place's clone holds in the pack it was made with. (The bundle the
    place packed has the snapshot as its prerequisite, an object no ref
    of the place keeps.)
 3. The host writes it into the `into` place's clone under

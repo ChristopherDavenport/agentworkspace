@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -234,8 +235,6 @@ func (d *localDocker) script(script, id string, args []string, stdin io.Reader, 
 			}
 		}
 	}
-	// The place's alternates name mounts that exist only inside it; the scripts
-	// run here, so each clone borrows the host's directories while they do.
 	// What a script prints names the clone; the place would say the repository's
 	// path, so it is put back, except in a bundle.
 	out := stdout
@@ -244,16 +243,7 @@ func (d *localDocker) script(script, id string, args []string, stdin io.Reader, 
 	if unmap {
 		out = &printed
 	}
-	var exit int
-	run := func() error { exit = runPackScript(d.t, script, mapped, stdin, out, stderr); return nil }
-	for _, r := range mf.Repos {
-		run = func(next func() error, r ManifestRepo) func() error {
-			return func() error { return WithHostObjects(r.Clone, r.Objects, next) }
-		}(run, r)
-	}
-	if err := run(); err != nil {
-		d.t.Fatal(err)
-	}
+	exit := runPackScript(d.t, script, mapped, stdin, out, stderr)
 	if unmap {
 		text := printed.String()
 		for _, r := range mf.Repos {
@@ -297,19 +287,7 @@ func newDeriveFixtureWith(t *testing.T, prep func(ws string)) *deriveFixture {
 		t.Fatal(err)
 	}
 	df := &deriveFixture{dockerFixture: f, ld: ld, srcID: made.ID, srcDir: filepath.Join(state, made.ID)}
-	for _, r := range mustManifest(t, df.srcDir).Repos {
-		hostAlternates(t, r) // the test's own git runs in the source's clones
-	}
 	return df
-}
-
-// inHost runs fn with the derived clone of r borrowing the host's object
-// directories, so the test's git can read it.
-func inHost(t *testing.T, r ManifestRepo, fn func()) {
-	t.Helper()
-	if err := WithHostObjects(r.Clone, r.Objects, func() error { fn(); return nil }); err != nil {
-		t.Fatal(err)
-	}
 }
 
 // repo is the manifest record of the source's repository named name.
@@ -398,31 +376,17 @@ func TestDeriveMakesAPlaceFromTheSourcesWork(t *testing.T) {
 			t.Errorf("%s in the derived clone = %q, %v; want %q", file, got, err, want)
 		}
 	}
-	inHost(t, da, func() {
-		if head := gitRun(t, f.g, da.Clone, "rev-parse", "HEAD"); head != da.Snapshot {
-			t.Errorf("derived HEAD = %s, want the snapshot %s", head, da.Snapshot)
-		}
-		if br := gitRun(t, f.g, da.Clone, "symbolic-ref", "HEAD"); br != "refs/heads/derived" {
-			t.Errorf("derived branch = %s", br)
-		}
-		if st := gitRun(t, f.g, da.Clone, "status", "--porcelain"); st != "" {
-			t.Errorf("the derived clone is not clean: %q", st)
-		}
-	})
+	if head := gitRun(t, f.g, da.Clone, "rev-parse", "HEAD"); head != da.Snapshot {
+		t.Errorf("derived HEAD = %s, want the snapshot %s", head, da.Snapshot)
+	}
+	if br := gitRun(t, f.g, da.Clone, "symbolic-ref", "HEAD"); br != "refs/heads/derived" {
+		t.Errorf("derived branch = %s", br)
+	}
+	if st := gitRun(t, f.g, da.Clone, "status", "--porcelain"); st != "" {
+		t.Errorf("the derived clone is not clean: %q", st)
+	}
 
-	// The clone borrows the place's object directories alone, never the source's.
-	alt, err := os.ReadFile(filepath.Join(da.Clone, ".git", "objects", "info", "alternates"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, line := range strings.Fields(string(alt)) {
-		if !strings.HasPrefix(line, ObjectsMount+"/") {
-			t.Errorf("alternate %q is not an object mount", line)
-		}
-	}
-	if strings.Contains(string(alt), a.Clone) {
-		t.Errorf("the derived clone borrows the source's clone: %s", alt)
-	}
+	borrowsNothing(t, f.g, da.Clone)
 	// The pin is the source's, and the quarantine is kept.
 	if tree, err := pinTree(ctx, f.g, pinPathOf(dir, da.Clone)); err != nil || tree != a.StartTree {
 		t.Errorf("derived pin tree = %q, %v; want %s", tree, err, a.StartTree)
@@ -438,6 +402,120 @@ func TestDeriveMakesAPlaceFromTheSourcesWork(t *testing.T) {
 	}
 }
 
+// hiddenCommit makes in the person's repository at repo a commit on a root of its own
+// that no ref names, with the file secret.txt, and returns it.
+func hiddenCommit(t *testing.T, g *Git, repo string) string {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "secret.txt")
+	writeFile(t, file, "hidden\n")
+	blob := gitRun(t, g, repo, "hash-object", "-w", file)
+	index := []string{"GIT_INDEX_FILE=" + filepath.Join(t.TempDir(), "index")}
+	for _, args := range [][]string{{"update-index", "--add", "--cacheinfo", "100644," + blob + ",secret.txt"}} {
+		if _, err := g.RunWith(context.Background(), repo, index, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tree, err := g.RunWith(context.Background(), repo, index, "write-tree")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := g.RunWith(context.Background(), repo, pinIdentity, "commit-tree", strings.TrimSpace(string(tree)), "-m", "hidden")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// graft makes HEAD of the clone a commit that names hidden, which the clone does not
+// have, as its second parent. The shallow file lets git there go on past it.
+func graft(t *testing.T, g *Git, clone, hidden string) {
+	t.Helper()
+	head := gitRun(t, g, clone, "rev-parse", "HEAD")
+	raw := fmt.Sprintf("tree %s\nparent %s\nparent %s\nauthor A <a@example.com> 0 +0000\ncommitter A <a@example.com> 0 +0000\n\ngraft\n",
+		gitRun(t, g, clone, "rev-parse", "HEAD^{tree}"), head, hidden)
+	file := filepath.Join(t.TempDir(), "commit")
+	writeFile(t, file, raw)
+	oid := gitRun(t, g, clone, "hash-object", "-t", "commit", "-w", "--literally", file)
+	writeFile(t, filepath.Join(clone, ".git", "shallow"), oid+"\n")
+	gitRun(t, g, clone, "update-ref", "HEAD", oid)
+}
+
+// TestADerivedPlaceShowsNothingTheSourceCouldOnlyName: an agent that knows the id of
+// a commit its place does not have (from a log, a forge) cannot read it by making it
+// a parent and having the host, whose repositories borrow the person's objects,
+// follow it.
+func TestADerivedPlaceShowsNothingTheSourceCouldOnlyName(t *testing.T) {
+	ctx := context.Background()
+	var hidden string
+	prep := func(t *testing.T) *deriveFixture {
+		g := testGit(t)
+		return newDeriveFixtureWith(t, func(ws string) { hidden = hiddenCommit(t, g, filepath.Join(ws, "a")) })
+	}
+	t.Run("derive", func(t *testing.T) {
+		f := prep(t)
+		a := f.repo(t, "a")
+		graft(t, f.g, a.Clone, hidden)
+		writeFile(t, filepath.Join(a.Clone, "README"), "changed\n")
+		made, err := f.m.Derive(ctx, f.srcID, agentworkspace.DeriveRequest{})
+		if err == nil {
+			da := repoNamed(t, mustManifest(t, filepath.Join(filepath.Dir(f.srcDir), made.ID)), "a")
+			_, cerr := f.g.Run(ctx, da.Clone, "cat-file", "-e", hidden)
+			t.Fatalf("a snapshot that names a commit the place does not have was taken; the derived place has it: %t", cerr == nil)
+		}
+		if !strings.Contains(err.Error(), "does not hold") {
+			t.Errorf("err = %v", err)
+		}
+	})
+	t.Run("bring", func(t *testing.T) {
+		f := prep(t)
+		made, err := f.m.Derive(ctx, f.srcID, agentworkspace.DeriveRequest{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		da := repoNamed(t, mustManifest(t, filepath.Join(filepath.Dir(f.srcDir), made.ID)), "a")
+		graft(t, f.g, da.Clone, hidden)
+		out, err := f.m.Return(ctx, made.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i := slices.IndexFunc(out.Repos, func(r agentworkspace.ReturnedRepo) bool { return r.Path == "a" }); i < 0 || out.Repos[i].Held || !strings.Contains(out.Repos[i].Err, "does not hold") {
+			t.Errorf("Return = %+v, want a refused", out.Repos)
+		}
+		if _, err := f.m.Bring(ctx, f.srcID, made.ID); err == nil {
+			t.Error("the work was brought")
+		}
+		if _, err := f.g.Run(ctx, f.repo(t, "a").Clone, "cat-file", "-e", hidden); err == nil {
+			t.Error("the source has the commit now")
+		}
+	})
+}
+
+// TestDeriveFromAPlaceWhoseStartRefIsGone: a place made before v0.0.35 recorded each
+// ref of the repository, also one the person has since deleted and pruned.
+func TestDeriveFromAPlaceWhoseStartRefIsGone(t *testing.T) {
+	f := newDeriveFixture(t)
+	a := f.work(t)
+	if err := UpdateManifest(f.srcDir, func(mf *Manifest) {
+		for i := range mf.Repos {
+			if mf.Repos[i].Path == a.Path {
+				mf.Repos[i].StartRefs["refs/heads/deleted"] = strings.Repeat("d", 40)
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	id, out := f.deriveWork(t)
+	for _, r := range out.Repos {
+		if r.Path == "a" && !r.Held {
+			t.Errorf("a's result = %+v, want held work", r)
+		}
+	}
+	da := repoNamed(t, mustManifest(t, f.childDir(id)), "a")
+	if _, ok := da.StartRefs["refs/heads/deleted"]; ok || len(da.StartRefs) != len(a.StartRefs) {
+		t.Errorf("start refs of the derived place = %v", da.StartRefs)
+	}
+}
+
 func TestDeriveOfACleanSourceStartsAtTheStartTree(t *testing.T) {
 	ctx := context.Background()
 	f := newDeriveFixtureWith(t, func(ws string) {
@@ -450,14 +528,12 @@ func TestDeriveOfACleanSourceStartsAtTheStartTree(t *testing.T) {
 	}
 	dmf := mustManifest(t, filepath.Join(filepath.Dir(f.srcDir), made.ID))
 	da := repoNamed(t, dmf, "a")
-	inHost(t, da, func() {
-		if parent := gitRun(t, f.g, da.Clone, "rev-parse", "HEAD^"); parent != a.StartHead {
-			t.Errorf("the start commit's parent = %s, want the start head %s", parent, a.StartHead)
-		}
-		if tree := gitRun(t, f.g, da.Clone, "rev-parse", "HEAD^{tree}"); tree != a.StartTree {
-			t.Errorf("the start commit's tree = %s, want the start tree %s", tree, a.StartTree)
-		}
-	})
+	if parent := gitRun(t, f.g, da.Clone, "rev-parse", "HEAD^"); parent != a.StartHead {
+		t.Errorf("the start commit's parent = %s, want the start head %s", parent, a.StartHead)
+	}
+	if tree := gitRun(t, f.g, da.Clone, "rev-parse", "HEAD^{tree}"); tree != a.StartTree {
+		t.Errorf("the start commit's tree = %s, want the start tree %s", tree, a.StartTree)
+	}
 	if got, err := os.ReadFile(filepath.Join(da.Clone, "mine.txt")); err != nil || !strings.Contains(string(got), "untracked") {
 		t.Errorf("the person's untracked file in the derived clone = %q, %v", got, err)
 	}

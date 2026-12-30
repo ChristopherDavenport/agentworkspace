@@ -5,7 +5,9 @@ package agentworkspace
 import (
 	"bytes"
 	"os"
+	"slices"
 	"strconv"
+	"strings"
 )
 
 // procRoot is where the process table is read; tests point it elsewhere.
@@ -64,6 +66,14 @@ func startOf(pid int) (uint64, bool) {
 	}
 	p, ok := parseStat(b)
 	return p.start, ok
+}
+
+// envMarked is whether pid's environment, as it was started with
+// (proc_pid_environ(5)), has mark (refEnv). It is false when it cannot be read,
+// as another user's cannot, and for a program that cleared or overwrote it.
+func envMarked(pid int, mark string) bool {
+	b, err := os.ReadFile(procRoot + "/" + strconv.Itoa(pid) + "/environ")
+	return err == nil && slices.Contains(strings.Split(string(b), "\x00"), markVar+"="+mark)
 }
 
 // parseStat reads /proc/<pid>/stat (proc_pid_stat(5)): after the
